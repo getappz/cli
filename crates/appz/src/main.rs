@@ -213,6 +213,9 @@ enum AgentAction {
 
 #[derive(Args)]
 struct VaultArgs {
+    /// Select a named local vault environment (omit to use the default vault)
+    #[arg(long, visible_alias = "env", global = true, value_name = "NAME")]
+    environment: Option<String>,
     #[command(subcommand)]
     command: VaultSub,
 }
@@ -1903,7 +1906,7 @@ fn main() {
         AppzCmd::Activity(a) => run_activity(a, json),
         AppzCmd::Usage(a) => run_usage(a, json),
         AppzCmd::Env(a) => run_env(a, json),
-        AppzCmd::Vault(a) => run_vault(a.command, json),
+        AppzCmd::Vault(a) => run_vault(a, json),
         AppzCmd::Ci(a) => run_ci(a, json),
         AppzCmd::Skills(a) => run_skills(a, json),
         AppzCmd::Agents(a) => run_agents(a, json),
@@ -2051,10 +2054,6 @@ fn run_skills(args: SkillsArgs, json: bool) {
     }
 }
 
-fn vault_path_for(global: bool) -> PathBuf {
-    secrets::vault_path(Path::new("."), global).unwrap_or_else(|e| error(&e))
-}
-
 /// `[Name, Expires, Status]` for `vault ls`/`check`.
 fn vault_cells(row: &appz_vault::SecretExpiry) -> Vec<String> {
     use appz_vault::ExpiryStatus::*;
@@ -2072,11 +2071,12 @@ fn vault_cells(row: &appz_vault::SecretExpiry) -> Vec<String> {
 
 /// Stored secrets (project over global) for `vault run|get|export`, sorted by
 /// name. Exits when a selected vault is locked or a named secret is missing.
-fn vault_vars(only: &[String], global: bool) -> Vec<(String, String)> {
+fn vault_vars(only: &[String], global: bool, environment: Option<&str>) -> Vec<(String, String)> {
     if let Some(bad) = only.iter().find(|n| !secrets::valid_name(n)) {
         error(&format!("'{bad}' is not a valid variable name"));
     }
-    let env = secrets::resolve(Path::new("."), only, global).unwrap_or_else(|e| error(&e));
+    let env =
+        secrets::resolve(Path::new("."), only, global, environment).unwrap_or_else(|e| error(&e));
     checked_vault_vars(env, only).unwrap_or_else(|e| error(&e))
 }
 
@@ -2086,7 +2086,7 @@ fn checked_vault_vars(
 ) -> Result<Vec<(String, String)>, String> {
     if env.locked {
         return Err(
-            "vault is locked: run `appz vault unlock` (or set APPZ_VAULT_PASSPHRASE)".into(),
+            "vault is locked: run `appz vault unlock` for the locked scope and environment (or set APPZ_VAULT_PASSPHRASE)".into(),
         );
     }
     let missing: Vec<&str> = only
@@ -2102,15 +2102,16 @@ fn checked_vault_vars(
     Ok(vars)
 }
 
-fn run_vault(cmd: VaultSub, json: bool) {
+fn run_vault(args: VaultArgs, json: bool) {
     use std::io::IsTerminal;
-    match cmd {
-        VaultSub::Base(c) => run_vault_cmd(c, json),
+    let environment = args.environment.as_deref();
+    match args.command {
+        VaultSub::Base(c) => run_vault_cmd(c, json, environment),
         VaultSub::Run { only, global, cmd } => {
-            cloud_env::exec_with_env(&vault_vars(&only, global), &cmd)
+            cloud_env::exec_with_env(&vault_vars(&only, global, environment), &cmd)
         }
         VaultSub::Get { name, global } => {
-            let vars = vault_vars(std::slice::from_ref(&name), global);
+            let vars = vault_vars(std::slice::from_ref(&name), global, environment);
             println!("{}", vars[0].1);
         }
         VaultSub::Export {
@@ -2118,7 +2119,7 @@ fn run_vault(cmd: VaultSub, json: bool) {
             format,
             global,
         } => {
-            let vars = vault_vars(&only, global);
+            let vars = vault_vars(&only, global, environment);
             if std::io::stdout().is_terminal() {
                 warning("printing secrets in plaintext; pipe or redirect this output");
             }
@@ -2138,7 +2139,10 @@ fn run_vault(cmd: VaultSub, json: bool) {
     }
 }
 
-fn run_vault_cmd(cmd: VaultCmd, json: bool) {
+fn run_vault_cmd(cmd: VaultCmd, json: bool, environment: Option<&str>) {
+    let vault_path_for = |global| {
+        secrets::vault_path(Path::new("."), global, environment).unwrap_or_else(|e| error(&e))
+    };
     match cmd {
         VaultCmd::Set {
             name,
@@ -2161,9 +2165,10 @@ fn run_vault_cmd(cmd: VaultCmd, json: bool) {
                     let names: Vec<_> = rows.into_iter().map(|r| r.name).collect();
                     println!("{}", serde_json::to_string(&names).unwrap());
                 }
-                Ok(rows) if rows.is_empty() => {
-                    ui::empty("secrets", Some("Run `appz env set <NAME>` to store one"))
-                }
+                Ok(rows) if rows.is_empty() => ui::empty(
+                    "secrets",
+                    Some("Use `appz vault set` with the same scope and environment to store one"),
+                ),
                 Ok(rows) => {
                     let mut t = ui::Table::new(&["Name", "Expires", "Status"]);
                     for r in &rows {
@@ -2246,7 +2251,7 @@ fn run_vault_cmd(cmd: VaultCmd, json: bool) {
 
 fn run_env(args: EnvArgs, json: bool) {
     match args.command {
-        EnvCmd::Vault(cmd) => run_vault_cmd(cmd, json),
+        EnvCmd::Vault(cmd) => run_vault_cmd(cmd, json, None),
         EnvCmd::Pull { file, environment } => {
             cloud_env::pull_to_file(&resolve_root(Path::new(".")), &file, &environment, json)
         }

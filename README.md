@@ -69,7 +69,22 @@ writes decrypted values to a file (default environment: `development`, like
 environments with `appz env environments ls|add|rm`. `appz env run
 [--environment X] -- <cmd>` runs a command with the values injected and
 never writes or prints them; it exits with the child's exit code. The local
-encrypted vault (`appz env set|ls|rm|...`) is unchanged.
+encrypted vault also works offline with any provider.
+
+Use `appz vault --env NAME` (or `--environment NAME`) to keep separate local
+credentials for staging, production, or another environment. For example:
+
+```sh
+appz vault set API_TOKEN --env staging
+appz vault run --env staging --only API_TOKEN -- ./deploy.sh
+```
+
+Omit the flag to use your existing default vault. Each named environment has
+its own encrypted vault file and unlock session. Within one environment,
+`get`, `run`, and `export` use project values over user-wide values.
+Add `--global` to select only the user-wide vault. A requested secret must
+exist in the selected environment. Use `--only` on `run` to require specific
+credentials before starting the command.
 
 To recover a hosted Appz project, run `appz projects --target appzdev restore <slug-or-id>`
 within 30 days of removal. Restore before deploying again to the deleted slug,

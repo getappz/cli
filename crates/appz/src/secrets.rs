@@ -27,13 +27,34 @@ fn paths(dir: &Path) -> VaultPaths {
     })
 }
 
-/// The vault file for `--global` or the project containing `dir`.
-pub fn vault_path(dir: &Path, global: bool) -> Result<PathBuf, String> {
+/// Named environments have their own encrypted files and path-keyed unlock sessions.
+fn vault_files(
+    dir: &Path,
+    environment: Option<&str>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     let p = paths(dir);
+    let Some(name) = environment else {
+        return Ok((p.global_vault_path(), p.project_vault_path()));
+    };
+    if !appz_deploy::is_valid_environment_slug(name) {
+        return Err(format!(
+            "invalid vault environment {name:?}: use 1–40 lowercase letters, digits or hyphens, starting and ending with a letter or digit"
+        ));
+    }
+    let file = format!("vault-{name}.json");
+    Ok((
+        p.global_dir.join(&file),
+        p.project_dir.map(|dir| dir.join(&file)),
+    ))
+}
+
+/// The vault file for `--global` or the project containing `dir`.
+pub fn vault_path(dir: &Path, global: bool, environment: Option<&str>) -> Result<PathBuf, String> {
+    let (user, project) = vault_files(dir, environment)?;
     if global {
-        Ok(p.global_vault_path())
+        Ok(user)
     } else {
-        p.project_vault_path().ok_or_else(|| {
+        project.ok_or_else(|| {
             "not inside a project (no .git, .appz or appz.jsonc); use --global".into()
         })
     }
@@ -49,7 +70,7 @@ fn passphrase(prompt: &str) -> Result<String, String> {
             .map_err(|e| e.to_string());
     }
     Err(format!(
-        "vault is locked: run appz env unlock (or set {PASSPHRASE_VAR})"
+        "vault is locked: unlock the selected vault interactively or set {PASSPHRASE_VAR}"
     ))
 }
 
@@ -313,18 +334,22 @@ pub fn deploy_env(project_dir: &Path, allowed: &[String]) -> Result<VaultEnv, St
 /// Stored secrets for `appz vault run|get|export`: the global vault under the
 /// project vault (`global_only` skips the project one). An empty `only` means
 /// every secret. Never prompts; a locked vault is reported in `locked`.
-pub fn resolve(project_dir: &Path, only: &[String], global_only: bool) -> Result<VaultEnv, String> {
-    let p = paths(project_dir);
-    let project = p.project_vault_path().filter(|_| !global_only);
+pub fn resolve(
+    project_dir: &Path,
+    only: &[String],
+    global_only: bool,
+    environment: Option<&str>,
+) -> Result<VaultEnv, String> {
+    let (user, project) = vault_files(project_dir, environment)?;
     let mut out = VaultEnv {
         vars: HashMap::new(),
         locked: false,
     };
     let mut notices = std::collections::BTreeMap::new();
-    for path in std::iter::once(p.global_vault_path())
-        .chain(project)
-        .filter(|f| f.exists())
-    {
+    for path in std::iter::once(user).chain(project.filter(|_| !global_only)) {
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
         let Some(dek) = session_dek(&path)? else {
             out.locked = true;
             continue;
@@ -349,6 +374,13 @@ pub fn resolve(project_dir: &Path, only: &[String], global_only: bool) -> Result
             };
             out.vars.insert(name, v.to_string());
         }
+    }
+    if let Some(name) = environment
+        && only.is_empty()
+        && out.vars.is_empty()
+        && !out.locked
+    {
+        return Err(format!("no secrets stored in vault environment {name:?}"));
     }
     for n in notices.values() {
         crate::warning(n);
@@ -447,13 +479,13 @@ mod tests {
         std::fs::create_dir(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("src/deep")).unwrap();
 
-        let from_root = vault_path(root, false).unwrap();
+        let from_root = vault_path(root, false, None).unwrap();
         assert_eq!(
-            vault_path(&root.join("src/deep"), false).unwrap(),
+            vault_path(&root.join("src/deep"), false, None).unwrap(),
             from_root
         );
         assert_eq!(
-            vault_path(&root.join("src/deep/../.."), false).unwrap(),
+            vault_path(&root.join("src/deep/../.."), false, None).unwrap(),
             from_root
         );
         assert!(from_root.ends_with(Path::new(".appz").join("vault.json")));

@@ -218,6 +218,21 @@ pub fn remove(path: &Path, name: &str) -> Result<bool, String> {
     update_vault_body(path, |b| remove_secret_value(b, name)).map_err(|e| e.to_string())
 }
 
+/// The vault key from the keyring session, or `APPZ_VAULT_PASSPHRASE`; `None`
+/// when the vault is locked. Never prompts.
+fn session_dek(path: &Path) -> Result<Option<[u8; 32]>, String> {
+    match open_vault_with_dek(path, APP) {
+        Ok(d) => Ok(Some(d.dek)),
+        Err(VaultError::Locked) => {
+            match std::env::var(PASSPHRASE_VAR).ok().filter(|p| !p.is_empty()) {
+                Some(pw) => Ok(Some(open_vault(path, &pw).map_err(|e| e.to_string())?.dek)),
+                None => Ok(None),
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum SecretStatus {
     Missing,
@@ -234,16 +249,8 @@ pub(crate) fn get_status(path: &Path, name: &str) -> Result<SecretStatus, String
     if !path.exists() {
         return Ok(SecretStatus::Missing);
     }
-    let dek = match open_vault_with_dek(path, APP) {
-        Ok(d) => d.dek,
-        Err(VaultError::Locked) => {
-            if let Some(pw) = std::env::var(PASSPHRASE_VAR).ok().filter(|p| !p.is_empty()) {
-                open_vault(path, &pw).map_err(|e| e.to_string())?.dek
-            } else {
-                return Ok(SecretStatus::Locked);
-            }
-        }
-        Err(e) => return Err(e.to_string()),
+    let Some(dek) = session_dek(path)? else {
+        return Ok(SecretStatus::Locked);
     };
     let body = read_vault_body(path).map_err(|e| e.to_string())?;
     match get_secret_value(&body, &dek, name).map_err(|e| e.to_string())? {
@@ -299,6 +306,52 @@ pub fn deploy_env(project_dir: &Path, allowed: &[String]) -> Result<VaultEnv, St
                 out.vars.insert(name.clone(), v.to_string());
             }
         }
+    }
+    Ok(out)
+}
+
+/// Stored secrets for `appz vault run|get|export`: the global vault under the
+/// project vault (`global_only` skips the project one). An empty `only` means
+/// every secret. Never prompts; a locked vault is reported in `locked`.
+pub fn resolve(project_dir: &Path, only: &[String], global_only: bool) -> Result<VaultEnv, String> {
+    let p = paths(project_dir);
+    let project = p.project_vault_path().filter(|_| !global_only);
+    let mut out = VaultEnv {
+        vars: HashMap::new(),
+        locked: false,
+    };
+    let mut notices = std::collections::BTreeMap::new();
+    for path in std::iter::once(p.global_vault_path())
+        .chain(project)
+        .filter(|f| f.exists())
+    {
+        let Some(dek) = session_dek(&path)? else {
+            out.locked = true;
+            continue;
+        };
+        let body = read_vault_body(&path).map_err(|e| e.to_string())?;
+        let names: Vec<String> = if only.is_empty() {
+            body.keys().cloned().collect()
+        } else {
+            only.to_vec()
+        };
+        for name in names {
+            let Some(v) = get_secret_value(&body, &dek, &name).map_err(|e| e.to_string())? else {
+                continue;
+            };
+            // The project value replaces the global one, and so does its notice.
+            match body
+                .get(&name)
+                .and_then(|e| expiry_notice(&name, e, Utc::now()))
+            {
+                Some(n) => notices.insert(name.clone(), n),
+                None => notices.remove(&name),
+            };
+            out.vars.insert(name, v.to_string());
+        }
+    }
+    for n in notices.values() {
+        crate::warning(n);
     }
     Ok(out)
 }

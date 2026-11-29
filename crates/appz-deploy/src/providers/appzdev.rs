@@ -530,18 +530,41 @@ pub fn parse_env_file(content: &str) -> Vec<(String, String)> {
         let line_clean = trimmed.trim_start_matches("export ").trim();
         if let Some((k, v)) = line_clean.split_once('=') {
             let key = k.trim();
-            let mut val = v.trim();
-            let is_quoted = (val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\''));
-            if is_quoted && val.len() >= 2 {
-                val = &val[1..val.len() - 1];
-            }
             if !key.is_empty() {
-                out.push((key.to_string(), val.to_string()));
+                out.push((key.to_string(), parse_env_value(v.trim())));
             }
         }
     }
     out
+}
+
+fn parse_env_value(value: &str) -> String {
+    let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return value
+            .strip_prefix('\'')
+            .and_then(|v| v.strip_suffix('\''))
+            .unwrap_or(value)
+            .to_owned();
+    };
+    let mut decoded = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            decoded.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => decoded.push('\n'),
+            Some('r') => decoded.push('\r'),
+            Some('"') => decoded.push('"'),
+            Some('\\') => decoded.push('\\'),
+            other => {
+                decoded.push('\\');
+                decoded.extend(other);
+            }
+        }
+    }
+    decoded
 }
 
 fn is_valid_env_key(key: &str) -> bool {
@@ -560,7 +583,7 @@ pub fn format_env_file(vars: &[(String, String)]) -> String {
         }
         out.push_str(k);
         out.push('=');
-        if v.contains([' ', '\t', '\n', '\r', '"']) || v.is_empty() {
+        if v.is_empty() || v.contains([' ', '\t', '\n', '\r', '"', '\'']) || v.trim() != v {
             out.push('"');
             for c in v.chars() {
                 match c {
@@ -2925,6 +2948,26 @@ SPACED=hello world
         ];
         let safe = format_env_file(&injected);
         assert_eq!(safe, "SAFE=\"val\\nEVIL=1\\r\\n\"\n");
+    }
+
+    #[test]
+    fn dotenv_preserves_escaped_and_literal_values() {
+        for value in [
+            "\r\n",
+            r#"a "quote" and \n"#,
+            "'quoted'",
+            "\u{a0}x",
+            r"C:\new",
+        ] {
+            let vars = vec![("TOKEN".into(), value.to_owned())];
+            assert_eq!(parse_env_file(&format_env_file(&vars)), vars);
+        }
+        for raw in [r#""C:\path\q""#, r"'C:\path\q'", r"C:\path\q"] {
+            assert_eq!(parse_env_value(raw), r"C:\path\q");
+        }
+        for raw in [r"'C:\new'", r"C:\new"] {
+            assert_eq!(parse_env_value(raw), r"C:\new");
+        }
     }
 
     struct MockServer {

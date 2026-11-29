@@ -224,11 +224,20 @@ pub(crate) fn environments_rm(root: &Path, slug: &str, json: bool) {
 /// `appz env run`: run a command with the cloud values injected into its
 /// environment. Values stay in memory and are never printed.
 pub(crate) fn run(root: &Path, envs: &[String], cmd: &[String]) -> ! {
-    let Some((program, args)) = cmd.split_first() else {
+    if cmd.is_empty() {
         error("missing command: appz env run [--environment X] -- <cmd> [args...]");
-    };
+    }
     let ctx = ctx(root);
     let vars = fetch_values(&ctx, envs);
+    exec_with_env(&vars, cmd)
+}
+
+/// Run `cmd` with `vars` added to its environment, then exit with its code.
+/// Shared by `appz env run` (cloud) and `appz vault run` (local vault).
+pub(crate) fn exec_with_env(vars: &[(String, String)], cmd: &[String]) -> ! {
+    let Some((program, args)) = cmd.split_first() else {
+        error("missing command after `--`");
+    };
     let build = |p: &str, a: &[String]| {
         let mut c = std::process::Command::new(p);
         c.args(a).envs(vars.iter().map(|(k, v)| (k, v)));

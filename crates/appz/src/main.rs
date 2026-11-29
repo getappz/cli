@@ -214,7 +214,53 @@ enum AgentAction {
 #[derive(Args)]
 struct VaultArgs {
     #[command(subcommand)]
-    command: VaultCmd,
+    command: VaultSub,
+}
+
+/// `appz vault`: the shared vault commands plus ways to use the stored values.
+/// (`appz env run` is the cloud variant, so these stay off `appz env`.)
+#[derive(Subcommand)]
+enum VaultSub {
+    #[command(flatten)]
+    Base(VaultCmd),
+    /// Run a command with the stored secrets in its environment (never printed)
+    Run {
+        /// Inject only these secrets (repeatable or comma-separated; default: all)
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Use only the user-wide vault (~/.appz), not this project's on top
+        #[arg(long)]
+        global: bool,
+        /// Command and arguments, after `--`
+        #[arg(last = true, required = true, value_name = "CMD")]
+        cmd: Vec<String>,
+    },
+    /// Print one secret's value, for scripts: `TOKEN=$(appz vault get NAME)`
+    Get {
+        name: String,
+        /// Use only the user-wide vault (~/.appz), not this project's on top
+        #[arg(long)]
+        global: bool,
+    },
+    /// Print secrets as dotenv, JSON or shell `export` lines (plaintext on stdout)
+    Export {
+        /// Export only these secrets (repeatable or comma-separated; default: all)
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value = "dotenv")]
+        format: ExportFormat,
+        /// Use only the user-wide vault (~/.appz), not this project's on top
+        #[arg(long)]
+        global: bool,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExportFormat {
+    Dotenv,
+    Json,
+    Shell,
 }
 
 #[derive(Subcommand)]
@@ -1857,7 +1903,7 @@ fn main() {
         AppzCmd::Activity(a) => run_activity(a, json),
         AppzCmd::Usage(a) => run_usage(a, json),
         AppzCmd::Env(a) => run_env(a, json),
-        AppzCmd::Vault(a) => run_vault_cmd(a.command, json),
+        AppzCmd::Vault(a) => run_vault(a.command, json),
         AppzCmd::Ci(a) => run_ci(a, json),
         AppzCmd::Skills(a) => run_skills(a, json),
         AppzCmd::Agents(a) => run_agents(a, json),
@@ -2022,6 +2068,68 @@ fn vault_cells(row: &appz_vault::SecretExpiry) -> Vec<String> {
         _ => format!("{} {days}d left", ui::fmt::status("active")),
     };
     vec![row.name.clone(), at.format("%Y-%m-%d").to_string(), status]
+}
+
+/// Stored secrets (project over global) for `vault run|get|export`, sorted by
+/// name. Exits when a named secret is missing or only a locked vault has it.
+fn vault_vars(only: &[String], global: bool) -> Vec<(String, String)> {
+    if let Some(bad) = only.iter().find(|n| !secrets::valid_name(n)) {
+        error(&format!("'{bad}' is not a valid variable name"));
+    }
+    let env = secrets::resolve(Path::new("."), only, global).unwrap_or_else(|e| error(&e));
+    let missing: Vec<&str> = only
+        .iter()
+        .filter(|n| !env.vars.contains_key(*n))
+        .map(String::as_str)
+        .collect();
+    if env.locked && (!missing.is_empty() || env.vars.is_empty()) {
+        error("vault is locked: run `appz vault unlock` (or set APPZ_VAULT_PASSPHRASE)");
+    }
+    if !missing.is_empty() {
+        error(&format!("not stored: {}", missing.join(", ")));
+    }
+    if env.locked {
+        warning("a vault is locked, so its secrets were skipped (appz vault unlock)");
+    }
+    let mut vars: Vec<_> = env.vars.into_iter().collect();
+    vars.sort();
+    vars
+}
+
+fn run_vault(cmd: VaultSub, json: bool) {
+    use std::io::IsTerminal;
+    match cmd {
+        VaultSub::Base(c) => run_vault_cmd(c, json),
+        VaultSub::Run { only, global, cmd } => {
+            cloud_env::exec_with_env(&vault_vars(&only, global), &cmd)
+        }
+        VaultSub::Get { name, global } => {
+            let vars = vault_vars(std::slice::from_ref(&name), global);
+            println!("{}", vars[0].1);
+        }
+        VaultSub::Export {
+            only,
+            format,
+            global,
+        } => {
+            let vars = vault_vars(&only, global);
+            if std::io::stdout().is_terminal() {
+                warning("printing secrets in plaintext; pipe or redirect this output");
+            }
+            match format {
+                ExportFormat::Dotenv => print!("{}", appz_deploy::format_env_file(&vars)),
+                ExportFormat::Json => {
+                    let map: std::collections::BTreeMap<_, _> = vars.into_iter().collect();
+                    println!("{}", serde_json::to_string_pretty(&map).unwrap());
+                }
+                ExportFormat::Shell => {
+                    for (k, v) in &vars {
+                        println!("export {k}='{}'", v.replace('\'', r"'\''"));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn run_vault_cmd(cmd: VaultCmd, json: bool) {
@@ -4450,6 +4558,17 @@ mod tests {
             }
             _ => panic!("expected env run"),
         }
+        // Using the stored values lives on `appz vault` only; `env run` stays cloud.
+        assert!(!ok(&["appz", "vault", "run"]));
+        assert!(ok(&[
+            "appz", "vault", "run", "--only", "A,B", "--", "node", "-e", "1"
+        ]));
+        assert!(ok(&["appz", "vault", "get", "TOKEN", "--global"]));
+        assert!(ok(&[
+            "appz", "vault", "export", "--format", "shell", "--only", "A"
+        ]));
+        assert!(!ok(&["appz", "vault", "export", "--format", "yaml"]));
+        assert!(!ok(&["appz", "env", "get", "TOKEN"]));
         // Cloud .env sync stays under `appz env`, not `appz vault`.
         assert!(AppzCli::try_parse_from(["appz", "vault", "pull"]).is_err());
         assert!(AppzCli::try_parse_from(["appz", "vault", "push"]).is_err());

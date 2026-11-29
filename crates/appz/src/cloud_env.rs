@@ -241,6 +241,9 @@ pub(crate) fn exec_with_env(vars: &[(String, String)], cmd: &[String]) -> ! {
     let build = |p: &str, a: &[String]| {
         let mut c = std::process::Command::new(p);
         c.args(a).envs(vars.iter().map(|(k, v)| (k, v)));
+        for key in command::DENIED_CHILD_ENV {
+            c.env_remove(key);
+        }
         c
     };
     let mut result = build(program, args).status();

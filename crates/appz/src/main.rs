@@ -2071,29 +2071,35 @@ fn vault_cells(row: &appz_vault::SecretExpiry) -> Vec<String> {
 }
 
 /// Stored secrets (project over global) for `vault run|get|export`, sorted by
-/// name. Exits when a named secret is missing or only a locked vault has it.
+/// name. Exits when a selected vault is locked or a named secret is missing.
 fn vault_vars(only: &[String], global: bool) -> Vec<(String, String)> {
     if let Some(bad) = only.iter().find(|n| !secrets::valid_name(n)) {
         error(&format!("'{bad}' is not a valid variable name"));
     }
     let env = secrets::resolve(Path::new("."), only, global).unwrap_or_else(|e| error(&e));
+    checked_vault_vars(env, only).unwrap_or_else(|e| error(&e))
+}
+
+fn checked_vault_vars(
+    env: secrets::VaultEnv,
+    only: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    if env.locked {
+        return Err(
+            "vault is locked: run `appz vault unlock` (or set APPZ_VAULT_PASSPHRASE)".into(),
+        );
+    }
     let missing: Vec<&str> = only
         .iter()
         .filter(|n| !env.vars.contains_key(*n))
         .map(String::as_str)
         .collect();
-    if env.locked && (!missing.is_empty() || env.vars.is_empty()) {
-        error("vault is locked: run `appz vault unlock` (or set APPZ_VAULT_PASSPHRASE)");
-    }
     if !missing.is_empty() {
-        error(&format!("not stored: {}", missing.join(", ")));
-    }
-    if env.locked {
-        warning("a vault is locked, so its secrets were skipped (appz vault unlock)");
+        return Err(format!("not stored: {}", missing.join(", ")));
     }
     let mut vars: Vec<_> = env.vars.into_iter().collect();
     vars.sort();
-    vars
+    Ok(vars)
 }
 
 fn run_vault(cmd: VaultSub, json: bool) {
@@ -4482,6 +4488,21 @@ mod tests {
         );
         // `ci init --no-secrets` still refuses to be combined with --yes.
         assert!(AppzCli::try_parse_from(["appz", "ci", "init", "--no-secrets", "-y"]).is_err());
+    }
+
+    #[test]
+    fn locked_vault_rejects_partial_results() {
+        for only in [vec![], vec!["TOKEN".into()]] {
+            let partial = secrets::VaultEnv {
+                vars: [("TOKEN".into(), "global".into())].into(),
+                locked: true,
+            };
+            assert!(
+                checked_vault_vars(partial, &only)
+                    .unwrap_err()
+                    .contains("locked")
+            );
+        }
     }
 
     #[test]

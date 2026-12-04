@@ -95,3 +95,68 @@ NodeTest.test(
     NodeAssert.deepEqual(deliveries, [[]]);
   },
 );
+
+NodeTest.test(
+  "a proposed plan appears between messages, updates in place and clears with its thread",
+  async () => {
+    const deliveries = [];
+    const receive = transcriptStream(threadId, new AbortController().signal, (rows) =>
+      deliveries.push(rows),
+    );
+    const after = { ...assistant, createdAt: "2026-12-04T02:00:00.000Z" };
+    const plan = {
+      type: "proposed_plan",
+      id: "item",
+      planId: "p",
+      threadId,
+      markdown: "# Steps",
+      ordinal: 2,
+      startedAt: "2026-12-04T01:00:00.000Z",
+    };
+    const initial = snapshot([user, after], 1);
+    initial.projection.turnItems = [plan, { ...plan, id: "other", threadId: "other" }];
+    initial.projection.plans = [{ id: "p", kind: "proposed_plan", status: "active", threadId }];
+    receive(initial);
+    await Promise.resolve();
+    NodeAssert.deepEqual(
+      deliveries.at(-1).map((row) => row.text),
+      ["Hello", "# Steps", after.text],
+    );
+    receive({
+      kind: "event",
+      sequence: 3,
+      event: { threadId, type: "turn-item.updated", payload: { ...plan, markdown: "# Revised" } },
+    });
+    receive({
+      kind: "event",
+      sequence: 4,
+      event: {
+        threadId,
+        type: "plan.updated",
+        payload: { id: "p", kind: "proposed_plan", threadId, status: "superseded" },
+      },
+    });
+    receive({
+      kind: "event",
+      sequence: 2,
+      event: { threadId, type: "turn-item.updated", payload: plan },
+    });
+    await Promise.resolve();
+    NodeAssert.deepEqual(deliveries.at(-1)[1], {
+      id: "item",
+      role: "plan",
+      text: "# Revised",
+      planTitle: "Revised",
+      planBody: "",
+      planPreview: null,
+      streaming: false,
+      planStatus: "superseded",
+    });
+    receive(snapshot([user], 5));
+    await Promise.resolve();
+    NodeAssert.deepEqual(
+      deliveries.at(-1).map((row) => row.id),
+      ["u"],
+    );
+  },
+);

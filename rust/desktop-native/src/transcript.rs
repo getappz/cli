@@ -9,6 +9,14 @@ struct WireMessage<'a> {
     #[serde(default)]
     id: &'a str,
     role: &'a str,
+    #[serde(default, rename = "planStatus")]
+    plan_status: &'a str,
+    #[serde(default, rename = "planTitle")]
+    plan_title: &'a str,
+    #[serde(default, rename = "planBody")]
+    plan_body: Option<&'a str>,
+    #[serde(default, rename = "planPreview")]
+    plan_preview: Option<&'a str>,
     text: &'a str,
     #[serde(default)]
     streaming: bool,
@@ -299,9 +307,17 @@ impl MarkdownView {
     }
 }
 
+struct PlanCard {
+    title: String,
+    preview: Option<Vec<Row>>,
+    expanded: bool,
+}
+
 struct Message {
     id: String,
     role: String,
+    plan_status: String,
+    plan: Option<PlanCard>,
     text: String,
     streaming: bool,
     rows: Vec<Row>,
@@ -310,8 +326,8 @@ struct Message {
 
 impl Message {
     fn new(wire: &WireMessage<'_>) -> Self {
-        let blocks = if wire.role == "assistant" {
-            parse(wire.text)
+        let blocks = if matches!(wire.role, "assistant" | "plan") {
+            parse(wire.plan_body.unwrap_or(wire.text))
         } else {
             let mut p = Prose::default();
             p.append(wire.text, Marks::default());
@@ -320,6 +336,14 @@ impl Message {
         Self {
             id: wire.id.into(),
             role: wire.role.into(),
+            plan_status: wire.plan_status.into(),
+            plan: (wire.role == "plan").then(|| PlanCard {
+                title: wire.plan_title.into(),
+                preview: wire
+                    .plan_preview
+                    .map(|md| parse(md).into_iter().map(Row::new).collect()),
+                expanded: false,
+            }),
             text: wire.text.into(),
             streaming: wire.streaming,
             attachments: wire.attachments.clone(),
@@ -332,16 +356,47 @@ impl Message {
             "assistant" => "Assistant",
             "user" => "You",
             "system" => "System",
+            "plan" => self
+                .plan
+                .as_ref()
+                .map_or("Proposed plan", |plan| plan.title.as_str()),
             other => other,
         };
         ui.horizontal(|ui| {
             ui.strong(role);
+            if self.role == "plan" && !self.plan_status.is_empty() && self.plan_status != "active" {
+                ui.weak(&self.plan_status);
+            }
             if self.streaming {
                 ui.weak("Streaming");
             }
         });
-        for (index, row) in self.rows.iter_mut().enumerate() {
+        let visible = self
+            .plan
+            .as_mut()
+            .filter(|plan| !plan.expanded)
+            .and_then(|plan| plan.preview.as_mut())
+            .unwrap_or(&mut self.rows);
+        for (index, row) in visible.iter_mut().enumerate() {
             ui.push_id(index, |ui| row.show(ui, false));
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            ui.horizontal(|ui| {
+                if plan.preview.is_some()
+                    && ui
+                        .button(if plan.expanded {
+                            "Collapse plan"
+                        } else {
+                            "Expand plan"
+                        })
+                        .clicked()
+                {
+                    plan.expanded = !plan.expanded;
+                }
+                if ui.button("Copy plan").clicked() {
+                    ui.ctx().copy_text(format!("{}\n", self.text.trim_end()));
+                }
+            });
         }
     }
 }
@@ -372,7 +427,10 @@ impl Transcript {
                     .iter()
                     .position(|message| message.text.contains(needle))
             });
-        if index.is_some() {
+        if let Some(i) = index {
+            if let Some(plan) = &mut self.messages[i].plan {
+                plan.expanded = true;
+            }
             self.reveal = index;
             self.highlighted = index;
         }
@@ -390,11 +448,17 @@ impl Transcript {
             if let Some(old) = self.messages.get_mut(index) {
                 if wire.id == old.id && wire.role == old.role && wire.text == old.text {
                     old.streaming = wire.streaming;
+                    if old.plan_status != wire.plan_status {
+                        old.plan_status = wire.plan_status.into();
+                    }
                     old.attachments.clone_from(&wire.attachments);
                     continue;
                 }
                 let mut next = Message::new(wire);
                 if wire.id == old.id && wire.role == old.role {
+                    if let (Some(previous), Some(plan)) = (&old.plan, next.plan.as_mut()) {
+                        plan.expanded = previous.expanded;
+                    }
                     for (new, prev) in next.rows.iter_mut().zip(&old.rows) {
                         if new.block == prev.block {
                             new.height = prev.height;
@@ -528,6 +592,22 @@ mod tests {
         assert!(!transcript.messages[1].streaming);
         transcript.update(&json!([])).unwrap();
         assert!(transcript.messages.is_empty());
+    }
+
+    #[test]
+    fn proposed_plans_use_markdown_and_accept_status_changes_without_reparsing() {
+        let mut view = Transcript::default();
+        let mut row = json!([{"id":"item", "role":"plan", "text":"# Steps\n## Write tests", "planTitle":"Steps", "planBody":"## Write tests", "planPreview":"Short preview", "planStatus":"active"}]);
+        view.update(&row).unwrap();
+        assert!(matches!(&view.messages[0].rows[0].block, Block::Prose(p) if p.heading == 2));
+        assert!(!view.messages[0].plan.as_ref().unwrap().expanded);
+        assert!(view.reveal_message(Some("item"), None));
+        assert!(view.messages[0].plan.as_ref().unwrap().expanded);
+        let cached = view.messages[0].rows.as_ptr();
+        row[0]["planStatus"] = json!("superseded");
+        view.update(&row).unwrap();
+        assert_eq!(view.messages[0].plan_status, "superseded");
+        assert_eq!(cached, view.messages[0].rows.as_ptr());
     }
 
     #[test]

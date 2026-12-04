@@ -98,3 +98,56 @@ export function displayedPlanMarkdown(planMarkdown: string): {
 export function stripDisplayedPlanMarkdown(planMarkdown: string): string {
   return displayedPlanMarkdown(planMarkdown).markdown;
 }
+
+export function collapsedPlanMarkdown(planMarkdown: string, maxLines: number): string | null {
+  const { markdown, separatorLine } = displayedPlanMarkdown(planMarkdown);
+  const lines = markdown.split(/\r?\n/);
+  const previewLines: string[] = [];
+  let visibleLineCount = 0;
+  let hasMoreContent = false;
+  let openFence: { marker: string; indent: string } | null = null;
+
+  for (const [index, line] of lines.entries()) {
+    const isVisibleLine = index !== separatorLine && line.trim().length > 0;
+    if (isVisibleLine && visibleLineCount >= maxLines) {
+      hasMoreContent = true;
+      break;
+    }
+    previewLines.push(line);
+    if (isVisibleLine) {
+      visibleLineCount += 1;
+    }
+    const match = /^( {0,3})(?:(`{3,})[^`]*|(~{3,}).*)$/s.exec(line);
+    const fence = match?.[2] ?? match?.[3];
+    if (match === null || fence === undefined) {
+      continue;
+    }
+    if (openFence === null) {
+      openFence = { marker: fence, indent: match[1] ?? "" };
+    } else if (
+      fence[0] === openFence.marker[0] &&
+      fence.length >= openFence.marker.length &&
+      line.trim() === fence
+    ) {
+      openFence = null;
+    }
+  }
+
+  while (previewLines.length > 0 && previewLines.at(-1)?.trim().length === 0) {
+    previewLines.pop();
+  }
+
+  if (previewLines.length === 0) {
+    return proposedPlanTitle(planMarkdown);
+  }
+
+  if (openFence !== null) {
+    previewLines.push(openFence.indent + openFence.marker);
+  }
+
+  if (hasMoreContent) {
+    previewLines.push("", "...");
+  }
+
+  return previewLines.join("\n");
+}

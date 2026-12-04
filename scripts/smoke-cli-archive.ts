@@ -100,6 +100,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   const bundledLibatomic = path.join(contentDir, "lib/libatomic.so.1");
   for (const required of [
     executable,
+    path.join(contentDir, platform === "win32" ? "t3-http-frontend.exe" : "t3-http-frontend"),
     path.join(contentDir, "client/index.html"),
     path.join(contentDir, "client/.vite/manifest.json"),
     ...(platform === "linux" ? [bundledLibatomic, `${bundledLibatomic}.LICENSE`] : []),
@@ -148,6 +149,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   const net = yield* NetService.NetService;
   const port = yield* net.findAvailablePort(47700);
   const home = path.join(scratch, "home");
+  const fallbackLog = path.join(scratch, "rust-fallback.log");
   const server = yield* spawner.spawn(
     ChildProcess.make(
       executable,
@@ -161,6 +163,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
           TMPDIR: scratch,
           TEMP: scratch,
           T3CODE_HOME: home,
+          RUST_ANYTHING_FALLBACK_LOG: fallbackLog,
           // The archive has a release channel built in, so its events would
           // look like a real new install.
           T3CODE_TELEMETRY_ENABLED: "false",
@@ -173,14 +176,17 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     Effect.all([collect(server.stdout), collect(server.stderr)]),
   );
   const httpClient = yield* HttpClient.HttpClient;
+  const origin = `http://127.0.0.1:${String(port)}`;
+  const environmentPath = "/.well-known/t3/environment";
   // Probes can hang during server initialization; bound each request as SSH readiness does.
-  const probe = httpClient.execute(HttpClientRequest.get(`http://127.0.0.1:${String(port)}/`)).pipe(
-    Effect.map((response) => response.status === 200),
-    Effect.timeout(Duration.seconds(2)),
-    Effect.orElseSucceed(() => false),
-  );
+  const probe = (pathname: string) =>
+    httpClient.execute(HttpClientRequest.get(`${origin}${pathname}`)).pipe(
+      Effect.map((response) => response.status === 200),
+      Effect.timeout(Duration.seconds(2)),
+      Effect.orElseSucceed(() => false),
+    );
   const pollUntilReady = Effect.gen(function* () {
-    while (!(yield* probe)) {
+    while (!(yield* probe("/")) || !(yield* probe(environmentPath))) {
       yield* Effect.sleep(Duration.millis(250));
     }
     return true;
@@ -198,11 +204,18 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   if (!ready) {
     return yield* new CliArchiveSmokeError({
       step: "serving from the extracted archive",
-      detail: `no 200 from / within 30s\n${stdout}${stderr}`,
+      detail: `did not get HTTP 200 from both / and ${environmentPath} within 30s\n${stdout}${stderr}`,
+    });
+  }
+  const fallbacks = yield* fs.readFileString(fallbackLog).pipe(Effect.orElseSucceed(() => ""));
+  if (!fallbacks.split(/\r?\n/).includes(`GET ${environmentPath}`)) {
+    return yield* new CliArchiveSmokeError({
+      step: "checking the Rust frontend",
+      detail: `no proxied GET ${environmentPath} in the Rust fallback log`,
     });
   }
   yield* Effect.log(
-    `[cli-smoke] ${root}: --version and __service-launcher passed, and serve answered on ${String(port)}.`,
+    `[cli-smoke] ${root}: --version and __service-launcher passed, and serve answered through Rust on ${String(port)}.`,
   );
 });
 

@@ -1,20 +1,32 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The frontend's shutdown contract uses raw stdin EOF and observes the captured child's close event.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import * as NodeSea from "node:sea";
 import type * as NodeStream from "node:stream";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 interface RustHttpFrontendConfig {
-  readonly host: string;
+  readonly host: string | null;
   readonly port: number;
   readonly backendPort: number;
   readonly token: string;
   readonly browserOrigins: readonly string[];
   readonly staticBuild: unknown;
+  readonly privateNetworkOnly: boolean;
 }
 
-class RustHttpFrontendError extends Schema.TaggedError<
+export function bundledRustHttpFrontend(platform: NodeJS.Platform): string | undefined {
+  if (!NodeSea.isSea()) return undefined;
+  const name = platform === "win32" ? "t3-http-frontend.exe" : "t3-http-frontend";
+  const executable = NodePath.join(NodePath.dirname(process.execPath), name);
+  return NodeFS.existsSync(executable) ? executable : undefined;
+}
+
+export class RustHttpFrontendError extends Schema.TaggedError<
   RustHttpFrontendError,
   { readonly brand: unique symbol }
 >()("RustHttpFrontendError", { reason: Schema.String, cause: Schema.optional(Schema.Defect()) }) {
@@ -23,10 +35,7 @@ class RustHttpFrontendError extends Schema.TaggedError<
   }
 }
 
-async function readFrontendPort(
-  stdout: NodeStream.Readable,
-  requestedPort: number,
-): Promise<number> {
+async function readFrontendAddress(stdout: NodeStream.Readable, requestedPort: number) {
   const chunks: AsyncIterable<string> = stdout
     .setEncoding("utf8")
     .iterator({ destroyOnReturn: false });
@@ -39,22 +48,23 @@ async function readFrontendPort(
     if (newline === -1) continue;
 
     const response: unknown = JSON.parse(line);
-    const port =
-      typeof response === "object" && response !== null && "port" in response
-        ? response.port
-        : undefined;
+    const address = typeof response === "object" && response !== null ? response : {};
+    const port = "port" in address ? address.port : undefined;
+    const host = "host" in address ? address.host : undefined;
     if (
       typeof port !== "number" ||
       !Number.isInteger(port) ||
       port < 1 ||
       port > 65535 ||
+      typeof host !== "string" ||
+      NodeNet.isIP(host) === 0 ||
       (requestedPort !== 0 && port !== requestedPort)
     ) {
-      throw new Error("Rust HTTP startup response has an invalid port.");
+      throw new Error("Rust HTTP startup response has an invalid address.");
     }
-    return port;
+    return { host, port };
   }
-  throw new Error("Rust HTTP frontend closed its output before reporting a port.");
+  throw new Error("Rust HTTP frontend closed its output before reporting an address.");
 }
 
 export const startRustHttpFrontend = Effect.fn("RustHttpFrontend.start")(function* (
@@ -110,11 +120,11 @@ export const startRustHttpFrontend = Effect.fn("RustHttpFrontend.start")(functio
   );
 
   const awaitExit = Effect.promise(() => stopped).pipe(Effect.flatMap(Effect.fail));
-  const port = yield* Effect.tryPromise({
+  const address = yield* Effect.tryPromise({
     try: async () => {
       child.stdin.write(startupLine);
       try {
-        return await readFrontendPort(child.stdout, config.port);
+        return await readFrontendAddress(child.stdout, config.port);
       } finally {
         child.stdout.resume();
       }
@@ -129,5 +139,5 @@ export const startRustHttpFrontend = Effect.fn("RustHttpFrontend.start")(functio
         Effect.fail(new RustHttpFrontendError({ reason: "Rust HTTP frontend startup timed out." })),
     }),
   );
-  return { port, awaitExit };
+  return { ...address, awaitExit };
 });

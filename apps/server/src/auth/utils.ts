@@ -151,7 +151,20 @@ function inferOs(userAgent: string | undefined): string | undefined {
   return undefined;
 }
 
-function readRemoteAddressFromSource(source: unknown): string | undefined {
+const rustFrontendPeers = new WeakMap<object, string>();
+
+/** Record the peer on the raw request after authenticating the Rust frontend. */
+export function recordRustFrontendPeer(source: unknown, address: string): void {
+  if (!source || typeof source !== "object") {
+    return;
+  }
+  const peer = normalizeIpAddress(address);
+  if (peer !== undefined && NodeNet.isIP(peer) !== 0) {
+    rustFrontendPeers.set(source, peer);
+  }
+}
+
+function readPeerAddressFromSource(source: unknown): string | undefined {
   if (!source || typeof source !== "object") {
     return undefined;
   }
@@ -163,7 +176,10 @@ function readRemoteAddressFromSource(source: unknown): string | undefined {
     };
   };
 
-  return normalizeIpAddress(candidate.socket?.remoteAddress ?? candidate.remoteAddress);
+  return (
+    rustFrontendPeers.get(source) ??
+    normalizeIpAddress(candidate.socket?.remoteAddress ?? candidate.remoteAddress)
+  );
 }
 
 const isLoopbackIpAddress = (address: string): boolean =>
@@ -171,7 +187,7 @@ const isLoopbackIpAddress = (address: string): boolean =>
 
 // A loopback peer is a local reverse proxy (Tailscale Serve); trust only the entry it appended.
 function resolveClientIpAddress(request: HttpServerRequest.HttpServerRequest): string | undefined {
-  const peer = readRemoteAddressFromSource(request.source);
+  const peer = readPeerAddressFromSource(request.source);
   if (!peer || !isLoopbackIpAddress(peer)) {
     return peer;
   }

@@ -1,4 +1,5 @@
 import * as NodeModule from "node:module";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Addon resolution runs synchronously before Effect services load.
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";

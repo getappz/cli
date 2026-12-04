@@ -25,6 +25,7 @@ import {
   createStagePatchedDependencies,
   createStageWorkspaceConfig,
   resolveFffNativeDependencies,
+  resolveResourceMonitorRustTargets,
   STAGE_INSTALL_ARGS,
 } from "./build-desktop-artifact.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
@@ -37,6 +38,8 @@ const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
 const BuildArch = Schema.Literals(["arm64", "x64"]);
 type BuildPlatform = typeof BuildPlatform.Type;
 type BuildArch = typeof BuildArch.Type;
+const HTTP_FRONTEND_MANIFEST = "rust/http-baseline/rust/app/Cargo.toml";
+const HTTP_FRONTEND_NAME = "t3-http-frontend";
 
 const WorkspaceConfig = Schema.Struct({
   catalog: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -432,7 +435,8 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         entry.endsWith(".node") ||
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
-        entry.endsWith("t3-resource-monitor"),
+        entry.endsWith("t3-resource-monitor") ||
+        entry === HTTP_FRONTEND_NAME,
     )
     .map((entry) => path.join(input.contentDir, entry));
 
@@ -560,9 +564,11 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
     return;
   }
   yield* stripStaleAuthenticodeEntry(executablePath);
+  const path = yield* Path.Path;
+  const name = path.basename(executablePath);
   if ((yield* HostProcess.Platform) !== "win32") {
     yield* signWithJsign(executablePath);
-    yield* Effect.log("[cli-archive] Signed t3.exe (Azure Trusted Signing via jsign).");
+    yield* Effect.log(`[cli-archive] Signed ${name} (Azure Trusted Signing via jsign).`);
     return;
   }
   const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
@@ -579,9 +585,9 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
   ].join(" ");
   yield* runCommand(
     ChildProcess.make("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script]),
-    "Invoke-TrustedSigning t3.exe",
+    `Invoke-TrustedSigning ${name}`,
   );
-  yield* Effect.log("[cli-archive] Signed t3.exe (Azure Trusted Signing).");
+  yield* Effect.log(`[cli-archive] Signed ${name} (Azure Trusted Signing).`);
 });
 
 const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
@@ -590,6 +596,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   readonly version: string;
   readonly outputDir: string;
   readonly resourceMonitorDir: Option.Option<string>;
+  readonly httpFrontend: Option.Option<string>;
   readonly notarySubmissionFile: Option.Option<string>;
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -616,6 +623,18 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   const resourceMonitorDir = Option.getOrElse(input.resourceMonitorDir, () =>
     path.join(serverDir, "dist/resource-monitor"),
   );
+  const rustTarget = resolveResourceMonitorRustTargets(input.platform, input.arch)[0]!;
+  const executableExtension = input.platform === "win" ? ".exe" : "";
+  const builtHttpFrontend = Option.getOrElse(input.httpFrontend, () =>
+    path.join(
+      repoRoot,
+      path.dirname(HTTP_FRONTEND_MANIFEST),
+      "target",
+      rustTarget,
+      "release",
+      `t3-migration-baseline${executableExtension}`,
+    ),
+  );
 
   yield* requireInput(
     builtExecutable,
@@ -626,14 +645,21 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
     resourceMonitorDir,
     "Build the resource monitor or pass --resource-monitor-dir.",
   );
+  yield* requireInput(
+    builtHttpFrontend,
+    `Run \`cargo build --locked --release --manifest-path ${HTTP_FRONTEND_MANIFEST} --target ${rustTarget}\` or pass --http-frontend.`,
+  );
 
   const stem = cliArchiveStem(input.version, input.platform, input.arch);
   const stageRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-archive-" });
   const contentDir = path.join(stageRoot, stem);
+  const executablePath = path.join(contentDir, executableName);
+  const httpFrontendPath = path.join(contentDir, `${HTTP_FRONTEND_NAME}${executableExtension}`);
   yield* fs.makeDirectory(contentDir, { recursive: true });
 
   yield* Effect.log(`[cli-archive] Staging ${stem}...`);
-  yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
+  yield* fs.copyFile(builtExecutable, executablePath);
+  yield* fs.copyFile(builtHttpFrontend, httpFrontendPath);
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
   yield* stageRuntimeExternals({
@@ -644,7 +670,6 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
     version: input.version,
   });
 
-  const executablePath = path.join(contentDir, executableName);
   if (input.platform === "linux") {
     yield* bundleLinuxLibatomic({ repoRoot, contentDir, executablePath });
   }
@@ -665,9 +690,11 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
     });
   } else if (input.platform === "win") {
     yield* signWindowsExecutable(executablePath);
+    yield* signWindowsExecutable(httpFrontendPath);
   }
   if (input.platform !== "win") {
     yield* fs.chmod(executablePath, 0o755);
+    yield* fs.chmod(httpFrontendPath, 0o755);
   }
 
   yield* fs.makeDirectory(input.outputDir, { recursive: true });
@@ -722,6 +749,12 @@ const command = Command.make(
     resourceMonitorDir: Flag.String("resource-monitor-dir").pipe(
       Flag.withDescription(
         "Directory laid out like dist/resource-monitor (defaults to apps/server/dist/resource-monitor).",
+      ),
+      Flag.optional,
+    ),
+    httpFrontend: Flag.String("http-frontend").pipe(
+      Flag.withDescription(
+        "Rust HTTP frontend executable (defaults to the crate's target release build).",
       ),
       Flag.optional,
     ),

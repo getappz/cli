@@ -18,6 +18,8 @@ import * as NodeHttp from "node:http";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeDnsPromises from "node:dns/promises";
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -53,10 +55,15 @@ import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as ServerConfig from "./config.ts";
 import { describeStaticBuild } from "./assets/buildManifest.ts";
+import { recordRustFrontendPeer } from "./auth/utils.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 import { browserDevOrigins } from "./httpCors.ts";
-import { startRustHttpFrontend } from "./rustHttpFrontend.ts";
+import {
+  bundledRustHttpFrontend,
+  RustHttpFrontendError,
+  startRustHttpFrontend,
+} from "./rustHttpFrontend.ts";
 import {
   guardHttpResponseWriteErrors,
   keepIdleConnections,
@@ -403,7 +410,7 @@ const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.lay
 const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
 
 const RUST_FRONTEND_TOKEN_HEADER = "x-t3-rust-frontend-token";
-type RustHttpFrontendError = Effect.Error<ReturnType<typeof startRustHttpFrontend>>;
+const RUST_FRONTEND_PEER_HEADER = "x-t3-rust-frontend-peer-address";
 const RustHttpFrontendFailure = Context.Service<Deferred.Deferred<never, RustHttpFrontendError>>(
   "t3/server/RustHttpFrontendFailure",
 );
@@ -411,6 +418,7 @@ const RustHttpFrontendFailure = Context.Service<Deferred.Deferred<never, RustHtt
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const privateNetworkOnly = config.privateNetworkOnly === true;
     const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
     // Before binding: a host the policy does not allow must never listen, not even briefly.
     const policy = yield* ManagedPolicy.ManagedPolicy;
@@ -422,12 +430,12 @@ const layerHttpServer = Layer.unwrap(
     });
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-    const makeNodeServer = () => {
+    const makeNodeServer = (privateNetworkOnly: boolean) => {
       const server = rejectRequestsUntilServing(
         keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
         () => Ref.getUnsafe(migrationProgress.current),
       );
-      if (config.privateNetworkOnly) {
+      if (privateNetworkOnly) {
         runSync(closeNonPrivateNetworkConnections(server));
       }
       return server;
@@ -439,19 +447,18 @@ const layerHttpServer = Layer.unwrap(
       // Context takeover keeps the compression window shared across WebSocket frames.
       websocket: { perMessageDeflate: true },
     };
-    const executable = Option.getOrUndefined(
-      yield* Config.option(Config.String("T3CODE_RUST_HTTP_FRONTEND")),
-    );
+    const executable =
+      Option.getOrUndefined(yield* Config.option(Config.String("T3CODE_RUST_HTTP_FRONTEND"))) ??
+      (config.startupPresentation === "headless"
+        ? bundledRustHttpFrontend(yield* HostProcess.Platform)
+        : undefined);
     const serverLayer =
-      executable !== undefined &&
-      NodePath.isAbsolute(executable) &&
-      !config.privateNetworkOnly &&
-      (bindHost === "127.0.0.1" || bindHost === "::1")
+      executable !== undefined && NodePath.isAbsolute(executable) && !bindHost?.includes("%")
         ? Layer.effect(
             HttpServer.HttpServer,
             Effect.gen(function* () {
               const failure = yield* RustHttpFrontendFailure;
-              const backend = yield* NodeHttpServer.make(makeNodeServer, {
+              const backend = yield* NodeHttpServer.make(() => makeNodeServer(false), {
                 ...options,
                 host: "127.0.0.1",
                 port: 0,
@@ -461,8 +468,18 @@ const layerHttpServer = Layer.unwrap(
               }
               const token = NodeCrypto.randomBytes(32).toString("hex");
               const expectedToken = Buffer.from(token);
+              const host = bindHost
+                ? (yield* Effect.tryPromise({
+                    try: () => NodeDnsPromises.lookup(bindHost),
+                    catch: (cause) =>
+                      new RustHttpFrontendError({
+                        reason: `Could not resolve the Rust HTTP bind host ${bindHost}.`,
+                        cause,
+                      }),
+                  })).address
+                : null;
               const frontend = yield* startRustHttpFrontend(executable, {
-                host: bindHost,
+                host,
                 port: config.port,
                 backendPort: backend.address.port,
                 token,
@@ -470,13 +487,14 @@ const layerHttpServer = Layer.unwrap(
                   ? browserDevOrigins(config.devUrl.origin, config.devAllowedOrigins)
                   : [],
                 staticBuild: yield* describeStaticBuild(config.staticDir),
+                privateNetworkOnly,
               });
               yield* frontend.awaitExit.pipe(
                 Effect.catchCause((cause) => Deferred.failCause(failure, cause)),
                 Effect.forkScoped,
               );
               return HttpServer.make({
-                address: NetAddress.inetAddressFromIpStringUnsafe(bindHost, frontend.port),
+                address: NetAddress.inetAddressFromIpStringUnsafe(frontend.host, frontend.port),
                 // The platform uses this same application for requests and upgrades.
                 // HttpServer.make intentionally erases the routed app and middleware types.
                 // @effect-diagnostics anyUnknownInErrorContext:off
@@ -493,14 +511,19 @@ const layerHttpServer = Layer.unwrap(
                       ) {
                         return Effect.succeed(HttpServerResponse.empty({ status: 403 }));
                       }
-                      delete NodeHttpServerRequest.toIncomingMessage(request).headers[
-                        RUST_FRONTEND_TOKEN_HEADER
-                      ];
+                      const peer = request.headers[RUST_FRONTEND_PEER_HEADER];
+                      if (peer !== undefined) recordRustFrontendPeer(request.source, peer);
+                      const incoming = NodeHttpServerRequest.toIncomingMessage(request);
+                      delete incoming.headers[RUST_FRONTEND_TOKEN_HEADER];
+                      delete incoming.headers[RUST_FRONTEND_PEER_HEADER];
                       return Effect.provideService(
                         httpApp,
                         HttpServerRequest.HttpServerRequest,
                         request.modify({
-                          headers: Headers.remove(request.headers, RUST_FRONTEND_TOKEN_HEADER),
+                          headers: Headers.remove(
+                            Headers.remove(request.headers, RUST_FRONTEND_TOKEN_HEADER),
+                            RUST_FRONTEND_PEER_HEADER,
+                          ),
                         }),
                       );
                     },
@@ -512,6 +535,7 @@ const layerHttpServer = Layer.unwrap(
                     Effect.updateService(Headers.CurrentRedactedNames, (names) => [
                       ...names,
                       RUST_FRONTEND_TOKEN_HEADER,
+                      RUST_FRONTEND_PEER_HEADER,
                     ]),
                   );
                 },
@@ -519,7 +543,7 @@ const layerHttpServer = Layer.unwrap(
               });
             }),
           ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices))
-        : NodeHttpServer.layer(makeNodeServer, options);
+        : NodeHttpServer.layer(() => makeNodeServer(privateNetworkOnly), options);
     return serverLayer.pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
   }),
 ).pipe(

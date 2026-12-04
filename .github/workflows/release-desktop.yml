@@ -246,8 +246,22 @@ jobs:
             sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
           fi
 
+      # A manual stable release can build an older nightly's checkout.
+      - name: Resolve CLI archive options
+        id: cli_archive_options
+        if: inputs.cli_archive
+        shell: bash
+        run: |
+          cli_help="$(node scripts/build-cli-archive.ts --help)"
+          if [[ "$cli_help" == *--http-frontend* ]]; then
+            echo "http_frontend=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$cli_help" == *--notary-submission-file* ]]; then
+            echo "deferred_notarization=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Rust
-        if: steps.resource_monitor_cache.outputs.cache-hit != 'true' || (inputs.platform == 'linux' && steps.capture_helper_cache.outputs.cache-hit != 'true')
+        if: steps.cli_archive_options.outputs.http_frontend == 'true' || steps.resource_monitor_cache.outputs.cache-hit != 'true' || (inputs.platform == 'linux' && steps.capture_helper_cache.outputs.cache-hit != 'true')
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
@@ -291,7 +305,7 @@ jobs:
           fi
 
       - name: Install cargo-xwin
-        if: inputs.platform == 'win' && steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        if: inputs.platform == 'win' && (steps.cli_archive_options.outputs.http_frontend == 'true' || steps.resource_monitor_cache.outputs.cache-hit != 'true')
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-xwin@0.23.1
@@ -302,6 +316,18 @@ jobs:
         if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
         shell: bash
         run: cargo ${{ inputs.platform == 'win' && 'xwin build' || 'build' }} --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ inputs.rust_target }}"
+
+      - name: Build CLI HTTP frontend
+        id: build_cli_http_frontend
+        if: steps.cli_archive_options.outputs.http_frontend == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cli-http-frontend-target"
+          cargo ${{ inputs.platform == 'win' && 'xwin build' || 'build' }} --locked --release \
+            --manifest-path rust/http-baseline/rust/app/Cargo.toml \
+            --target "${{ inputs.rust_target }}" --target-dir "$target_dir"
+          echo "path=$target_dir/${{ inputs.rust_target }}/release/t3-migration-baseline${{ inputs.platform == 'win' && '.exe' || '' }}" >> "$GITHUB_OUTPUT"
 
       # Off Windows, scripts/lib/windows-jsign.ts signs through jsign instead of
       # the TrustedSigning PowerShell module.
@@ -468,9 +494,13 @@ jobs:
           AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
           AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
           AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          CLI_HTTP_FRONTEND: ${{ steps.build_cli_http_frontend.outputs.path }}
         run: |
           set -euo pipefail
           extra_args=()
+          if [[ -n "$CLI_HTTP_FRONTEND" ]]; then
+            extra_args+=(--http-frontend "$CLI_HTTP_FRONTEND")
+          fi
           if [[ "${{ inputs.platform }}" == "mac" ]]; then
             if [[ -n "${APPLE_API_KEY:-}" ]]; then
               key_dir="$(mktemp -d "$RUNNER_TEMP/t3-cli-notary.XXXXXXXX")"
@@ -479,10 +509,8 @@ jobs:
               (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
               export APPLE_API_KEY="$key_path"
             fi
-            # Older release refs lack deferred notarization and still wait here.
-            cli_help="$(node scripts/build-cli-archive.ts --help)"
-            if [[ "$cli_help" == *--notary-submission-file* ]]; then
-              extra_args=(--notary-submission-file "$RUNNER_TEMP/t3-cli-notary-submission")
+            if [[ "${{ steps.cli_archive_options.outputs.deferred_notarization }}" == "true" ]]; then
+              extra_args+=(--notary-submission-file "$RUNNER_TEMP/t3-cli-notary-submission")
               echo "deferred_notarization=true" >> "$GITHUB_OUTPUT"
             fi
           fi

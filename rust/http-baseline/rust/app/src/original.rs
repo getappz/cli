@@ -1,13 +1,13 @@
 use std::ffi::OsString;
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri};
 use axum::response::{IntoResponse, Response};
 use hyper::body::Incoming;
@@ -28,6 +28,7 @@ const LAUNCH_ORIGINAL: &str = "launch-original.mjs";
 const RUN: &[&str] = &[NODE, LAUNCH_ORIGINAL, "{port}"];
 const FALLBACK_LOG: &str = "RUST_ANYTHING_FALLBACK_LOG";
 const FRONTEND_TOKEN: &str = "x-t3-rust-frontend-token";
+const FRONTEND_PEER: &str = "x-t3-rust-frontend-peer-address";
 
 fn resolve(word: &str, port: u16) -> OsString {
     let word = word.replace("{port}", &port.to_string());
@@ -211,6 +212,17 @@ pub async fn proxy(State(original): State<Original>, mut req: Request) -> Respon
     *req.version_mut() = Version::HTTP_11;
     strip_connection_headers(req.headers_mut(), websocket);
     if let Some(token) = &original.frontend_token {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0.ip().to_string());
+        req.headers_mut().remove(FRONTEND_PEER);
+        if let Some(peer) = peer
+            .as_deref()
+            .and_then(|peer| HeaderValue::from_str(peer).ok())
+        {
+            req.headers_mut().insert(FRONTEND_PEER, peer);
+        }
         req.headers_mut().insert(FRONTEND_TOKEN, token.clone());
     } else {
         req.headers_mut().remove(header::HOST);

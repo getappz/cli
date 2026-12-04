@@ -8,7 +8,23 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-const reservation = createServer().listen(0, "127.0.0.1");
+let invocation = process.argv.slice(2);
+const serve = invocation[0] === "--serve";
+const serveMode = serve ? invocation[2] : undefined;
+const serveHostFlags = new Map([
+  [undefined, ["--host", "127.0.0.1"]],
+  ["--default-host", []],
+  ["--lan", ["--lan"]],
+  ["--dual-stack", ["--host", "::"]],
+]);
+if (serve) {
+  assert.ok(
+    invocation[1] && invocation.length <= 3 && serveHostFlags.has(serveMode),
+    "pass --serve followed by the t3 executable and optionally --default-host, --lan, or --dual-stack",
+  );
+}
+
+const reservation = createServer().listen(0, serveMode === "--dual-stack" ? "::1" : "127.0.0.1");
 await once(reservation, "listening");
 const { port } = reservation.address();
 reservation.close();
@@ -22,21 +38,20 @@ const env = {
   T3CODE_MIGRATION_WS_TEST_TOKEN: credential,
   T3CODE_DEV_ALLOWED_ORIGINS: " https://configured.example, ,https://second.example ",
 };
-let invocation = process.argv.slice(2);
 let baseDir;
-if (invocation[0] === "--serve") {
-  assert.ok(invocation.length === 2 && invocation[1], "pass --serve followed by the t3 executable");
+if (serve) {
   const root = new URL("../../.t3/migration-serve-runs/", import.meta.url);
   await mkdir(root, { recursive: true });
   baseDir = await mkdtemp(fileURLToPath(new URL("run-", root)));
   env.T3CODE_DEV_AUTH_TOKEN = credential;
   env.RUST_ANYTHING_FALLBACK_LOG = join(baseDir, "rust-fallback.log");
   delete env.T3CODE_RUST_HTTP_FRONTEND;
+  delete env.T3CODE_HOST;
+  delete env.T3CODE_LAN;
   invocation = [
     resolve(invocation[1]),
     "serve",
-    "--host",
-    "127.0.0.1",
+    ...serveHostFlags.get(serveMode),
     "--port",
     String(port),
     "--base-dir",
@@ -95,6 +110,20 @@ try {
   if (baseDir !== undefined) {
     assert.equal(runtime.port, port);
     assert.equal(runtime.origin, http);
+    if (serveMode === "--default-host") {
+      assert.equal(runtime.host, undefined);
+      assert.equal(runtime.privateNetworkOnly, undefined);
+    } else if (serveMode === "--lan") {
+      assert.equal(runtime.host, "0.0.0.0");
+      assert.equal(runtime.privateNetworkOnly, true);
+    } else if (serveMode === "--dual-stack") {
+      assert.equal(runtime.host, "::");
+      const response = await fetch(`http://[::1]:${port}/.well-known/t3/environment`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      await response.body?.cancel();
+      assert.equal(response.status, 200);
+    }
     const fallbacks = await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8");
     assert.ok(
       fallbacks.split(/\r?\n/).includes("GET /.well-known/t3/environment"),

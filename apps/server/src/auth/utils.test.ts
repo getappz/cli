@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveAuthClientMetadata, resolveSessionCookieName } from "./utils.ts";
+import {
+  deriveAuthClientMetadata,
+  recordRustFrontendPeer,
+  resolveSessionCookieName,
+} from "./utils.ts";
 
 describe("deriveAuthClientMetadata", () => {
   it("labels Electron user agents as Electron instead of Chrome", () => {
@@ -45,6 +49,23 @@ describe("deriveAuthClientMetadata", () => {
       } as never,
     });
     expect(direct.ipAddress).toBe("192.168.1.20");
+  });
+
+  it.each([
+    ["a remote peer", "::ffff:192.168.1.20", "192.168.1.20"],
+    ["a loopback proxy", "::ffff:127.0.0.1", "100.64.0.2"],
+  ])("preserves the client address for %s verified by the Rust frontend", (_name, peer, ip) => {
+    const source = { socket: { remoteAddress: "127.0.0.1" } };
+    recordRustFrontendPeer(source, peer);
+
+    const metadata = deriveAuthClientMetadata({
+      request: {
+        headers: { "x-forwarded-for": "100.64.0.1, 100.64.0.2" },
+        source,
+      } as never,
+    });
+
+    expect(metadata.ipAddress).toBe(ip);
   });
 
   it.each([

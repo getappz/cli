@@ -9,7 +9,7 @@ use axum::extract::{Request, State};
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::serve::ListenerExt;
+use axum::serve::{Listener as _, ListenerExt};
 use serde::Deserialize;
 
 use crate::original::{self, Original};
@@ -18,27 +18,30 @@ use crate::static_assets::{BuildDescription, StaticAssets};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
-    host: IpAddr,
+    host: Option<IpAddr>,
     port: u16,
     backend_port: NonZeroU16,
     token: String,
     browser_origins: Vec<String>,
     static_build: Option<BuildDescription>,
+    #[serde(default)]
+    private_network_only: bool,
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     let config: Config = serde_json::from_str(&line)?;
-    if !config.host.is_loopback() || config.token.is_empty() {
-        return Err("attached HTTP requires a loopback host and a backend token".into());
+    if config.token.is_empty() {
+        return Err("attached HTTP requires a backend token".into());
     }
     let original = Original::attach(
         config.backend_port.get(),
         HeaderValue::from_str(&config.token)?,
     );
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(config.host, config.port)).await?;
-    let port = listener.local_addr()?.port();
+    let listener =
+        crate::network_listener::bind(config.host, config.port, config.private_network_only)?;
+    let address = listener.local_addr()?;
     let origins: Option<Arc<[String]>> =
         crate::cors::uses_browser_cors().then(|| Arc::from(config.browser_origins));
     let assets = if origins.as_deref().is_some_and(|origins| origins.is_empty())
@@ -70,20 +73,27 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
         let _ = supervisor_lost.send(());
     });
-    writeln!(io::stdout(), "{{\"port\":{port}}}")?;
+    writeln!(
+        io::stdout(),
+        "{}",
+        serde_json::json!({ "host": address.ip().to_string(), "port": address.port() })
+    )?;
     io::stdout().flush()?;
 
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            tokio::select! {
-                _ = original::shutdown_signal() => {}
-                _ = supervisor => {}
-            }
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        tokio::select! {
+            _ = original::shutdown_signal() => {}
+            _ = supervisor => {}
+        }
+    })
+    .await?;
     Ok(())
 }
 

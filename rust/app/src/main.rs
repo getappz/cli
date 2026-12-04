@@ -2,6 +2,7 @@ mod cli;
 mod environment_id;
 mod migrations;
 mod original;
+mod preflight;
 mod ssh_port;
 mod units;
 
@@ -11,6 +12,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let Some(code) = preflight::dispatch(&argv[1..]) {
+        return code;
+    }
     if let [command, file] = &argv[1..]
         && command == "__recorded-migrations"
     {

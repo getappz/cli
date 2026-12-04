@@ -6,9 +6,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
 #[derive(Serialize)]
-struct Migration {
-    id: i64,
-    name: String,
+pub(crate) struct Migration {
+    pub id: i64,
+    pub name: String,
 }
 
 fn recorded(path: &Path) -> rusqlite::Result<Vec<Migration>> {
@@ -37,14 +37,30 @@ fn recorded(path: &Path) -> rusqlite::Result<Vec<Migration>> {
     .collect()
 }
 
-pub fn print(path: &Path) -> ExitCode {
-    let rows = match recorded(path) {
-        Ok(rows) if rows.iter().all(|row| row.id.unsigned_abs() < (1_u64 << 53)) => Some(rows),
+pub enum History {
+    Recorded(Vec<Migration>),
+    Unreadable,
+    NonstandardColumns,
+}
+
+pub fn history(path: &Path) -> History {
+    match recorded(path) {
+        Ok(rows) if rows.iter().all(|row| row.id.unsigned_abs() < (1_u64 << 53)) => {
+            History::Recorded(rows)
+        }
         // Node accepts some nonstandard column types through JavaScript coercion.
         Err(rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::Utf8Error(..)) => {
-            return ExitCode::from(2);
+            History::NonstandardColumns
         }
-        _ => None,
+        _ => History::Unreadable,
+    }
+}
+
+pub fn print(path: &Path) -> ExitCode {
+    let rows = match history(path) {
+        History::Recorded(rows) => Some(rows),
+        History::Unreadable => None,
+        History::NonstandardColumns => return ExitCode::from(2),
     };
     if serde_json::to_writer(std::io::stdout().lock(), &rows).is_err() {
         return ExitCode::FAILURE;

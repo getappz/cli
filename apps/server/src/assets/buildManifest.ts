@@ -17,17 +17,21 @@ export const readImmutableBuildAssets = Effect.fnUntraced(function* (staticDir: 
   );
 });
 
+export const describeStaticBuild = Effect.fnUntraced(function* (root: string | undefined) {
+  if (!root) return null;
+  const paths = yield* readImmutableBuildAssets(root);
+  const files = Array.from(paths, (path) => [path, Option.getOrNull(Mime.getType(path))]);
+  const unlistedTypes = ["js", "css", "svg"].flatMap((extension) => {
+    const mime = Option.getOrNull(Mime.getType(`asset.${extension}`));
+    return mime === null ? [] : [[extension, mime]];
+  });
+  return { root, files: files.filter(([, mime]) => mime !== null), unlistedTypes };
+});
+
 export const describePackagedBuild = () =>
   Effect.runPromise(
-    Effect.gen(function* () {
-      const root = yield* ServerConfig.resolveStaticDir();
-      if (!root) return null;
-      const paths = yield* readImmutableBuildAssets(root);
-      const files = Array.from(paths, (path) => [path, Option.getOrNull(Mime.getType(path))]);
-      const unlistedTypes = ["js", "css", "svg"].flatMap((extension) => {
-        const mime = Option.getOrNull(Mime.getType(`asset.${extension}`));
-        return mime === null ? [] : [[extension, mime]];
-      });
-      return { root, files: files.filter(([, mime]) => mime !== null), unlistedTypes };
-    }).pipe(Effect.provide(NodeServices.layer)),
+    ServerConfig.resolveStaticDir().pipe(
+      Effect.flatMap(describeStaticBuild),
+      Effect.provide(NodeServices.layer),
+    ),
   );

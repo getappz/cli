@@ -10,6 +10,8 @@ const ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
 const RUN: &[&str] = &["node", "apps/server/src/bin.ts"];
 const FALLBACK_LOG: &str = "RUST_ANYTHING_FALLBACK_LOG";
 const ORIGINAL_BASE: &str = "RUST_ANYTHING_ORIGINAL_BASE";
+const HTTP_FRONTEND: &str = "T3CODE_RUST_HTTP_FRONTEND";
+const HTTP_FRONTEND_PARENT: &str = "T3CODE_RUST_HTTP_FRONTEND_PARENT_PID";
 
 /// Where an installed package finds `node_modules/...`: the folder its launcher resolved the
 /// original from, else the nearest one above this binary while it sits inside `node_modules`.
@@ -89,6 +91,21 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
     };
     let mut command = Command::new(resolve(program));
     command.args(rest.iter().map(|w| resolve(w))).args(args);
+    if args.first().is_some_and(|arg| arg == "serve") {
+        let frontend = std::env::var_os(HTTP_FRONTEND).or_else(|| {
+            let executable = std::env::current_exe().ok()?;
+            let companion = executable.with_file_name(format!(
+                "t3-migration-baseline{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            companion.is_file().then(|| companion.into_os_string())
+        });
+        if let Some(frontend) = frontend {
+            command
+                .env(HTTP_FRONTEND, frontend)
+                .env(HTTP_FRONTEND_PARENT, std::process::id().to_string());
+        }
+    }
     for (variable, relative_path) in [
         (
             "T3CODE_RUST_GIT_PATCH_PATH",

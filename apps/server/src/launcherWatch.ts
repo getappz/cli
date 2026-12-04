@@ -12,13 +12,14 @@ const startupParentPid = process.ppid;
 interface LauncherWatchOptions {
   readonly launcherPid?: number;
   readonly getParentPid?: () => number;
+  readonly isLauncherAlive?: () => boolean;
   readonly interval?: Duration.Input;
 }
 
 /**
  * Any parent change signals launcher loss, including adoption by a Linux subreaper;
  * otherwise an orphan backend keeps its ownership lock and blocks replacement launches.
- * Skip init-launched backends and Windows, which retains the exited parent's id.
+ * Windows needs an explicit liveness probe because it retains the exited parent's id.
  */
 export const awaitLauncherLoss = Effect.fn("launcherWatch.awaitLauncherLoss")(function* (
   options?: LauncherWatchOptions,
@@ -27,12 +28,14 @@ export const awaitLauncherLoss = Effect.fn("launcherWatch.awaitLauncherLoss")(fu
   const launcherPid = options?.launcherPid ?? startupParentPid;
   const getParentPid = options?.getParentPid ?? (() => process.ppid);
   const interval = options?.interval ?? DEFAULT_POLL_INTERVAL;
-  if (platform === "win32" || launcherPid <= 1) return yield* Effect.never;
+  if ((platform === "win32" && !options?.isLauncherAlive) || launcherPid <= 1) {
+    return yield* Effect.never;
+  }
   const poll: Effect.Effect<void> = Effect.suspend(() => {
     const parentPid = getParentPid();
-    return parentPid === launcherPid
+    return (options?.isLauncherAlive?.() ?? parentPid === launcherPid)
       ? Effect.flatMap(Effect.sleep(interval), () => poll)
-      : Effect.logWarning("desktop launcher is gone; shutting down the backend", {
+      : Effect.logWarning("server launcher is gone; shutting down the backend", {
           launcherPid,
           parentPid,
         });

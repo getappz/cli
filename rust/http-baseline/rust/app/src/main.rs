@@ -1,3 +1,4 @@
+mod attached;
 mod cors;
 mod original;
 mod session;
@@ -5,29 +6,70 @@ mod static_assets;
 mod units;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use axum::Router;
 use axum::serve::ListenerExt;
-use original::shutdown_signal;
+use original::{Original, shutdown_signal};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     original::report_fallbacks();
-    let original = original::Original::start().await;
-    let mut app = units::router().with_state(original.clone());
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--attach")
+    {
+        return attached::run().await;
+    }
+    let original = Original::start().await;
     let browser_origins = cors::browser_origins().await;
-    if browser_origins
+    let assets = if browser_origins
         .as_deref()
         .is_some_and(|origins| origins.is_empty())
-        && let Some(assets) = static_assets::StaticAssets::load(original.clone()).await
     {
+        static_assets::StaticAssets::load(original.clone()).await
+    } else {
+        None
+    };
+    let anonymous_session =
+        session::AnonymousSession::load(original.clone(), browser_origins.clone()).await;
+    let app = router(original.clone(), assets, anonymous_session, browser_origins);
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let listener =
+        match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                original.stop();
+                return Err(error.into());
+            }
+        };
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    original.stop();
+    Ok(result?)
+}
+
+fn router(
+    original: Original,
+    assets: Option<Arc<static_assets::StaticAssets>>,
+    anonymous_session: Option<Arc<session::AnonymousSession>>,
+    browser_origins: Option<Arc<[String]>>,
+) -> Router {
+    let mut app = units::router().with_state(original);
+    if let Some(assets) = assets {
         app = app.layer(axum::middleware::from_fn_with_state(
             assets,
             static_assets::handle_static_asset,
         ));
     }
-    if let Some(anonymous_session) =
-        session::AnonymousSession::load(original.clone(), browser_origins.clone()).await
-    {
+    if let Some(anonymous_session) = anonymous_session {
         app = app.layer(axum::middleware::from_fn_with_state(
             anonymous_session,
             session::handle_anonymous_session,
@@ -42,19 +84,5 @@ async fn main() {
     if cors::uses_mcp_origin_policy() {
         app = app.layer(axum::middleware::from_fn(cors::reject_mcp_origin));
     }
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-        .await
-        .expect("binding the port");
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("serving");
-    original.stop();
+    app
 }

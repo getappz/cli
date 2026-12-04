@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -11,6 +12,7 @@ import * as ServerConfig from "../config.ts";
 import { stopOnLauncherLoss } from "../launcherWatch.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { isProcessAlive } from "../serverRuntimeState.ts";
 import * as AutomaticPort from "./automaticPort.ts";
 import {
   type CliServerFlags,
@@ -46,6 +48,15 @@ const runServerCommand = Effect.fnUntraced(function* (
       ),
     ),
   );
+  const rustLauncherPid = yield* Config.Int("T3CODE_RUST_HTTP_FRONTEND_PARENT_PID").pipe(
+    Config.withDefault(0),
+  );
+  if (rustLauncherPid > 1) {
+    return yield* stopOnLauncherLoss(run, {
+      launcherPid: rustLauncherPid,
+      isLauncherAlive: () => isProcessAlive(rustLauncherPid),
+    });
+  }
   if (config.mode !== "desktop" || config.desktopBootstrapToken === undefined) return yield* run;
   return yield* stopOnLauncherLoss(run);
 });

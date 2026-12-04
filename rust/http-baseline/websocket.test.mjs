@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { on, once } from "node:events";
-import { createServer } from "node:net";
+import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -14,17 +16,46 @@ await once(reservation, "close");
 
 const credential = randomBytes(32).toString("hex");
 const original = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
+const env = {
+  ...process.env,
+  PORT: String(port),
+  T3CODE_MIGRATION_WS_TEST_TOKEN: credential,
+  T3CODE_DEV_ALLOWED_ORIGINS: " https://configured.example, ,https://second.example ",
+};
+let invocation = process.argv.slice(2);
+let baseDir;
+if (invocation[0] === "--serve") {
+  assert.ok(invocation.length === 2 && invocation[1], "pass --serve followed by the t3 executable");
+  const root = new URL("../../.t3/migration-serve-runs/", import.meta.url);
+  await mkdir(root, { recursive: true });
+  baseDir = await mkdtemp(fileURLToPath(new URL("run-", root)));
+  env.T3CODE_DEV_AUTH_TOKEN = credential;
+  env.RUST_ANYTHING_FALLBACK_LOG = join(baseDir, "rust-fallback.log");
+  delete env.T3CODE_RUST_HTTP_FRONTEND;
+  invocation = [
+    resolve(invocation[1]),
+    "serve",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(port),
+    "--base-dir",
+    baseDir,
+    "--no-browser",
+    "--dev-url",
+    "http://127.0.0.1:1",
+  ];
+}
 const [command, ...args] =
-  process.argv.length > 2 ? process.argv.slice(2) : [process.execPath, original, String(port)];
+  invocation.length > 0 ? invocation : [process.execPath, original, String(port)];
 const child = spawn(command, args, {
-  env: {
-    ...process.env,
-    PORT: String(port),
-    T3CODE_MIGRATION_WS_TEST_TOKEN: credential,
-    T3CODE_DEV_ALLOWED_ORIGINS: " https://configured.example, ,https://second.example ",
-  },
-  stdio: "ignore",
+  env,
+  stdio: baseDir === undefined ? "ignore" : ["ignore", "ignore", "pipe"],
   windowsHide: true,
+});
+let startupStderr = "";
+child.stderr?.setEncoding("utf8").on("data", (chunk) => {
+  startupStderr = (startupStderr + chunk).slice(-8_192);
 });
 const exited = once(child, "exit");
 void exited.catch(() => {});
@@ -34,15 +65,42 @@ let socket;
 try {
   const deadline = Date.now() + 180_000;
   let ready = false;
+  let runtime;
   while (!ready && Date.now() < deadline && child.exitCode === null) {
     const response = await fetch(`${http}/.well-known/t3/environment`, {
       signal: AbortSignal.timeout(1_000),
     }).catch(() => undefined);
     ready = response?.ok === true;
     await response?.body?.cancel();
+    if (ready && baseDir !== undefined) {
+      const state = await readFile(join(baseDir, "userdata", "server-runtime.json"), "utf8").catch(
+        (error) => {
+          if (error.code !== "ENOENT") throw error;
+        },
+      );
+      ready = state !== undefined;
+      if (ready) runtime = JSON.parse(state);
+    }
     if (!ready) await sleep(100);
   }
-  assert.ok(ready, "the test server must start");
+  if (!ready) {
+    if (child.exitCode !== null && child.stderr && !child.stderr.readableEnded) {
+      await once(child.stderr, "end", { signal: AbortSignal.timeout(1_000) }).catch(() => {});
+    }
+    const diagnostic = startupStderr.trim().replaceAll(credential, "[redacted]");
+    assert.fail(
+      diagnostic ? `the test server must start\n${diagnostic}` : "the test server must start",
+    );
+  }
+  if (baseDir !== undefined) {
+    assert.equal(runtime.port, port);
+    assert.equal(runtime.origin, http);
+    const fallbacks = await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8");
+    assert.ok(
+      fallbacks.split(/\r?\n/).includes("GET /.well-known/t3/environment"),
+      "the Rust frontend must proxy the readiness request",
+    );
+  }
 
   for (const [origin, expected] of [
     ["http://127.0.0.1:1", "http://127.0.0.1:1"],
@@ -144,19 +202,47 @@ try {
   assert.deepEqual(JSON.parse(message.data), { _tag: "Pong" });
 
   const messages = on(socket, "message", { signal: AbortSignal.timeout(15_000) });
-  socket.send(
-    JSON.stringify({ _tag: "Request", id: "1", tag: "server.getConfig", payload: {}, headers: [] }),
-  );
+  const pending = new Map([
+    ["1", "server.getConfig"],
+    ["2", "peerLinks.names"],
+  ]);
+  for (const [id, tag] of pending) {
+    socket.send(JSON.stringify({ _tag: "Request", id, tag, payload: {}, headers: [] }));
+  }
   for await (const [event] of messages) {
     const reply = JSON.parse(event.data);
-    if (reply._tag !== "Exit" || reply.requestId !== "1") continue;
-    assert.equal(reply.exit._tag, "Success");
-    assert.equal(typeof reply.exit.value, "object");
-    break;
+    if (reply._tag !== "Exit") continue;
+    const method = pending.get(reply.requestId);
+    if (method === undefined) continue;
+    assert.equal(reply.exit._tag, "Success", method);
+    if (method === "peerLinks.names") {
+      assert.deepEqual(reply.exit.value, { links: [] });
+    } else {
+      assert.equal(typeof reply.exit.value, "object");
+    }
+    pending.delete(reply.requestId);
+    if (pending.size === 0) break;
   }
-  console.log("Authenticated WebSocket ping/pong and server.getConfig passed");
+  console.log("Authenticated WebSocket ping/pong, server.getConfig, and peerLinks.names passed");
 } finally {
   socket?.close();
   if (child.exitCode === null) child.kill();
   await exited;
+  if (baseDir !== undefined) {
+    const deadline = Date.now() + 15_000;
+    let closed = false;
+    while (!closed && Date.now() < deadline) {
+      const connection = createConnection({ host: "127.0.0.1", port });
+      try {
+        await once(connection, "connect", { signal: AbortSignal.timeout(1_000) });
+      } catch (error) {
+        if (error.code !== "ECONNREFUSED") throw error;
+        closed = true;
+      } finally {
+        connection.destroy();
+      }
+      if (!closed) await sleep(100);
+    }
+    assert.ok(closed, "the Rust frontend must release the public port when the CLI exits");
+  }
 }

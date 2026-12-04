@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 const MCP_HTTP_PATH: &str = "/mcp";
 
 pub async fn browser_origins() -> Option<Arc<[String]>> {
-    if std::env::var_os("RUST_ANYTHING_UNIT_BROWSER_CORS").as_deref() == Some("original".as_ref()) {
+    if !uses_browser_cors() {
         return None;
     }
     if std::env::var_os("VITE_DEV_SERVER_URL").is_some()
@@ -19,6 +19,10 @@ pub async fn browser_origins() -> Option<Arc<[String]>> {
             .map(Arc::from);
     }
     Some(Arc::from([]))
+}
+
+pub fn uses_browser_cors() -> bool {
+    std::env::var_os("RUST_ANYTHING_UNIT_BROWSER_CORS").as_deref() != Some("original".as_ref())
 }
 
 pub fn uses_mcp_origin_policy() -> bool {

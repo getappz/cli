@@ -15,14 +15,21 @@ import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.t
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeHttp from "node:http";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodePath from "node:path";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
+import * as NodeCryptoPlatform from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -30,15 +37,26 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+import {
+  FetchHttpClient,
+  Headers,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as NetAddress from "effect/net/NetAddress";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as ServerConfig from "./config.ts";
+import { describeStaticBuild } from "./assets/buildManifest.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
+import { browserDevOrigins } from "./httpCors.ts";
+import { startRustHttpFrontend } from "./rustHttpFrontend.ts";
 import {
   guardHttpResponseWriteErrors,
   keepIdleConnections,
@@ -384,6 +402,12 @@ const layerRelayClient = Layer.unwrap(
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
 
+const RUST_FRONTEND_TOKEN_HEADER = "x-t3-rust-frontend-token";
+type RustHttpFrontendError = Effect.Error<ReturnType<typeof startRustHttpFrontend>>;
+const RustHttpFrontendFailure = Context.Service<Deferred.Deferred<never, RustHttpFrontendError>>(
+  "t3/server/RustHttpFrontendFailure",
+);
+
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -398,28 +422,105 @@ const layerHttpServer = Layer.unwrap(
     });
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-    return NodeHttpServer.layer(
-      () => {
-        const server = rejectRequestsUntilServing(
-          keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
-          () => Ref.getUnsafe(migrationProgress.current),
-        );
-        if (config.privateNetworkOnly) {
-          runSync(closeNonPrivateNetworkConnections(server));
-        }
-        return server;
-      },
-      {
-        host: bindHost,
-        port: config.port,
-        gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
-        // to compress, so no size threshold is set (ws only honors
-        // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true },
-      },
-    ).pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
+    const makeNodeServer = () => {
+      const server = rejectRequestsUntilServing(
+        keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+        () => Ref.getUnsafe(migrationProgress.current),
+      );
+      if (config.privateNetworkOnly) {
+        runSync(closeNonPrivateNetworkConnections(server));
+      }
+      return server;
+    };
+    const options = {
+      host: bindHost,
+      port: config.port,
+      gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
+      // Context takeover keeps the compression window shared across WebSocket frames.
+      websocket: { perMessageDeflate: true },
+    };
+    const executable = Option.getOrUndefined(
+      yield* Config.option(Config.String("T3CODE_RUST_HTTP_FRONTEND")),
+    );
+    const serverLayer =
+      executable !== undefined &&
+      NodePath.isAbsolute(executable) &&
+      !config.privateNetworkOnly &&
+      (bindHost === "127.0.0.1" || bindHost === "::1")
+        ? Layer.effect(
+            HttpServer.HttpServer,
+            Effect.gen(function* () {
+              const failure = yield* RustHttpFrontendFailure;
+              const backend = yield* NodeHttpServer.make(makeNodeServer, {
+                ...options,
+                host: "127.0.0.1",
+                port: 0,
+              });
+              if (!("port" in backend.address)) {
+                return yield* Effect.die(new Error("The Node HTTP backend has no TCP port."));
+              }
+              const token = NodeCrypto.randomBytes(32).toString("hex");
+              const expectedToken = Buffer.from(token);
+              const frontend = yield* startRustHttpFrontend(executable, {
+                host: bindHost,
+                port: config.port,
+                backendPort: backend.address.port,
+                token,
+                browserOrigins: config.devUrl
+                  ? browserDevOrigins(config.devUrl.origin, config.devAllowedOrigins)
+                  : [],
+                staticBuild: yield* describeStaticBuild(config.staticDir),
+              });
+              yield* frontend.awaitExit.pipe(
+                Effect.catchCause((cause) => Deferred.failCause(failure, cause)),
+                Effect.forkScoped,
+              );
+              return HttpServer.make({
+                address: NetAddress.inetAddressFromIpStringUnsafe(bindHost, frontend.port),
+                // The platform uses this same application for requests and upgrades.
+                // HttpServer.make intentionally erases the routed app and middleware types.
+                // @effect-diagnostics anyUnknownInErrorContext:off
+                serve: (httpApp, middleware) => {
+                  const authorizedApp = Effect.flatMap(
+                    HttpServerRequest.HttpServerRequest,
+                    (request) => {
+                      const header = request.headers[RUST_FRONTEND_TOKEN_HEADER];
+                      const candidate = header === undefined ? undefined : Buffer.from(header);
+                      if (
+                        candidate === undefined ||
+                        candidate.length !== expectedToken.length ||
+                        !NodeCrypto.timingSafeEqual(candidate, expectedToken)
+                      ) {
+                        return Effect.succeed(HttpServerResponse.empty({ status: 403 }));
+                      }
+                      delete NodeHttpServerRequest.toIncomingMessage(request).headers[
+                        RUST_FRONTEND_TOKEN_HEADER
+                      ];
+                      return Effect.provideService(
+                        httpApp,
+                        HttpServerRequest.HttpServerRequest,
+                        request.modify({
+                          headers: Headers.remove(request.headers, RUST_FRONTEND_TOKEN_HEADER),
+                        }),
+                      );
+                    },
+                  );
+                  const serve = middleware
+                    ? backend.serve(authorizedApp, middleware)
+                    : backend.serve(authorizedApp);
+                  return serve.pipe(
+                    Effect.updateService(Headers.CurrentRedactedNames, (names) => [
+                      ...names,
+                      RUST_FRONTEND_TOKEN_HEADER,
+                    ]),
+                  );
+                },
+                // @effect-diagnostics anyUnknownInErrorContext:error
+              });
+            }),
+          ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices))
+        : NodeHttpServer.layer(makeNodeServer, options);
+    return serverLayer.pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
   }),
 ).pipe(
   Layer.provide(ManagedPolicy.layer),
@@ -430,7 +531,7 @@ const layerHttpServer = Layer.unwrap(
 const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(ProcessLauncher.layerServer),
   Layer.provideMerge(
-    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerSpawner, layerFileSystem),
+    Layer.mergeAll(NodeServices.layer, NodeCryptoPlatform.layer, layerSpawner, layerFileSystem),
   ),
 );
 
@@ -1474,9 +1575,15 @@ const layerMakeServer = Layer.unwrap(
   }),
 ).pipe(Layer.provide(ProcessRunner.layer));
 
-export const runServer = Layer.launch(
-  // For the layers above whose spawner requirement is not met by one of them.
-  layerMakeServer.pipe(
-    Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
-  ),
-);
+export const runServer = Effect.gen(function* () {
+  const frontendFailure = yield* Deferred.make<never, RustHttpFrontendError>();
+  return yield* Effect.raceFirst(
+    Layer.launch(
+      // For the layers above whose spawner requirement is not met by one of them.
+      layerMakeServer.pipe(
+        Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
+      ),
+    ).pipe(Effect.provideService(RustHttpFrontendFailure, frontendFailure)),
+    Deferred.await(frontendFailure),
+  );
+});

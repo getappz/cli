@@ -27,6 +27,7 @@ const NODE: &str = "node";
 const LAUNCH_ORIGINAL: &str = "launch-original.mjs";
 const RUN: &[&str] = &[NODE, LAUNCH_ORIGINAL, "{port}"];
 const FALLBACK_LOG: &str = "RUST_ANYTHING_FALLBACK_LOG";
+const FRONTEND_TOKEN: &str = "x-t3-rust-frontend-token";
 
 fn resolve(word: &str, port: u16) -> OsString {
     let word = word.replace("{port}", &port.to_string());
@@ -77,6 +78,7 @@ pub struct Original {
     authority: uri::Authority,
     client: Client<HttpConnector, Body>,
     child: Arc<Mutex<Option<Child>>>,
+    frontend_token: Option<HeaderValue>,
 }
 
 impl Original {
@@ -121,7 +123,15 @@ impl Original {
                 .expect("a loopback address"),
             client: Client::builder(TokioExecutor::new()).build_http(),
             child: Arc::new(Mutex::new(child)),
+            frontend_token: None,
         }
+    }
+
+    pub fn attach(port: u16, mut token: HeaderValue) -> Self {
+        let mut original = Self::for_port(port, None);
+        token.set_sensitive(true);
+        original.frontend_token = Some(token);
+        original
     }
 
     fn target_uri(&self, path: &str) -> Result<Uri, axum::http::Error> {
@@ -143,10 +153,31 @@ impl Original {
         Some(response.map(Body::new))
     }
 
+    pub async fn is_ready(&self) -> bool {
+        let Some(token) = self.frontend_token.as_ref() else {
+            return false;
+        };
+        let Ok(uri) = self.target_uri("/.well-known/t3/environment") else {
+            return false;
+        };
+        let Ok(request) = Request::builder()
+            .uri(uri)
+            .header(FRONTEND_TOKEN, token)
+            .body(Body::empty())
+        else {
+            return false;
+        };
+        self.client
+            .request(request)
+            .await
+            .is_ok_and(|response| response.status().is_success())
+    }
+
     pub fn is_running(&self) -> bool {
-        self.child
-            .lock()
-            .is_ok_and(|mut child| matches!(child.as_mut().map(Child::try_wait), Some(Ok(None))))
+        self.frontend_token.is_some()
+            || self.child.lock().is_ok_and(|mut child| {
+                matches!(child.as_mut().map(Child::try_wait), Some(Ok(None)))
+            })
     }
 
     pub fn stop(&self) {
@@ -178,8 +209,12 @@ pub async fn proxy(State(original): State<Original>, mut req: Request) -> Respon
     };
     *req.uri_mut() = uri;
     *req.version_mut() = Version::HTTP_11;
-    req.headers_mut().remove(header::HOST);
     strip_connection_headers(req.headers_mut(), websocket);
+    if let Some(token) = &original.frontend_token {
+        req.headers_mut().insert(FRONTEND_TOKEN, token.clone());
+    } else {
+        req.headers_mut().remove(header::HOST);
+    }
 
     match original.client.request(req).await {
         Ok(answer) if answer.status() == StatusCode::SWITCHING_PROTOCOLS => match upgrade {

@@ -28,7 +28,7 @@ mod http_validators;
 const INDEX_HTML: &str = "index.html";
 
 #[derive(Deserialize)]
-struct BuildDescription {
+pub(crate) struct BuildDescription {
     root: PathBuf,
     files: Vec<(String, String)>,
     #[serde(default, rename = "unlistedTypes")]
@@ -44,12 +44,17 @@ pub struct StaticAssets {
 
 impl StaticAssets {
     pub async fn load(original: Original) -> Option<Arc<Self>> {
-        if std::env::var_os("RUST_ANYTHING_UNIT_STATIC_ASSETS").as_deref()
-            == Some("original".as_ref())
-        {
+        if Self::uses_original() {
             return None;
         }
-        let build: BuildDescription = original::launcher_config("--print-static-build").await?;
+        let build = original::launcher_config("--print-static-build").await?;
+        Self::from_build(original, build).await
+    }
+
+    pub async fn from_build(original: Original, build: BuildDescription) -> Option<Arc<Self>> {
+        if Self::uses_original() {
+            return None;
+        }
         let root = fs::canonicalize(build.root).await.ok()?;
         let mut files: HashMap<_, _> = build
             .files
@@ -78,6 +83,10 @@ impl StaticAssets {
             files,
             unlisted_types,
         }))
+    }
+
+    fn uses_original() -> bool {
+        std::env::var_os("RUST_ANYTHING_UNIT_STATIC_ASSETS").as_deref() == Some("original".as_ref())
     }
 
     fn requested_asset(request: &Request) -> Option<&str> {

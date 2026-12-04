@@ -42,6 +42,7 @@ struct PendingSend {
 
 #[derive(Default)]
 pub struct Browser {
+    pub sidebar: crate::sidebar::Sidebar,
     selected_thread_id: Option<String>,
     pub projects: Vec<(String, String)>,
     threads_by_project: HashMap<String, Vec<(String, String)>>,
@@ -124,6 +125,7 @@ impl Browser {
     }
 
     pub fn disconnect(&mut self) -> bool {
+        self.sidebar = Default::default();
         let unconfirmed = !self.sends.is_empty();
         self.sends.clear();
         unconfirmed

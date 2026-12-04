@@ -82,13 +82,17 @@ try {
   });
   const searchThreads = createThreadSearch(rpc, (result) => emit("searchResults", result));
   const initial = fixture ? await seedFixture(rpc, request, fixture.cwd) : null;
-  let shell = await readShell();
+  const initialShell = await readShell();
+  let shell = initialShell;
   let current = null;
   async function readShell() {
-    const { projects, threads } = await (await request("/api/orchestration/shell")).json();
+    const { projects, threads, snapshotSequence } = await (
+      await request("/api/orchestration/shell")
+    ).json();
     const active = projects.filter((p) => !p.archivedAt);
     const projectIds = new Set(active.map((p) => p.id));
     return {
+      snapshotSequence,
       projects: active,
       threads: threads.filter((t) => !t.archivedAt && projectIds.has(t.projectId)),
     };
@@ -99,17 +103,17 @@ try {
   const providers = providerSettingsService(rpc, new Set(scopes), (value) =>
     emit("providerSettings", value),
   );
-  function workspace() {
-    emit("workspace", {
+  function workspace(live = false) {
+    emit(live ? "workspaceChanged" : "workspace", {
       projects: shell.projects.map(({ id, title }) => ({ id, title })),
       threads: shell.threads.map(({ id, projectId, title }) => ({ id, projectId, title })),
       selectedThreadId: current?.threadId ?? null,
     });
-    emit("pinnedThreads", {
+    emit(live ? "pinsChanged" : "pinnedThreads", {
       rows: pinnedRows(shell.threads),
       ids: shell.threads.filter((t) => t.pinnedAt).map((t) => t.id),
     });
-    emit("archiveState", {
+    emit(live ? "archiveChanged" : "archiveState", {
       canOperate: canAnswer,
       eligible: canAnswer ? shell.threads.filter(archiveEligible).map((t) => t.id) : [],
     });
@@ -123,7 +127,9 @@ try {
     old?.abort.abort();
     terminals.select(null);
   }
+  let stopSidebar = () => {};
   shutdown = () => {
+    stopSidebar();
     providers.close();
     leave();
     return terminals.close();
@@ -294,7 +300,8 @@ try {
           () => undefined,
         );
       }
-      const wasSelected = current === previous && current?.threadId === value.threadId;
+      const wasSelected =
+        (current === previous || current === null) && previous?.threadId === value.threadId;
       try {
         await command({ type: "refresh" });
       } catch {
@@ -389,7 +396,7 @@ try {
         return emit(response, { ...base, error: e.message });
       }
       try {
-        const { threadId, projection } = checked.length
+        const { threadId, projection, sequence } = checked.length
           ? await uploadImages({ checked, rpc, origin }, (attachments) =>
               rpc("orchestration.launchThread", {
                 ...input,
@@ -398,7 +405,11 @@ try {
             )
           : await rpc("orchestration.launchThread", input);
         ++refreshVersion;
-        shell.threads = [...shell.threads.filter((t) => t.id !== threadId), projection.thread];
+        shell = {
+          ...shell,
+          snapshotSequence: Math.max(shell.snapshotSequence ?? 0, sequence ?? 0),
+          threads: [...shell.threads.filter((t) => t.id !== threadId), projection.thread],
+        };
         emit(response, { ...base, threadId });
         select(threadId);
       } catch (err) {
@@ -598,6 +609,37 @@ try {
   );
   select(initial);
   void scratch.probe();
+  // Load the richer presentation after the ordinary workspace handshake.
+  void import("./sidebar.mjs")
+    .then(({ watchSidebar }) => {
+      if (exiting) return;
+      stopSidebar = watchSidebar({
+        rpc,
+        initial: initialShell,
+        update(value, next) {
+          if (next.snapshotSequence < shell.snapshotSequence) return;
+          const signature = (state) =>
+            JSON.stringify([
+              state.projects.map((p) => [p.id, p.title]),
+              state.threads.map((t) => [
+                t.id,
+                t.projectId,
+                t.title,
+                !!t.pinnedAt,
+                archiveEligible(t),
+              ]),
+            ]);
+          const changed = signature(shell) !== signature(next);
+          shell = next;
+          const removed = current && !shell.threads.some((t) => t.id === current.threadId);
+          if (removed) leave();
+          if (removed || changed) workspace(true);
+          emit("sidebar", value);
+        },
+        unavailable: () => emit("sidebar", null),
+      });
+    })
+    .catch(() => emit("sidebar", null));
 } catch (e) {
   report(e);
   await stop(1);

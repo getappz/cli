@@ -26,6 +26,7 @@ mod scratch;
 mod search;
 mod settings;
 mod shortcuts;
+mod sidebar;
 mod sidecar;
 mod terminal_tabs;
 mod terminal_view;
@@ -345,40 +346,46 @@ impl Desktop {
                         "Replay connected".into()
                     };
                 }
-                Some("workspace") => match workspace::Directory::deserialize(v) {
-                    Ok(directory) => {
-                        let restore = if !self.replay && !self.ready {
-                            self.browser.restore_candidate(&directory)
-                        } else {
-                            None
-                        };
-                        let previous_projects =
-                            self.search.active().then(|| self.browser.projects.clone());
-                        self.ready = true;
-                        if self.browser.update(directory, &mut self.draft) {
-                            self.approvals.clear();
-                            self.run_control.clear();
-                            self.questions.clear();
-                            self.chat.clear();
-                            self.changes.clear();
-                            self.preview.clear();
-                            self.files.interrupt();
-                            self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
-                            self.opened = false;
-                            self.terminals.detach();
-                            self.terminal_view_size = None;
+                Some("sidebar") => self
+                    .browser
+                    .sidebar
+                    .receive(sidebar::Shelves::deserialize(v).ok()),
+                Some("workspace" | "workspaceChanged") => {
+                    match workspace::Directory::deserialize(v) {
+                        Ok(directory) => {
+                            let restore = if !self.replay && !self.ready {
+                                self.browser.restore_candidate(&directory)
+                            } else {
+                                None
+                            };
+                            let previous_projects =
+                                self.search.active().then(|| self.browser.projects.clone());
+                            self.ready = true;
+                            if self.browser.update(directory, &mut self.draft) {
+                                self.approvals.clear();
+                                self.run_control.clear();
+                                self.questions.clear();
+                                self.chat.clear();
+                                self.changes.clear();
+                                self.preview.clear();
+                                self.files.interrupt();
+                                self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
+                                self.opened = false;
+                                self.terminals.detach();
+                                self.terminal_view_size = None;
+                            }
+                            if previous_projects
+                                .is_some_and(|projects| projects != self.browser.projects)
+                            {
+                                self.search.refresh();
+                            }
+                            if let Some(id) = restore {
+                                self.select(id);
+                            }
                         }
-                        if previous_projects
-                            .is_some_and(|projects| projects != self.browser.projects)
-                        {
-                            self.search.refresh();
-                        }
-                        if let Some(id) = restore {
-                            self.select(id);
-                        }
+                        Err(e) => self.error = Some(format!("Invalid workspace: {e}")),
                     }
-                    Err(e) => self.error = Some(format!("Invalid workspace: {e}")),
-                },
+                }
                 Some(event @ ("settingsDefaults" | "providerSettings")) => {
                     self.settings.receive(event, v)
                 }
@@ -438,7 +445,7 @@ impl Desktop {
                         }
                     }
                 }
-                Some("pinnedThreads") => self.pins.receive(v),
+                Some("pinnedThreads" | "pinsChanged") => self.pins.receive(v),
                 Some("pinResult") => {
                     if let Some(error) = self.pins.result(v) {
                         self.error = Some(error);
@@ -456,7 +463,7 @@ impl Desktop {
                         }
                     }
                 }
-                Some("archiveState") => self.archive.state(v),
+                Some("archiveState" | "archiveChanged") => self.archive.state(v),
                 Some("archivedThreads") => self.archive.listed(v),
                 Some("archiveResult") => match self.archive.result(v) {
                     Some(archive::Navigation::New(project))
@@ -744,13 +751,13 @@ impl Desktop {
             if self.search.active() {
                 return;
             }
-            egui::ScrollArea::vertical().id_salt(("sidebar", self.scope)).show(ui, |ui| {
-                let mut show_row=|ui:&mut egui::Ui,id:&str,label:&str,project:&str,title:&str,pinned:bool|{
+            let current_thread = self.browser.selected().map(str::to_owned);
+            let mut show_row=|ui:&mut egui::Ui,id:&str,label:&str,project:&str,title:&str,pinned:bool|{
                                 if let Some(rename)=&mut self.rename && rename.matches(id) {
                                     rename_action=rename.field(ui);
                                     return;
                                 }
-                                let response=ui.selectable_label(!self.new_thread.is_open() && self.browser.selected() == Some(id), label);
+                                let response=ui.selectable_label(!self.new_thread.is_open() && current_thread.as_deref() == Some(id), label);
                                 response.context_menu(|ui|{
                                     if ui.add_enabled(self.archive.can_operate,egui::Button::new("Rename")).clicked() {
                                         self.rename=Some(rename::Rename::new(id,label));ui.close();
@@ -765,6 +772,13 @@ impl Desktop {
                                     selected = Some(id.to_owned());
                                 }
                 };
+            if self.browser.sidebar.available() {
+                new_project = self.browser.sidebar.show(ui,&self.browser.projects,
+                    (self.settings.working_shelf(),self.settings.project_grouping()),
+                    current_thread.as_deref(),show_row).or(new_project.take());
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt(("sidebar", self.scope)).show(ui, |ui| {
                 if !self.pins.rows.is_empty() {
                     egui::CollapsingHeader::new("Pinned").default_open(true).show(ui,|ui|{
                         for row in &self.pins.rows {

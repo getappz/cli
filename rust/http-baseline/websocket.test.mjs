@@ -129,6 +129,9 @@ try {
     );
   }
   if (baseDir !== undefined) {
+    const descriptor = await (await fetch(`${http}/.well-known/t3/environment`)).json();
+    const persistedId = await readFile(join(baseDir, "userdata", "environment-id"), "utf8");
+    assert.equal(descriptor.environmentId, persistedId.trim());
     assert.equal(runtime.port, port);
     assert.equal(runtime.origin, http);
     if (serveMode === "--default-host") {

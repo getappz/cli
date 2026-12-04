@@ -1,4 +1,5 @@
 mod cli;
+mod environment_id;
 mod original;
 mod ssh_port;
 mod units;
@@ -9,6 +10,20 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let [command, file] = &argv[1..]
+        && command == "__environment-id"
+    {
+        return match environment_id::load(std::path::Path::new(file)) {
+            Ok(id) => {
+                println!("{id}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Could not initialize the T3 environment ID: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if matches!(&argv[1..], [mode] if mode == "--attach") {
         return match t3_http::run_attached() {
             Ok(()) => ExitCode::SUCCESS,

@@ -5,6 +5,7 @@ import {
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -88,6 +89,38 @@ function platformArch(
 const makeIdentity = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  const rustCli = yield* Config.option(Config.String("T3CODE_RUST_IDENTITY_CLI")).pipe(
+    Effect.orDie,
+  );
+  if (Option.isSome(rustCli)) {
+    const result = yield* ProcessRunner.ProcessRunner.use((runner) =>
+      runner.run({
+        command: rustCli.value,
+        args: ["__environment-id", serverConfig.environmentIdPath],
+      }),
+    ).pipe(
+      Effect.provide(ProcessRunner.layer),
+      Effect.mapError(
+        (cause) =>
+          new ServerEnvironmentIdPersistenceError({
+            operation: "initialize",
+            environmentIdPath: serverConfig.environmentIdPath,
+            cause,
+          }),
+      ),
+    );
+    const id = result.stdout.trim();
+    if (result.code !== 0 || !id) {
+      return yield* new ServerEnvironmentIdPersistenceError({
+        operation: "initialize",
+        environmentIdPath: serverConfig.environmentIdPath,
+        cause: result.stderr,
+      });
+    }
+    return ServerEnvironmentIdentity.of({
+      getEnvironmentId: Effect.succeed(EnvironmentId.make(id)),
+    });
+  }
   const random = yield* SecureRandom.SecureRandom;
 
   const readPersistedEnvironmentId = Effect.gen(function* () {

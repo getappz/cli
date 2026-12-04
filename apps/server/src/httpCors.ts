@@ -1,4 +1,5 @@
 import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
+import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
 
 export const browserApiCorsAllowedMethods = ["GET", "POST", "OPTIONS"] as const;
 export const browserApiCorsAllowedHeaders = [
@@ -23,10 +24,16 @@ export const browserDevOrigins = (
   allowedOrigins: ReadonlyArray<string>,
 ): ReadonlyArray<string> => [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...allowedOrigins];
 
-export const browserDevRedirectOrigin = (url: URL | undefined): string | undefined =>
-  url && (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password
-    ? url.origin
-    : undefined;
+export function browserDevRedirectConfig(url: URL | undefined) {
+  const devRedirectOrigin =
+    url && (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password
+      ? url.origin
+      : undefined;
+  return {
+    devRedirectOrigin,
+    devProxiedPathPrefixes: devRedirectOrigin ? DEV_PROXIED_PATH_PREFIXES : undefined,
+  };
+}
 
 /** MCP refuses every browser Origin with 403, so the browser CORS layer must not answer for it. */
 export const MCP_HTTP_PATH = "/mcp";

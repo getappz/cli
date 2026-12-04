@@ -7,13 +7,23 @@ use axum::http::{HeaderMap, Method, StatusCode, header, uri::Authority};
 use axum::middleware::Next;
 use axum::response::Response;
 use futures_util::stream::empty;
+use serde::Deserialize;
 
 use crate::{cors, original::Original, static_assets};
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevRedirectConfig {
+    pub dev_redirect_origin: Option<String>,
+    #[serde(default)]
+    pub dev_proxied_path_prefixes: Vec<String>,
+}
 
 pub struct DevRedirect {
     pub original: Original,
     pub origin: String,
     pub browser_origins: Arc<[String]>,
+    pub proxied_path_prefixes: Vec<String>,
 }
 
 pub async fn handle_dev_redirect(
@@ -29,7 +39,7 @@ pub async fn handle_dev_redirect(
 
 impl DevRedirect {
     fn response(&self, request: &Request) -> Option<Response> {
-        let target = redirect_target(request)?;
+        let target = redirect_target(request, &self.proxied_path_prefixes)?;
         if !self.original.is_running() {
             return None;
         }
@@ -49,7 +59,7 @@ impl DevRedirect {
     }
 }
 
-fn redirect_target(request: &Request) -> Option<&str> {
+fn redirect_target<'a>(request: &'a Request, proxied_path_prefixes: &[String]) -> Option<&'a str> {
     let uri = request.uri();
     let headers = request.headers();
     if !matches!(*request.method(), Method::GET | Method::HEAD)
@@ -66,9 +76,8 @@ fn redirect_target(request: &Request) -> Option<&str> {
     {
         return None;
     }
-    let path = uri.path().strip_prefix('/')?;
     // shortcut: Delegate query spellings that need WHATWG normalization until they have parity coverage.
-    if !static_assets::is_spa_path(path)
+    if !redirectable_path(uri.path(), proxied_path_prefixes)
         || uri.query().is_some_and(|query| {
             query.is_empty()
                 || !query
@@ -79,6 +88,36 @@ fn redirect_target(request: &Request) -> Option<&str> {
         return None;
     }
     Some(uri.path_and_query()?.as_str())
+}
+
+fn redirectable_path(path: &str, proxied_path_prefixes: &[String]) -> bool {
+    let Some(relative) = path.strip_prefix('/') else {
+        return false;
+    };
+    if proxied_path_prefixes.iter().any(|prefix| {
+        path.split_at_checked(prefix.len())
+            .is_some_and(|(head, tail)| {
+                head.eq_ignore_ascii_case(prefix) && (tail.is_empty() || tail.starts_with('/'))
+            })
+    }) {
+        return false;
+    }
+    if static_assets::is_spa_path(relative) {
+        return true;
+    }
+    // Older backend launchers omit the prefixes, so only known browser pages qualify.
+    !proxied_path_prefixes.is_empty()
+        && relative
+            .strip_suffix('/')
+            .unwrap_or(relative)
+            .split('/')
+            .all(|segment| {
+                !matches!(segment, "" | "." | "..")
+                    && segment.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'@')
+                    })
+            })
 }
 
 fn loopback_host(headers: &HeaderMap) -> bool {
@@ -123,8 +162,40 @@ mod tests {
             "[::1]:3000",
         ] {
             let req = request(Method::HEAD, target, host);
-            assert_eq!(redirect_target(&req), Some(target), "{host}");
+            assert_eq!(redirect_target(&req, &[]), Some(target), "{host}");
         }
+    }
+
+    #[test]
+    fn vite_paths_preserve_proxied_namespaces_and_delegate_ambiguous_spelling() {
+        let prefixes = ["/api", "/oauth", "/.well-known", "/ws", "/mcp"].map(str::to_owned);
+        for path in [
+            "/@vite/client",
+            "/@react-refresh",
+            "/src/main.tsx",
+            "/node_modules/.vite/deps/react.js",
+            "/apiary",
+        ] {
+            assert!(redirectable_path(path, &prefixes), "{path}");
+        }
+        for path in [
+            "/api",
+            "/API/auth/session",
+            "/oauth/mcp/authorize",
+            "/.well-known/t3/environment",
+            "/ws/voice",
+            "/mcp",
+            "/%61pi/auth/session",
+            "/api;ignored/auth/session",
+            "/src/../api/auth/session",
+            "//api/auth/session",
+            "/src\\main.tsx",
+            "/@fs/C:/work/main.tsx",
+        ] {
+            assert!(!redirectable_path(path, &prefixes), "{path}");
+        }
+        assert!(redirectable_path("/pair", &[]));
+        assert!(!redirectable_path("/@vite/client", &[]));
     }
 
     #[test]
@@ -137,7 +208,7 @@ mod tests {
             "localhost:",
         ] {
             assert_eq!(
-                redirect_target(&request(Method::GET, "/pair", host)),
+                redirect_target(&request(Method::GET, "/pair", host), &[]),
                 None,
                 "{host}"
             );
@@ -151,7 +222,7 @@ mod tests {
             "http://localhost/pair",
         ] {
             assert_eq!(
-                redirect_target(&request(Method::GET, path, "localhost")),
+                redirect_target(&request(Method::GET, path, "localhost"), &[]),
                 None,
                 "{path}"
             );
@@ -159,6 +230,6 @@ mod tests {
         let mut req = request(Method::GET, "/pair", "localhost");
         req.headers_mut()
             .append(header::HOST, "localhost".parse().unwrap());
-        assert_eq!(redirect_target(&req), None);
+        assert_eq!(redirect_target(&req, &[]), None);
     }
 }

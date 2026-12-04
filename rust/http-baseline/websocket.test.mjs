@@ -230,6 +230,10 @@ try {
       "https://configured.example",
     ],
     ["/pair?environment=fixture", "GET", "https://browser.example", null],
+    ["/@vite/client", "GET", undefined, "*"],
+    ["/@react-refresh", "HEAD", undefined, "*"],
+    ["/src/main.tsx?t=1700000000000", "GET", undefined, "*"],
+    ["/apiary", "GET", undefined, "*"],
   ]) {
     const page = await fetch(`${http}${path}`, {
       method,
@@ -254,6 +258,17 @@ try {
       "",
       "loopback development redirects must be served by Rust",
     );
+    const api = await fetch(`${http}/api/migration-route-does-not-exist`, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(api.status, 404);
+    assert.equal(await api.text(), "Not Found");
+    const mixedCaseApi = await fetch(`${http}/API/auth/session`, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(5_000),
+    });
+    await mixedCaseApi.body?.cancel();
     const remote = sendRequest(`${http}/pair`, {
       headers: { host: "migration.example" },
       signal: AbortSignal.timeout(5_000),
@@ -265,7 +280,7 @@ try {
     assert.equal(page.headers.location, undefined);
     assert.equal(
       (await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8")).slice(beforeRedirects.length),
-      "GET /pair\n",
+      "GET /api/migration-route-does-not-exist\nGET /API/auth/session\nGET /pair\n",
     );
   }
 

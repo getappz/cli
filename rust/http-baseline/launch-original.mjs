@@ -16,7 +16,7 @@ const printConfig = (value) =>
 if (process.argv[2] === "--print-browser-config") {
   const configuredUrl = testToken ? testDevUrl : process.env.VITE_DEV_SERVER_URL;
   const devUrl = configuredUrl === undefined ? undefined : new URL(configuredUrl);
-  const { browserDevOrigins, browserDevRedirectOrigin, parseDevAllowedOrigins } =
+  const { browserDevOrigins, browserDevRedirectConfig, parseDevAllowedOrigins } =
     await import("../../apps/server/src/httpCors.ts");
   const origins =
     devUrl === undefined
@@ -25,7 +25,7 @@ if (process.argv[2] === "--print-browser-config") {
           devUrl.origin,
           parseDevAllowedOrigins(process.env.T3CODE_DEV_ALLOWED_ORIGINS ?? ""),
         );
-  await printConfig({ origins, devRedirectOrigin: browserDevRedirectOrigin(devUrl) });
+  await printConfig({ origins, ...browserDevRedirectConfig(devUrl) });
   process.exit(0);
 }
 

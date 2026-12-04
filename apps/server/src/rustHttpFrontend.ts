@@ -16,6 +16,7 @@ interface RustHttpFrontendConfig {
   readonly token: string;
   readonly browserOrigins: readonly string[];
   readonly devRedirectOrigin: string | undefined;
+  readonly devProxiedPathPrefixes: readonly string[] | undefined;
   readonly staticBuild: unknown;
   readonly privateNetworkOnly: boolean;
 }

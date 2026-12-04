@@ -12,7 +12,8 @@ const MCP_HTTP_PATH: &str = "/mcp";
 #[serde(rename_all = "camelCase")]
 pub struct BrowserConfig {
     pub origins: Vec<String>,
-    pub dev_redirect_origin: Option<String>,
+    #[serde(flatten)]
+    pub dev_redirect: crate::dev_redirect::DevRedirectConfig,
 }
 
 pub async fn browser_config() -> Option<BrowserConfig> {

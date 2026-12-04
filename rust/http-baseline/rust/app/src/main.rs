@@ -24,12 +24,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return attached::run().await;
     }
     let original = Original::start().await;
-    let (browser_origins, dev_redirect_origin) = match cors::browser_config().await {
+    let (browser_origins, dev_redirect) = match cors::browser_config().await {
         Some(config) => (
             Some(Arc::<[String]>::from(config.origins)),
-            config.dev_redirect_origin,
+            config.dev_redirect,
         ),
-        None => (None, None),
+        None => (None, dev_redirect::DevRedirectConfig::default()),
     };
     let assets = if browser_origins
         .as_deref()
@@ -48,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assets,
         anonymous_session,
         browser_origins,
-        dev_redirect_origin,
+        dev_redirect,
     );
     let port = std::env::var("PORT")
         .ok()
@@ -77,7 +77,7 @@ fn router(
     assets: Option<Arc<static_assets::StaticAssets>>,
     anonymous_session: Option<Arc<OnceLock<session::AnonymousSession>>>,
     browser_origins: Option<Arc<[String]>>,
-    dev_redirect_origin: Option<String>,
+    dev_redirect: dev_redirect::DevRedirectConfig,
 ) -> Router {
     let mut app = units::router().with_state(original.clone());
     if let Some(assets) = assets {
@@ -93,12 +93,13 @@ fn router(
         ));
     }
     if let Some(origins) = browser_origins {
-        if let Some(origin) = dev_redirect_origin {
+        if let Some(origin) = dev_redirect.dev_redirect_origin {
             app = app.layer(axum::middleware::from_fn_with_state(
                 Arc::new(dev_redirect::DevRedirect {
                     original,
                     origin,
                     browser_origins: origins.clone(),
+                    proxied_path_prefixes: dev_redirect.dev_proxied_path_prefixes,
                 }),
                 dev_redirect::handle_dev_redirect,
             ));

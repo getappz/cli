@@ -16,3 +16,6 @@
 {"name":"dev-settings-head-redirect","method":"HEAD","path":"/settings/projects?project=env%3Afixture","headers":{"origin":"https://configured.example"}}
 {"name":"dev-pair-redirect","method":"GET","path":"/pair?environment=fixture","headers":{"origin":"https://browser.example"}}
 {"name":"dev-proxied-miss","method":"GET","path":"/api/migration-route-does-not-exist"}
+{"name":"dev-vite-client-redirect","method":"GET","path":"/@vite/client"}
+{"name":"dev-react-refresh-head-redirect","method":"HEAD","path":"/@react-refresh"}
+{"name":"dev-source-redirect","method":"GET","path":"/src/main.tsx?t=1700000000000"}

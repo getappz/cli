@@ -24,7 +24,8 @@ struct Config {
     backend_port: NonZeroU16,
     token: String,
     browser_origins: Vec<String>,
-    dev_redirect_origin: Option<String>,
+    #[serde(flatten)]
+    dev_redirect: crate::dev_redirect::DevRedirectConfig,
     static_build: Option<BuildDescription>,
     #[serde(default)]
     private_network_only: bool,
@@ -61,7 +62,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         assets,
         Some(session.clone()),
         origins.clone(),
-        config.dev_redirect_origin,
+        config.dev_redirect,
     )
     .layer(middleware::from_fn_with_state(
         (original.clone(), ready.clone()),

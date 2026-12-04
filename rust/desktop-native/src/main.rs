@@ -1370,7 +1370,11 @@ impl ShellApp for Desktop {
 impl DockPanels<bool> for Desktop {
     fn body(&mut self, terminal: &bool, ui: &mut egui::Ui, _: &mut BodyCx<'_>) {
         if self.ready && self.browser.selected().is_none() {
-            ui.weak("Choose a thread to open its chat and terminal.");
+            if *terminal {
+                ui.weak("Choose a thread to open its terminal.");
+            } else {
+                self.chat_ui(ui);
+            }
             return;
         }
         let scope = egui::IdSalt::new((self.scope, self.browser.selected()));
@@ -1411,6 +1415,48 @@ mod connection_tests {
             "threads":[{"id":"a","title":"First","projectId":"p"},{"id":"b","title":"Second","projectId":"p"}],
             "selectedThreadId":id
         })).unwrap()
+    }
+
+    #[test]
+    fn empty_workspace_renders_the_available_scratch_action_in_the_chat_dock() {
+        let ctx = egui::Context::default();
+        let spec = AppSpec::new(
+            "t3.test.scratch",
+            "Scratch",
+            Defaults::new([960., 640.], [480., 320.]),
+        );
+        craft_ui_shell::install(
+            &ctx,
+            craft_ui_shell::InstallSpec::new(spec.shell_info, spec.window_system),
+        )
+        .unwrap();
+        let mut app = Desktop::initial(None, false);
+        app.ready = true;
+        let mut shows_start = |available| {
+            app.scratch.availability(&json!({"available": available}));
+            craft_ui_shell::shell::embed::before_input(&ctx, |_| app.frame_input());
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960., 640.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui),
+            );
+            output.textures_delta.clear();
+            fn has_action(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text == "Start without a project",
+                    egui::Shape::Vec(children) => children.iter().any(has_action),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|s| has_action(&s.shape))
+        };
+        assert!(!shows_start(false));
+        assert!(shows_start(true));
     }
 
     #[test]

@@ -33,3 +33,10 @@ export function downloadContentDisposition(fileName: string): string {
     needsExtended ? `; filename*=UTF-8''${extendedName}` : ""
   }`;
 }
+
+export function matchesStaticEtag(ifNoneMatch: string, opaqueTag: string): boolean {
+  return ifNoneMatch.split(",").some((value) => {
+    const candidate = value.trim();
+    return candidate === "*" || (opaqueTag !== "" && candidate.replace(/^W\//i, "") === opaqueTag);
+  });
+}

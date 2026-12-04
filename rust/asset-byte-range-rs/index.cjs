@@ -227,6 +227,35 @@ module.exports.downloadContentDisposition = function downloadContentDisposition 
   }
 }
 }
+
+// `matchesStaticEtag`: binary wire; the JSON version handles inputs of other shapes.
+{
+const json = module.exports.matchesStaticEtag
+const call = native.matchesStaticEtagWire
+const encode = (a0, a1) => {
+at = 0
+if (typeof a0 !== 'string') return false
+wStr(a0)
+if (typeof a1 !== 'string') return false
+wStr(a1)
+return true
+}
+const decode = () => {
+let t
+t = rU8() === 1
+return t
+}
+module.exports.matchesStaticEtag = function matchesStaticEtag (a0, a1) {
+  if (illFormed(a0)) throw new TypeError('argument 1 of matchesStaticEtag has a lone surrogate, which a Rust String cannot hold')
+  if (illFormed(a1)) throw new TypeError('argument 2 of matchesStaticEtag has a lone surrogate, which a Rust String cannot hold')
+  try {
+    if (arguments.length <= 2 && encode(a0, a1) && wireCall(call)) return decode()
+    return json(...arguments)
+  } catch (e) {
+    throw jsError(e)
+  }
+}
+}
 const guards = {
 
 }

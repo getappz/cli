@@ -1,12 +1,14 @@
 import {
   assetByteRange as parseOriginal,
   downloadContentDisposition as formatOriginal,
+  matchesStaticEtag as matchOriginal,
 } from "./assetByteRange.ts";
 import { loadRustAddon } from "../rustAddon.ts";
 
 const native = loadRustAddon<{
   assetByteRange(header: string, size: string): string;
   downloadContentDisposition?(fileName: string): string;
+  matchesStaticEtag?(ifNoneMatch: string, opaqueTag: string): boolean;
 }>("T3CODE_RUST_ASSET_BYTE_RANGE", "RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE", ["assetByteRange"]);
 
 export function downloadContentDisposition(fileName?: string): string {
@@ -16,6 +18,17 @@ export function downloadContentDisposition(fileName?: string): string {
   }
   return native.downloadContentDisposition(fileName.toWellFormed());
 }
+
+export const matchesStaticEtag: typeof matchOriginal = (ifNoneMatch, opaqueTag) => {
+  if (
+    typeof native?.matchesStaticEtag !== "function" ||
+    !ifNoneMatch.isWellFormed() ||
+    !opaqueTag.isWellFormed()
+  ) {
+    return matchOriginal(ifNoneMatch, opaqueTag);
+  }
+  return native.matchesStaticEtag(ifNoneMatch, opaqueTag);
+};
 
 type NativeRange =
   | { _tag: "Unsatisfiable" }

@@ -47,7 +47,11 @@ import { OtlpTracer, OtlpSerialization } from "effect/observability";
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
-import { assetByteRange, downloadContentDisposition } from "./assets/assetByteRangeNative.ts";
+import {
+  assetByteRange,
+  downloadContentDisposition,
+  matchesStaticEtag,
+} from "./assets/assetByteRangeNative.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
@@ -761,13 +765,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     const ifModifiedSince = request.headers["if-modified-since"];
     const unchanged =
       ifNoneMatch !== undefined
-        ? ifNoneMatch.split(",").some((value) => {
-            const candidate = value.trim();
-            return (
-              candidate === "*" ||
-              (etag !== undefined && candidate.replace(/^W\//i, "") === etag.slice(2))
-            );
-          })
+        ? matchesStaticEtag(ifNoneMatch, etag?.slice(2) ?? "")
         : ifModifiedSince !== undefined &&
           lastModified !== undefined &&
           Date.parse(lastModified) <= Date.parse(ifModifiedSince);

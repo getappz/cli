@@ -31,3 +31,16 @@
 {"fn":"downloadContentDisposition","args":["日本語 東京.csv"]}
 {"fn":"downloadContentDisposition","args":["é!#$%&+,-./:;<=>?@[\\]^_`{|}~.txt"]}
 {"fn":"downloadContentDisposition","args":["e\u0301\u200d\ufeff.txt"]}
+{"fn":"matchesStaticEtag","args":["W/\"a-1\"","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["w/\"a-1\"","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["\"a-1\"","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["W/\"A-1\"","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["\"other\", \tW/\"a-1\", W/\"old\"","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["W/\"other\", *",""]}
+{"fn":"matchesStaticEtag","args":["W/*","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["\"*\"",""]}
+{"fn":"matchesStaticEtag","args":["\"a,b\"","\"a,b\""]}
+{"fn":"matchesStaticEtag","args":["W/\"a-1\"",""]}
+{"fn":"matchesStaticEtag","args":[",W/,,",""]}
+{"fn":"matchesStaticEtag","args":["\u00a0w/\"a-1\"\ufeff","\"a-1\""]}
+{"fn":"matchesStaticEtag","args":["\u0085W/\"a-1\"","\"a-1\""]}

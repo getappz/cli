@@ -7,23 +7,23 @@ import { fileURLToPath } from "node:url";
 const addonPath = fileURLToPath(new URL("asset_byte_range_rs.node", import.meta.url));
 const native = createRequire(import.meta.url)(addonPath);
 const original = await import("../../apps/server/src/assets/assetByteRange.ts");
+const fixtures = await readFile(
+  new URL("../inputs/asset-byte-range.jsonl", import.meta.url),
+  "utf8",
+);
+const cases = fixtures
+  .trim()
+  .split(/\r?\n/)
+  .map((line) => JSON.parse(line));
 
 test("the asset handler receives native range decisions with bigint offsets", async (t) => {
   process.env.T3CODE_RUST_ASSET_BYTE_RANGE = addonPath;
   const parse = t.mock.method(native, "assetByteRange");
   const server = await import("../../apps/server/src/assets/assetByteRangeNative.ts");
-  const fixtures = await readFile(
-    new URL("../inputs/asset-byte-range.jsonl", import.meta.url),
-    "utf8",
-  );
-  const cases = fixtures
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => JSON.parse(line))
-    .filter(({ fn }) => fn === "assetByteRange");
+  const rangeCases = cases.filter(({ fn }) => fn === "assetByteRange");
   for (const {
     args: [header, size],
-  } of cases) {
+  } of rangeCases) {
     const fileSize = BigInt(size.$bigint);
     assert.deepEqual(
       server.assetByteRange(header, fileSize),
@@ -31,7 +31,7 @@ test("the asset handler receives native range decisions with bigint offsets", as
       header,
     );
   }
-  assert.equal(parse.mock.callCount(), cases.length);
+  assert.equal(parse.mock.callCount(), rangeCases.length);
 });
 
 test("the rollback switch restores the original asset parser", async () => {
@@ -46,6 +46,7 @@ test("the rollback switch restores the original asset parser", async () => {
     server.downloadContentDisposition("a🦀b.txt"),
     `attachment; filename="a__b.txt"; filename*=UTF-8''a%F0%9F%A6%80b.txt`,
   );
+  assert.equal(server.matchesStaticEtag('"other", *', '"current"'), true);
 });
 
 test("download headers use Rust and match TypeScript for Unicode and control characters", async (t) => {
@@ -71,4 +72,15 @@ test("download headers use Rust and match TypeScript for Unicode and control cha
   }
   assert.equal(downloadContentDisposition(), "attachment");
   assert.equal(format.mock.callCount(), filenames.length);
+});
+
+test("static ETag matching uses Rust and preserves original header handling", async (t) => {
+  const matches = t.mock.method(native, "matchesStaticEtag");
+  const server = await import("../../apps/server/src/assets/assetByteRangeNative.ts");
+  const etagCases = cases.filter(({ fn }) => fn === "matchesStaticEtag");
+  for (const { args } of etagCases) {
+    assert.equal(server.matchesStaticEtag(...args), original.matchesStaticEtag(...args));
+  }
+  assert.equal(server.matchesStaticEtag('"\ud800"', '"\ufffd"'), false);
+  assert.equal(matches.mock.callCount(), etagCases.length);
 });

@@ -410,8 +410,10 @@ it.layer(
       for (const headers of [
         { "if-none-match": etag },
         { "if-none-match": etag.replace(/^W\//, "") },
+        { "if-none-match": etag.replace(/^W\//, "w/") },
         { "if-none-match": `"other", ${etag}` },
         { "if-none-match": "*" },
+        { "if-none-match": '"other", *' },
         { "if-modified-since": lastModified },
       ]) {
         const response = yield* request("/app.js", { headers });

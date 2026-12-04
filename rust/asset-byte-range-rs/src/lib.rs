@@ -49,6 +49,15 @@ pub fn download_content_disposition(file_name: String) -> napi::Result<String> {
     })
 }
 
+/// `matchesStaticEtag`.
+#[napi(js_name = "matchesStaticEtag")]
+pub fn matches_static_etag(if_none_match: String, opaque_tag: String) -> napi::Result<bool> {
+    run(move || {
+        let out = port::matches_static_etag(if_none_match, opaque_tag);
+        Ok(out)
+    })
+}
+
 // ---- the binary wire ------------------------------------------------------------------------
 
 type WireBuffers = (
@@ -162,6 +171,18 @@ pub fn download_content_disposition_wire() -> napi::Result<f64> {
         let file_name: String = r.string16()?;
         let out = &port::download_content_disposition(file_name);
         w.string16(out);
+        Ok(())
+    })
+}
+
+/// `matchesStaticEtag` over the binary wire.
+#[napi(js_name = "matchesStaticEtagWire")]
+pub fn matches_static_etag_wire() -> napi::Result<f64> {
+    wire_io(|r, w| {
+        let if_none_match: String = r.string16()?;
+        let opaque_tag: String = r.string16()?;
+        let out = &port::matches_static_etag(if_none_match, opaque_tag);
+        w.bool(*out);
         Ok(())
     })
 }

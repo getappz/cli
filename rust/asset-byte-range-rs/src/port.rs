@@ -14,8 +14,7 @@ const FILENAME_ENCODING: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 pub fn asset_byte_range(header: String, size: Value) -> Result<Value, String> {
-    let header =
-        header.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()));
+    let header = trim_header(&header);
     let Some((unit, range)) = header.split_once('=') else {
         return Ok(Value::Null);
     };
@@ -123,6 +122,21 @@ pub fn download_content_disposition(file_name: String) -> String {
         .collect();
     let encoded = utf8_percent_encode(&sanitized, FILENAME_ENCODING);
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+pub fn matches_static_etag(if_none_match: String, opaque_tag: String) -> bool {
+    if_none_match.split(',').any(|value| {
+        let candidate = trim_header(value);
+        let candidate_tag = candidate
+            .strip_prefix("W/")
+            .or_else(|| candidate.strip_prefix("w/"))
+            .unwrap_or(candidate);
+        candidate == "*" || (!opaque_tag.is_empty() && candidate_tag == opaque_tag)
+    })
+}
+
+fn trim_header(value: &str) -> &str {
+    value.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
 }
 
 #[cfg(test)]

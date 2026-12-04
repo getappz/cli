@@ -33,6 +33,19 @@ const threadId = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
 const nestedThreadId = "bf900912-bcb9-4b95-b9f0-22402c76a400";
 const smallAsset = "console.log('small static fixture');\n";
 const largeAsset = "console.log('streaming fixture');\n".repeat(2600);
+const unlistedAssets = [
+  [
+    "/assets/migration-unlisted-12345678.js",
+    "text/javascript",
+    "console.log('unlisted fixture');\n",
+  ],
+  ["/assets/migration-unlisted-12345678.CSS", "text/css", "body { color: red; }\n"],
+  [
+    "/assets/migration-unlisted-12345678.svg",
+    "image/svg+xml",
+    '<svg xmlns="http://www.w3.org/2000/svg"/>',
+  ],
+];
 const exec = promisify(execFile);
 const indexAtHigherPriority = join(repo, "apps", "server", "src", "client", "index.html");
 assert.equal(
@@ -154,6 +167,21 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(page.headers["last-modified"], undefined);
       assert.deepEqual(gunzipSync(await buffer(page)), Buffer.from(indexHtml), path);
     }
+    for (const [path, mime, content] of unlistedAssets) {
+      const unlisted = await request(path, { "accept-encoding": "identity" });
+      const tag = `W/"${Buffer.byteLength(content).toString(16)}-${modifiedAt.getTime().toString(16)}"`;
+      assert.equal(unlisted.statusCode, 200, path);
+      assert.equal(unlisted.headers["content-type"], mime, path);
+      assert.equal(unlisted.headers["cache-control"], "no-cache", path);
+      assert.equal(unlisted.headers.etag, tag, path);
+      assert.equal(unlisted.headers["last-modified"], modifiedAt.toUTCString(), path);
+      assert.equal((await buffer(unlisted)).toString(), content, path);
+      const unchanged = await request(path, { "if-none-match": tag });
+      assert.equal(unchanged.statusCode, 304, path);
+      assert.equal(unchanged.headers["cache-control"], "no-cache", path);
+      assert.equal(unchanged.headers.etag, tag, path);
+      assert.equal((await buffer(unchanged)).length, 0, path);
+    }
     if (mode === "rust") {
       assert.equal(
         await readFile(fallbackLog, "utf8"),
@@ -185,7 +213,9 @@ try {
   );
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
-  await writeFixture("assets/migration-unlisted-12345678.js", "console.log('unlisted fixture');\n");
+  for (const [path, , content] of unlistedAssets) {
+    await writeFixture(path.slice(1), content);
+  }
   await writeFixture("assets/migration-style-12345678.css", "body { color: blue; }\n");
   await writeFixture(
     "assets/migration-image-12345678.svg",
@@ -272,7 +302,7 @@ try {
   assert.match(original, /\(36\/36\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
   assert.match(native, /36\/36 cases passed/);
-  assert.match(native, /\(8\/36\)/);
+  assert.match(native, /\(7\/36\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

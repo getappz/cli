@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -31,12 +31,15 @@ const INDEX_HTML: &str = "index.html";
 struct BuildDescription {
     root: PathBuf,
     files: Vec<(String, String)>,
+    #[serde(default, rename = "unlistedTypes")]
+    unlisted_types: Vec<(String, String)>,
 }
 
 pub struct StaticAssets {
     original: Original,
     root: PathBuf,
     files: HashMap<String, HeaderValue>,
+    unlisted_types: HashMap<String, HeaderValue>,
 }
 
 impl StaticAssets {
@@ -64,10 +67,16 @@ impl StaticAssets {
             INDEX_HTML.to_owned(),
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
+        let unlisted_types = build
+            .unlisted_types
+            .into_iter()
+            .filter_map(|(extension, mime)| Some((extension, HeaderValue::from_str(&mime).ok()?)))
+            .collect();
         Some(Arc::new(Self {
             original,
             root,
             files,
+            unlisted_types,
         }))
     }
 
@@ -97,8 +106,14 @@ impl StaticAssets {
     }
 
     async fn response(&self, requested: &str, head: bool, headers: &HeaderMap) -> Option<Response> {
-        let (relative, mime) = if let Some(file) = self.files.get_key_value(requested) {
-            file
+        let (relative, mime, immutable) = if let Some(mime) = self.files.get(requested) {
+            (requested, mime, requested != INDEX_HTML)
+        } else if safe_asset_path(requested) {
+            let extension = Path::new(requested)
+                .extension()?
+                .to_str()?
+                .to_ascii_lowercase();
+            (requested, self.unlisted_types.get(&extension)?, false)
         } else if (is_settings_path(requested) || is_thread_path(requested))
             // An actual nested page takes precedence over the SPA entry page.
             && matches!(
@@ -106,7 +121,7 @@ impl StaticAssets {
                 Err(error) if error.kind() == io::ErrorKind::NotFound
             )
         {
-            self.files.get_key_value(INDEX_HTML)?
+            (INDEX_HTML, self.files.get(INDEX_HTML)?, false)
         } else {
             return None;
         };
@@ -123,13 +138,18 @@ impl StaticAssets {
         if !info.is_file() {
             return None;
         }
+        let cache_control = if immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
         let response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CACHE_CONTROL, cache_control)
             .header(header::VARY, "Accept-Encoding");
-        let response = if relative.as_str() == INDEX_HTML {
+        let response = if relative == INDEX_HTML {
             // The bundle URLs can change even when the HTML size and mtime match.
             response
-                .header(header::CACHE_CONTROL, "no-cache")
                 .header(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")
                 .header(header::X_FRAME_OPTIONS, "DENY")
         } else {
@@ -142,7 +162,6 @@ impl StaticAssets {
             let modified = HttpDate::from(modified);
             let opaque_tag = format!("\"{len:x}-{:x}\"", since_epoch.as_millis());
             let response = response
-                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
                 .header(header::ETAG, format!("W/{opaque_tag}"))
                 .header(header::LAST_MODIFIED, modified.to_string());
             if is_not_modified(headers, &opaque_tag, modified)? {

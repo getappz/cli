@@ -24,6 +24,10 @@ export const describePackagedBuild = () =>
       if (!root) return null;
       const paths = yield* readImmutableBuildAssets(root);
       const files = Array.from(paths, (path) => [path, Option.getOrNull(Mime.getType(path))]);
-      return { root, files: files.filter(([, mime]) => mime !== null) };
+      const unlistedTypes = ["js", "css", "svg"].flatMap((extension) => {
+        const mime = Option.getOrNull(Mime.getType(`asset.${extension}`));
+        return mime === null ? [] : [[extension, mime]];
+      });
+      return { root, files: files.filter(([, mime]) => mime !== null), unlistedTypes };
     }).pipe(Effect.provide(NodeServices.layer)),
   );

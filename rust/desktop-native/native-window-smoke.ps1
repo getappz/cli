@@ -69,7 +69,14 @@ try {
     $settings.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Confirmations')
     $appearance = Wait-Control 'Appearance'
-    $appearance.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $action = $null
+    if ($appearance.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$action)) {
+        $action.Toggle()
+    } elseif ($appearance.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$action)) {
+        $action.Select()
+    } else {
+        $appearance.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
     [void](Wait-Control 'Color scheme')
     $back = Wait-Control 'Close settings'
     $back.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()

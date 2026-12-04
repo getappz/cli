@@ -6,3 +6,13 @@
 {"name":"originless-preflight","method":"OPTIONS","path":"/.well-known/t3/environment"}
 {"name":"unknown-route-preflight","method":"OPTIONS","path":"/api/migration-route-does-not-exist","headers":{"origin":"null","access-control-request-method":"PATCH","access-control-request-headers":"x-custom"}}
 {"name":"mcp-preflight","method":"OPTIONS","path":"/mcp?migration=1","headers":{"origin":"https://browser.example","access-control-request-method":"POST"}}
+{"name":"mcp-originless-options","method":"OPTIONS","path":"/mcp"}
+{"name":"mcp-originless-get","method":"GET","path":"/mcp"}
+{"name":"mcp-origin-get","method":"GET","path":"/mcp","headers":{"origin":"t3code://app"}}
+{"name":"mcp-origin-head","method":"HEAD","path":"/mcp","headers":{"origin":"null"}}
+{"name":"mcp-origin-post","method":"POST","path":"/mcp","headers":{"origin":"http://127.0.0.1:1","content-type":"application/json"},"body":"{}"}
+{"name":"mcp-origin-delete","method":"DELETE","path":"/mcp","headers":{"origin":"https://browser.example"}}
+{"name":"mcp-origin-put","method":"PUT","path":"/mcp","headers":{"origin":"https://browser.example"}}
+{"name":"mcp-origin-patch","method":"PATCH","path":"/mcp","headers":{"origin":"https://browser.example"}}
+{"name":"mcp-empty-origin","method":"OPTIONS","path":"/mcp","headers":{"origin":""}}
+{"name":"mcp-trailing-slash-preflight","method":"OPTIONS","path":"/mcp/","headers":{"origin":"https://browser.example","access-control-request-method":"POST"}}

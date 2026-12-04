@@ -1,0 +1,9 @@
+[request]
+method = "HEAD"
+path = "/mcp"
+
+[request.headers]
+origin = "null"
+
+[response]
+status = 403

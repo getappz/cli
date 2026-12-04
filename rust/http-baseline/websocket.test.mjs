@@ -58,6 +58,15 @@ try {
     assert.equal(preflight.headers.get("vary"), "Origin");
   }
 
+  const mcpPreflight = await fetch(`${http}/mcp?migration=1`, {
+    method: "OPTIONS",
+    headers: { origin: "http://127.0.0.1:1", "access-control-request-method": "POST" },
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(mcpPreflight.status, 403);
+  assert.equal(mcpPreflight.headers.get("access-control-allow-origin"), null);
+  assert.equal(await mcpPreflight.text(), "");
+
   const session = await fetch(`${http}/api/auth/browser-session`, {
     method: "POST",
     headers: { "content-type": "application/json" },

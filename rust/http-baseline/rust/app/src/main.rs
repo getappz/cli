@@ -15,6 +15,9 @@ async fn main() {
     if cors::uses_packaged_policy() {
         app = app.layer(axum::middleware::from_fn(cors::handle_preflight));
     }
+    if cors::uses_mcp_origin_policy() {
+        app = app.layer(axum::middleware::from_fn(cors::reject_mcp_origin));
+    }
     let port = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())

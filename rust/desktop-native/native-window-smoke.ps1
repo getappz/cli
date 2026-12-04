@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [switch]$DraftRestore)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This smoke test requires Windows UI Automation.' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -14,9 +14,10 @@ $launch.Environment['PATH'] = [Environment]::SystemDirectory
 [void]$launch.Environment.Remove('T3_NATIVE_SESSION_TOKEN')
 [void]$launch.Environment.Remove('T3_NATIVE_SERVER_URL')
 $client = [Diagnostics.Process]::Start($launch)
-function Wait-Control([string]$Name, [switch]$Absent) {
+function Wait-Control([string]$Name, [switch]$Absent,
+    [Windows.Automation.AutomationProperty]$Property = [Windows.Automation.AutomationElement]::NameProperty) {
     $deadline = [datetime]::UtcNow.AddSeconds(120)
-    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    $condition = [Windows.Automation.PropertyCondition]::new($Property, $Name)
     do {
         $client.Refresh()
         if ($client.HasExited) { throw "Native window closed before showing $Name." }
@@ -30,16 +31,41 @@ function Wait-Control([string]$Name, [switch]$Absent) {
         }
         Start-Sleep -Milliseconds 350
     } while ([datetime]::UtcNow -lt $deadline)
-    throw "The native window did not reach the expected visibility for '$Name' (absent=$Absent)."
+    $labels = if ($window) {
+        @($window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+            ForEach-Object { $_.Current.Name } | Where-Object { $_ -and $_ -notmatch '^\.' } | Select-Object -First 12) -join ', '
+    }
+    throw "The native test window did not reach '$Name' (absent=$Absent). Accessible controls: $labels"
 }
+function Get-ComposerValue([string]$ExpectedText) {
+    # AccessKit exposes the placeholder only while the editor is empty.
+    $editor = if ($ExpectedText) {
+        Wait-Control $ExpectedText -Property ([Windows.Automation.ValuePattern]::ValueProperty)
+    } else {
+        Wait-Control 'Message' -Property ([Windows.Automation.AutomationElement]::HelpTextProperty)
+    }
+    return $editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+}
+function Close-Client {
+    try {
+        if (-not $client.HasExited) {
+            [void]$client.CloseMainWindow()
+            if (-not $client.WaitForExit(20000)) { $client.Kill($true); throw 'Native window did not close.' }
+        }
+    } finally {
+        $client.Dispose()
+    }
+}
+$draftText = "Unsent restart check $([guid]::NewGuid())"
 try {
     [void](Wait-Control 'Local workspace')
     $add = Wait-Control 'Add project'
     $add.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Folder on the connected server')
+    [void](Wait-Control 'Loading folders...' -Absent)
     $cancel = Wait-Control 'Cancel'
     $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    [void](Wait-Control 'Add project')
+    [void](Wait-Control 'Folder on the connected server' -Absent)
     $settings = Wait-Control 'Settings'
     $settings.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Appearance on this device')
@@ -51,16 +77,37 @@ try {
     $scratch.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Workspace: Project folder')
     [void](Wait-Control 'No project')
+    if ($DraftRestore) {
+        $composer = Get-ComposerValue
+        $composer.SetValue($draftText)
+        $deadline = [datetime]::UtcNow.AddSeconds(10)
+        while ($composer.Current.Value -ne $draftText) {
+            if ([datetime]::UtcNow -gt $deadline) { throw 'The first-message editor did not receive the draft text.' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     $cancelDraft = Wait-Control 'Cancel'
     $cancelDraft.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Workspace: Project folder' -Absent)
     [void](Wait-Control 'No project')
 } finally {
-    if (-not $client.HasExited) {
-        [void]$client.CloseMainWindow()
-        if (-not $client.WaitForExit(20000)) { $client.Kill($true); throw 'Native window did not close.' }
+    Close-Client
+}
+if ($DraftRestore) {
+    $client = [Diagnostics.Process]::Start($launch)
+    try {
+        [void](Wait-Control 'Local workspace')
+        $newThread = Wait-Control 'New thread'
+        $newThread.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        [void](Wait-Control 'No project')
+        [void](Wait-Control 'Workspace: Project folder')
+        if ((Get-ComposerValue $draftText).Current.Value -cne $draftText) {
+            throw 'A fresh native process did not restore its unsent scratch project prompt.'
+        }
+    } finally {
+        Close-Client
     }
-    $client.Dispose()
+    Write-Output 'PASS: an unsent scratch prompt survived a full native client and managed server restart.'
 }
 
 $node = Join-Path ([IO.Path]::GetDirectoryName($clientPath)) 'desktop-runtime/node.exe'

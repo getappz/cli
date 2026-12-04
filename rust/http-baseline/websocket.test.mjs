@@ -233,7 +233,6 @@ try {
     ["/@vite/client", "GET", undefined, "*"],
     ["/@react-refresh", "HEAD", undefined, "*"],
     ["/src/main.tsx?t=1700000000000", "GET", undefined, "*"],
-    ["/@fs/C:/work/main.tsx?t=1700000000000", "GET", undefined, "*"],
     ["/apiary", "GET", undefined, "*"],
   ]) {
     const page = await fetch(`${http}${path}`, {

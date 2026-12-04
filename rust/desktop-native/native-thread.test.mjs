@@ -77,7 +77,6 @@ NodeTest.test("no defaults are guessed when configuration is stale or changes", 
     { availability: "unavailable" },
     { status: "error" },
     { auth: { status: "unauthenticated" } },
-    { supportedRuntimeModes: ["full-access"] },
   ]) {
     NodeAssert.deepEqual(
       threadOptions(project, { ...config, providers: [{ ...provider, ...patch }] }).models,
@@ -102,3 +101,69 @@ NodeTest.test("no defaults are guessed when configuration is stale or changes", 
     [],
   );
 });
+
+NodeTest.test(
+  "first send launches with the shared title seed and one stable initial message",
+  () => {
+    const choices = threadOptions(project, config);
+    const prompt = "Review\n  the draft";
+    const input = launchInput({ ...draft, prompt }, choices);
+    NodeAssert.equal(input.title, "Review the draft");
+    NodeAssert.equal(input.generateTitle, true);
+    NodeAssert.deepEqual(input.initialMessage, {
+      messageId: "native-message-" + draft.requestId,
+      text: prompt,
+      attachments: [],
+    });
+    NodeAssert.deepEqual(launchInput({ ...draft, prompt }, choices), input);
+    NodeAssert.throws(() => launchInput({ ...draft, prompt: " " }, choices));
+  },
+);
+
+NodeTest.test(
+  "modes honor project defaults, provider support, managed ceilings and folder limits",
+  () => {
+    const choices = threadOptions(
+      project,
+      { ...config, managedPolicy: { organization: "Example", limits: { maxRuntimeMode: "auto" } } },
+      { a: [{ mode: "auto", reason: "project-settings" }] },
+    );
+    NodeAssert.equal(choices.defaultMode, "full-access");
+    NodeAssert.throws(() => launchInput({ ...draft, runtimeMode: "full-access" }, choices));
+    NodeAssert.throws(() => launchInput({ ...draft, runtimeMode: "auto" }, choices));
+    NodeAssert.equal(
+      launchInput({ ...draft, runtimeMode: "auto-accept-edits" }, choices).runtimeMode,
+      "auto-accept-edits",
+    );
+    const narrow = threadOptions(project, {
+      ...config,
+      providers: [{ ...provider, supportedRuntimeModes: ["full-access"] }],
+    });
+    NodeAssert.deepEqual(
+      narrow.modes.a.map((m) => m.id),
+      ["full-access"],
+    );
+    NodeAssert.throws(() => launchInput(draft, narrow));
+  },
+);
+
+NodeTest.test(
+  "an attachment-only first message keeps the existing launch identity and title",
+  () => {
+    const choices = threadOptions(project, config);
+    const image = {
+      type: "image",
+      name: "screen.png",
+      mimeType: "image/png",
+      sizeBytes: 70,
+      id: "pending-image",
+    };
+    const input = launchInput({ ...draft, prompt: " " }, choices, [image]);
+    NodeAssert.equal(input.title, "Attached image");
+    NodeAssert.equal(input.commandId, "native-create-abc-123");
+    NodeAssert.equal(input.threadId, "native-thread-abc-123");
+    NodeAssert.deepEqual(input.initialMessage.attachments, [image]);
+    NodeAssert.match(input.initialMessage.text, /User attached one or more files/);
+    NodeAssert.throws(() => launchInput(draft, choices, [image]), /initial message/);
+  },
+);

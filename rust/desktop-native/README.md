@@ -8,9 +8,28 @@ pnpm run build:desktop
 cargo run --release --locked --manifest-path rust/desktop-native/Cargo.toml
 ```
 
-Send a message in Chat to play the existing showcase ACP recording. Open the Terminal tab, select **Open terminal**, and click the terminal surface to give it keyboard focus. Type a command, resize the dock, and close the session with **Close terminal**. Drag either tab to split the workspace.
+A normal launch starts the compiled T3 server on loopback and opens your local workspace. It uses the profile in `T3CODE_HOME`, or `~/.t3` by default. Projects and threads survive restarts. Closing the native window stops the server it launched. If another running server owns that profile, close its desktop instance or choose **Connect to server** to use it.
 
-In Replay mode each launch creates its own temporary T3 home, project, thread and loopback port. The Node sidecar starts the compiled server when available and falls back to the server source. It authenticates with a browser session cookie and a single-use WebSocket ticket. Closing the native window closes its pipe and ends the fixture server tree on Windows. The temporary state stays on disk for inspection. Replay runs from a checkout.
+The client gives the server a private launch configuration, verifies its readiness proof, exchanges the desktop bootstrap credential for a bearer session, and requests a WebSocket ticket. **Local workspace** in the status bar means this handshake succeeded. Choose **Add project** to open a folder, then **New thread** to start a conversation with a configured provider.
+
+For an isolated local profile, set `T3_NATIVE_PROFILE_DIR` to a new directory and launch with `--local`. This also bypasses remote environment credentials and saved connections. The directory retains the test workspace after exit.
+
+```powershell
+$env:T3_NATIVE_PROFILE_DIR = Join-Path ([IO.Path]::GetTempPath()) ("t3-native-" + [Guid]::NewGuid())
+try {
+    cargo run --release --locked --manifest-path rust/desktop-native/Cargo.toml -- --local
+} finally {
+    Remove-Item Env:T3_NATIVE_PROFILE_DIR
+}
+```
+
+## Replay from a checkout
+
+```powershell
+cargo run --release --locked --manifest-path rust/desktop-native/Cargo.toml -- --replay
+```
+
+Replay creates a temporary T3 home, project, thread and loopback port. Send a message in Chat to play the showcase ACP recording. **Open terminal** starts a shell. Click the terminal to type and drag either dock tab to split the workspace. The temporary state stays on disk for inspection. The `--benchmark` option also uses Replay.
 
 ## Connect to an existing T3 server
 
@@ -28,24 +47,30 @@ try {
 
 Choose an existing project and thread in the workspace selector. The example grants read access. To send messages or open a terminal, ask the server to issue the corresponding `orchestration:operate` or `terminal:operate` scope as well. Drafts stay with their thread while the client is open. After a lost connection, select **Reconnect** to request a new WebSocket ticket and restore the thread if it is still accessible. Native-owned terminals survive ordinary thread switches; terminal IDs are held by the sidecar and are lost if that process disconnects. External connections use the server's existing providers and leave its process running when the window closes.
 
-With `orchestration:operate`, select **New thread**, choose an existing project and ready provider/model, enter a title, then select **Create thread**. New threads use the project folder and Approval required permissions.
+Use **Add project** to browse folders on the connected server with `filesystem:read`, then open or create the project. Sidebar search includes thread titles and message matches. Choosing a message match takes you to it in Chat. **Changes** reads the selected turn or thread checkpoint diff. Approval and question cards use the same request IDs and response permissions as the server.
+
+With `orchestration:operate`, open **New thread** from the project sidebar. Compose the first message, choose a ready model, and select **Send**. Opening the composer leaves the server unchanged. The first send creates the thread and its message in one request. New threads use the project folder. The permissions menu uses the project or server default and shows provider-supported modes. Organization and folder restrictions are checked again on send.
 
 ## Portable Windows x64 development bundle
 
-Build the ZIP from a Windows x64 checkout with PowerShell 7 and Rust. The script respects Cargo's configured target directory, including `CARGO_TARGET_DIR`.
+Build the ZIP from a Windows x64 checkout with PowerShell 7 and Rust. Run `pnpm install --frozen-lockfile` and `pnpm run build:desktop` to prepare the server and client assets. The script respects Cargo's configured target directory, including `CARGO_TARGET_DIR`.
 
 ```powershell
 pwsh -File rust/desktop-native/package-windows.ps1
 ```
 
-The archive is `.t3/t3-desktop-native-windows-x64.zip`. Extract it anywhere and keep `desktop-runtime/` beside `t3-desktop-native.exe`. The target machine needs Node 26.13.1 on PATH and access to an existing T3 server. The bundle contains the native client, runtime JavaScript and licenses. It is unsigned and designed for development testing.
+The archive is `.t3/t3-desktop-native-windows-x64.zip`. Extract it anywhere and keep `desktop-runtime/` beside `t3-desktop-native.exe`. The ZIP includes the official Windows x64 Node.js 26.13.1 interpreter, the native client bridge, the compiled T3 server and its production dependencies. The desktop client launches the interpreter by its path inside the extracted bundle. The packager caches the upstream Node distribution under `.t3/`, verifies the archive and executable against the official SHA-256 checksums, and includes the upstream license and third-party notices under `licenses/node-runtime/26.13.1/`. [Official Node.js release checksums](https://nodejs.org/dist/v26.13.1/SHASUMS256.txt) It is unsigned and designed for development testing.
 
-Launch `t3-desktop-native.exe`, enter **Server URL** and **Session token**, and select **Connect**. The masked token stays in memory. To auto-connect from PowerShell, set `T3_NATIVE_SERVER_URL` and `T3_NATIVE_SESSION_TOKEN` as shown above, run `./t3-desktop-native.exe` from the extraction directory, and clear the variables after exit. Credentials and local data stay outside the archive. Replay requires the checkout and its backend.
+Launch `t3-desktop-native.exe` to open your workspace. With no configured remote connection, it runs the bundled local server. Choose **Connect to server**, enter the server origin and session token, and select **Connect** to switch to an existing server. To switch back, open **Edit connection** and select **Use local workspace**. Changing accounts or servers clears this window’s drafts. Starting `t3-desktop-native.exe --local` explicitly selects the managed local server.
 
-To verify a relocated runtime against an isolated synthetic server, extract the ZIP to a path outside the checkout and run from the checkout:
+A remote token stays in memory unless you choose **Remember this connection**. Normal packaged startup checks remote environment credentials first, then an explicitly remembered operating-system keyring entry. **Forget saved connection** removes that entry. Set `T3_NATIVE_PROFILE_DIR` to use a separate managed profile. The `--replay` workload runs from a checkout.
+
+To verify the extracted ZIP, pass its runtime path to the checks from the checkout. The managed smoke uses a temporary profile, creates one project, closes the server and verifies the project after relaunch. The existing-server test uses its own Replay fixture.
 
 ```powershell
+node rust/desktop-native/managed-local-smoke.mjs --bundled-runtime "C:/Temp/t3-native/desktop-runtime/backend.mjs"
 node rust/desktop-native/external-workspace.test.mjs --bundled-runtime "C:/Temp/t3-native/desktop-runtime/backend.mjs"
+pwsh -File rust/desktop-native/native-window-smoke.ps1 -Executable "C:/Temp/t3-native/t3-desktop-native.exe"
 ```
 
 ## Verification
@@ -53,7 +78,8 @@ node rust/desktop-native/external-workspace.test.mjs --bundled-runtime "C:/Temp/
 ```powershell
 cargo test --locked --manifest-path rust/desktop-native/Cargo.toml
 cargo tree --locked --manifest-path rust/desktop-native/Cargo.toml -d
-node --test rust/desktop-native/connection.test.mjs rust/desktop-native/transcript.test.mjs rust/desktop-native/terminal-input.test.mjs rust/desktop-native/native-thread.test.mjs
+node --test rust/desktop-native/*.test.mjs
+node rust/desktop-native/managed-local-smoke.mjs
 node rust/desktop-native/external-workspace.test.mjs
 node rust/desktop-native/live.test.mjs
 rust-anything build rust/desktop-native/terminal-write
@@ -66,11 +92,13 @@ The live test checks multiple distinct assistant transcript updates, the recorde
 
 Craft is pinned to `dfd48d5e` and its egui fork to `399fc6e0`, with egui/eframe 0.37.0 and wgpu 30.0.2. The client uses Craft's shell and dock tabs, virtualized transcript rows and the vt100 screen parser. Rust Anything generated the verification bridge for `chunkTerminalWrite`. The native input path uses the same Rust implementation directly. All 226 original cases matched, including long strings and non-BMP characters at the split point. The N-API microbenchmark measured 54 ns per TypeScript call and 12,116 ns across the Rust bridge. The native client does not pay that bridge cost.
 
-## Remaining gaps
+## Desktop parity
 
-Replay mode creates a fresh conversation each launch. Existing-server mode browses previously created projects and threads. The terminal renders ANSI colors, shows the cursor, and supports drag-to-copy. Clipboard input follows the Ghostty plain and bracketed paste encoding. Split writes wait for each chunk acknowledgement and recover the paste boundary after interruption. Assistant replies render headings, lists, inline styles and fenced code with a copy button. User prompts stay literal. The sidecar reads the initial thread subscription snapshot and applies later message changes by ID. It still sends the complete text row list to Rust on each coalesced update. Rich tool cards, IME, full keyboard parity, production installers and terminal recovery after a transport failure remain open.
+The native client supports local and remote workspaces, project creation, thread search and rename, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs and an interactive terminal. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
 
-## Windows measurements
+The full Electron workflow still has open areas. These include the Files editor and browser preview, settings and provider setup, SSH and WSL environments, worktrees, tool cards and rich timeline actions, multiple terminals and reconnect recovery, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
+
+## Windows prototype baseline measurements
 
 Measurements below describe the first prototype at `4b9acf9b`. One local sample per client, using the same compiled T3 server version in separate temporary homes. Both clients showed the showcase recording and produced 427404 in a real terminal. From the worktree root, run `node apps/desktop/scripts/ensure-electron-runtime.mjs` then `node rust/desktop-native/electron-benchmark.mjs` for the Electron workload.
 
@@ -84,4 +112,4 @@ Measurements below describe the first prototype at `4b9acf9b`. One local sample 
 
 The native startup sample includes fixture authentication and thread creation. Electron starts at the project picker and creates the fixture afterward. The idle samples were separate launches. CPU sums processes present at both ends of the sample. The two frame timers cover different parts of the rendering pipeline. Neither measures GPU presentation.
 
-The release executable is 29,209,600 bytes, plus a 7,949-byte Node sidecar. The Electron runtime directory is 384,948,258 bytes plus 8,752,010 bytes of desktop build output excluding maps. These figures exclude installers, dependencies and the shared backend. Both measured setups use the compiled JavaScript backend. Its server-side `.mjs` files total 26,315,727 bytes before dependencies. The separate Rust server front-door debug executable inspected during baseline work was 1,606,656 bytes.
+The initial benchmark used a 29,209,600-byte release executable and a 7,949-byte Node sidecar. The current portable distribution also includes the server and its interpreter. The Electron runtime directory is 384,948,258 bytes plus 8,752,010 bytes of desktop build output excluding maps. These figures exclude installers, dependencies and the shared backend. Both measured setups use the compiled JavaScript backend. Its server-side `.mjs` files total 26,315,727 bytes before dependencies. The separate Rust server front-door debug executable inspected during baseline work was 1,606,656 bytes.

@@ -1,12 +1,15 @@
-function row({ id, role, text, streaming }) {
-  return { id, role, text, streaming };
+function row({ id, role, text, streaming, attachments }) {
+  const images = (attachments ?? [])
+    .filter((attachment) => attachment.type === "image")
+    .map(({ id, name, mimeType, sizeBytes }) => ({ id, name, mimeType, sizeBytes }));
+  return { id, role, text, streaming, ...(images.length ? { attachments: images } : {}) };
 }
 
 export function transcriptStream(threadId, signal, publish) {
   const messages = new Map();
   let sequence = -1;
   let queued = false;
-  return (item) => {
+  const receive = (item) => {
     if (signal.aborted) return;
     if (item.kind === "snapshot") {
       if (item.projection.thread.id !== threadId || item.snapshotSequence < sequence) return;
@@ -23,16 +26,17 @@ export function transcriptStream(threadId, signal, publish) {
       )
         return;
       sequence = item.sequence;
-      const message = item.event.payload;
+      const message = row(item.event.payload);
       const prior = messages.get(message.id);
       if (
         prior &&
         prior.text === message.text &&
         prior.role === message.role &&
-        prior.streaming === message.streaming
+        prior.streaming === message.streaming &&
+        JSON.stringify(prior.attachments) === JSON.stringify(message.attachments)
       )
         return;
-      messages.set(message.id, row(message));
+      messages.set(message.id, message);
     }
     if (queued) return;
     queued = true;
@@ -41,4 +45,7 @@ export function transcriptStream(threadId, signal, publish) {
       if (!signal.aborted) publish([...messages.values()]);
     });
   };
+  receive.image = (messageId, attachmentId) =>
+    messages.get(messageId)?.attachments?.find((attachment) => attachment.id === attachmentId);
+  return receive;
 }

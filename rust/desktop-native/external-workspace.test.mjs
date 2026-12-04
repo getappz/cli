@@ -8,6 +8,11 @@ import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { http, openRpc } from "./connection.mjs";
+import { verifyArchive } from "./archive-smoke.mjs";
+import { verifyAttachments } from "./attachments-smoke.mjs";
+import { checkpointFixture } from "./diff-smoke.mjs";
+import { verifyStop } from "./stop-smoke.mjs";
+import { verifySidebarSearch } from "./search-smoke.mjs";
 import { verifyTerminalLifecycle } from "./terminal-lifecycle.mjs";
 
 const assert = NodeAssert;
@@ -24,7 +29,12 @@ const backend = fileURLToPath(new URL("./backend.mjs", import.meta.url));
 const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.meta.url))
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
-const [bundleFlag, bundlePath, ...extraArgs] = process.argv.slice(2);
+const stopOnly = process.argv.includes("--stop-only");
+const attachmentsOnly = process.argv.includes("--attachments-only");
+assert.ok(!stopOnly || !attachmentsOnly, "Choose one focused fixture");
+const [bundleFlag, bundlePath, ...extraArgs] = process.argv
+  .slice(2)
+  .filter((arg) => arg !== "--stop-only" && arg !== "--attachments-only");
 assert.ok(
   bundleFlag === undefined ||
     (bundleFlag === "--bundled-runtime" && bundlePath && extraArgs.length === 0),
@@ -45,7 +55,9 @@ delete environment.T3_NATIVE_SESSION_TOKEN;
 
 function launchBridge(env) {
   const script = env.T3_NATIVE_SERVER_URL && bundled ? bundled : backend;
-  const child = spawn(process.execPath, [script], {
+  const interpreter =
+    script === bundled ? NodePath.join(NodePath.dirname(script), "node.exe") : process.execPath;
+  const child = spawn(interpreter, env.T3_NATIVE_SERVER_URL ? [script] : [script, "--replay"], {
     cwd: script === backend ? root : NodePath.dirname(script),
     env,
     stdio: ["pipe", "pipe", "inherit"],
@@ -53,22 +65,37 @@ function launchBridge(env) {
   });
   const exited = once(child, "exit");
   const lines = createInterface({ input: child.stdout });
-  const events = on(lines, "line", { close: ["close"], signal: AbortSignal.timeout(180_000) });
+  const wait = new AbortController();
+  const events = on(lines, "line", { close: ["close"], signal: wait.signal });
   return {
     send(type, value, threadId, requestId) {
       child.stdin.write(JSON.stringify({ type, value, threadId, requestId }) + "\n");
     },
     async next(type, matches = () => true) {
+      const timeout = setTimeout(() => wait.abort(), 180_000);
       try {
         for (;;) {
           const { done, value } = await events.next();
           if (done) throw Error("Bridge exited before " + type);
           const event = JSON.parse(value[0]);
+          if (process.env.T3_NATIVE_TRACE_TESTS)
+            console.error(
+              child.pid,
+              "waiting",
+              type,
+              "observed",
+              event.type,
+              event.type === "runControl"
+                ? JSON.stringify(event.value)
+                : (event.value?.error ?? ""),
+            );
           if (event.type === type && matches(event.value)) return event.value;
           if (event.type === "error") throw Error(event.value);
         }
       } catch (error) {
         throw new Error("Waiting for bridge event " + type, { cause: error });
+      } finally {
+        clearTimeout(timeout);
       }
     },
     async stop() {
@@ -116,7 +143,7 @@ async function browseExisting(origin, token, expected, firstThread, secondThread
   });
   let exit;
   try {
-    assert.deepEqual(await bridge.next("ready"), { mode: "existing", origin });
+    assert.deepEqual(await bridge.next("ready"), { mode: "existing", origin, canUpload: false });
     assert.deepEqual(await bridge.next("workspace"), { ...expected, selectedThreadId: null });
 
     bridge.send("select", firstThread);
@@ -177,9 +204,255 @@ async function browseExisting(origin, token, expected, firstThread, secondThread
   assert.deepEqual(exit, [0, null]);
 }
 
+async function verifyFirstSend(origin, token, readToken, projectId, rpc, shell, changes) {
+  const bridge = launchBridge({
+    ...environment,
+    T3_NATIVE_SERVER_URL: origin,
+    T3_NATIVE_SESSION_TOKEN: token,
+  });
+  try {
+    await bridge.next("ready");
+    await bridge.next("workspace");
+    const before = await shell();
+    bridge.send("threadOptions", { projectId });
+    const { models, modes } = await bridge.next("threadOptions");
+    const model = models.find(
+      (option) => option.instanceId === "native-replay" && option.model === "showcase",
+    );
+    assert.ok(model, "the recorded approval scenario is available");
+    assert.equal(
+      (await shell()).threads.length,
+      before.threads.length,
+      "opening a draft does not create a server thread",
+    );
+    const prompt = "Run the recorded write approval.";
+    const draft = {
+      projectId,
+      instanceId: model.instanceId,
+      model: model.model,
+      prompt,
+      requestId: randomUUID(),
+    };
+    assert.ok(
+      modes[model.instanceId].some((mode) => mode.id === "approval-required" && !mode.reason),
+    );
+    bridge.send("createThread", { ...draft, runtimeMode: "unknown", requestId: randomUUID() });
+    assert.match((await bridge.next("threadCreated")).error, /permission mode/i);
+    assert.equal((await shell()).threads.length, before.threads.length);
+    draft.runtimeMode = "approval-required";
+    bridge.send("createThread", draft);
+    const created = await bridge.next("threadCreated");
+    assert.ok(created.threadId, created.error);
+    const { threadId } = created;
+    assert.equal((await bridge.next("workspace")).selectedThreadId, threadId);
+    const projection = () => rpc("orchestration.getThreadProjection", { threadId });
+    assert.deepEqual(
+      (await projection()).messages.filter((m) => m.role === "user").map((m) => m.text),
+      [prompt],
+    );
+    // The explicit retry must resume the first send even if the earlier response was lost.
+    bridge.send("createThread", draft);
+    assert.equal((await bridge.next("threadCreated")).threadId, threadId);
+    assert.equal((await shell()).threads.length, before.threads.length + 1);
+    assert.deepEqual(
+      (await projection()).messages.filter((m) => m.role === "user").map((m) => m.text),
+      [prompt],
+    );
+    const readOnly = launchBridge({
+      ...environment,
+      T3_NATIVE_SERVER_URL: origin,
+      T3_NATIVE_SESSION_TOKEN: readToken,
+    });
+    try {
+      await readOnly.next("ready");
+      await readOnly.next("workspace");
+      readOnly.send("select", threadId);
+      const [observed] = await readOnly.next("approvals", (rows) => rows.length > 0);
+      assert.equal(observed.canRespond, false);
+      const declinedId = randomUUID();
+      readOnly.send(
+        "respondApproval",
+        {
+          ownerThreadId: observed.ownerThreadId,
+          approvalId: observed.requestId,
+          version: observed.version,
+          decision: observed.options[0].decision,
+        },
+        threadId,
+        declinedId,
+      );
+      assert.equal(
+        (await readOnly.next("approvalResult", (result) => result.requestId === declinedId)).ok,
+        false,
+      );
+      // Reattach so the pending request must also survive selection changes.
+      bridge.send("select", null);
+      await bridge.next("workspace", (value) => value.selectedThreadId === null);
+      bridge.send("select", threadId);
+      const actionable = await bridge.next("approvals", (rows) =>
+        rows.some((row) => row.requestId === observed.requestId && row.canRespond),
+      );
+      const request = actionable.find((row) => row.requestId === observed.requestId);
+      assert.equal(request.ownerThreadId, threadId);
+      const option = request.options.find((option) => option.decision === "accept");
+      assert.ok(option, "the recorded operation offers one-time approval");
+      const stale = randomUUID();
+      bridge.send(
+        "respondApproval",
+        {
+          ownerThreadId: threadId,
+          approvalId: request.requestId,
+          version: "obsolete",
+          decision: option.decision,
+        },
+        threadId,
+        stale,
+      );
+      assert.equal(
+        (await bridge.next("approvalResult", (result) => result.requestId === stale)).ok,
+        false,
+      );
+      await changes.modify();
+      const respond = randomUUID();
+      bridge.send(
+        "respondApproval",
+        {
+          ownerThreadId: request.ownerThreadId,
+          approvalId: request.requestId,
+          version: request.version,
+          decision: option.decision,
+        },
+        threadId,
+        respond,
+      );
+      assert.equal(
+        (await bridge.next("approvalResult", (result) => result.requestId === respond)).ok,
+        true,
+      );
+      await readOnly.next("approvals", (rows) =>
+        rows.every((row) => row.requestId !== observed.requestId),
+      );
+      await bridge.next("chat", (rows) =>
+        rows.some(
+          (row) =>
+            row.role === "assistant" &&
+            !row.streaming &&
+            row.text.endsWith("send it again as often as you need."),
+        ),
+      );
+      await changes.verify(readOnly, threadId);
+    } finally {
+      await readOnly.stop();
+    }
+  } finally {
+    await bridge.stop();
+  }
+}
+
+async function verifyProject(origin, operator, reader, home) {
+  const path = NodePath.join(home, "native sample");
+  const open = { requestId: randomUUID(), path };
+  for (const token of [reader, operator]) {
+    const bridge = launchBridge({
+      ...environment,
+      T3_NATIVE_SERVER_URL: origin,
+      T3_NATIVE_SESSION_TOKEN: token,
+    });
+    try {
+      await bridge.next("ready");
+      await bridge.next("workspace");
+      bridge.send("openProject", open);
+      const result = await bridge.next(
+        "projectOpened",
+        (item) => item.requestId === open.requestId,
+      );
+      if (token === reader) {
+        assert.ok(result.error);
+        assert.equal(existsSync(path), false);
+        continue;
+      }
+      assert.ok(result.projectId, result.error);
+      bridge.send("refresh");
+      const snapshot = await bridge.next("workspace", (value) =>
+        value.projects.some((p) => p.id === result.projectId),
+      );
+      assert.equal(snapshot.projects.find((p) => p.id === result.projectId).title, "native sample");
+      bridge.send("openProject", { path, requestId: randomUUID() });
+      assert.equal((await bridge.next("projectOpened")).projectId, result.projectId);
+      const requestId = randomUUID();
+      bridge.send("browseProject", { requestId, path: home + NodePath.sep });
+      const folders = await bridge.next("projectFolders", (item) => item.requestId === requestId);
+      assert.ok(
+        folders.entries?.some((folder) => folder.name === "native sample"),
+        folders.error || JSON.stringify(folders),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  }
+}
+
+async function verifyQuestion(origin, token, projectId) {
+  const bridge = launchBridge({
+    ...environment,
+    T3_NATIVE_SERVER_URL: origin,
+    T3_NATIVE_SESSION_TOKEN: token,
+  });
+  try {
+    await bridge.next("ready");
+    await bridge.next("workspace");
+    bridge.send("createThread", {
+      projectId,
+      requestId: randomUUID(),
+      prompt: "Replay the planning question.",
+      instanceId: "native-replay",
+      model: "question",
+    });
+    const created = await bridge.next("threadCreated");
+    assert.ok(created.threadId, created.error);
+    const { threadId } = created;
+    const rows = await bridge.next("questions", (rows) =>
+      rows.some((row) => row.state === "ready" && row.responseCapability === "live"),
+    );
+    const row = rows.find((row) => row.state === "ready" && row.responseCapability === "live");
+    assert.equal(row.ownerThreadId, threadId);
+    const question = row.questions.find((q) => q.id === "schema_vs_ui_flexibility");
+    assert.ok(question, "structured question retains the agent's question ID");
+    const selected = "Strict schemas (Recommended)";
+    assert.ok(question.options.some((option) => option.label === selected));
+    const requestId = randomUUID();
+    bridge.send(
+      "respondQuestion",
+      {
+        ownerThreadId: threadId,
+        questionRequestId: row.requestId,
+        version: row.version,
+        answers: { [question.id]: selected },
+      },
+      threadId,
+      requestId,
+    );
+    const confirmed = await bridge.next(
+      "questionResult",
+      (answer) => answer.requestId === requestId,
+    );
+    assert.equal(confirmed.ok, true, confirmed.error);
+    await bridge.next("chat", (messages) =>
+      messages.some(
+        (message) =>
+          message.role === "assistant" &&
+          !message.streaming &&
+          message.text.includes("plan questions fixture complete"),
+      ),
+    );
+  } finally {
+    await bridge.stop();
+  }
+}
+
 const fixture = launchBridge(environment);
 let fixtureExit;
-try {
+async function runFixture() {
   const { mode, origin, home } = await fixture.next("ready");
   assert.equal(mode, "fixture");
   const workspace = await fixture.next("workspace");
@@ -187,7 +460,36 @@ try {
   assert.equal(workspace.threads.length, 1);
   const { selectedThreadId: firstThread } = workspace;
   const [project] = workspace.projects;
+  if (stopOnly || attachmentsOnly) {
+    const writer = await issue(home, "orchestration:operate", "orchestration:read");
+    const reader = await issue(home, "orchestration:read");
+    const scoped = (token) =>
+      launchBridge({
+        ...environment,
+        T3_NATIVE_SERVER_URL: origin,
+        T3_NATIVE_SESSION_TOKEN: token,
+      });
+    const rpc = await openRpc(
+      origin,
+      http(origin, { authorization: "Bearer " + writer }),
+      () => {},
+    );
+    if (stopOnly) {
+      await verifyStop(scoped(writer), scoped(reader), project.id, rpc);
+    } else {
+      await verifyAttachments({
+        launch: (operate) => scoped(operate ? writer : reader),
+        threadId: firstThread,
+        projectId: project.id,
+        home,
+        messages: async (threadId) =>
+          (await rpc("orchestration.getThreadProjection", { threadId })).messages,
+      });
+    }
+    return;
+  }
 
+  await fixture.next("approvals", (rows) => rows.length === 0);
   const acceptedId = randomUUID();
   fixture.send("send", "First fixture prompt", firstThread, acceptedId);
   assert.deepEqual(await fixture.next("sendResult"), {
@@ -208,6 +510,7 @@ try {
     "orchestration:operate",
     "terminal:read",
     "terminal:operate",
+    "filesystem:read",
   );
   const request = http(origin, { authorization: "Bearer " + seedToken });
   const rpc = await openRpc(origin, request, () => {});
@@ -303,6 +606,65 @@ try {
     secondThread,
   });
 
+  const changes = await checkpointFixture(home);
+  await verifyFirstSend(origin, seedToken, readToken, project.id, rpc, shell, changes);
+  await verifyQuestion(origin, seedToken, project.id);
+  await verifyProject(origin, seedToken, readToken, home);
+  await verifyAttachments({
+    launch: (operate) =>
+      launchBridge({
+        ...environment,
+        T3_NATIVE_SERVER_URL: origin,
+        T3_NATIVE_SESSION_TOKEN: operate ? seedToken : readToken,
+      }),
+    threadId: secondThread,
+    projectId: project.id,
+    home,
+    messages,
+  });
+  const firstMessage = beforeMessages[0].find(
+    (m) => m.role === "user" && m.text === "First fixture prompt",
+  );
+  assert.ok(firstMessage);
+  await verifySidebarSearch(
+    launchBridge({
+      ...environment,
+      T3_NATIVE_SERVER_URL: origin,
+      T3_NATIVE_SESSION_TOKEN: readToken,
+    }),
+    project.id,
+    firstThread,
+    firstMessage.id,
+  );
+
+  await verifyArchive({
+    launch: (operate) =>
+      launchBridge({
+        ...environment,
+        T3_NATIVE_SERVER_URL: origin,
+        T3_NATIVE_SESSION_TOKEN: operate ? seedToken : readToken,
+      }),
+    threadId: firstThread,
+    projectId: project.id,
+    title: (await shell()).threads.find((thread) => thread.id === firstThread).title,
+    messages,
+  });
+
+  await verifyStop(
+    launchBridge({
+      ...environment,
+      T3_NATIVE_SERVER_URL: origin,
+      T3_NATIVE_SESSION_TOKEN: seedToken,
+    }),
+    launchBridge({
+      ...environment,
+      T3_NATIVE_SERVER_URL: origin,
+      T3_NATIVE_SESSION_TOKEN: readToken,
+    }),
+    project.id,
+    rpc,
+  );
+
   const badToken = "invalid-fixture-token";
   const unauthorized = launchBridge({
     ...environment,
@@ -316,10 +678,17 @@ try {
   } finally {
     assert.deepEqual(await unauthorized.stop(), [1, null]);
   }
+}
+try {
+  await runFixture();
 } finally {
   fixtureExit = await fixture.stop();
 }
 assert.deepEqual(fixtureExit, [0, null]);
 console.log(
-  "PASS: browsed two existing sessions with read-only access and left the fixture unchanged.",
+  stopOnly
+    ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
+    : attachmentsOnly
+      ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
+      : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
 );

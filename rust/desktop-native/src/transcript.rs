@@ -1,3 +1,4 @@
+use crate::image_preview::{Attachment, TranscriptImages};
 use eframe::egui::{self, RichText};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -11,6 +12,8 @@ struct WireMessage<'a> {
     text: &'a str,
     #[serde(default)]
     streaming: bool,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -243,6 +246,7 @@ struct Message {
     text: String,
     streaming: bool,
     rows: Vec<Row>,
+    attachments: Vec<Attachment>,
 }
 
 impl Message {
@@ -259,6 +263,7 @@ impl Message {
             role: wire.role.into(),
             text: wire.text.into(),
             streaming: wire.streaming,
+            attachments: wire.attachments.clone(),
             rows: blocks
                 .into_iter()
                 .map(|block| Row {
@@ -291,11 +296,34 @@ impl Message {
 #[derive(Default)]
 pub struct Transcript {
     messages: Vec<Message>,
+    reveal: Option<usize>,
+    highlighted: Option<usize>,
+    pub images: TranscriptImages,
 }
 
 impl Transcript {
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.images = TranscriptImages::default();
+        self.reveal = None;
+        self.highlighted = None;
+    }
+
+    pub fn reveal_message(&mut self, message_id: Option<&str>, find_query: Option<&str>) -> bool {
+        let index = message_id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.messages.iter().position(|message| message.id == id))
+            .or_else(|| {
+                let needle = find_query.filter(|query| !query.is_empty())?;
+                self.messages
+                    .iter()
+                    .position(|message| message.text.contains(needle))
+            });
+        if index.is_some() {
+            self.reveal = index;
+            self.highlighted = index;
+        }
+        index.is_some()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
@@ -309,6 +337,7 @@ impl Transcript {
             if let Some(old) = self.messages.get_mut(index) {
                 if wire.id == old.id && wire.role == old.role && wire.text == old.text {
                     old.streaming = wire.streaming;
+                    old.attachments.clone_from(&wire.attachments);
                     continue;
                 }
                 let mut next = Message::new(wire);
@@ -327,10 +356,18 @@ impl Transcript {
         Ok(())
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, thread: Option<&str>, offset: Option<f32>) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        thread: Option<&str>,
+        offset: Option<f32>,
+    ) -> Option<Value> {
+        self.images.pump(ui.ctx());
+        let mut request = None;
+        let reveal = self.reveal.take();
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("transcript", thread))
-            .stick_to_bottom(true);
+            .stick_to_bottom(reveal.is_none());
         if let Some(offset) = offset {
             scroll = scroll.vertical_scroll_offset(offset);
         }
@@ -340,9 +377,30 @@ impl Transcript {
                     ui.separator();
                 }
                 let key = egui::IdSalt::new((index, &message.id));
-                ui.push_id(key, |ui| message.show(ui));
+                let row = ui.push_id(key, |ui| {
+                    if self.highlighted == Some(index) {
+                        ui.weak("Search result");
+                    }
+                    message.show(ui);
+                    if let Some(thread) = thread {
+                        for attachment in &message.attachments {
+                            ui.push_id(egui::IdSalt::new(&attachment.id), |ui| {
+                                if let Some(command) =
+                                    self.images.show(ui, thread, &message.id, attachment)
+                                {
+                                    request = Some(command);
+                                }
+                            });
+                        }
+                    }
+                });
+                if reveal == Some(index) {
+                    row.response.scroll_to_me(Some(egui::Align::Center));
+                }
             }
         });
+        self.images.show_viewer(ui.ctx());
+        request
     }
 }
 
@@ -350,6 +408,24 @@ impl Transcript {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn revealing_search_uses_stable_id_before_legacy_text() {
+        let mut transcript = Transcript::default();
+        transcript
+            .update(&json!([
+                {"id":"older","role":"user","text":"matching spelling"},
+                {"id":"target","role":"assistant","text":"another reply"}
+            ]))
+            .unwrap();
+        assert!(transcript.reveal_message(Some("target"), Some("matching")));
+        assert_eq!(transcript.reveal, Some(1));
+        assert!(transcript.reveal_message(None, Some("matching")));
+        assert_eq!(transcript.reveal, Some(0));
+        assert!(!transcript.reveal_message(Some("missing"), Some("not present")));
+        transcript.clear();
+        assert_eq!(transcript.highlighted, None);
+    }
 
     #[test]
     fn blocks_keep_headings_list_numbers_and_separate_copyable_code() {

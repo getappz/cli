@@ -1,3 +1,4 @@
+use crate::attachments::Images;
 use craft_behavior::Value as BoundValue;
 use craft_ui_shell::{
     contract::{Bind, Entry, Props as _, Show as _},
@@ -28,11 +29,22 @@ struct Model {
 }
 
 #[derive(Deserialize)]
+struct Permission {
+    id: String,
+    label: String,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
     project_id: String,
     #[serde(default)]
     models: Vec<Model>,
+    default_selection: Option<Selection>,
+    #[serde(default)]
+    modes: std::collections::HashMap<String, Vec<Permission>>,
+    default_mode: Option<String>,
     error: Option<String>,
 }
 
@@ -49,9 +61,19 @@ pub struct Created {
 
 #[derive(PartialEq, Eq)]
 struct Draft {
+    image_revision: Option<String>,
+    mode: Option<String>,
     project_id: String,
-    title: String,
+    prompt: String,
     selection: Selection,
+}
+
+#[derive(Default)]
+struct SavedDraft {
+    mode: Option<String>,
+    prompt: String,
+    selection: Option<Selection>,
+    retry: Option<Request>,
 }
 
 struct Request {
@@ -61,7 +83,7 @@ struct Request {
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -72,9 +94,14 @@ fn request_id() -> String {
 
 #[derive(Default)]
 pub struct Dialog {
+    images: Images,
+    modes: std::collections::HashMap<String, Vec<Permission>>,
+    mode: Option<String>,
+    default_mode: Option<String>,
+    saved: std::collections::HashMap<String, SavedDraft>,
     opened: bool,
     project: Option<String>,
-    title: String,
+    prompt: String,
     selection: Option<Selection>,
     models: Vec<Model>,
     loading: bool,
@@ -84,8 +111,21 @@ pub struct Dialog {
 }
 
 impl Dialog {
+    pub fn pump_images(&mut self, ctx: &egui::Context, can_upload: bool) {
+        self.images.can_upload = can_upload;
+        self.images.pump(ctx);
+    }
+
     pub fn open(&mut self) {
         self.opened = true;
+    }
+
+    pub fn hide(&mut self) {
+        self.opened = false;
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn is_open(&self) -> bool {
@@ -107,9 +147,26 @@ impl Dialog {
         self.loading = false;
     }
 
-    fn choose_project(&mut self, project_id: String) -> Value {
-        self.project = Some(project_id);
-        self.selection = None;
+    pub fn choose_project(&mut self, project_id: String) -> Value {
+        if self.project.as_ref() != Some(&project_id) {
+            if let Some(old) = self.project.take() {
+                self.saved.insert(
+                    old,
+                    SavedDraft {
+                        mode: self.mode.take(),
+                        prompt: std::mem::take(&mut self.prompt),
+                        selection: self.selection.take(),
+                        retry: self.retry.take(),
+                    },
+                );
+            }
+            let saved = self.saved.remove(&project_id).unwrap_or_default();
+            self.mode = saved.mode;
+            self.prompt = saved.prompt;
+            self.selection = saved.selection;
+            self.retry = saved.retry;
+            self.project = Some(project_id);
+        }
         self.models.clear();
         self.request_models()
     }
@@ -133,14 +190,50 @@ impl Dialog {
         {
             self.selection = None;
         }
+        if self.selection.is_none() {
+            self.selection = options
+                .default_selection
+                .filter(|choice| self.models.iter().any(|m| &m.selection == choice));
+        }
+        self.modes = options.modes;
+        self.default_mode = options.default_mode;
         self.error = options.error;
+    }
+
+    fn offered_modes(&self) -> &[Permission] {
+        self.selection
+            .as_ref()
+            .and_then(|m| self.modes.get(&m.instance_id))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn effective_mode(&self) -> Option<&str> {
+        let modes = self.offered_modes();
+        for selected in [self.mode.as_deref(), self.default_mode.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if modes.iter().any(|m| m.id == selected && m.reason.is_none()) {
+                return Some(selected);
+            }
+        }
+        modes
+            .iter()
+            .find(|m| m.reason.is_none())
+            .map(|m| m.id.as_str())
     }
 
     fn can_submit(&self) -> bool {
         self.pending.is_none()
+            && (self.modes.is_empty() || self.effective_mode().is_some())
             && !self.loading
             && self.project.is_some()
-            && !self.title.trim().is_empty()
+            && self.project.as_deref().is_some_and(|key| {
+                let has_images = self.images.has_images(key);
+                !self.images.loading(key)
+                    && (!has_images || self.images.can_upload)
+                    && (has_images || !self.prompt.trim().is_empty())
+            })
             && self
                 .selection
                 .as_ref()
@@ -151,9 +244,12 @@ impl Dialog {
         if !self.can_submit() {
             return None;
         }
+        let project_id = self.project.clone()?;
         let draft = Draft {
-            project_id: self.project.clone()?,
-            title: self.title.trim().into(),
+            image_revision: self.images.revision(&project_id).map(str::to_owned),
+            mode: self.effective_mode().map(str::to_owned),
+            project_id,
+            prompt: self.prompt.trim().into(),
             selection: self.selection.clone()?,
         };
         let id = self
@@ -161,17 +257,23 @@ impl Dialog {
             .take()
             .filter(|previous| previous.draft == draft)
             .map_or_else(request_id, |previous| previous.id);
-        let command = json!({
+        let mut command = json!({
             "type": "createThread",
             "value": {
                 "projectId": draft.project_id,
                 "requestId": id,
-                "title": draft.title,
+                "prompt": draft.prompt,
                 "instanceId": draft.selection.instance_id,
                 "model": draft.selection.model,
             }
         });
         self.error = None;
+        if let Some(mode) = &draft.mode {
+            command["value"]["runtimeMode"] = json!(mode);
+        }
+        if let Some(images) = self.images.wire_images(&draft.project_id) {
+            command["value"]["images"] = Value::Array(images);
+        }
         self.pending = Some(Request { draft, id });
         Some(command)
     }
@@ -184,7 +286,12 @@ impl Dialog {
         }
         let request = self.pending.take()?;
         if let Some(thread_id) = result.thread_id {
+            let saved = std::mem::take(&mut self.saved);
+            self.images.discard(&result.project_id);
+            let images = std::mem::take(&mut self.images);
             self.reset();
+            self.saved = saved;
+            self.images = images;
             return Some(thread_id);
         }
         if result.uncertain {
@@ -209,6 +316,8 @@ impl Dialog {
                 .is_some_and(|project| !projects.iter().any(|(id, _)| id == project))
         {
             self.project = None;
+            self.prompt.clear();
+            self.retry = None;
             self.selection = None;
             self.models.clear();
             self.loading = false;
@@ -216,8 +325,7 @@ impl Dialog {
         }
         let pending = self.pending.is_some();
         let mut command = None;
-        let response = egui::Modal::new(egui::Id::unique("new-thread")).show(ui.ctx(), |ui| {
-            ui.set_min_width(340.0);
+        ui.push_id("new-thread-draft", |ui| {
             ui.heading("New thread");
             ui.add_enabled_ui(!pending, |ui| {
                 let entries: Vec<_> = projects
@@ -259,11 +367,61 @@ impl Dialog {
                     ui.weak("No ready models are available for this project.");
                 }
 
-                ui.label("Title");
-                ui.text_edit_singleline(&mut self.title);
+                if let Some(project) = &self.project {
+                    self.images.show(ui, project, true);
+                }
+                let input = ui.add(
+                    egui::TextEdit::multiline(&mut self.prompt)
+                        .id_salt(("first-message", self.project.as_deref()))
+                        .return_key(egui::KeyboardShortcut::new(
+                            egui::Modifiers::SHIFT,
+                            egui::Key::Enter,
+                        ))
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Message"),
+                );
+                if input.has_focus() && self.can_submit() && crate::submit_enter(ui) {
+                    command = self.submit();
+                }
             });
             ui.label("Workspace: Project folder");
-            ui.label("Permissions: Approval required");
+            let current = self.effective_mode();
+            let title = self
+                .offered_modes()
+                .iter()
+                .find(|m| Some(m.id.as_str()) == current)
+                .map_or("Choose permissions", |m| m.label.as_str());
+            let mut next = None;
+            ui.add_enabled_ui(
+                !pending && !self.loading && !self.offered_modes().is_empty(),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Permissions");
+                        ui.menu_button(title, |ui| {
+                            for mode in self.offered_modes() {
+                                let control = ui.add_enabled(
+                                    mode.reason.is_none(),
+                                    egui::Button::selectable(
+                                        Some(mode.id.as_str()) == current,
+                                        &mode.label,
+                                    ),
+                                );
+                                if let Some(reason) = &mode.reason {
+                                    control.on_disabled_hover_text(reason);
+                                } else if control.clicked() {
+                                    next = Some(mode.id.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                },
+            );
+            if let Some(mode) = next {
+                self.mode = Some(mode);
+            }
+
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -277,11 +435,7 @@ impl Dialog {
                 if ui
                     .add_enabled(
                         self.can_submit(),
-                        egui::Button::new(if pending {
-                            "Creating…"
-                        } else {
-                            "Create thread"
-                        }),
+                        egui::Button::new(if pending { "Creating…" } else { "Send" }),
                     )
                     .clicked()
                 {
@@ -289,9 +443,6 @@ impl Dialog {
                 }
             });
         });
-        if !pending && self.pending.is_none() && response.should_close() {
-            self.opened = false;
-        }
         command
     }
 }
@@ -328,6 +479,23 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn provider_permissions_revalidate_default_choice_and_retry_identity() {
+        let mut d = filled_dialog();
+        let options = serde_json::from_value(json!({"projectId":"a","models":[{"instanceId":"replay","model":"showcase","label":"Replay"}],
+          "defaultMode":"full-access","modes":{"replay":[{"id":"approval-required","label":"Supervised"},{"id":"auto","label":"Auto"},{"id":"full-access","label":"Full access","reason":"Managed policy"}]}
+        })).unwrap();
+        d.loading = true;
+        d.options(options);
+        let first = d.submit().unwrap();
+        assert_eq!(first["value"]["runtimeMode"], "approval-required");
+        d.interrupt();
+        d.mode = Some("auto".into());
+        let second = d.submit().unwrap();
+        assert_eq!(second["value"]["runtimeMode"], "auto");
+        assert_ne!(first["value"]["requestId"], second["value"]["requestId"]);
+    }
+
     fn result(request: &Value, fields: Value) -> Created {
         let mut response = json!({
             "projectId": request["value"]["projectId"],
@@ -346,12 +514,12 @@ mod tests {
         dialog.choose_project("a".into());
         dialog.options(options("a"));
         dialog.selection = Some(dialog.models[0].selection.clone());
-        dialog.title = "  First review  ".into();
+        dialog.prompt = "  First review  ".into();
         dialog
     }
 
     #[test]
-    fn project_options_do_not_choose_a_model_or_accept_stale_projects() {
+    fn project_options_restore_the_configured_model_and_ignore_stale_projects() {
         let mut dialog = Dialog::default();
         assert_eq!(
             dialog.choose_project("b".into()),
@@ -360,12 +528,29 @@ mod tests {
         dialog.options(options("a"));
         assert!(dialog.loading && dialog.models.is_empty());
         dialog.options(options("b"));
-        dialog.title = "Review".into();
+        dialog.prompt = "Review".into();
         assert!(!dialog.loading && dialog.models.len() == 1);
-        assert!(dialog.submit().is_none());
-        dialog.selection = Some(dialog.models[0].selection.clone());
+        assert_eq!(dialog.selection.as_ref(), Some(&dialog.models[0].selection));
         dialog.choose_project("a".into());
         assert!(dialog.selection.is_none() && dialog.submit().is_none());
+    }
+
+    #[test]
+    fn switching_projects_preserves_separate_unsent_prompts() {
+        let mut dialog = filled_dialog();
+        dialog.choose_project("b".into());
+        assert!(dialog.prompt.is_empty());
+        dialog.prompt = "Second project".into();
+        dialog.choose_project("a".into());
+        assert_eq!(dialog.prompt, "  First review  ");
+        dialog.options(options("a"));
+        let sent = dialog.submit().unwrap();
+        dialog.created(result(&sent, json!({"threadId":"new"})));
+        dialog.choose_project("b".into());
+        assert_eq!(dialog.prompt, "Second project");
+        dialog.reset();
+        dialog.choose_project("b".into());
+        assert!(dialog.prompt.is_empty());
     }
 
     #[test]
@@ -377,7 +562,7 @@ mod tests {
             json!({
                 "type":"createThread",
                 "value": {
-                    "projectId":"a", "instanceId":"replay", "model":"showcase", "title":"First review",
+                    "projectId":"a", "instanceId":"replay", "model":"showcase", "prompt":"First review",
                     "requestId": request["value"]["requestId"]
                 }
             })
@@ -407,7 +592,7 @@ mod tests {
             &first,
             json!({"error": "Transport closed", "uncertain": true}),
         ));
-        dialog.title = "Different".into();
+        dialog.prompt = "Different".into();
         let changed = dialog.submit().unwrap();
         assert_ne!(changed["value"]["requestId"], first["value"]["requestId"]);
         dialog.created(result(&changed, json!({"error": "Access denied"})));

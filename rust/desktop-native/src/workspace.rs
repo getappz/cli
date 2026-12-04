@@ -80,6 +80,7 @@ pub struct Browser {
     selected_thread_id: Option<String>,
     entries: Vec<TreeEntry<PickerKey>>,
     pub projects: Vec<(String, String)>,
+    threads_by_project: HashMap<String, Vec<(String, String)>>,
     last_selected: Option<String>,
     pub pending: Option<String>,
     drafts: HashMap<String, String>,
@@ -186,8 +187,21 @@ impl Browser {
             .iter()
             .map(|p| (p.id.clone(), p.title.clone()))
             .collect();
+        self.threads_by_project.clear();
+        for thread in &next.threads {
+            self.threads_by_project
+                .entry(thread.project_id.clone())
+                .or_default()
+                .push((thread.id.clone(), thread.title.clone()));
+        }
         self.entries = next.into_entries();
         changed
+    }
+
+    pub fn project_threads(&self, project: &str) -> &[(String, String)] {
+        self.threads_by_project
+            .get(project)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn picker(&self, ui: &mut egui::Ui) -> Option<String> {
@@ -221,6 +235,22 @@ impl Browser {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn archive_retains_an_unsent_draft_even_when_the_thread_leaves_the_directory() {
+        let mut browser = Browser::default();
+        let mut draft = String::new();
+        browser.update(directory(Some("a")), &mut draft);
+        draft = "unfinished".into();
+        let mut archived = directory(None);
+        archived.threads.retain(|t| t.id != "a");
+        browser.update(archived, &mut draft);
+        assert!(draft.is_empty());
+        browser.update(directory(Some("b")), &mut draft);
+        assert!(draft.is_empty());
+        browser.update(directory(Some("a")), &mut draft);
+        assert_eq!(draft, "unfinished");
+    }
 
     fn directory(active: Option<&str>) -> Directory {
         serde_json::from_value(json!({

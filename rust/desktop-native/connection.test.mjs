@@ -2,7 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 import { existingConnection } from "./connection.mjs";
 
-NodeTest.test("fixture is the default and incomplete credentials never fall back to it", () => {
+NodeTest.test("an unconfigured remote allows local launch, and incomplete credentials are rejected", () => {
   NodeAssert.equal(existingConnection({}), null);
   for (const env of [
     { T3_NATIVE_SERVER_URL: "https://example.org" },

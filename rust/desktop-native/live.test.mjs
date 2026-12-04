@@ -14,7 +14,7 @@ const { fileURLToPath } = NodeURL;
 const env = { ...process.env };
 delete env.T3_NATIVE_SERVER_URL;
 delete env.T3_NATIVE_SESSION_TOKEN;
-const child = spawn(process.execPath, [fileURLToPath(new URL("./backend.mjs", import.meta.url))], {
+const child = spawn(process.execPath, [fileURLToPath(new URL("./backend.mjs", import.meta.url)), "--replay"], {
   stdio: ["pipe", "pipe", "inherit"],
   windowsHide: true,
   env,
@@ -24,6 +24,7 @@ const prompt = "Play the recorded response.";
 const requestId = "live-replay-prompt";
 const ending = "send it again as often as you need.";
 let selectedThreadId;
+let started = false;
 const send = (type, value) =>
   child.stdin.write(
     JSON.stringify({
@@ -52,8 +53,11 @@ try {
     }
     if (type === "workspace" && !selectedThreadId && value.selectedThreadId) {
       selectedThreadId = value.selectedThreadId;
-      send("send", prompt);
       send("open", { cols: 80, rows: 24 });
+    }
+    if (type === "approvals" && threadId === selectedThreadId && !started && value.length === 0) {
+      started = true;
+      send("send", prompt);
     }
     if (type === "sendResult") {
       assert.deepEqual(value, { threadId: selectedThreadId, requestId, ok: true });

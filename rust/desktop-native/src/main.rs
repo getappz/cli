@@ -1,14 +1,27 @@
+#[path = "../approval-text/src/display.rs"]
+mod approval_text;
+mod approvals;
+mod archive;
+mod attachments;
 mod bench;
 mod connection_form;
+mod diff;
+mod image_preview;
 mod new_thread;
 #[allow(dead_code)]
 #[path = "../terminal-write/src/port.rs"]
 mod port;
+mod project_folder;
+mod questions;
+mod rename;
+mod run_control;
+mod saved_connection;
+mod search;
 mod sidecar;
 mod terminal_view;
 mod transcript;
 mod workspace;
-use craft_behavior::dock::{Layout, Node, Workspace};
+use craft_behavior::dock::{Action as DockAction, Layout, Node, Permissions, Workspace};
 use craft_behavior::placement::Defaults;
 use craft_ui_patterns::patterns::dock::DockArea;
 use craft_ui_shell::contract::{Bind, BodyCx, PlainData, Tracked};
@@ -22,6 +35,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+fn submit_enter(ui: &mut egui::Ui) -> bool {
+    ui.input_mut(|input| {
+        let position = input.events.iter().position(|event| {
+            matches!(event,
+                egui::Event::Key { key: Key::Enter, modifiers, pressed: true, repeat: false, .. }
+                    if modifiers.is_none()
+            )
+        });
+        if let Some(index) = position {
+            input.events.remove(index);
+            return true;
+        }
+        false
+    })
+}
+
 struct Specs;
 impl PlainData for Specs {}
 impl PanelSpecs<bool> for Specs {
@@ -31,11 +60,23 @@ impl PanelSpecs<bool> for Specs {
 }
 struct Desktop {
     backend: Option<sidecar::Sidecar>,
+    keyring: saved_connection::Keyring,
+    keyring_status: String,
     connection: Option<connection_form::ConnectionForm>,
     scope: u64,
     chat: transcript::Transcript,
+    changes: diff::Panel,
+    approvals: approvals::Panel,
+    archive: archive::Panel,
+    questions: questions::Panel,
+    search: search::Search,
+    run_control: run_control::Stop,
+    search_reveal: Option<search::Row>,
+    rename: Option<rename::Rename>,
+    folder: project_folder::FolderPicker,
     new_thread: new_thread::Dialog,
     draft: String,
+    images: attachments::Images,
     browser: workspace::Browser,
     error: Option<String>,
     dock: Arc<Workspace<bool>>,
@@ -46,19 +87,34 @@ struct Desktop {
     ready: bool,
     status: String,
     benchmark: Option<bench::Workload>,
+    replay: bool,
 }
 
 impl Desktop {
     fn new(ctx: &egui::Context) -> Self {
         let benchmark = std::env::args().any(|arg| arg == "--benchmark");
-        let connection = connection_form::ConnectionForm::launch(
-            cfg!(feature = "bundled-runtime"),
-            benchmark,
-            std::env::var("T3_NATIVE_SERVER_URL").ok(),
-            std::env::var("T3_NATIVE_SESSION_TOKEN").ok(),
-        );
-        let mut desktop = Self::initial(connection, benchmark);
-        if !desktop
+        let replay = benchmark || std::env::args().any(|arg| arg == "--replay");
+        let local = std::env::args().any(|arg| arg == "--local");
+        let url = std::env::var("T3_NATIVE_SERVER_URL").ok();
+        let token = std::env::var("T3_NATIVE_SESSION_TOKEN").ok();
+        let lookup = cfg!(feature = "bundled-runtime")
+            && !replay
+            && !local
+            && url.is_none()
+            && token.is_none()
+            && std::env::var_os("T3_NATIVE_PROFILE_DIR").is_none();
+        let form = if replay || local {
+            None
+        } else {
+            connection_form::ConnectionForm::launch(lookup, false, url, token)
+        };
+        let mut desktop = Self::initial(form, benchmark);
+        desktop.replay = replay;
+        if lookup {
+            desktop
+                .keyring
+                .start(saved_connection::Operation::Load, ctx);
+        } else if !desktop
             .connection
             .as_ref()
             .is_some_and(|form| form.is_editing())
@@ -70,12 +126,25 @@ impl Desktop {
 
     fn initial(connection: Option<connection_form::ConnectionForm>, benchmark: bool) -> Self {
         Self {
+            keyring: Default::default(),
+            keyring_status: String::new(),
             backend: None,
+            replay: benchmark,
             connection,
             scope: 0,
             chat: transcript::Transcript::default(),
+            changes: diff::Panel::default(),
+            approvals: approvals::Panel::default(),
+            archive: archive::Panel::default(),
+            questions: questions::Panel::default(),
+            search: search::Search::default(),
+            run_control: run_control::Stop::default(),
+            search_reveal: None,
+            rename: None,
+            folder: project_folder::FolderPicker::default(),
             new_thread: new_thread::Dialog::default(),
             draft: String::new(),
+            images: attachments::Images::default(),
             browser: workspace::Browser::default(),
             error: None,
             dock: Arc::new(Workspace::new(Layout::new(
@@ -102,9 +171,19 @@ impl Desktop {
         self.opened = false;
         self.opening = false;
         self.browser = workspace::Browser::default();
+        self.folder = project_folder::FolderPicker::default();
+        self.archive = archive::Panel::default();
+        self.rename = None;
         self.new_thread.reset();
+        self.search.reset();
+        self.search_reveal = None;
+        self.approvals.clear();
+        self.run_control.clear();
+        self.questions.clear();
         self.chat.clear();
+        self.changes.clear();
         self.draft.clear();
+        self.images = attachments::Images::default();
         self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
         true
     }
@@ -117,12 +196,14 @@ impl Desktop {
         self.browser.pending = None;
         self.status = if self.connection.is_some() {
             "Connecting to T3 server…"
+        } else if self.replay {
+            "Starting isolated Replay…"
         } else {
-            "Starting isolated T3 server…"
+            "Starting local T3 server…"
         }
         .into();
         let credentials = self.connection.as_ref().and_then(|form| form.values());
-        match sidecar::Sidecar::start(ctx, self.benchmark.is_some(), credentials) {
+        match sidecar::Sidecar::start(ctx, self.replay, credentials) {
             Ok(backend) => self.backend = Some(backend),
             Err(e) => {
                 self.status = "Disconnected".into();
@@ -154,33 +235,61 @@ impl Desktop {
         true
     }
 
-    fn pump(&mut self) {
+    fn redirect_visible(&self) -> bool {
+        self.ready
+            && self.browser.can_interact()
+            && !self.questions.blocks_message()
+            && !self.new_thread.is_open()
+            && !self.folder.visible
+            && !self.archive.visible
+            && !self.archive.archiving(self.browser.selected())
+            && !self
+                .connection
+                .as_ref()
+                .is_some_and(|form| form.is_editing())
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
         while let Some(msg) = self.backend.as_ref().and_then(|b| b.events.try_recv().ok()) {
             let v = &msg["value"];
             match msg["type"].as_str() {
                 Some("ready") => {
+                    self.images.can_upload = v["canUpload"] == true;
                     self.status = if v["mode"] == "existing" {
                         format!(
                             "Connected to {}",
                             v["origin"].as_str().unwrap_or("T3 server")
                         )
+                    } else if v["mode"] == "local" {
+                        "Local workspace".into()
                     } else {
                         "Replay connected".into()
                     };
                 }
                 Some("workspace") => match workspace::Directory::deserialize(v) {
                     Ok(directory) => {
-                        let restore = if self.connection.is_some() && !self.ready {
+                        let restore = if !self.replay && !self.ready {
                             self.browser.restore_candidate(&directory)
                         } else {
                             None
                         };
+                        let previous_projects =
+                            self.search.active().then(|| self.browser.projects.clone());
                         self.ready = true;
                         if self.browser.update(directory, &mut self.draft) {
+                            self.approvals.clear();
+                            self.run_control.clear();
+                            self.questions.clear();
                             self.chat.clear();
+                            self.changes.clear();
                             self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
                             self.opened = false;
                             self.opening = false;
+                        }
+                        if previous_projects
+                            .is_some_and(|projects| projects != self.browser.projects)
+                        {
+                            self.search.refresh();
                         }
                         if let Some(id) = restore {
                             self.select(id);
@@ -189,6 +298,18 @@ impl Desktop {
                     Err(e) => self.error = Some(format!("Invalid workspace: {e}")),
                 },
                 Some("disconnected") => {
+                    self.rename = None;
+                    self.images.interrupt();
+                    self.chat.images = Default::default();
+                    self.images.can_upload = false;
+                    self.archive = archive::Panel::default();
+                    self.search.reset();
+                    self.search_reveal = None;
+                    self.changes.clear();
+                    self.folder.interrupt();
+                    self.approvals.clear();
+                    self.run_control.clear();
+                    self.questions.clear();
                     self.new_thread.interrupt();
                     self.backend = None;
                     self.ready = false;
@@ -200,6 +321,59 @@ impl Desktop {
                         );
                     }
                 }
+                Some(event @ ("projectFolders" | "projectOpened")) => {
+                    if let Some(project) = self.folder.result(event, v) {
+                        if let Some(id) = v["threadId"].as_str() {
+                            self.new_thread.hide();
+                            self.select(id.to_owned());
+                            continue;
+                        }
+                        self.new_thread.open();
+                        let command = self.new_thread.choose_project(project);
+                        if !self.write_command(&command) {
+                            self.new_thread.interrupt();
+                        }
+                    }
+                }
+                Some("renameResult") => {
+                    if self
+                        .rename
+                        .as_ref()
+                        .is_some_and(|r| r.acknowledged(v["requestId"].as_str()))
+                    {
+                        self.rename = None;
+                        if let Some(message) = v["error"].as_str() {
+                            self.error = Some(message.into());
+                        }
+                    }
+                }
+                Some("archiveState") => self.archive.state(v),
+                Some("archivedThreads") => self.archive.listed(v),
+                Some("archiveResult") => match self.archive.result(v) {
+                    Some(archive::Navigation::New(project))
+                        if self.browser.selected().is_none()
+                            && self.browser.pending.is_none()
+                            && !self.new_thread.is_open()
+                            && !self.folder.visible
+                            && !self.archive.visible =>
+                    {
+                        self.new_thread.open();
+                        let command = self.new_thread.choose_project(project);
+                        if !self.write_command(&command) {
+                            self.new_thread.interrupt();
+                        }
+                    }
+                    Some(archive::Navigation::Restored(thread))
+                        if self.browser.pending.is_none()
+                            && self.browser.selected().is_none()
+                            && !self.folder.visible =>
+                    {
+                        self.archive.visible = false;
+                        self.new_thread.hide();
+                        self.select(thread);
+                    }
+                    _ => {}
+                },
                 Some("threadOptions") => match new_thread::Options::deserialize(v) {
                     Ok(options) => self.new_thread.options(options),
                     Err(e) => {
@@ -218,6 +392,8 @@ impl Desktop {
                 },
                 Some("sendResult") => match workspace::SendResult::deserialize(v) {
                     Ok(result) => {
+                        self.images
+                            .settle(&result.thread_id, &result.request_id, result.ok);
                         if self.browser.finish_send(
                             &result.thread_id,
                             &result.request_id,
@@ -234,13 +410,78 @@ impl Desktop {
                     }
                     Err(e) => self.error = Some(format!("Invalid send acknowledgement: {e}")),
                 },
+                Some("runControl") => {
+                    if let Some(thread) = msg["threadId"].as_str()
+                        && Some(thread) == self.browser.selected()
+                        && let Ok(state) = run_control::State::deserialize(v)
+                    {
+                        self.run_control.update(thread, state);
+                    }
+                }
+                Some("stopResult") => {
+                    if self.run_control.settle(v) {
+                        self.error = Some(
+                            "Stop was not confirmed. Check the thread before retrying.".into(),
+                        );
+                    }
+                }
+                Some("searchResults") => match search::Results::deserialize(v) {
+                    Ok(result) => self.search.receive(result),
+                    Err(_) => self.error = Some("Invalid thread search results.".into()),
+                },
+                Some("questions") => {
+                    if let Some(thread) = msg["threadId"].as_str()
+                        && Some(thread) == self.browser.selected()
+                        && self.questions.update(thread, v).is_err()
+                    {
+                        self.error = Some("Invalid question snapshot.".into());
+                    }
+                }
+                Some("questionResult") => self.questions.result(v),
+                Some("approvals") => {
+                    if let Some(thread) = msg["threadId"].as_str()
+                        && Some(thread) == self.browser.selected()
+                        && self.approvals.update(thread, v).is_err()
+                    {
+                        self.error = Some("Invalid approval snapshot.".into());
+                    }
+                }
+                Some("approvalResult" | "declineApprovalsResult") => {
+                    let bulk = msg["type"] == "declineApprovalsResult";
+                    if !bulk {
+                        self.approvals.result(v);
+                    }
+                    let selected = self.browser.selected().filter(|_| self.redirect_visible());
+                    match self.approvals.settle(v, bulk, selected, &self.draft) {
+                        approvals::Settlement::Feedback => self.draft.clear(),
+                        approvals::Settlement::Redirect(id) => self.send_draft(Some(&id)),
+                        approvals::Settlement::Failed => self.error = Some("The approval response was not confirmed. Review the remaining requests before retrying.".into()),
+                        approvals::Settlement::Ignore => {}
+                    }
+                }
+                Some(kind @ ("diffTurns" | "diffResult")) => {
+                    if self.browser.selected().is_some()
+                        && msg["threadId"].as_str() == self.browser.selected()
+                    {
+                        if kind == "diffTurns" {
+                            self.changes.turns(v);
+                        } else {
+                            self.changes.result(v);
+                        }
+                    }
+                }
+                Some("imageResult") if msg["threadId"].as_str() == self.browser.selected() => {
+                    self.chat.images.receive(ctx, v);
+                }
                 Some("chat") => {
                     if msg["threadId"]
                         .as_str()
                         .is_none_or(|id| Some(id) == self.browser.selected())
-                        && let Err(e) = self.chat.update(v)
                     {
-                        self.error = Some(format!("Invalid transcript: {e}"));
+                        match self.chat.update(v) {
+                            Ok(()) => self.reveal_search_result(),
+                            Err(e) => self.error = Some(format!("Invalid transcript: {e}")),
+                        }
                     }
                 }
                 Some("snapshot" | "output") => {
@@ -266,32 +507,307 @@ impl Desktop {
     }
 
     fn select(&mut self, id: String) {
+        self.search_reveal = None;
         if self.send("select", json!(id)) {
+            self.approvals.draft_changed();
             self.browser.pending = Some(id);
         }
     }
 
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(
+                !self.folder.visible && !self.new_thread.is_pending(),
+                egui::Button::new("Add project"),
+            )
+            .clicked()
+        {
+            let command = self.folder.browse();
+            if !self.write_command(&command) {
+                self.folder.interrupt();
+            }
+        }
+        if self.folder.visible {
+            return;
+        }
+        let mut selected = None;
+        let mut rename_action = None;
+        let mut new_project = None;
+        let mut search_action = None;
+        if let Some(command) = self.archive.sidebar(ui)
+            && !self.write_command(&command)
+        {
+            self.archive = archive::Panel::default();
+        }
+        ui.add_enabled_ui(self.browser.pending.is_none() && !self.new_thread.is_pending(), |ui| {
+            if ui.add_enabled(!self.browser.projects.is_empty(), egui::Button::new("New thread")).clicked() {
+                self.archive.visible = false;
+                self.new_thread.open();
+                if self.browser.projects.len() == 1 {
+                    new_project = Some(self.browser.projects[0].0.clone());
+                }
+            }
+            selected = self.browser.picker(ui);
+            ui.horizontal(|ui| {
+                ui.strong("Projects");
+                if ui.small_button("Refresh").clicked() { self.send("refresh", Value::Null); }
+            });
+            search_action = self.search.show(ui, &self.browser.projects);
+            if self.search.active() {
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt(("sidebar", self.scope)).show(ui, |ui| {
+                for (project, title) in &self.browser.projects {
+                    ui.push_id(project, |ui| {
+                        let section = egui::collapsing_header::CollapsingState::load_with_default_open(
+                            ui.ctx(), ui.make_persistent_id("section"), true);
+                        section.show_header(ui, |ui| {
+                            ui.label(title);
+                            if ui.small_button("+").on_hover_text(format!("New thread in {title}")).clicked() {
+                                new_project = Some(project.clone());
+                            }
+                        }).body(|ui| {
+                            for (id, label) in self.browser.project_threads(project) {
+                                if let Some(rename)=&mut self.rename && rename.matches(id) {
+                                    rename_action=rename.field(ui);
+                                    continue;
+                                }
+                                let response=ui.selectable_label(!self.new_thread.is_open() && self.browser.selected() == Some(id.as_str()), label);
+                                response.context_menu(|ui|{
+                                    if ui.add_enabled(self.archive.can_operate,egui::Button::new("Rename")).clicked() {
+                                        self.rename=Some(rename::Rename::new(id,label));ui.close();
+                                    }
+                                    self.archive.context_menu(ui,id,label,project,title)
+                                });
+                                if self.archive.can_operate && response.double_clicked() {self.rename=Some(rename::Rename::new(id,label));}
+                                if response.clicked() {
+                                    selected = Some(id.clone());
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if let Some(action) = search_action {
+            match action {
+                search::Action::Query(query) => {
+                    if !self.send("searchThreads", query) {
+                        self.search.reset();
+                    }
+                }
+                search::Action::Select(row) => self.open_search_result(row),
+            }
+            return;
+        }
+        if let Some(action) = rename_action {
+            match action {
+                Ok(Some(command)) => {
+                    if !self.write_command(&command) {
+                        self.rename = None;
+                    }
+                }
+                Ok(None) => self.rename = None,
+                Err(message) => {
+                    self.error = Some(message.into());
+                    self.rename = None;
+                }
+            }
+        }
+        if let Some(project) = new_project {
+            self.archive.visible = false;
+            self.new_thread.open();
+            let command = self.new_thread.choose_project(project);
+            if !self.write_command(&command) {
+                self.new_thread.interrupt();
+            }
+        } else if let Some(id) = selected {
+            self.archive.visible = false;
+            self.new_thread.hide();
+            if Some(id.as_str()) != self.browser.selected() {
+                self.select(id);
+            }
+        }
+    }
+
+    fn open_search_result(&mut self, row: search::Row) {
+        self.archive.visible = false;
+        self.search_reveal = None;
+        self.new_thread.hide();
+        let thread = row.thread_id.as_str();
+        if self.browser.selected() != Some(thread) {
+            self.select(row.thread_id.clone());
+            if self.browser.pending.as_deref() != Some(thread) {
+                return;
+            }
+        }
+        let dock = Arc::make_mut(&mut self.dock);
+        let _ = dock.set_visible(false, true, None, false, |_| Permissions::default());
+        let _ = dock.apply(DockAction::activate(false), false, |_| {
+            Permissions::default()
+        });
+        if row.message_id.is_some() || row.find_query.is_some() {
+            self.search_reveal = Some(row);
+            self.reveal_search_result();
+        }
+    }
+
+    fn reveal_search_result(&mut self) {
+        if let Some(row) = &self.search_reveal
+            && Some(row.thread_id.as_str()) == self.browser.selected()
+            && self
+                .chat
+                .reveal_message(row.message_id.as_deref(), row.find_query.as_deref())
+        {
+            self.search_reveal = None;
+        }
+    }
+
+    fn send_draft(&mut self, after_declines: Option<&str>) {
+        if let Some(id) = self.browser.begin_send() {
+            let Some(thread) = self.browser.selected() else {
+                return;
+            };
+            let value = self
+                .images
+                .payload(thread, &self.draft, &id)
+                .unwrap_or_else(|| json!(self.draft));
+            let mut command = json!({"type":"send", "threadId":thread, "requestId":id});
+            command["value"] = value;
+            if let Some(guard) = after_declines {
+                command["afterDeclines"] = json!(guard);
+            }
+            if !self
+                .backend
+                .as_mut()
+                .is_some_and(|backend| backend.send_owned(command).is_ok())
+            {
+                self.images.interrupt();
+                self.browser.disconnect();
+                self.ready = false;
+                self.error =
+                    Some("Send was not confirmed. Your draft is available to retry.".into());
+            }
+        }
+    }
+
     fn chat_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.ready {
+            ui.weak("Waiting for the workspace");
+            return;
+        }
+        if self.browser.pending.is_some() {
+            ui.spinner();
+            ui.weak("Opening thread…");
+            return;
+        }
+        if self.browser.selected().is_none() {
+            ui.weak("Select a thread or start a new one.");
+            return;
+        }
+
+        if let Some(command) = self.questions.show(ui, self.browser.selected())
+            && !self.write_command(&command)
+        {
+            self.questions.clear();
+        }
+        if let Some(command) = self.approvals.show(ui, self.browser.selected())
+            && !self.write_command(&command)
+        {
+            self.approvals.clear();
+        }
+        use approvals::Compose;
+        let question = self.questions.blocks_message();
+        let mode = self.approvals.composer_mode();
+        let selected = self.browser.selected();
+        let has_images = selected.is_some_and(|thread| self.images.has_images(thread));
+        let loading = selected.is_some_and(|thread| self.images.loading(thread));
+        if let Some(thread) = selected {
+            self.images.show(
+                ui,
+                thread,
+                self.ready
+                    && self.browser.can_interact()
+                    && !self.browser.is_sending()
+                    && !question
+                    && matches!(mode, Compose::Message | Compose::Redirect),
+            );
+        }
         ui.horizontal(|ui| {
-            let entry = ui
-                .add(egui::TextEdit::singleline(&mut self.draft).hint_text("Message this thread"));
+            let (hint, label) = match mode {
+                Compose::Message => ("Message this thread", "Send"),
+                Compose::Feedback => (
+                    "Send feedback to decline this request",
+                    "Decline with feedback",
+                ),
+                Compose::Redirect => (
+                    "Message to send after declining this thread’s pending approvals",
+                    "Decline and redirect",
+                ),
+                Compose::Waiting => ("Waiting for approval response", "Sending…"),
+                Compose::Blocked => ("Review pending approvals before sending", "Send"),
+            };
+            let entry = ui.add(
+                egui::TextEdit::multiline(&mut self.draft)
+                    .desired_rows(2)
+                    .return_key(egui::KeyboardShortcut::new(
+                        egui::Modifiers::SHIFT,
+                        Key::Enter,
+                    ))
+                    .hint_text(if question {
+                        "Answer the pending question above"
+                    } else {
+                        hint
+                    }),
+            );
             if entry.changed() {
+                self.approvals.draft_changed();
                 self.browser.draft_edited();
             }
             let sending = self.browser.is_sending();
-            let can_send = self.ready && !sending && !self.draft.trim().is_empty();
-            let button = ui.add_enabled(can_send, egui::Button::new(if sending { "Sending…" } else { "Send" }));
-            if can_send && (button.clicked() || (entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
-                && let Some(request_id) = self.browser.begin_send()
+            let can_send = self.ready
+                && ui.is_enabled()
+                && self.browser.can_interact()
+                && !sending
+                && !loading
+                && (!self.draft.trim().is_empty() || (has_images && mode == Compose::Message))
+                && (!has_images || mode == Compose::Feedback || self.images.can_upload)
+                && !question
+                && !matches!(mode, Compose::Waiting | Compose::Blocked);
+            if self.run_control.visible(self.browser.selected())
+                && (question
+                    || (self.draft.trim().is_empty() && !has_images && !loading && !sending))
             {
-                self.write_command(&json!({
-                    "type": "send", "value": self.draft, "threadId": self.browser.selected(), "requestId": request_id
-                }));
+                if let Some(command) = self
+                    .run_control
+                    .button(ui, self.ready && self.browser.can_interact())
+                {
+                    self.write_command(&command);
+                }
+                return;
+            }
+            let can_send = can_send && self.run_control.allows_send();
+            let button = ui.add_enabled(
+                can_send,
+                egui::Button::new(if sending { "Sending…" } else { label }),
+            );
+            if can_send && (button.clicked() || (entry.has_focus() && submit_enter(ui))) {
+                if mode == Compose::Message {
+                    self.send_draft(None);
+                } else if let Some(command) = self.approvals.submit_draft(&self.draft)
+                    && !self.write_command(&command)
+                {
+                    self.approvals.clear();
+                }
                 entry.request_focus();
             }
         });
         let offset = self.benchmark.as_ref().and_then(|b| b.offset());
-        self.chat.show(ui, self.browser.selected(), offset);
+        if let Some(request) = self.chat.show(ui, self.browser.selected(), offset)
+            && !self.write_command(&request)
+        {
+            self.chat.images.cancel_request();
+        }
     }
 
     fn terminal_ui(&mut self, ui: &mut egui::Ui) {
@@ -338,7 +854,43 @@ impl ShellApp for Desktop {
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
         let started = std::time::Instant::now();
-        self.pump();
+        self.pump(ui.ctx());
+        self.images.pump(ui.ctx());
+        self.new_thread
+            .pump_images(ui.ctx(), self.images.can_upload);
+        let loading_saved = self.keyring.loading();
+        if let Some(result) = self.keyring.poll() {
+            match result {
+                Ok(saved_connection::Outcome::Loaded(Some(saved))) => {
+                    self.connection = connection_form::ConnectionForm::launch(
+                        true,
+                        false,
+                        Some(saved.url),
+                        Some(saved.token),
+                    );
+                    self.apply_credentials(true);
+                    self.connect(ui.ctx());
+                }
+                Ok(saved_connection::Outcome::Loaded(None)) => {
+                    self.connection = None;
+                    self.keyring_status.clear();
+                    self.connect(ui.ctx());
+                }
+                Ok(saved_connection::Outcome::Saved) => {
+                    self.keyring_status = "Connection saved in the operating system keyring.".into()
+                }
+                Ok(saved_connection::Outcome::Forgotten) => {
+                    self.keyring_status = "Saved connection removed.".into()
+                }
+                Err(message) => {
+                    if loading_saved {
+                        self.connection = None;
+                        self.connect(ui.ctx());
+                    }
+                    self.error = Some(message.into());
+                }
+            }
+        }
         if let Some(mut b) = self.benchmark.take() {
             b.step(self, ui.ctx());
             self.benchmark = Some(b);
@@ -362,6 +914,22 @@ impl ShellApp for Desktop {
                     form.edit();
                 }
             }
+            if !self.replay && !self.keyring.loading() && self.connection.is_none() {
+                if self.backend.is_none() && ui.button("Retry local server").clicked() {
+                    self.connect(ui.ctx());
+                }
+                if ui.button("Connect to server").clicked() {
+                    self.connection =
+                        connection_form::ConnectionForm::launch(true, false, None, None);
+                }
+            }
+            if self.ready
+                && self.browser.can_interact()
+                && !self.new_thread.is_open()
+                && ui.selectable_label(self.changes.open, "Changes").clicked()
+            {
+                self.changes.open = !self.changes.open;
+            }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
                 if ui.small_button("Dismiss").clicked() {
@@ -369,9 +937,53 @@ impl ShellApp for Desktop {
                 }
             }
         });
+        if let Some(form) = &self.connection {
+            if self.keyring.busy() {
+                ui.spinner();
+                ui.label("Accessing the operating system keyring…");
+                if self.keyring.loading() {
+                    if ui.button("Enter connection manually").clicked() {
+                        self.keyring.skip_load();
+                    }
+                    return;
+                }
+            } else if form.is_editing() || self.ready {
+                ui.horizontal(|ui| {
+                    if self.ready
+                        && !form.is_editing()
+                        && let Some((url, token)) = form.values()
+                        && ui.button("Remember this connection").clicked()
+                    {
+                        self.keyring.start(
+                            saved_connection::Operation::Save(saved_connection::Saved {
+                                url: url.into(),
+                                token: token.into(),
+                            }),
+                            ui.ctx(),
+                        );
+                    }
+                    if ui.button("Forget saved connection").clicked() {
+                        self.keyring
+                            .start(saved_connection::Operation::Forget, ui.ctx());
+                    }
+                    if !self.keyring_status.is_empty() {
+                        ui.label(&self.keyring_status);
+                    }
+                });
+            }
+        }
         if let Some(form) = &mut self.connection
             && form.is_editing()
         {
+            self.approvals.draft_changed();
+            if !self.replay && ui.button("Use local workspace").clicked() {
+                let switching = form.values().is_some();
+                self.connection = None;
+                if self.apply_credentials(switching) {
+                    self.connect(ui.ctx());
+                }
+                return;
+            }
             if let Some(changed) = form.show(ui)
                 && self.apply_credentials(changed)
             {
@@ -380,36 +992,63 @@ impl ShellApp for Desktop {
             return;
         }
         if self.ready {
-            ui.add_enabled_ui(self.browser.pending.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.browser.projects.is_empty(),
-                            egui::Button::new("New thread"),
-                        )
-                        .clicked()
-                    {
-                        self.new_thread.open();
-                    }
-                    if let Some(id) = self.browser.picker(ui) {
-                        self.select(id);
-                    }
-                    if ui
-                        .button("Refresh")
-                        .on_hover_text("Reload projects and threads")
-                        .clicked()
-                    {
-                        self.send("refresh", Value::Null);
-                    }
-                });
-            });
+            egui::Panel::left("project-navigation")
+                .default_size(232.0)
+                .size_range(160.0..=380.0)
+                .show(ui, |ui| self.navigation(ui));
+        }
+        if self.ready && self.folder.visible {
+            self.approvals.draft_changed();
+            if let Some(command) = self.folder.show(ui)
+                && !self.write_command(&command)
+            {
+                self.folder.interrupt();
+            }
+            return;
+        }
+        if self.ready && self.archive.visible {
+            self.approvals.draft_changed();
+            if let Some(command) = self.archive.show(ui)
+                && !self.write_command(&command)
+            {
+                self.archive = archive::Panel::default();
+            }
+            return;
+        }
+        if self.ready && self.new_thread.is_open() {
+            self.approvals.draft_changed();
+            if let Some(command) = ui
+                .push_id(("thread-drafts", self.scope), |ui| {
+                    self.new_thread.show(ui, &self.browser.projects)
+                })
+                .inner
+                && !self
+                    .backend
+                    .as_mut()
+                    .is_some_and(|backend| backend.send_owned(command).is_ok())
+            {
+                self.new_thread.interrupt();
+            }
+            return;
         }
         if self.ready
-            && self.new_thread.is_open()
-            && let Some(command) = self.new_thread.show(ui, &self.browser.projects)
-            && !self.write_command(&command)
+            && self.browser.can_interact()
+            && self.changes.open
+            && let Some(thread) = self.browser.selected()
         {
-            self.new_thread.interrupt();
+            let command = egui::Panel::right("thread-changes")
+                .default_size(420.0)
+                .size_range(220.0..=800.0)
+                .show(ui, |ui| {
+                    ui.push_id((self.scope, thread), |ui| self.changes.show(ui, thread))
+                        .inner
+                })
+                .inner;
+            if let Some(command) = command
+                && !self.write_command(&command)
+            {
+                self.changes.clear();
+            }
         }
         let mut dock = self.dock.clone();
         DockArea::new(
@@ -434,13 +1073,18 @@ impl DockPanels<bool> for Desktop {
         }
         let scope = egui::IdSalt::new((self.scope, self.browser.selected()));
         ui.push_id(scope, |ui| {
-            ui.add_enabled_ui(self.ready && self.browser.can_interact(), |ui| {
-                if *terminal {
-                    self.terminal_ui(ui);
-                } else {
-                    self.chat_ui(ui);
-                }
-            });
+            ui.add_enabled_ui(
+                self.ready
+                    && self.browser.can_interact()
+                    && !self.archive.archiving(self.browser.selected()),
+                |ui| {
+                    if *terminal {
+                        self.terminal_ui(ui);
+                    } else {
+                        self.chat_ui(ui);
+                    }
+                },
+            );
         });
     }
 }
@@ -465,6 +1109,25 @@ mod connection_tests {
             "threads":[{"id":"a","title":"First","projectId":"p"},{"id":"b","title":"Second","projectId":"p"}],
             "selectedThreadId":id
         })).unwrap()
+    }
+
+    #[test]
+    fn a_deferred_composer_send_requires_the_same_thread_view() {
+        let mut app = Desktop::initial(None, false);
+        app.ready = true;
+        app.browser.update(directory("a"), &mut app.draft);
+        assert!(app.redirect_visible());
+        app.archive.visible = true;
+        assert!(!app.redirect_visible());
+        app.archive.visible = false;
+        app.folder.visible = true;
+        assert!(!app.redirect_visible());
+        app.folder.visible = false;
+        app.new_thread.open();
+        assert!(!app.redirect_visible());
+        app.new_thread.hide();
+        app.browser.pending = Some("b".into());
+        assert!(!app.redirect_visible());
     }
 
     #[test]
@@ -493,5 +1156,62 @@ mod connection_tests {
         app.browser.update(directory("a"), &mut app.draft);
         assert!(app.draft.is_empty());
         assert_eq!(app.scope, 1);
+    }
+}
+
+#[cfg(test)]
+mod composer_keys {
+    use super::*;
+
+    #[test]
+    fn shifted_enter_inserts_a_newline_and_only_unmodified_enter_submits() {
+        let ctx = egui::Context::default();
+        let mut draft = String::from("line");
+        let frame = |draft: &mut String, events| {
+            let mut submit = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let entry = ui.add(egui::TextEdit::multiline(draft).return_key(
+                        egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter),
+                    ));
+                    entry.request_focus();
+                    submit = entry.has_focus() && submit_enter(ui);
+                },
+            );
+            out.textures_delta.clear();
+            submit
+        };
+        let enter = |modifiers, repeat| egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        frame(&mut draft, vec![]);
+        assert!(!frame(
+            &mut draft,
+            vec![enter(egui::Modifiers::SHIFT, false)]
+        ));
+        assert!(draft.contains('\n'));
+        assert!(!frame(&mut draft, vec![enter(egui::Modifiers::ALT, false)]));
+        assert!(!frame(&mut draft, vec![enter(egui::Modifiers::NONE, true)]));
+        assert!(frame(
+            &mut draft,
+            vec![
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE
+                },
+                enter(egui::Modifiers::NONE, false)
+            ]
+        ));
     }
 }

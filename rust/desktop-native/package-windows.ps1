@@ -4,13 +4,56 @@ if (-not $IsWindows) { throw 'This development bundle is for Windows x64.' }
 
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).ProviderPath
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
-$runtime = 'backend.mjs', 'connection.mjs', 'fixture.mjs', 'native-thread.mjs', 'terminal-input.mjs', 'transcript.mjs'
 $outputDir = Join-Path $root '.t3'
 $destination = Join-Path $outputDir 't3-desktop-native-windows-x64.zip'
+$nodeVersion = '26.13.1'
+$nodeStem = "node-v$nodeVersion-win-x64"
+$nodeZip = Join-Path $outputDir "$nodeStem.zip"
+# https://nodejs.org/dist/v26.13.1/SHASUMS256.txt
+$buildBin = Join-Path $outputDir "native-node-$nodeVersion"
+$buildNode = Join-Path $buildBin 'node.exe'
+$nodeExeHash = 'f5109dc868ec38703ad8f305e0aceece717cb60d4889873f434017af4e96cccb'
+$stageResult = Join-Path $outputDir ("native-server-path-{0}.txt" -f [guid]::NewGuid())
+$priorPath = $env:PATH
+$nodeZipHash = 'e2edda75bfb089654705cf65a13b58933bfd5f57148e8ebda916f58a2474f1f7'
+$download = "$nodeZip.$([guid]::NewGuid()).tmp"
+$sidecarModule = Join-Path $outputDir ("native-sidecar-{0}.mjs" -f [guid]::NewGuid())
 $temporary = Join-Path $outputDir ("t3-desktop-native-{0}.zip" -f [guid]::NewGuid())
 
 Push-Location -LiteralPath $root
 try {
+    [void][IO.Directory]::CreateDirectory($outputDir)
+    if (-not (Test-Path -LiteralPath $nodeZip -PathType Leaf)) {
+        Invoke-WebRequest -Uri "https://nodejs.org/dist/v$nodeVersion/$nodeStem.zip" -OutFile $download
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $nodeZipHash) {
+            throw 'Downloaded Node distribution does not match the official SHA-256.'
+        }
+        [IO.File]::Move($download,$nodeZip,$true)
+    }
+    if ((Get-FileHash -LiteralPath $nodeZip -Algorithm SHA256).Hash -ne $nodeZipHash) {
+        throw "The cached Node distribution does not match the official SHA-256. Remove $nodeZip and rebuild."
+    }
+    [void][IO.Directory]::CreateDirectory($buildBin)
+    if (-not (Test-Path -LiteralPath $buildNode -PathType Leaf) -or (Get-FileHash -LiteralPath $buildNode).Hash -ne $nodeExeHash) {
+        $dist = [IO.Compression.ZipFile]::OpenRead($nodeZip)
+        $nodeTemp = Join-Path $buildBin ("node-{0}.tmp" -f [guid]::NewGuid())
+        try {
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($dist.GetEntry("$nodeStem/node.exe"), $nodeTemp)
+            if ((Get-FileHash -LiteralPath $nodeTemp).Hash -ne $nodeExeHash) { throw 'Node executable hash mismatch.' }
+            [IO.File]::Move($nodeTemp, $buildNode, $true)
+        } finally { $dist.Dispose(); [IO.File]::Delete($nodeTemp) }
+    }
+    if ((& $buildNode -p "process.version + ' ' + process.arch") -ne "v$nodeVersion x64") { throw 'Unexpected Node runtime.' }
+    $serverDist = Join-Path $root 'apps/server/dist'
+    foreach ($required in 'bin.mjs','client/index.html','client/third-party-licenses.json') {
+        if (-not (Test-Path -LiteralPath (Join-Path $serverDist $required) -PathType Leaf)) {
+            throw "Missing server build output $required. Run pnpm run build:desktop first."
+        }
+    }
+    $env:PATH = $buildBin + ';' + (Join-Path $root 'node_modules/.bin') + ';' + $priorPath
+    & $buildNode (Join-Path $root 'scripts/stage-desktop-native-server.mjs') $stageResult
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the Windows server runtime dependencies.' }
+    $dependencies = Join-Path ([IO.File]::ReadAllText($stageResult)) 'node_modules'
     $packages = [Collections.Generic.HashSet[string]]::new()
     $binary = & cargo build --release --locked --features bundled-runtime --manifest-path $manifest --message-format json-render-diagnostics |
         ForEach-Object {
@@ -51,11 +94,47 @@ try {
             }
         }
 
+        $nodeDistribution = [IO.Compression.ZipFile]::OpenRead($nodeZip)
+        try {
+            $files = [ordered]@{
+                'node.exe' = 'desktop-runtime/node.exe'
+                'LICENSE' = "licenses/node-runtime/$nodeVersion/LICENSE"
+            }
+            foreach ($item in $files.GetEnumerator()) {
+                $source = $nodeDistribution.GetEntry("$nodeStem/$($item.Key)")
+                if ($null -eq $source) { throw "Official Node distribution is missing $($item.Key)." }
+                $inputStream = $source.Open()
+                try {
+                    $outputStream = $archive.CreateEntry($item.Value).Open()
+                    try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+                } finally { $inputStream.Dispose() }
+            }
+        } finally { $nodeDistribution.Dispose() }
         Add-File $binary 't3-desktop-native.exe'
         Add-File (Join-Path $root 'LICENSE') 'LICENSE'
-        foreach ($file in $runtime) {
-            Add-File (Join-Path $PSScriptRoot $file) "desktop-runtime/$file"
+        & (Join-Path $root 'scripts/node_modules/.bin/esbuild.cmd') (Join-Path $PSScriptRoot 'backend.mjs') --platform=node --format=esm --bundle --minify --legal-comments=inline "--metafile=$sidecarModule.json" "--outfile=$sidecarModule"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not bundle the native client runtime.' }
+        $inputs = (Get-Content -Raw -LiteralPath "$sidecarModule.json" | ConvertFrom-Json -AsHashtable).inputs.Keys
+        $bundledPackages = foreach ($source in $inputs) {
+            if ($source -match '^(.*node_modules/(?:@[^/]+/)?[^/]+)/') { $Matches[1] }
         }
+        foreach ($directory in $bundledPackages | Sort-Object -Unique) {
+            $package = Get-Content -Raw -LiteralPath (Join-Path $directory 'package.json') | ConvertFrom-Json
+            foreach ($notice in Get-Notices $directory) {
+                Add-File $notice.FullName "licenses/node/$($package.name)/$($package.version)/$($notice.Name)"
+            }
+        }
+        Add-File $sidecarModule 'desktop-runtime/backend.mjs'
+        function Add-Tree($directory, $prefix) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($directory, '*', [IO.SearchOption]::AllDirectories)) {
+                if ([IO.Path]::GetExtension($file) -eq '.map') { continue }
+                $relative = [IO.Path]::GetRelativePath($directory, $file).Replace('\','/')
+                Add-File $file "$prefix/$relative"
+            }
+        }
+        Add-File (Join-Path $root 'apps/server/package.json') 'desktop-runtime/server/apps/server/package.json'
+        Add-Tree $serverDist 'desktop-runtime/server/apps/server/dist'
+        Add-Tree $dependencies 'desktop-runtime/server/node_modules'
         $inventory = [Collections.Generic.List[string]]::new()
         $templates = [Collections.Generic.HashSet[string]]::new()
         foreach ($package in $metadata.packages | Sort-Object name, version) {
@@ -121,6 +200,11 @@ try {
     [IO.File]::Move($temporary, $destination, $true)
     Write-Output $destination
 } finally {
+    $env:PATH = $priorPath
+    [IO.File]::Delete($stageResult)
+    [IO.File]::Delete($download)
+    [IO.File]::Delete("$sidecarModule.json")
+    [IO.File]::Delete($sidecarModule)
     [IO.File]::Delete($temporary)
     Pop-Location
 }

@@ -3,19 +3,18 @@ use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
     thread,
 };
 
 pub struct Sidecar {
-    input: Option<ChildStdin>,
+    input: Option<Sender<Value>>,
     child: Child,
     pub events: Receiver<Value>,
 }
 
-/// Development bundles place the sidecar next to the executable. A source build
-/// uses the checkout to launch its isolated Replay server.
+/// Packaged clients resolve the runtime beside the executable. Source builds use the checkout.
 fn script_path(executable: &Path, packaged: bool) -> io::Result<PathBuf> {
     if !packaged {
         return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("backend.mjs"));
@@ -32,22 +31,32 @@ fn script_path(executable: &Path, packaged: bool) -> io::Result<PathBuf> {
     Ok(script)
 }
 
+fn node_path(executable: &Path, packaged: bool) -> PathBuf {
+    if packaged {
+        executable
+            .with_file_name("desktop-runtime")
+            .join("node.exe")
+    } else {
+        PathBuf::from("node")
+    }
+}
+
 impl Sidecar {
     pub fn start(
         ctx: &egui::Context,
-        benchmark: bool,
+        replay: bool,
         credentials: Option<(&str, &str)>,
     ) -> io::Result<Self> {
         let executable = std::env::current_exe()?;
         let packaged = cfg!(feature = "bundled-runtime");
-        if packaged && (benchmark || credentials.is_none()) {
+        if packaged && replay {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Connect this desktop bundle to an existing T3 server. Replay runs from the checkout.",
+                "Replay requires a source checkout. Launch normally to use the packaged local server.",
             ));
         }
-        let mut command = Command::new("node");
-        if let Some((origin, token)) = credentials.filter(|_| !benchmark) {
+        let mut command = Command::new(node_path(&executable, packaged));
+        if let Some((origin, token)) = credentials.filter(|_| !replay) {
             command
                 .env("T3_NATIVE_SERVER_URL", origin)
                 .env("T3_NATIVE_SESSION_TOKEN", token);
@@ -60,6 +69,9 @@ impl Sidecar {
             .arg(script_path(&executable, packaged)?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if replay {
+            command.arg("--replay");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -67,14 +79,26 @@ impl Sidecar {
         }
         let mut child = command.spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                io::Error::new(e.kind(), "Node.js was not found. Install Node 26.13.1 on PATH and restart the desktop client.")
+                if packaged { io::Error::new(e.kind(), "Could not launch desktop-runtime/node.exe. Extract the complete desktop bundle.") } else { io::Error::new(e.kind(), "Node.js was not found. Install Node 26.13.1 on PATH and restart the desktop client.") }
             } else {
                 e
             }
         })?;
-        let input = child.stdin.take();
+        let mut stdin = child.stdin.take().expect("sidecar stdin was piped");
+        let (input, commands) = mpsc::channel::<Value>();
         let out = child.stdout.take().expect("sidecar stdout was piped");
         let (tx, events) = mpsc::channel();
+        let writer_ctx = ctx.clone();
+        let writer_events = tx.clone();
+        thread::spawn(move || {
+            for command in commands {
+                if writeln!(stdin, "{command}").is_err() {
+                    let _ = writer_events.send(json!({"type":"disconnected"}));
+                    writer_ctx.request_repaint();
+                    return;
+                }
+            }
+        });
         let ctx = ctx.clone();
         thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -89,15 +113,21 @@ impl Sidecar {
             ctx.request_repaint();
         });
         Ok(Self {
-            input,
+            input: Some(input),
             child,
             events,
         })
     }
 
     pub fn send(&mut self, command: &Value) -> io::Result<()> {
-        let input = self.input.as_mut().expect("sidecar stdin was piped");
-        writeln!(input, "{command}")
+        self.send_owned(command.clone())
+    }
+
+    pub fn send_owned(&mut self, command: Value) -> io::Result<()> {
+        let input = self.input.as_ref().expect("sidecar input is available");
+        input
+            .send(command)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Desktop bridge disconnected."))
     }
 }
 
@@ -105,5 +135,25 @@ impl Drop for Sidecar {
     fn drop(&mut self) {
         self.input.take();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod paths {
+    use super::*;
+
+    #[test]
+    fn packaged_node_is_resolved_beside_the_client() {
+        let root = Path::new("portable client");
+        let executable = root.join("t3-desktop-native.exe");
+        assert_eq!(
+            node_path(&executable, true),
+            root.join("desktop-runtime").join("node.exe")
+        );
+        assert_eq!(node_path(&executable, false), Path::new("node"));
+        assert_eq!(
+            script_path(&executable, false).unwrap(),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("backend.mjs")
+        );
     }
 }

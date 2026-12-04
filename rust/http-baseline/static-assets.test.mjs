@@ -28,6 +28,8 @@ const builtServer = resolve(
 const dist = join(repo, "apps", "web", "dist");
 const modifiedAt = new Date("2001-02-03T04:05:06Z");
 const indexHtml = `<!doctype html><p>${"migration fixture ".repeat(100)}</p>`;
+const settingsHtml = `<!doctype html><p>${"nested settings fixture ".repeat(100)}</p>`;
+const threadHtml = `<!doctype html><p>${"nested thread fixture ".repeat(100)}</p>`;
 const environmentId = "a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e";
 const threadId = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
 const nestedThreadId = "bf900912-bcb9-4b95-b9f0-22402c76a400";
@@ -153,15 +155,27 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(response.headers["last-modified"], modifiedAt.toUTCString(), encoding);
       assert.deepEqual(decode(await buffer(response)), expected, encoding);
     }
-    for (const path of ["/index.html", "/settings/general", `/${environmentId}/${threadId}`]) {
-      const page = await request(path, {
-        "accept-encoding": "gzip",
-        "if-none-match": "*",
-      });
+    for (const [path, html, method = "GET"] of [
+      ["/index.html", indexHtml],
+      ["/settings/general", indexHtml],
+      [`/${environmentId}/${threadId}`, indexHtml],
+      ["/settings/about", settingsHtml],
+      ["/settings/about/", settingsHtml, "HEAD"],
+      [`/threads/${environmentId}/${nestedThreadId}`, threadHtml],
+    ]) {
+      const head = method === "HEAD";
+      const page = await request(
+        path,
+        { "accept-encoding": head ? "identity" : "gzip", "if-none-match": "*" },
+        method,
+      );
       assert.equal(page.statusCode, 200, path);
       assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
-      assert.equal(page.headers["content-encoding"], "gzip");
-      assert.equal(page.headers["content-length"], undefined);
+      assert.equal(page.headers["content-encoding"], head ? undefined : "gzip");
+      assert.equal(
+        page.headers["content-length"],
+        head ? String(Buffer.byteLength(html)) : undefined,
+      );
       assert.equal(page.headers["cache-control"], "no-cache");
       assert.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
       assert.equal(page.headers["x-frame-options"], "DENY");
@@ -169,7 +183,8 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(page.headers.vary, "Accept-Encoding");
       assert.equal(page.headers.etag, undefined);
       assert.equal(page.headers["last-modified"], undefined);
-      assert.deepEqual(gunzipSync(await buffer(page)), Buffer.from(indexHtml), path);
+      const body = await buffer(page);
+      assert.deepEqual(head ? body : gunzipSync(body), Buffer.from(head ? "" : html), path);
     }
     for (const [path, mime, content] of unlistedAssets) {
       const unlisted = await request(path, { "accept-encoding": "identity" });
@@ -233,12 +248,9 @@ try {
   await mkdirFixture(join(dist, "threads", environmentId));
   await mkdirFixture(join(dist, "threads", environmentId, nestedThreadId));
   await writeFixture("index.html", indexHtml);
-  await writeFixture("settings/about/index.html", "<!doctype html><p>nested settings page</p>");
+  await writeFixture("settings/about/index.html", settingsHtml);
   await writeFixture("settings/custom.js", "console.log('custom settings asset');\n");
-  await writeFixture(
-    `threads/${environmentId}/${nestedThreadId}/index.html`,
-    "<!doctype html><p>nested thread page</p>",
-  );
+  await writeFixture(`threads/${environmentId}/${nestedThreadId}/index.html`, threadHtml);
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
   await writeFixture(webAssemblyPath.slice(1), binaryFixture);
@@ -336,7 +348,7 @@ try {
   assert.match(original, /\(36\/36\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
   assert.match(native, /36\/36 cases passed/);
-  assert.match(native, /\(7\/36\)/);
+  assert.match(native, /\(5\/36\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

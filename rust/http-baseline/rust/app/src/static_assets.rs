@@ -26,6 +26,7 @@ use crate::original::{self, Original};
 mod http_validators;
 
 const INDEX_HTML: &str = "index.html";
+const HTML_MIME: &str = "text/html; charset=utf-8";
 
 #[derive(Deserialize)]
 pub(crate) struct BuildDescription {
@@ -62,10 +63,7 @@ impl StaticAssets {
             .filter(|(path, mime)| safe_asset_path(path) && mime != "text/html")
             .filter_map(|(path, mime)| Some((path, HeaderValue::from_str(&mime).ok()?)))
             .collect();
-        files.insert(
-            INDEX_HTML.to_owned(),
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
+        files.insert(INDEX_HTML.to_owned(), HeaderValue::from_static(HTML_MIME));
         let unlisted_types = build
             .unlisted_types
             .into_iter()
@@ -109,29 +107,33 @@ impl StaticAssets {
     }
 
     async fn response(&self, requested: &str, head: bool, headers: &HeaderMap) -> Option<Response> {
-        let (relative, mime, immutable) = if let Some(mime) = self.files.get(requested) {
-            (requested, mime, requested != INDEX_HTML)
+        let (path, mime, immutable) = if let Some(mime) = self.files.get(requested) {
+            (self.root.join(requested), mime, requested != INDEX_HTML)
         } else if safe_asset_path(requested) {
             let extension = Path::new(requested)
                 .extension()?
                 .to_str()?
                 .to_ascii_lowercase();
-            (requested, self.unlisted_types.get(&extension)?, false)
-        } else if (is_settings_path(requested) || is_thread_path(requested))
-            // An actual nested page takes precedence over the SPA entry page.
-            && matches!(
-                fs::symlink_metadata(self.root.join(requested).join(INDEX_HTML)).await,
-                Err(error) if error.kind() == io::ErrorKind::NotFound
+            (
+                self.root.join(requested),
+                self.unlisted_types.get(&extension)?,
+                false,
             )
-        {
-            (INDEX_HTML, self.files.get(INDEX_HTML)?, false)
+        } else if is_settings_path(requested) || is_thread_path(requested) {
+            let nested = self.root.join(requested).join(INDEX_HTML);
+            let path = match fs::symlink_metadata(&nested).await {
+                Ok(info) if info.is_file() => nested,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => self.root.join(INDEX_HTML),
+                _ => return None,
+            };
+            (path, self.files.get(INDEX_HTML)?, false)
         } else {
             return None;
         };
         if !self.original.is_running() {
             return None;
         }
-        let path = fs::canonicalize(self.root.join(relative)).await.ok()?;
+        let path = fs::canonicalize(path).await.ok()?;
         if !path.starts_with(&self.root) || !fs::metadata(&path).await.ok()?.is_file() {
             return None;
         }
@@ -149,7 +151,7 @@ impl StaticAssets {
         let response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::CACHE_CONTROL, cache_control);
-        let response = if relative == INDEX_HTML {
+        let response = if mime == HTML_MIME {
             // The bundle URLs can change even when the HTML size and mtime match.
             response
                 .header(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")

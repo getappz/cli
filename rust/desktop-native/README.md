@@ -49,7 +49,7 @@ Choose an existing project and thread in the workspace selector. The example gra
 
 Use **Add project** to browse folders on the connected server with `filesystem:read`, then open or create the project. Sidebar search includes thread titles and message matches. Choosing a message match takes you to it in Chat. **Changes** reads the selected turn or thread checkpoint diff. Approval and question cards use the same request IDs and response permissions as the server.
 
-Select **Files** with a thread open to browse its server-side worktree. Expand a folder and select a text file to read it. Sessions with `filesystem:read` and `filesystem:write` can edit and select **Save**. Truncated previews and links that resolve outside the workspace are read-only. Unsaved edits stay in memory when switching files or threads. If the server copy changes, reload it to compare versions before saving.
+Select **Files** with a thread open to browse its server-side worktree. Expand a folder or search by filename, then select a text file to read it. The editor and tree sit side by side when the pane is wide enough. Sessions with `filesystem:read` and `filesystem:write` can edit and select **Save**. Truncated previews and links that resolve outside the workspace are read-only. Unsaved edits stay in memory when switching files or threads. If the server copy changes, reload it to compare versions before saving.
 
 With `orchestration:operate`, open **New thread** from the project sidebar. Compose the first message, choose a ready model, and select **Send**. Opening the composer leaves the server unchanged. The first send creates the thread and its message in one request. New threads use the project folder. The permissions menu uses the project or server default and shows provider-supported modes. Organization and folder restrictions are checked again on send.
 
@@ -110,11 +110,11 @@ Craft is pinned to `dfd48d5e` and its egui fork to `399fc6e0`, with egui/eframe 
 
 ## Native Settings
 
-Open **Settings** in the top bar. **Appearance** can follow the system or use light or dark mode. Apply saves the choice on this device. Replay keeps it in memory, and an explicit `T3_NATIVE_PROFILE_DIR` keeps it with that profile.
+Open **Settings** in the sidebar footer. General includes archive and unpin confirmations. **Appearance** can follow the system or use light or dark mode. Selecting a scheme applies and saves it on this device. Replay keeps it in memory, and an explicit `T3_NATIVE_PROFILE_DIR` keeps it with that profile.
 
 In **Project defaults**, choose **This server** or a project. Edit automatic pulls, removal of agent credits on merge, the default pull request merge method, and worktree submodules. **Use server default** clears an individual project override. **Save defaults** writes to the connected server with the active session’s permissions. Cancel drops the draft. A conflict or an unconfirmed save requires a reload. Run `node rust/desktop-native/external-workspace.test.mjs --settings-only` to exercise these operations in a disposable Replay profile.
 
-Appearance still lacks the original theme library and editor, typography, contrast, glass opacity, size and layout controls, math rendering, panel animations and environment identification. Thread and project settings still need model, fallback, effort, permission and workspace defaults, and multi-environment or grouped-checkout editing. Other original Settings routes awaiting native pages include General, Chat, Threads, Diffs, Worktrees, Source Control, Keybindings, Browser, Voice, Connections, Access, Devices, Secrets, Integrations, Scheduled Tasks, Snap Shot, Storage, Maintenance, Diagnostics, Labs, Beta, About and Open Source Licenses. Archived threads already have a separate native view.
+Appearance still lacks the original theme library and editor, typography, contrast, glass opacity, size and layout controls, math rendering, panel animations and environment identification. Thread and project settings still need model, fallback, effort, permission and workspace defaults, and multi-environment or grouped-checkout editing. Other original Settings routes awaiting native pages include the remaining General controls, Chat, Threads, Diffs, Worktrees, Source Control, Keybindings, Browser, Voice, Connections, Access, Devices, Secrets, Integrations, Scheduled Tasks, Snap Shot, Storage, Maintenance, Diagnostics, Labs, Beta, About and Open Source Licenses. Archived threads already have a separate native view.
 
 ## Workspace files
 
@@ -126,11 +126,15 @@ The Linux accessibility smoke requires Xvfb, dbus-run-session, Python D-Bus and 
 xvfb-run -a dbus-run-session -- python3 rust/desktop-native/native-window-smoke-linux.py /path/to/t3-desktop-native
 ```
 
+On a fresh server profile with a scratch workspace and an operating session, **Start without a project** opens a draft in **No project**. Cancelling leaves the project available. The first send creates the thread.
+
+Proposed plans appear in the conversation at their original position. Long plans collapse to a Markdown preview. Expand a plan, copy or download it, or choose **Save to workspace** when the server grants file writes. Remote workspace paths resolve against the selected thread’s worktree.
+
 ## Desktop parity
 
 The native client supports local and remote workspaces, project creation, thread search and rename, pin and unpin, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs, a text file editor with Markdown preview and multiple interactive terminal tabs. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
 
-The full Electron workflow still has open areas. These include rich file previews, browser preview, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, split terminal groups, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
+The full Electron workflow still has open areas. These include rich file previews, browser file transfers and Electron profile import, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, split terminal groups, keyboard and IME parity, and signed installers, upgrades and rollback. Windows and Linux are the current target platforms. Native accessibility, keyboard behavior and packaging still need broader coverage before a production cutover. macOS is deferred.
 
 ## Windows prototype baseline measurements
 

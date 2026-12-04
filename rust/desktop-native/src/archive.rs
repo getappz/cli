@@ -168,7 +168,7 @@ impl Panel {
         }
     }
 
-    pub fn sidebar(&mut self, ui: &mut egui::Ui) -> Option<Value> {
+    pub fn sidebar(&mut self, ui: &mut egui::Ui, require_confirmation: bool) -> Option<Value> {
         if ui
             .selectable_label(self.visible, "Archived threads")
             .clicked()
@@ -178,6 +178,9 @@ impl Panel {
             } else {
                 return Some(self.list());
             }
+        }
+        if !require_confirmation && let Some(target) = self.confirm.take() {
+            return self.start(target, false, false);
         }
         if let Some(target) = self.confirm.clone() {
             ui.group(|ui|{

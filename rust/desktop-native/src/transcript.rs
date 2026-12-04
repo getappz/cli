@@ -107,6 +107,7 @@ impl Prose {
 #[derive(PartialEq)]
 enum Block {
     Prose(Prose),
+    Table(Vec<Vec<Prose>>),
     Code { language: String, text: String },
     Rule,
 }
@@ -120,9 +121,24 @@ fn parse_blocks(source: &str, file_tasks: bool) -> Vec<Block> {
     let mut prose = Prose::default();
     let mut marks = Marks::default();
     let mut lists = Vec::<Option<u64>>::new();
-    let mut events = Parser::new_ext(source, Options::ENABLE_TASKLISTS).into_offset_iter();
+    let mut table = Vec::<Vec<Prose>>::new();
+    let mut events = Parser::new_ext(source, Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES)
+        .into_offset_iter();
     while let Some((event, range)) = events.next() {
         match event {
+            Event::Start(Tag::Table(_)) => prose.finish(&mut blocks),
+            Event::Start(Tag::TableHead) => {
+                marks.strong += 1;
+                table.push(Vec::new());
+            }
+            Event::End(TagEnd::TableHead) => marks.strong = marks.strong.saturating_sub(1),
+            Event::Start(Tag::TableRow) => table.push(Vec::new()),
+            Event::End(TagEnd::TableCell) => {
+                if let Some(row) = table.last_mut() {
+                    row.push(std::mem::take(&mut prose));
+                }
+            }
+            Event::End(TagEnd::Table) => blocks.push(Block::Table(std::mem::take(&mut table))),
             Event::Start(Tag::Heading { level, .. }) => {
                 prose.finish(&mut blocks);
                 prose.heading = level as u8;
@@ -271,6 +287,27 @@ impl Row {
                     p.show(ui);
                 }
             }
+            Block::Table(rows) => {
+                let cols = rows.first().map_or(1, |row| row.len().max(1));
+                let cell = ((width - 12.0 * cols.saturating_sub(1) as f32) / cols as f32).max(60.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("table-scroll")
+                    .show(ui, |ui| {
+                        egui::Grid::new(ui.scope_id().with("markdown-table"))
+                            .num_columns(cols)
+                            .min_col_width(cell)
+                            .max_col_width(cell)
+                            .spacing(egui::vec2(12.0, 7.0))
+                            .show(ui, |ui| {
+                                for row in rows {
+                                    for text in row {
+                                        text.show(ui);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
             Block::Code { language, text } => {
                 code_block(ui, language, text);
             }
@@ -374,15 +411,22 @@ impl Message {
                 .map_or("Proposed plan", |plan| plan.title.as_str()),
             other => other,
         };
-        ui.horizontal(|ui| {
-            ui.strong(role);
-            if self.role == "plan" && !self.plan_status.is_empty() && self.plan_status != "active" {
-                ui.weak(&self.plan_status);
-            }
-            if self.streaming {
-                ui.weak("Streaming");
-            }
-        });
+        if !matches!(self.role.as_str(), "assistant" | "user") || self.streaming {
+            ui.horizontal(|ui| {
+                if !matches!(self.role.as_str(), "assistant" | "user") {
+                    ui.strong(role);
+                }
+                if self.role == "plan"
+                    && !self.plan_status.is_empty()
+                    && self.plan_status != "active"
+                {
+                    ui.weak(&self.plan_status);
+                }
+                if self.streaming {
+                    ui.weak("Streaming");
+                }
+            });
+        }
         let visible = self
             .plan
             .as_mut()
@@ -603,27 +647,58 @@ impl Transcript {
         scroll.show(ui, |ui| {
             for (index, message) in self.messages.iter_mut().enumerate() {
                 if index > 0 {
-                    ui.separator();
+                    ui.add_space(16.0);
                 }
                 let key = egui::IdSalt::new((index, &message.id));
                 let row = ui.push_id(key, |ui| {
-                    if self.highlighted == Some(index) {
-                        ui.weak("Search result");
-                    }
-                    if let Some(save) = message.show(ui, &mut self.downloads, self.can_write) {
-                        self.save = Some(save);
-                        self.saved = None;
-                    }
-                    if let Some(thread) = thread {
-                        for attachment in &message.attachments {
-                            ui.push_id(egui::IdSalt::new(&attachment.id), |ui| {
-                                if let Some(command) =
-                                    self.images.show(ui, thread, &message.id, attachment)
-                                {
-                                    request = Some(command);
-                                }
-                            });
+                    let user = message.role == "user";
+                    let max_width = (ui.available_width() * 0.82).clamp(1.0, 592.0);
+                    let width = if user && message.attachments.is_empty() {
+                        ui.painter()
+                            .layout_no_wrap(
+                                message.text.clone(),
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                ui.visuals().text_color(),
+                            )
+                            .size()
+                            .x
+                            .clamp(1.0, max_width)
+                    } else {
+                        max_width
+                    };
+                    let mut render = |ui: &mut egui::Ui| {
+                        if self.highlighted == Some(index) {
+                            ui.weak("Search result");
                         }
+                        if let Some(save) = message.show(ui, &mut self.downloads, self.can_write) {
+                            self.save = Some(save);
+                            self.saved = None;
+                        }
+                        if let Some(thread) = thread {
+                            for attachment in &message.attachments {
+                                ui.push_id(egui::IdSalt::new(&attachment.id), |ui| {
+                                    if let Some(command) =
+                                        self.images.show(ui, thread, &message.id, attachment)
+                                    {
+                                        request = Some(command);
+                                    }
+                                });
+                            }
+                        }
+                    };
+                    if user {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            egui::Frame::new()
+                                .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+                                .inner_margin(10)
+                                .corner_radius(12)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(width);
+                                    ui.vertical(render);
+                                });
+                        });
+                    } else {
+                        render(ui);
                     }
                 });
                 if reveal == Some(index) {
@@ -682,6 +757,21 @@ mod tests {
         assert!(!transcript.reveal_message(Some("missing"), Some("not present")));
         transcript.clear();
         assert_eq!(transcript.highlighted, None);
+    }
+
+    #[test]
+    fn markdown_tables_keep_their_header_rows_and_inline_code() {
+        let mut blocks = parse(
+            "|Step|Tool|Result|\n|---|---|---|\n|Read|`read`|1 file|\n|Test|execute|12 passed|",
+        );
+        let Block::Table(rows) = blocks.remove(0) else {
+            panic!("expected a table")
+        };
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.len() == 3));
+        assert!(rows[0][0].spans[0].marks.strong > 0);
+        assert!(rows[1][1].spans[0].marks.code);
+        assert_eq!(rows[2][2].spans[0].text, "12 passed");
     }
 
     #[test]

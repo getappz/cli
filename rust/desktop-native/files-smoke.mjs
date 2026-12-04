@@ -39,6 +39,8 @@ export async function verifyFiles({ home, threadId, launch, issue }) {
       rootListing.entries?.some((row) => row.path === directory && row.kind === "directory"),
       rootListing.error,
     );
+    const matches = await file("search", "notes");
+    assert.ok(matches.entries?.some((entry) => entry.path === path), matches.error);
     const listing = await file("list", directory);
     assert.ok(
       listing.entries?.some((row) => row.path === path && row.kind === "file"),
@@ -65,6 +67,7 @@ export async function verifyFiles({ home, threadId, launch, issue }) {
     );
   });
   await withScopes([], async (file) => {
+    assert.ok((await file("search", "notes")).error);
     assert.ok((await file("list", "")).error);
     assert.ok((await file("read", path)).error);
   });

@@ -176,6 +176,19 @@ impl Browser {
         changed
     }
 
+    pub fn title_path(&self, thread: &str) -> Option<(&str, &str)> {
+        let Target::Thread { project, .. } = self.target.as_ref()? else {
+            return None;
+        };
+        let name = &self.projects.iter().find(|(id, _)| id == project)?.1;
+        let title = &self
+            .project_threads(project)
+            .iter()
+            .find(|(id, _)| id == thread)?
+            .1;
+        Some((name, title))
+    }
+
     pub fn project_threads(&self, project: &str) -> &[(String, String)] {
         self.threads_by_project
             .get(project)

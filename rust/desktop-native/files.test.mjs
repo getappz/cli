@@ -18,7 +18,7 @@ function fixture({
   const rpc = async (method, input) => {
     calls.push([method, input]);
     assert.equal(input.cwd, "server/worktree");
-    if (method === "projects.listEntries")
+    if (method === "projects.searchEntries" || method === "projects.listEntries")
       return {
         entries: [
           { kind: "file", path },
@@ -132,4 +132,16 @@ test("plan exports resolve selected server content, require write access and a r
     ],
   ]);
   assert.equal(results.at(-1).error, undefined);
+});
+
+test("file search uses selected cwd and ignores unsafe results", async () => {
+  const f = fixture();
+  assert.deepEqual((await f.cmd("search", { path: "notes" })).entries, [{ kind: "file", path }]);
+  assert.deepEqual(f.calls[0], [
+    "projects.searchEntries",
+    { cwd: "server/worktree", query: "notes", kind: "file", limit: 80 },
+  ]);
+  const denied = fixture({ scopes: [] });
+  assert.ok((await denied.cmd("search")).error);
+  assert.equal(denied.calls.length, 0);
 });

@@ -55,30 +55,48 @@ impl Start {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Value> {
-        ui.heading("What should we work on?");
-        ui.label(if self.available {
+    pub fn show(&mut self, ui: &mut egui::Ui) -> (bool, Option<Value>) {
+        ui.label(
+            egui::RichText::new("What should we work on?")
+                .size(30.0)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.weak(if self.available {
             "Add a project, or start without one."
         } else {
             "Add a project to start your first thread."
         });
         if let Some(error) = &self.error {
-            ui.label(error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if !self.available {
-            return None;
-        }
+        ui.add_space(20.0);
         let pending = self.is_pending();
-        ui.horizontal(|ui| {
-            let clicked = Button::new("Start without a project")
-                .enabled(!pending)
-                .show(ui)
-                .clicked();
-            if pending {
-                ui.spinner();
-            }
-            clicked.then(|| self.begin()).flatten()
-        })
+        let width: f32 = if self.available { 275.0 } else { 105.0 };
+        ui.allocate_ui_with_layout(
+            egui::vec2(width.min(ui.available_width()), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let add = ui
+                    .add_enabled(
+                        !pending,
+                        egui::Button::new(
+                            egui::RichText::new("Add project").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(31, 78, 211)),
+                    )
+                    .clicked();
+                let start = self.available
+                    && Button::new("Start without a project")
+                        .enabled(!pending)
+                        .show(ui)
+                        .clicked();
+                if pending {
+                    ui.spinner();
+                }
+                (add, start.then(|| self.begin()).flatten())
+            },
+        )
         .inner
     }
 }

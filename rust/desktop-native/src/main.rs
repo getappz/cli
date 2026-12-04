@@ -1,3 +1,4 @@
+mod appearance;
 #[path = "../approval-text/src/display.rs"]
 mod approval_text;
 mod approvals;
@@ -14,6 +15,7 @@ mod pins;
 #[allow(dead_code)]
 #[path = "../terminal-write/src/port.rs"]
 mod port;
+mod preview;
 mod project_folder;
 mod providers;
 mod questions;
@@ -87,6 +89,7 @@ struct Desktop {
     scope: u64,
     chat: transcript::Transcript,
     changes: diff::Panel,
+    preview: preview::Preview,
     files: files::Panel,
     confirm_file_exit: bool,
     approvals: approvals::Panel,
@@ -175,6 +178,7 @@ impl Desktop {
             scope: 0,
             chat: transcript::Transcript::default(),
             changes: diff::Panel::default(),
+            preview: preview::Preview::default(),
             files: Default::default(),
             confirm_file_exit: false,
             approvals: approvals::Panel::default(),
@@ -233,6 +237,7 @@ impl Desktop {
         self.questions.clear();
         self.chat.clear();
         self.changes.clear();
+        self.preview.clear();
         self.files = Default::default();
         self.draft.clear();
         self.images = attachments::Images::default();
@@ -323,6 +328,9 @@ impl Desktop {
         while let Some(msg) = self.backend.as_ref().and_then(|b| b.events.try_recv().ok()) {
             let v = &msg["value"];
             match msg["type"].as_str() {
+                Some(kind) if kind.starts_with("preview") => {
+                    self.preview.receive(ctx, kind, msg["threadId"].as_str(), v);
+                }
                 Some("ready") => {
                     self.bind_draft_scope(v["draftScope"].as_str(), ctx);
                     self.images.can_upload = v["canUpload"] == true;
@@ -353,6 +361,7 @@ impl Desktop {
                             self.questions.clear();
                             self.chat.clear();
                             self.changes.clear();
+                            self.preview.clear();
                             self.files.interrupt();
                             self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
                             self.opened = false;
@@ -386,6 +395,7 @@ impl Desktop {
                     self.search.reset();
                     self.search_reveal = None;
                     self.changes.clear();
+                    self.preview.clear();
                     self.files.interrupt();
                     self.folder.interrupt();
                     self.approvals.clear();
@@ -665,7 +675,7 @@ impl Desktop {
         }
     }
 
-    fn navigation(&mut self, ui: &mut egui::Ui) {
+    fn add_project_button(&mut self, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 !self.folder.visible && !self.new_thread.is_pending() && !self.scratch.is_pending(),
@@ -678,6 +688,26 @@ impl Desktop {
                 self.folder.interrupt();
             }
         }
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(5.0);
+        ui.label(egui::RichText::new("T3 Code").strong().size(16.0));
+        ui.add_space(16.0);
+        if self.browser.projects.is_empty() {
+            if let Some(search::Action::Query(query)) = self.search.show(ui, &self.browser.projects)
+            {
+                self.send("searchThreads", query);
+            }
+            ui.add_space(26.0);
+            ui.vertical_centered(|ui| {
+                ui.weak("No projects yet");
+                ui.add_space(5.0);
+                self.add_project_button(ui);
+            });
+            return;
+        }
+        self.add_project_button(ui);
         if self.folder.visible {
             return;
         }
@@ -691,7 +721,9 @@ impl Desktop {
         let mut rename_action = None;
         let mut new_project = None;
         let mut search_action = None;
-        if let Some(command) = self.archive.sidebar(ui)
+        if let Some(command) = self
+            .archive
+            .sidebar(ui, self.settings.confirm_thread_archive())
             && !self.write_command(&command)
         {
             self.archive = archive::Panel::default();
@@ -771,11 +803,16 @@ impl Desktop {
             }
             return;
         }
-        if let Some((thread, project, was_pinned)) = pin_action {
-            let cmd = self.pins.change(&thread, &project, was_pinned);
-            if !self.write_command(&cmd) {
-                self.pins = Default::default();
-            }
+        if let Some((thread, project, was_pinned)) = pin_action
+            && let Some(cmd) = self.pins.request_change(
+                &thread,
+                &project,
+                was_pinned,
+                self.settings.confirm_thread_unpin(),
+            )
+            && !self.write_command(&cmd)
+        {
+            self.pins = Default::default();
         }
         if let Some(action) = rename_action {
             match action {
@@ -880,7 +917,14 @@ impl Desktop {
         }
         if self.browser.selected().is_none() {
             if self.browser.projects.is_empty() && !self.folder.visible {
-                if let Some(command) = self.scratch.show(ui)
+                let (add, scratch) = self.scratch.show(ui);
+                if add {
+                    let command = self.folder.browse();
+                    if !self.write_command(&command) {
+                        self.folder.interrupt();
+                    }
+                }
+                if let Some(command) = scratch
                     && !self.write_command(&command)
                 {
                     self.scratch.interrupt();
@@ -891,109 +935,204 @@ impl Desktop {
             return;
         }
 
-        if let Some(command) = self.questions.show(ui, self.browser.selected())
-            && !self.write_command(&command)
-        {
-            self.questions.clear();
+        if self.benchmark.is_none() {
+            let drawer = ui.make_persistent_id((
+                "thread-terminal-drawer",
+                self.scope,
+                self.browser.selected(),
+            ));
+            let mut open = ui
+                .data(|data| data.get_temp::<bool>(drawer))
+                .unwrap_or(false);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.toggle_value(&mut open, "Terminal").changed() {
+                        ui.data_mut(|data| data.insert_temp(drawer, open));
+                    }
+                });
+            });
+            if open {
+                let height = (ui.available_height() * 0.35).clamp(76.0, 288.0);
+                egui::Panel::bottom(drawer)
+                    .exact_size(height)
+                    .show(ui, |ui| self.terminal_ui(ui));
+            }
         }
-        if let Some(command) = self.approvals.show(ui, self.browser.selected())
-            && !self.write_command(&command)
-        {
-            self.approvals.clear();
-        }
+
+        let area = ui.available_size();
+        let width = (area.x - 40.0).clamp(1.0, 744.0);
+        egui::Panel::bottom("thread-composer")
+            .default_size(112.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            let notices = (area.y * 0.30).min(220.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("composer-notices")
+                                .max_height(notices)
+                                .show(ui, |ui| {
+                                    if let Some(command) =
+                                        self.questions.show(ui, self.browser.selected())
+                                        && !self.write_command(&command)
+                                    {
+                                        self.questions.clear();
+                                    }
+                                    if let Some(command) =
+                                        self.approvals.show(ui, self.browser.selected())
+                                        && !self.write_command(&command)
+                                    {
+                                        self.approvals.clear();
+                                    }
+                                });
+                            self.chat_composer(ui);
+                            ui.add_space(16.0);
+                        },
+                    );
+                });
+            });
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.add_space(12.0);
+                    let offset = self.benchmark.as_ref().and_then(|b| b.offset());
+                    if let Some(request) = self.chat.show(ui, self.browser.selected(), offset)
+                        && !self.write_command(&request)
+                    {
+                        self.chat.images.cancel_request();
+                        self.chat.interrupt_plan_save();
+                    }
+                },
+            );
+        });
+    }
+
+    fn chat_composer(&mut self, ui: &mut egui::Ui) {
         use approvals::Compose;
         let question = self.questions.blocks_message();
         let mode = self.approvals.composer_mode();
-        let selected = self.browser.selected();
-        let has_images = selected.is_some_and(|thread| self.images.has_images(thread));
-        let loading = selected.is_some_and(|thread| self.images.loading(thread));
-        if let Some(thread) = selected {
-            self.images.show(
-                ui,
-                thread,
-                self.ready
-                    && self.browser.can_interact()
-                    && !self.browser.is_sending()
-                    && !question
-                    && matches!(mode, Compose::Message | Compose::Redirect),
-            );
-        }
-        ui.horizontal(|ui| {
-            let (hint, label) = match mode {
-                Compose::Message => ("Message this thread", "Send"),
-                Compose::Feedback => (
-                    "Send feedback to decline this request",
-                    "Decline with feedback",
-                ),
-                Compose::Redirect => (
-                    "Message to send after declining this thread’s pending approvals",
-                    "Decline and redirect",
-                ),
-                Compose::Waiting => ("Waiting for approval response", "Sending…"),
-                Compose::Blocked => ("Review pending approvals before sending", "Send"),
-            };
-            let entry = ui.add(
-                egui::TextEdit::multiline(&mut self.draft)
-                    .desired_rows(2)
-                    .return_key(egui::KeyboardShortcut::new(
-                        egui::Modifiers::SHIFT,
-                        Key::Enter,
-                    ))
-                    .hint_text(if question {
-                        "Answer the pending question above"
-                    } else {
-                        hint
-                    }),
-            );
-            if entry.changed() {
-                self.approvals.draft_changed();
-                self.browser.draft_edited(&self.draft);
-            }
-            let sending = self.browser.is_sending();
-            let can_send = self.ready
-                && ui.is_enabled()
-                && self.browser.can_interact()
-                && !sending
-                && !loading
-                && (!self.draft.trim().is_empty() || (has_images && mode == Compose::Message))
-                && (!has_images || mode == Compose::Feedback || self.images.can_upload)
-                && !question
-                && !matches!(mode, Compose::Waiting | Compose::Blocked);
-            if self.run_control.visible(self.browser.selected())
-                && (question
-                    || (self.draft.trim().is_empty() && !has_images && !loading && !sending))
-            {
-                if let Some(command) = self
-                    .run_control
-                    .button(ui, self.ready && self.browser.can_interact())
-                {
-                    self.write_command(&command);
+        let has_images = self
+            .browser
+            .selected()
+            .is_some_and(|thread| self.images.has_images(thread));
+        let loading = self
+            .browser
+            .selected()
+            .is_some_and(|thread| self.images.loading(thread));
+        let (hint, label) = match mode {
+            Compose::Message => ("Message this thread", "Send"),
+            Compose::Feedback => (
+                "Send feedback to decline this request",
+                "Decline with feedback",
+            ),
+            Compose::Redirect => (
+                "Message to send after declining this thread's pending approvals",
+                "Decline and redirect",
+            ),
+            Compose::Waiting => ("Waiting for approval response", "Sending…"),
+            Compose::Blocked => ("Review pending approvals before sending", "Send"),
+        };
+        let sending = self.browser.is_sending();
+        let can_edit = self.browser.can_interact() && !sending && !question;
+        let show_stop = self.run_control.visible(self.browser.selected())
+            && (question || (self.draft.trim().is_empty() && !has_images && !loading && !sending));
+        let label = if sending { "Sending…" } else { label };
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().panel_fill)
+            .inner_margin(12)
+            .corner_radius(12)
+            .show(ui, |ui| {
+                let entry = egui::ScrollArea::vertical()
+                    .id_salt("draft-scroll")
+                    .max_height(112.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.draft)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(2)
+                                .return_key(egui::KeyboardShortcut::new(
+                                    egui::Modifiers::SHIFT,
+                                    Key::Enter,
+                                ))
+                                .hint_text(if question {
+                                    "Answer the pending question above"
+                                } else {
+                                    hint
+                                }),
+                        )
+                    })
+                    .inner;
+                if entry.changed() {
+                    self.approvals.draft_changed();
+                    self.browser.draft_edited(&self.draft);
                 }
-                return;
-            }
-            let can_send = can_send && self.run_control.allows_send();
-            let button = ui.add_enabled(
-                can_send,
-                egui::Button::new(if sending { "Sending…" } else { label }),
-            );
-            if can_send && (button.clicked() || (entry.has_focus() && submit_enter(ui))) {
-                if mode == Compose::Message {
-                    self.send_draft(None);
-                } else if let Some(command) = self.approvals.submit_draft(&self.draft)
-                    && !self.write_command(&command)
-                {
-                    self.approvals.clear();
-                }
-                entry.request_focus();
-            }
-        });
-        let offset = self.benchmark.as_ref().and_then(|b| b.offset());
-        if let Some(request) = self.chat.show(ui, self.browser.selected(), offset)
-            && !self.write_command(&request)
-        {
-            self.chat.images.cancel_request();
-            self.chat.interrupt_plan_save();
-        }
+                ui.horizontal_top(|ui| {
+                    let action = if show_stop { "Stop" } else { label };
+                    let action_width = ui
+                        .painter()
+                        .layout_no_wrap(
+                            action.into(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        )
+                        .size()
+                        .x
+                        + 20.0;
+                    let attachments_width = (ui.available_width() - action_width).max(1.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(attachments_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(attachments_width);
+                            if let Some(thread) = self.browser.selected() {
+                                self.images.show(
+                                    ui,
+                                    thread,
+                                    can_edit
+                                        && matches!(mode, Compose::Message | Compose::Redirect),
+                                );
+                            }
+                        },
+                    );
+                    if show_stop {
+                        if let Some(command) =
+                            self.run_control.button(ui, self.browser.can_interact())
+                        {
+                            self.write_command(&command);
+                        }
+                        return;
+                    }
+                    let can_send = can_edit
+                        && ui.is_enabled()
+                        && !loading
+                        && (!self.draft.trim().is_empty()
+                            || (has_images && mode == Compose::Message))
+                        && (!has_images || mode == Compose::Feedback || self.images.can_upload)
+                        && !matches!(mode, Compose::Waiting | Compose::Blocked)
+                        && self.run_control.allows_send();
+                    let send = ui.add_enabled(can_send, egui::Button::new(label));
+                    if can_send && (send.clicked() || (entry.has_focus() && submit_enter(ui))) {
+                        if mode == Compose::Message {
+                            self.send_draft(None);
+                        } else if let Some(command) = self.approvals.submit_draft(&self.draft)
+                            && !self.write_command(&command)
+                        {
+                            self.approvals.clear();
+                        }
+                        entry.request_focus();
+                    }
+                });
+            });
     }
 
     fn terminal_ui(&mut self, ui: &mut egui::Ui) {
@@ -1082,9 +1221,10 @@ impl ShellApp for Desktop {
     }
 
     fn frame_input(&mut self) -> FrameInput {
-        FrameInput::new(self.settings.root())
+        FrameInput::new(appearance::root(self.settings.root()))
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
+        appearance::paint_root(ui);
         let started = std::time::Instant::now();
         self.pump(ui.ctx());
         if let Some(error) = self.browser.drafts.save(false) {
@@ -1144,78 +1284,54 @@ impl ShellApp for Desktop {
             self.benchmark = Some(b);
         }
         let open_settings = ui.input_mut(|input| shortcuts::take_settings(&mut input.events));
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Settings").clicked() || open_settings {
-                self.settings.visible = true;
-            }
-            if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
-            if self
-                .connection
-                .as_ref()
-                .is_some_and(|form| !form.is_editing())
+        self.settings.visible |= open_settings;
+        self.workspace(ui);
+        if self.settings.visible {
+            self.approvals.draft_changed();
+            if let Some(command) = self.settings.show(ui, &self.browser.projects, self.ready)
+                && !self.write_command(&command)
             {
-                if self.backend.is_none() && ui.button("Reconnect").clicked() {
-                    self.connect(ui.ctx());
-                }
-                if (self.ready || self.backend.is_none())
-                    && ui.button("Edit connection").clicked()
-                    && let Some(form) = &mut self.connection
-                {
-                    form.edit();
-                }
+                self.draft_scope = None;
+                self.settings.clear_connection();
             }
-            if !self.replay && !self.keyring.loading() && self.connection.is_none() {
-                if self.backend.is_none() && ui.button("Retry local server").clicked() {
-                    self.connect(ui.ctx());
-                }
-                if ui.button("Connect to server").clicked() {
-                    self.connection =
-                        connection_form::ConnectionForm::launch(true, false, None, None);
-                }
+        }
+        if let Some(b) = self.benchmark.as_mut() {
+            b.sample(started);
+        }
+    }
+}
+impl Desktop {
+    fn connection_menu(&mut self, ui: &mut egui::Ui) {
+        ui.weak(&self.status);
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|form| !form.is_editing())
+        {
+            if self.backend.is_none() && ui.button("Reconnect").clicked() {
+                self.connect(ui.ctx());
             }
-            if self.ready
-                && self.browser.can_interact()
-                && !self.new_thread.is_open()
-                && ui.selectable_label(self.changes.open, "Changes").clicked()
+            if (self.ready || self.backend.is_none())
+                && ui.button("Edit connection").clicked()
+                && let Some(form) = &mut self.connection
             {
-                self.changes.open = !self.changes.open;
-                self.files.open = false;
+                form.edit();
             }
-            if self.ready
-                && self.browser.can_interact()
-                && !self.new_thread.is_open()
-                && ui
-                    .selectable_label(
-                        self.files.open,
-                        if self.files.has_edits() {
-                            "Files •"
-                        } else {
-                            "Files"
-                        },
-                    )
-                    .clicked()
-            {
-                self.files.open = !self.files.open;
-                self.changes.open = false;
+        }
+        if !self.replay && !self.keyring.loading() && self.connection.is_none() {
+            if self.backend.is_none() && ui.button("Retry local server").clicked() {
+                self.connect(ui.ctx());
             }
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.small_button("Dismiss").clicked() {
-                    self.error = None;
-                }
+            if ui.button("Connect to server").clicked() {
+                self.connection = connection_form::ConnectionForm::launch(true, false, None, None);
             }
-        });
+        }
         if let Some(form) = &self.connection {
             if self.keyring.busy() {
                 ui.spinner();
                 ui.label("Accessing the operating system keyring…");
-                if self.keyring.loading() {
-                    if ui.button("Enter connection manually").clicked() {
-                        self.keyring.skip_load();
-                    }
-                    return;
+                if self.keyring.loading() && ui.button("Enter connection manually").clicked() {
+                    self.keyring.skip_load();
                 }
             } else if form.is_editing() || self.ready {
                 ui.horizontal(|ui| {
@@ -1242,15 +1358,41 @@ impl ShellApp for Desktop {
                 });
             }
         }
-        if self.settings.visible {
-            self.approvals.draft_changed();
-            if let Some(command) = self.settings.show(ui, &self.browser.projects, self.ready)
-                && !self.write_command(&command)
-            {
-                self.draft_scope = None;
-                self.settings.clear_connection();
+    }
+
+    fn workspace(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("project-navigation")
+            .default_size(256.0)
+            .size_range(180.0..=380.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .inner_margin(10),
+            )
+            .show(ui, |ui| {
+                egui::Panel::bottom("workspace-utilities")
+                    .frame(egui::Frame::new().inner_margin(4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Settings").clicked() {
+                                self.settings.visible = true;
+                            }
+                            ui.menu_button("Connection", |ui| self.connection_menu(ui));
+                        });
+                    });
+                if self.ready {
+                    self.navigation(ui);
+                } else {
+                    ui.weak(&self.status);
+                }
+            });
+        if let Some(error) = &self.error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            });
+            if ui.small_button("Dismiss").clicked() {
+                self.error = None;
             }
-            return;
         }
         if let Some(form) = &mut self.connection
             && form.is_editing()
@@ -1273,12 +1415,6 @@ impl ShellApp for Desktop {
                 self.connect(ui.ctx());
             }
             return;
-        }
-        if self.ready {
-            egui::Panel::left("project-navigation")
-                .default_size(232.0)
-                .size_range(160.0..=380.0)
-                .show(ui, |ui| self.navigation(ui));
         }
         if self.ready && self.folder.visible {
             self.approvals.draft_changed();
@@ -1311,6 +1447,80 @@ impl ShellApp for Desktop {
                     .is_some_and(|backend| backend.send_owned(command).is_ok())
             {
                 self.new_thread.interrupt();
+            }
+            return;
+        }
+        if self.browser.selected().is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(38.0);
+                ui.add_space(12.0);
+                if let Some((project, title)) = self
+                    .browser
+                    .selected()
+                    .and_then(|id| self.browser.title_path(id))
+                {
+                    let limit = (ui.available_width() - 250.0).clamp(90.0, 520.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(limit, 25.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(project).weak()).truncate(),
+                            );
+                            ui.weak("/");
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(title).strong()).truncate(),
+                            );
+                        },
+                    );
+                }
+                if self.ready
+                    && self.browser.can_interact()
+                    && !self.new_thread.is_open()
+                    && let Some(thread) = self.browser.selected()
+                    && ui
+                        .selectable_label(self.preview.visible(), "Browser preview")
+                        .clicked()
+                {
+                    let command = self.preview.toggle(thread);
+                    if !self.write_command(&command) {
+                        self.preview.clear();
+                    }
+                }
+                if self.ready
+                    && self.browser.can_interact()
+                    && !self.new_thread.is_open()
+                    && ui.selectable_label(self.changes.open, "Changes").clicked()
+                {
+                    self.changes.open = !self.changes.open;
+                    self.files.open = false;
+                }
+                if self.ready
+                    && self.browser.can_interact()
+                    && !self.new_thread.is_open()
+                    && ui
+                        .selectable_label(
+                            self.files.open,
+                            if self.files.has_edits() {
+                                "Files •"
+                            } else {
+                                "Files"
+                            },
+                        )
+                        .clicked()
+                {
+                    self.files.open = !self.files.open;
+                    self.changes.open = false;
+                }
+            });
+        }
+        if self.ready && self.browser.can_interact() && self.preview.visible() {
+            self.approvals.draft_changed();
+            for command in self.preview.show(ui) {
+                if !self.write_command(&command) {
+                    self.preview.clear();
+                    break;
+                }
             }
             return;
         }
@@ -1352,6 +1562,25 @@ impl ShellApp for Desktop {
                 self.files.interrupt();
             }
         }
+        if self.ready && self.browser.selected().is_none() && self.benchmark.is_none() {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.5 - 70.0).max(8.0));
+                self.chat_ui(ui);
+            });
+            return;
+        }
+        if self.benchmark.is_none() {
+            let scope = egui::IdSalt::new((self.scope, self.browser.selected()));
+            ui.push_id(scope, |ui| {
+                ui.add_enabled_ui(
+                    self.ready
+                        && self.browser.can_interact()
+                        && !self.archive.archiving(self.browser.selected()),
+                    |ui| self.chat_ui(ui),
+                );
+            });
+            return;
+        }
         let mut dock = self.dock.clone();
         DockArea::new(
             "T3 workspace",
@@ -1362,9 +1591,6 @@ impl ShellApp for Desktop {
         )
         .show(ui);
         self.dock = dock;
-        if let Some(b) = self.benchmark.as_mut() {
-            b.sample(started);
-        }
     }
 }
 impl DockPanels<bool> for Desktop {
@@ -1415,6 +1641,87 @@ mod connection_tests {
             "threads":[{"id":"a","title":"First","projectId":"p"},{"id":"b","title":"Second","projectId":"p"}],
             "selectedThreadId":id
         })).unwrap()
+    }
+
+    #[test]
+    fn active_thread_keeps_the_composer_low_and_the_terminal_closed_by_default() {
+        fn position(shape: &egui::Shape, name: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == name => Some(text.pos),
+                egui::Shape::Vec(children) => {
+                    children.iter().find_map(|shape| position(shape, name))
+                }
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let spec = AppSpec::new(
+            "t3.test.thread_layout",
+            "Thread layout",
+            Defaults::new([1100., 640.], [480., 320.]),
+        );
+        craft_ui_shell::install(
+            &ctx,
+            craft_ui_shell::InstallSpec::new(spec.shell_info, spec.window_system),
+        )
+        .unwrap();
+        let mut app = Desktop::initial(None, false);
+        app.ready = true;
+        app.browser.update(directory("a"), &mut app.draft);
+        app.approvals.update("a", &json!([])).unwrap();
+        app.chat
+            .update(&json!([
+                {"id":"prompt","role":"user","text":"Prompt for layout"},
+                {"id":"reply","role":"assistant","text":"Reply for layout"}
+            ]))
+            .unwrap();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            craft_ui_shell::shell::embed::before_input(&ctx, |_| app.frame_input());
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 640.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui),
+            );
+            output.textures_delta.clear();
+        }
+        let rendered = |name| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| position(&shape.shape, name))
+        };
+        fn collect(shape: &egui::Shape, found: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => found.push((text.galley.job.text.clone(), text.pos)),
+                egui::Shape::Vec(children) => {
+                    children.iter().for_each(|shape| collect(shape, found))
+                }
+                _ => {}
+            }
+        }
+        let input = rendered("Send").unwrap_or_else(|| {
+            let mut found = Vec::new();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut found);
+            }
+            panic!("missing Send paint shape: {found:?}");
+        });
+        let prompt = rendered("Prompt for layout").expect("the user turn renders");
+        let reply = rendered("Reply for layout").expect("the assistant turn renders");
+        assert!(
+            (480.0..625.0).contains(&input.y) && input.y > reply.y + 80.0,
+            "the composer stays at the bottom"
+        );
+        assert!(prompt.x > reply.x + 60.0, "user turns align to the right");
+        assert!(rendered("Terminal").is_some());
+        assert!(rendered("New terminal").is_none());
     }
 
     #[test]

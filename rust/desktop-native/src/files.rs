@@ -148,6 +148,10 @@ pub struct Panel {
     expanded: HashSet<String>,
     cached_rows: Option<std::sync::Arc<Rows>>,
     selection: Selection<String>,
+    query: String,
+    matches: Vec<Entry>,
+    search_due: Option<std::time::Instant>,
+    more_matches: bool,
     requests: HashMap<String, Request>,
     path: Option<String>,
     doc: Option<Document>,
@@ -249,6 +253,10 @@ impl Panel {
             return;
         }
         match request.op {
+            "search" => {
+                self.matches = Vec::<Entry>::deserialize(&value["entries"]).unwrap_or_default();
+                self.more_matches = value["truncated"] == true;
+            }
             "list" => match Vec::<Entry>::deserialize(&value["entries"]) {
                 Ok(entries) => {
                     if value["truncated"] == true {
@@ -395,18 +403,44 @@ impl Panel {
         None
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Value> {
-        ui.heading("Files");
-        if self.thread.is_empty() {
-            ui.spinner();
-            return None;
+    fn explorer(&mut self, ui: &mut egui::Ui, compact: bool) -> Option<Value> {
+        let (changed, reload) = ui
+            .horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Search files")
+                        .char_limit(256)
+                        .desired_width((ui.available_width() - 95.0).max(35.0)),
+                );
+                (field.changed(), ui.small_button("Refresh tree").clicked())
+            })
+            .inner;
+        if changed || (reload && !self.query.trim().is_empty()) {
+            self.requests.retain(|_, r| r.op != "search");
+            self.matches.clear();
+            self.more_matches = false;
+            self.error = None;
+            self.search_due =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(160));
         }
-        if !self.access.read {
-            ui.weak("This session cannot read workspace files.");
-            return None;
+        let query = self.query.trim();
+        if !query.is_empty()
+            && let Some(due) = self.search_due
+        {
+            if due <= std::time::Instant::now() {
+                self.search_due = None;
+                let query = query
+                    .chars()
+                    .scan(0, |n, ch| {
+                        *n += ch.len_utf16();
+                        (*n <= 256).then_some(ch)
+                    })
+                    .collect::<String>();
+                return Some(self.request("search", &query));
+            }
+            ui.ctx()
+                .request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
         }
-        ui.weak(path_label(&self.access.cwd));
-        let reload = ui.small_button("Refresh tree").clicked();
         if reload {
             self.cached_rows = None;
             self.directories.clear();
@@ -428,14 +462,80 @@ impl Panel {
             ui.weak("Some directory entries were omitted by the server.");
         }
         let available = ui.available_height();
-        let height = if self.path.is_some() {
+        let height = if compact {
             (available * 0.32).clamp(75.0, 240.0)
         } else {
             available.max(75.) - 32.
         };
-        let command = ui
-            .allocate_ui(egui::vec2(ui.available_width(), height), |ui| self.tree(ui))
-            .inner;
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+            if self.query.trim().is_empty() {
+                return self.tree(ui);
+            }
+            if self.search_due.is_some() || self.requests.values().any(|r| r.op == "search") {
+                ui.spinner();
+            } else if self.matches.is_empty() && self.error.is_none() {
+                ui.weak("No matching files");
+            }
+            let clicked = egui::ScrollArea::vertical()
+                .id_salt("file-results")
+                .max_height(height)
+                .show(ui, |ui| {
+                    let mut clicked = None;
+                    for entry in &self.matches {
+                        if ui
+                            .selectable_label(
+                                self.path.as_deref() == Some(&entry.path),
+                                path_label(&entry.path),
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(entry.path.clone());
+                        }
+                    }
+                    if self.more_matches {
+                        ui.weak("Refine your search to see more files.");
+                    }
+                    clicked
+                })
+                .inner;
+            clicked.map(|path| self.open_file(&path))
+        })
+        .inner
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Value> {
+        ui.add_space(6.0);
+        let name = self
+            .access
+            .cwd
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        ui.horizontal(|ui| {
+            ui.strong("Files");
+            ui.label(egui::RichText::new(path_label(name)).weak())
+                .on_hover_text(path_label(&self.access.cwd));
+        });
+        ui.add_space(4.0);
+        if self.thread.is_empty() {
+            ui.spinner();
+            return None;
+        }
+        if !self.access.read {
+            ui.weak("This session cannot read workspace files.");
+            return None;
+        }
+        let side_by_side = self.path.is_some() && ui.available_width() >= 400.0;
+        let command = if side_by_side {
+            egui::Panel::right("file-explorer-tree")
+                .default_size((ui.available_width() * 0.42).min(250.0))
+                .size_range(145.0..=320.0)
+                .show(ui, |ui| self.explorer(ui, false))
+                .inner
+        } else {
+            self.explorer(ui, self.path.is_some())
+        };
         if command.is_some() {
             return command;
         }
@@ -462,16 +562,20 @@ impl Panel {
         }
         let path = self.path.clone()?;
         ui.separator();
-        ui.strong(path_label(&path));
         let saving = self.pending("save", &path);
         if self.pending("read", &path) {
             ui.weak("Reading file…");
             return None;
         }
-        if ui
-            .add_enabled(!saving, egui::Button::new("Reload from server"))
-            .clicked()
-        {
+        let reload = ui
+            .horizontal_wrapped(|ui| {
+                ui.strong(path_label(&path));
+                ui.add_enabled(!saving, egui::Button::new("Reload").small())
+                    .on_hover_text("Reload from server")
+                    .clicked()
+            })
+            .inner;
+        if reload {
             return Some(self.open_file(&path));
         }
         let key = self.key(&path);
@@ -530,7 +634,7 @@ impl Panel {
             save = ui
                 .add_enabled(
                     writable && doc.draft.dirty() && !saving,
-                    egui::Button::new(if saving { "Saving…" } else { "Save" }),
+                    egui::Button::new(if saving { "Saving…" } else { "Save" }).small(),
                 )
                 .clicked();
         });
@@ -557,9 +661,9 @@ impl Panel {
         if can_preview
             && ui
                 .button(if rendered {
-                    "Show markdown source"
+                    "Show source"
                 } else {
-                    "Show rendered markdown"
+                    "Preview markdown"
                 })
                 .clicked()
         {
@@ -704,7 +808,7 @@ mod tests {
         let (view, _) = frame(&mut panel, vec![]);
         let toggle = view
             .iter()
-            .find_map(|s| center(&s.shape, "Show rendered markdown"))
+            .find_map(|s| center(&s.shape, "Preview markdown"))
             .unwrap();
         assert!(click(&mut panel, toggle).is_none());
         let (view, _) = frame(&mut panel, vec![]);
@@ -730,7 +834,7 @@ mod tests {
         let (view, _) = frame(&mut panel, vec![]);
         let toggle = view
             .iter()
-            .find_map(|s| center(&s.shape, "Show markdown source"))
+            .find_map(|s| center(&s.shape, "Show source"))
             .unwrap();
         assert!(click(&mut panel, toggle).is_none());
         frame(&mut panel, vec![]);

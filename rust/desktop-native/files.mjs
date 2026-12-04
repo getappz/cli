@@ -74,6 +74,23 @@ export function workspaceFiles(cwd, scopes, signal, rpc, emit, planContents) {
         return;
       }
       if (!access.read) fail("This session cannot read workspace files.");
+      if (op === "search") {
+        if (typeof path !== "string" || !path.trim() || path.length > 256)
+          fail("Invalid file search.");
+        const result = await rpc("projects.searchEntries", {
+          cwd,
+          query: path,
+          kind: "file",
+          limit: 80,
+        });
+        reply({
+          entries: result.entries
+            .filter((entry) => entry.kind === "file" && relative(entry.path))
+            .slice(0, 80),
+          truncated: result.truncated,
+        });
+        return;
+      }
       if (!(op === "list" && path === "") && !relative(path)) fail("Invalid workspace path.");
       if (op === "list") {
         /** @type {import("@t3tools/contracts").ProjectListEntriesResult} */

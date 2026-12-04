@@ -20,6 +20,7 @@ pub struct Pins {
     visible: std::collections::HashSet<String>,
     pending: Option<(String, Change)>,
     undo: Option<Change>,
+    confirm: Option<(String, String)>,
 }
 impl Pins {
     pub fn receive(&mut self, value: &Value) {
@@ -54,6 +55,20 @@ impl Pins {
         ));
         cmd
     }
+    pub fn request_change(
+        &mut self,
+        thread: &str,
+        project: &str,
+        pinned: bool,
+        confirm_unpin: bool,
+    ) -> Option<Value> {
+        if pinned && confirm_unpin {
+            self.confirm = Some((thread.to_owned(), project.to_owned()));
+            return None;
+        }
+        Some(self.change(thread, project, pinned))
+    }
+
     pub fn result(&mut self, value: &Value) -> Option<String> {
         if !self
             .pending
@@ -71,6 +86,25 @@ impl Pins {
         }
     }
     pub fn undo(&mut self, ui: &mut eframe::egui::Ui) -> Option<Value> {
+        if let Some((thread, project)) = self.confirm.take() {
+            if self.is_pinned(&thread) && !self.pending() {
+                let response = ui
+                    .horizontal(|ui| {
+                        (
+                            ui.button("Confirm unpin").clicked(),
+                            ui.button("Cancel").clicked(),
+                        )
+                    })
+                    .inner;
+                if response.0 {
+                    return Some(self.change(&thread, &project, true));
+                }
+                if !response.1 {
+                    self.confirm = Some((thread, project));
+                }
+            }
+            return None;
+        }
         let change = self.undo.as_ref()?;
         let mut result = None;
         ui.horizontal(|ui| {
@@ -92,5 +126,22 @@ impl Pins {
         let undo = result?;
         let change = self.undo.take()?;
         undo.then(|| self.change(&change.thread, &change.project, !change.was_pinned))
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    #[test]
+    fn confirmation_only_delays_unpin() {
+        let mut pins = Pins::default();
+        assert!(pins.request_change("a", "p", true, true).is_none());
+        assert!(!pins.pending());
+        assert!(pins.request_change("a", "p", false, true).is_some());
+        assert!(
+            Pins::default()
+                .request_change("a", "p", true, false)
+                .is_some()
+        );
     }
 }

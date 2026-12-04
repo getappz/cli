@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use async_compression::{Level, tokio::bufread::GzipEncoder};
+use async_compression::{
+    Level,
+    tokio::bufread::{BrotliEncoder, GzipEncoder, ZlibEncoder},
+};
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -132,13 +135,16 @@ impl StaticAssets {
             && let Some(encoding) = content_encoding(headers)?
         {
             // Keep the compressed length unknown so Axum omits Content-Length.
-            let body = match (head, encoding) {
-                (true, _) => Body::from_stream(empty::<Result<Bytes, io::Error>>()),
-                (false, "gzip") => stream_body(GzipEncoder::with_quality(
-                    BufReader::new(file.take(len)),
-                    Level::Precise(6),
-                )),
-                _ => return None,
+            let body = if head {
+                Body::from_stream(empty::<Result<Bytes, io::Error>>())
+            } else {
+                let reader = BufReader::new(file.take(len));
+                match encoding {
+                    "br" => stream_body(BrotliEncoder::with_quality(reader, Level::Precise(4))),
+                    "gzip" => stream_body(GzipEncoder::with_quality(reader, Level::Precise(6))),
+                    "deflate" => stream_body(ZlibEncoder::with_quality(reader, Level::Precise(6))),
+                    _ => return None,
+                }
             };
             return response
                 .header(header::CONTENT_ENCODING, encoding)

@@ -12,7 +12,6 @@
 {"name":"static-stream-encoding-excluded","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip, GZIP;q=0, *;q=0"}}
 {"name":"static-stream-encoding-malformed","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"br, gzip;q=1.001"}}
 {"name":"static-stream-encoding-unsupported","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"zstd, foo+bar; q=1."}}
-{"name":"static-compression","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"br"}}
 {"name":"static-revalidation","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"*"}}
 {"name":"static-unlisted","method":"GET","path":"/assets/migration-unlisted-12345678.js"}
 {"name":"static-spa","method":"GET","path":"/"}

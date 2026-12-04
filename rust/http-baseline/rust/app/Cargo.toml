@@ -10,7 +10,7 @@ name = "t3-migration-baseline"
 path = "src/main.rs"
 
 [dependencies]
-async-compression = { version = "0.4", default-features = false, features = ["gzip", "tokio"] }
+async-compression = { version = "0.4", default-features = false, features = ["brotli", "gzip", "tokio", "zlib"] }
 axum = "0.8"
 futures-util = { version = "0.3", default-features = false }
 httpdate = "1"

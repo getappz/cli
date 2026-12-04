@@ -12,11 +12,14 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { get } from "node:http";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const builtServer = resolve(
@@ -70,20 +73,20 @@ async function rustAnything(args, context) {
   return stdout;
 }
 
-async function checkGzip(replayDir) {
+async function checkCompressedAssets(replayDir, mode) {
   const reservation = createServer().listen(0, "127.0.0.1");
   await once(reservation, "listening");
   const { port } = reservation.address();
   reservation.close();
   await once(reservation, "close");
 
-  const fallbackLog = join(replayDir, "gzip-fallback.log");
+  const fallbackLog = join(replayDir, `${mode}-compression-fallback.log`);
   const child = spawn(builtServer, {
     cwd: repo,
     env: replayEnv({
       PORT: String(port),
       RUST_ANYTHING_FALLBACK_LOG: fallbackLog,
-      RUST_ANYTHING_UNIT_STATIC_ASSETS: "",
+      RUST_ANYTHING_UNIT_STATIC_ASSETS: mode === "original" ? mode : "",
     }),
     stdio: "ignore",
     windowsHide: true,
@@ -92,22 +95,48 @@ async function checkGzip(replayDir) {
   void exited.catch(() => {});
   try {
     const url = `http://127.0.0.1:${port}/assets/migration-large-12345678.js`;
+    const request = async (encoding) => {
+      const [response] = await once(
+        get(url, {
+          headers: { "accept-encoding": encoding },
+          signal: AbortSignal.timeout(2_000),
+        }),
+        "response",
+      );
+      return response;
+    };
     const deadline = Date.now() + 180_000;
-    let response;
-    while (!response && Date.now() < deadline && child.exitCode === null) {
-      response = await fetch(url, {
-        headers: { "accept-encoding": "gzip" },
-        signal: AbortSignal.timeout(2_000),
-      }).catch(() => undefined);
-      if (!response) await sleep(100);
+    let gzip;
+    while (!gzip && Date.now() < deadline && child.exitCode === null) {
+      gzip = await request("gzip").catch(() => undefined);
+      if (!gzip) await sleep(100);
     }
-    assert.ok(response, "the test server must start");
-    assert.equal(response.status, 200);
-    assert.equal(response.headers.get("content-encoding"), "gzip");
-    assert.equal(response.headers.get("content-length"), null);
-    assert.equal(response.headers.get("vary"), "Accept-Encoding");
-    assert.equal(await response.text(), largeAsset);
-    assert.equal(await readFile(fallbackLog, "utf8"), "", "gzip GET must be served by Rust");
+    assert.ok(gzip, "the test server must start");
+    const expected = Buffer.from(largeAsset);
+    for (const [encoding, decode] of Object.entries({
+      gzip: gunzipSync,
+      br: brotliDecompressSync,
+      deflate: inflateSync,
+    })) {
+      const response = encoding === "gzip" ? gzip : await request(encoding);
+      assert.equal(response.statusCode, 200, encoding);
+      assert.equal(response.headers["content-encoding"], encoding);
+      assert.equal(response.headers["content-length"], undefined, encoding);
+      assert.equal(response.headers["vary"], "Accept-Encoding", encoding);
+      assert.equal(
+        response.headers.etag,
+        `W/"${expected.length.toString(16)}-${modifiedAt.getTime().toString(16)}"`,
+      );
+      assert.equal(response.headers["last-modified"], modifiedAt.toUTCString(), encoding);
+      assert.deepEqual(decode(await buffer(response)), expected, encoding);
+    }
+    if (mode === "rust") {
+      assert.equal(
+        await readFile(fallbackLog, "utf8"),
+        "",
+        "compressed GETs must be served by Rust",
+      );
+    }
   } finally {
     child.kill();
     await exited;
@@ -142,8 +171,9 @@ try {
   const scratch = join(repo, ".t3");
   await mkdir(scratch, { recursive: true });
   const replayDir = await mkdtemp(join(scratch, "migration-static-replay-"));
-  // Gzip encoder output can differ while decoding to the same bytes.
-  await checkGzip(replayDir);
+  // Encoded bytes can differ between compressors for the same asset.
+  await checkCompressedAssets(replayDir, "rust");
+  await checkCompressedAssets(replayDir, "original");
   const launcher = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
   await rustAnything([
     "app",
@@ -189,11 +219,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /26\/26 cases passed/);
-  assert.match(original, /\(26\/26\)/);
+  assert.match(original, /25\/25 cases passed/);
+  assert.match(original, /\(25\/25\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /26\/26 cases passed/);
-  assert.match(native, /\(5\/26\)/);
+  assert.match(native, /25\/25 cases passed/);
+  assert.match(native, /\(4\/25\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

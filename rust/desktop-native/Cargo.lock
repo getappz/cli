@@ -4209,6 +4209,7 @@ dependencies = [
  "craft-ui-patterns",
  "craft-ui-shell",
  "eframe",
+ "serde",
  "serde_json",
  "vt100",
 ]

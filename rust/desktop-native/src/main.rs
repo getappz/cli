@@ -2,24 +2,21 @@ mod bench;
 #[allow(dead_code)]
 #[path = "../terminal-write/src/port.rs"]
 mod port;
+mod sidecar;
+mod terminal_view;
+mod workspace;
+use craft_behavior::dock::{Layout, Node, Workspace};
 use craft_behavior::placement::Defaults;
+use craft_ui_patterns::patterns::dock::DockArea;
+use craft_ui_shell::contract::{Bind, BodyCx, PlainData, Tracked};
+use craft_ui_shell::docking::{DockConfig, DockPanels, PanelSpec, PanelSpecs};
 use craft_ui_shell::{
     runtime::frame::FrameInput,
     shell::app::{self, AppSpec, ShellApp},
 };
-use eframe::egui::{self, Event, Key};
+use eframe::egui::{self, Key};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Command, Stdio},
-    sync::mpsc,
-    thread,
-};
-
-use craft_behavior::dock::{Layout, Node, Workspace};
-use craft_ui_patterns::patterns::dock::DockArea;
-use craft_ui_shell::contract::{Bind, BodyCx, PlainData, Tracked};
-use craft_ui_shell::docking::{DockConfig, DockPanels, PanelSpec, PanelSpecs};
 use std::sync::Arc;
 
 struct Specs;
@@ -30,11 +27,12 @@ impl PanelSpecs<bool> for Specs {
     }
 }
 struct Desktop {
-    input: Option<std::process::ChildStdin>,
-    child: Option<std::process::Child>,
-    events: mpsc::Receiver<Value>,
+    backend: Option<sidecar::Sidecar>,
+    external: bool,
     chat: Vec<String>,
     draft: String,
+    browser: workspace::Browser,
+    error: Option<String>,
     dock: Arc<Workspace<bool>>,
     screen: vt100::Parser,
     size: (u16, u16),
@@ -47,44 +45,17 @@ struct Desktop {
 
 impl Desktop {
     fn new(ctx: &egui::Context) -> Self {
-        let (tx, events) = mpsc::channel();
-        let mut command = Command::new("node");
-        command
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/backend.mjs"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let mut child = command.spawn();
-        let status = match &child {
-            Ok(_) => "Starting isolated T3 server…".into(),
-            Err(e) => e.to_string(),
-        };
-        let input = child.as_mut().ok().and_then(|p| p.stdin.take());
-        if let Some(out) = child.as_mut().ok().and_then(|p| p.stdout.take()) {
-            let ctx = ctx.clone();
-            thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    if let Ok(msg) = serde_json::from_str(&line) {
-                        if tx.send(msg).is_err() {
-                            return;
-                        }
-                        ctx.request_repaint();
-                    }
-                }
-                let _ = tx.send(json!({"type":"error","value":"Backend disconnected"}));
-                ctx.request_repaint();
-            });
-        }
-        Self {
-            input,
-            child: child.ok(),
-            events,
+        let benchmark = std::env::args().any(|arg| arg == "--benchmark");
+        let external = !benchmark
+            && (std::env::var_os("T3_NATIVE_SERVER_URL").is_some()
+                || std::env::var_os("T3_NATIVE_SESSION_TOKEN").is_some());
+        let mut desktop = Self {
+            backend: None,
+            external,
             chat: vec![],
             draft: String::new(),
+            browser: workspace::Browser::default(),
+            error: None,
             dock: Arc::new(Workspace::new(Layout::new(
                 Some(Node::tabs(vec![false, true], 0)),
                 vec![],
@@ -94,29 +65,120 @@ impl Desktop {
             opened: false,
             opening: false,
             ready: false,
-            status,
-            benchmark: std::env::args()
-                .any(|a| a == "--benchmark")
-                .then(bench::Workload::new),
-        }
+            status: String::new(),
+            benchmark: benchmark.then(bench::Workload::new),
+        };
+        desktop.connect(ctx);
+        desktop
     }
 
-    fn send(&mut self, kind: &str, value: Value) {
-        if let Some(input) = &mut self.input {
-            if let Err(e) = writeln!(input, "{}", json!({"type":kind,"value":value})) {
-                self.status = e.to_string();
+    fn connect(&mut self, ctx: &egui::Context) {
+        self.ready = false;
+        self.opened = false;
+        self.opening = false;
+        self.error = None;
+        self.browser.pending = None;
+        self.status = if self.external {
+            "Connecting to T3 server…"
+        } else {
+            "Starting isolated T3 server…"
+        }
+        .into();
+        match sidecar::Sidecar::start(ctx, self.benchmark.is_some()) {
+            Ok(backend) => self.backend = Some(backend),
+            Err(e) => {
+                self.status = "Disconnected".into();
+                self.error = Some(e.to_string());
             }
         }
     }
 
+    fn send(&mut self, kind: &str, value: Value) -> bool {
+        let mut command = json!({"type":kind,"value":value});
+        if matches!(kind, "send" | "open" | "write" | "resize" | "close") {
+            if !self.ready || !self.browser.can_interact() {
+                return false;
+            }
+            command["threadId"] = json!(self.browser.selected());
+        }
+        self.write_command(&command)
+    }
+
+    fn write_command(&mut self, command: &Value) -> bool {
+        let Some(backend) = &mut self.backend else {
+            return false;
+        };
+        if let Err(e) = backend.send(command) {
+            self.ready = false;
+            self.error = Some(e.to_string());
+            return false;
+        }
+        true
+    }
+
     fn pump(&mut self) {
-        for msg in self.events.try_iter() {
+        while let Some(msg) = self.backend.as_ref().and_then(|b| b.events.try_recv().ok()) {
             let v = &msg["value"];
             match msg["type"].as_str() {
                 Some("ready") => {
-                    self.ready = true;
-                    self.status = "Replay connected".into();
+                    self.status = if v["mode"] == "existing" {
+                        format!(
+                            "Connected to {}",
+                            v["origin"].as_str().unwrap_or("T3 server")
+                        )
+                    } else {
+                        "Replay connected".into()
+                    };
                 }
+                Some("workspace") => match workspace::Directory::deserialize(v) {
+                    Ok(directory) => {
+                        let restore = if self.external && !self.ready {
+                            self.browser.restore_candidate(&directory)
+                        } else {
+                            None
+                        };
+                        self.ready = true;
+                        if self.browser.update(directory, &mut self.draft) {
+                            self.chat.clear();
+                            self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
+                            self.opened = false;
+                            self.opening = false;
+                        }
+                        if let Some(id) = restore {
+                            self.select(id);
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("Invalid workspace: {e}")),
+                },
+                Some("disconnected") => {
+                    self.backend = None;
+                    self.ready = false;
+                    self.opening = false;
+                    self.status = "Disconnected".into();
+                    if self.browser.disconnect() {
+                        self.error = Some(
+                            "Send was not confirmed. Check the thread before retrying.".into(),
+                        );
+                    }
+                }
+                Some("sendResult") => match workspace::SendResult::deserialize(v) {
+                    Ok(result) => {
+                        if self.browser.finish_send(
+                            &result.thread_id,
+                            &result.request_id,
+                            result.ok,
+                            &mut self.draft,
+                        ) && !result.ok
+                        {
+                            self.error = Some(
+                                result
+                                    .error
+                                    .unwrap_or_else(|| "Send was not confirmed.".into()),
+                            );
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("Invalid send acknowledgement: {e}")),
+                },
                 Some("chat") => {
                     self.chat.clear();
                     for m in v.as_array().into_iter().flatten() {
@@ -140,23 +202,36 @@ impl Desktop {
                 }
                 Some("error") => {
                     self.opening = false;
-                    self.status = v.as_str().unwrap_or("Backend error").into();
+                    self.browser.pending = None;
+                    self.error = Some(v.as_str().unwrap_or("Backend error").into());
                 }
                 _ => {}
             }
         }
     }
 
+    fn select(&mut self, id: String) {
+        if self.send("select", json!(id)) {
+            self.browser.pending = Some(id);
+        }
+    }
+
     fn chat_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let entry =
-                ui.add(egui::TextEdit::singleline(&mut self.draft).hint_text("Message Replay"));
-            if (ui.button("Send").clicked()
-                || (entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
-                && !self.draft.trim().is_empty()
+            let entry = ui
+                .add(egui::TextEdit::singleline(&mut self.draft).hint_text("Message this thread"));
+            if entry.changed() {
+                self.browser.draft_edited();
+            }
+            let sending = self.browser.is_sending();
+            let can_send = self.ready && !sending && !self.draft.trim().is_empty();
+            let button = ui.add_enabled(can_send, egui::Button::new(if sending { "Sending…" } else { "Send" }));
+            if can_send && (button.clicked() || (entry.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
+                && let Some(request_id) = self.browser.begin_send()
             {
-                let message = std::mem::take(&mut self.draft);
-                self.send("send", json!(message));
+                self.write_command(&json!({
+                    "type": "send", "value": self.draft, "threadId": self.browser.selected(), "requestId": request_id
+                }));
                 entry.request_focus();
             }
         });
@@ -166,6 +241,7 @@ impl Desktop {
             .and_then(|b| b.offset())
             .map(|offset| egui::ScrollArea::both().vertical_scroll_offset(offset))
             .unwrap_or_else(egui::ScrollArea::both)
+            .id_salt(("transcript", self.browser.selected()))
             .stick_to_bottom(true)
             .show_rows(ui, height, self.chat.len(), |ui, range| {
                 for row in &self.chat[range] {
@@ -204,56 +280,13 @@ impl Desktop {
             self.screen.screen_mut().set_size(size.0, size.1);
             self.send("resize", json!({"rows":size.0,"cols":size.1}));
         }
-        let (rect, response) = ui.allocate_exact_size(area, egui::Sense::click());
-        if response.clicked() {
-            response.request_focus();
-        }
-        let painter = ui.painter_at(rect);
-        for (i, row) in self.screen.screen().rows(0, size.1).enumerate() {
-            painter.text(
-                rect.min + egui::vec2(0., cell.y * i as f32),
-                egui::Align2::LEFT_TOP,
-                row,
-                font.clone(),
-                ui.visuals().text_color(),
-            );
-        }
-        if response.has_focus() {
-            for event in ui.input(|i| i.events.clone()) {
-                let data = match event {
-                    Event::Text(text) | Event::Paste(text) => text,
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => match key {
-                        Key::Enter => "\r",
-                        Key::Backspace => "\x7f",
-                        Key::Tab => "\t",
-                        Key::Escape => "\x1b",
-                        Key::ArrowUp => "\x1b[A",
-                        Key::ArrowDown => "\x1b[B",
-                        Key::ArrowRight => "\x1b[C",
-                        Key::ArrowLeft => "\x1b[D",
-                        Key::C if modifiers.ctrl => "\x03",
-                        _ => continue,
-                    }
-                    .to_string(),
-                    _ => continue,
-                };
-                for chunk in port::chunks(&data) {
-                    self.send("write", json!(chunk));
-                }
+        let input = ui.push_id(("terminal", self.browser.selected()), |ui| {
+            terminal_view::show(ui, self.screen.screen(), size)
+        });
+        for data in input.inner {
+            for chunk in port::chunks(&data) {
+                self.send("write", json!(chunk));
             }
-        }
-    }
-}
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        self.input.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
         }
     }
 }
@@ -268,7 +301,34 @@ impl ShellApp for Desktop {
             b.step(self, ui.ctx());
             self.benchmark = Some(b);
         }
-        ui.label(&self.status);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&self.status);
+            if self.external && self.backend.is_none() && ui.button("Reconnect").clicked() {
+                self.connect(ui.ctx());
+            }
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                if ui.small_button("Dismiss").clicked() {
+                    self.error = None;
+                }
+            }
+        });
+        if self.ready {
+            ui.add_enabled_ui(self.browser.pending.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(id) = self.browser.picker(ui) {
+                        self.select(id);
+                    }
+                    if ui
+                        .button("Refresh")
+                        .on_hover_text("Reload projects and threads")
+                        .clicked()
+                    {
+                        self.send("refresh", Value::Null);
+                    }
+                });
+            });
+        }
         let mut dock = self.dock.clone();
         DockArea::new(
             "T3 workspace",
@@ -286,7 +346,11 @@ impl ShellApp for Desktop {
 }
 impl DockPanels<bool> for Desktop {
     fn body(&mut self, terminal: &bool, ui: &mut egui::Ui, _: &mut BodyCx<'_>) {
-        ui.add_enabled_ui(self.ready, |ui| {
+        if self.ready && self.browser.selected().is_none() {
+            ui.weak("Choose a thread to open its chat and terminal.");
+            return;
+        }
+        ui.add_enabled_ui(self.ready && self.browser.can_interact(), |ui| {
             if *terminal {
                 self.terminal_ui(ui);
             } else {

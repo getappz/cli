@@ -10,13 +10,31 @@ cargo run --release --locked --manifest-path rust/desktop-native/Cargo.toml
 
 Send a message in Chat to play the existing showcase ACP recording. Open the Terminal tab, select **Open terminal**, and click the terminal surface to give it keyboard focus. Type a command, resize the dock, and close the session with **Close terminal**. Drag either tab to split the workspace.
 
-Each launch creates its own temporary T3 home, project, thread and loopback port. The Node sidecar starts the compiled server when available and falls back to the server source. It authenticates with a browser session cookie and a single-use WebSocket ticket. Closing the native window closes its pipe and ends the fixture server tree on Windows. The temporary state stays on disk for inspection. This prototype runs from a checkout.
+In Replay mode each launch creates its own temporary T3 home, project, thread and loopback port. The Node sidecar starts the compiled server when available and falls back to the server source. It authenticates with a browser session cookie and a single-use WebSocket ticket. Closing the native window closes its pipe and ends the fixture server tree on Windows. The temporary state stays on disk for inspection. This prototype runs from a checkout.
+
+## Connect to an existing T3 server
+
+Set `T3_NATIVE_SERVER_URL` to the server origin and `T3_NATIVE_SESSION_TOKEN` to a short-lived bearer issued by that server. HTTPS is required for remote hosts. A loopback development server can use HTTP. For example, from a shell configured for the intended local server:
+
+```powershell
+$env:T3_NATIVE_SERVER_URL = 'http://127.0.0.1:3773'
+$env:T3_NATIVE_SESSION_TOKEN = (t3 auth session issue --label native --ttl 1h --scope orchestration:read --token-only)
+try {
+    cargo run --release --locked --manifest-path rust/desktop-native/Cargo.toml
+} finally {
+    Remove-Item Env:T3_NATIVE_SESSION_TOKEN, Env:T3_NATIVE_SERVER_URL
+}
+```
+
+Choose an existing project and thread in the workspace selector. The example grants read access. To send messages or open a terminal, ask the server to issue the corresponding `orchestration:operate` or `terminal:operate` scope as well. Drafts stay with their thread while the client is open. After a lost connection, select **Reconnect** to request a new WebSocket ticket and restore the thread if it is still accessible. Native-owned terminals survive ordinary thread switches; terminal IDs are held by the sidecar and are lost if that process disconnects. External connections use the server's existing providers and leave its process running when the window closes.
 
 ## Verification
 
 ```powershell
 cargo test --locked --manifest-path rust/desktop-native/Cargo.toml
 cargo tree --locked --manifest-path rust/desktop-native/Cargo.toml -d
+node --test rust/desktop-native/connection.test.mjs
+node rust/desktop-native/external-workspace.test.mjs
 node rust/desktop-native/live.test.mjs
 rust-anything build rust/desktop-native/terminal-write
 rust-anything diff rust/desktop-native/terminal-write
@@ -30,11 +48,11 @@ Craft is pinned to `dfd48d5e` and its egui fork to `399fc6e0`, with egui/eframe 
 
 ## Remaining gaps
 
-The fixture creates a fresh conversation each launch. The transcript renders plain text, and event-driven updates fetch the current thread projection. Rich tool cards, incremental updates for long conversations, terminal colors, selection, IME, full keyboard parity, distributable packaging and reconnect behavior remain open.
+Replay mode creates a fresh conversation each launch. Existing-server mode browses previously created projects and threads. The terminal renders ANSI colors, shows the cursor, and supports drag-to-copy. The transcript renders plain text, and event-driven updates fetch the current thread projection. Rich tool cards, incremental updates for long conversations, IME, full keyboard parity, distributable packaging and recovery of terminal sessions after a transport failure remain open.
 
 ## Windows measurements
 
-One local sample per client, using the same compiled T3 server version in separate temporary homes. Both clients showed the showcase recording and produced 427404 in a real terminal. From the worktree root, run `node apps/desktop/scripts/ensure-electron-runtime.mjs` then `node rust/desktop-native/electron-benchmark.mjs` for the Electron workload.
+Measurements below describe the first prototype at `4b9acf9b`. One local sample per client, using the same compiled T3 server version in separate temporary homes. Both clients showed the showcase recording and produced 427404 in a real terminal. From the worktree root, run `node apps/desktop/scripts/ensure-electron-runtime.mjs` then `node rust/desktop-native/electron-benchmark.mjs` for the Electron workload.
 
 | Measurement                             |               Native release |                                                  Electron 44.10.1 |
 | --------------------------------------- | ---------------------------: | ----------------------------------------------------------------: |

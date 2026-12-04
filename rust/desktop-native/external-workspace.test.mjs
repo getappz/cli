@@ -18,6 +18,7 @@ import { verifyStop } from "./stop-smoke.mjs";
 import { verifySidebarSearch } from "./search-smoke.mjs";
 import { verifyTerminalLifecycle } from "./terminal-lifecycle.mjs";
 import { scratchFixtureSettings, verifyScratch } from "./scratch-smoke.mjs";
+import { verifyPreview } from "./preview-smoke.mjs";
 import { startFixture } from "./fixture.mjs";
 import { providerFixtureSettings, verifyProviderSettings } from "./provider-settings-smoke.mjs";
 
@@ -35,6 +36,7 @@ const backend = fileURLToPath(new URL("./backend.mjs", import.meta.url));
 const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.meta.url))
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
+const previewOnly = process.argv.includes("--preview-only");
 const scratchOnly = process.argv.includes("--scratch-only");
 const settingsOnly = process.argv.includes("--settings-only");
 const terminalsOnly = process.argv.includes("--terminals-only");
@@ -45,6 +47,7 @@ const attachmentsOnly = process.argv.includes("--attachments-only");
 assert.ok(
   [
     scratchOnly,
+    previewOnly,
     stopOnly,
     attachmentsOnly,
     filesOnly,
@@ -59,6 +62,7 @@ const [bundleFlag, bundlePath, ...extraArgs] = process.argv
   .filter(
     (arg) =>
       arg !== "--scratch-only" &&
+      arg !== "--preview-only" &&
       arg !== "--stop-only" &&
       arg !== "--attachments-only" &&
       arg !== "--files-only" &&
@@ -495,6 +499,24 @@ async function runFixture() {
   assert.equal(workspace.projects.length, 1);
   assert.equal(workspace.threads.length, 1);
   const { selectedThreadId: firstThread } = workspace;
+  if (previewOnly) {
+    const read = await issue(home, "orchestration:read");
+    const operate = await issue(home, "orchestration:read", "preview:operate");
+    const scoped = (token) =>
+      launchBridge({
+        ...environment,
+        T3_NATIVE_SERVER_URL: origin,
+        T3_NATIVE_SESSION_TOKEN: token,
+      });
+    const reader = scoped(read);
+    const operator = scoped(operate);
+    try {
+      await verifyPreview({ thread: firstThread, reader, operator });
+    } finally {
+      await Promise.all([reader.stop(), operator.stop()]);
+    }
+    return;
+  }
   const [project] = workspace.projects;
   if (settingsOnly || (!stopOnly && !attachmentsOnly && !filesOnly && !terminalsOnly)) {
     await verifyDefaults({
@@ -796,19 +818,21 @@ if (scratchOnly) {
   assert.deepEqual(fixtureExit, [0, null]);
 }
 console.log(
-  scratchOnly
-    ? "PASS: empty profile scratch project, scoped access, draft and first Replay send"
-    : terminalsOnly
-      ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
-      : providersOnly
-        ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
-        : settingsOnly
-          ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
-          : filesOnly
-            ? "PASS: file tree, text read/save, edit conflict and permission denial"
-            : stopOnly
-              ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
-              : attachmentsOnly
-                ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
-                : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
+  previewOnly
+    ? "PASS: server-hosted preview, scoped input, JPEG frames and remote navigation"
+    : scratchOnly
+      ? "PASS: empty profile scratch project, scoped access, draft and first Replay send"
+      : terminalsOnly
+        ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
+        : providersOnly
+          ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
+          : settingsOnly
+            ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
+            : filesOnly
+              ? "PASS: file tree, text read/save, edit conflict and permission denial"
+              : stopOnly
+                ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
+                : attachmentsOnly
+                  ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
+                  : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
 );

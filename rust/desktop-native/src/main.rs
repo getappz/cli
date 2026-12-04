@@ -14,6 +14,7 @@ mod pins;
 #[allow(dead_code)]
 #[path = "../terminal-write/src/port.rs"]
 mod port;
+mod preview;
 mod project_folder;
 mod providers;
 mod questions;
@@ -87,6 +88,7 @@ struct Desktop {
     scope: u64,
     chat: transcript::Transcript,
     changes: diff::Panel,
+    preview: preview::Preview,
     files: files::Panel,
     confirm_file_exit: bool,
     approvals: approvals::Panel,
@@ -175,6 +177,7 @@ impl Desktop {
             scope: 0,
             chat: transcript::Transcript::default(),
             changes: diff::Panel::default(),
+            preview: preview::Preview::default(),
             files: Default::default(),
             confirm_file_exit: false,
             approvals: approvals::Panel::default(),
@@ -233,6 +236,7 @@ impl Desktop {
         self.questions.clear();
         self.chat.clear();
         self.changes.clear();
+        self.preview.clear();
         self.files = Default::default();
         self.draft.clear();
         self.images = attachments::Images::default();
@@ -323,6 +327,9 @@ impl Desktop {
         while let Some(msg) = self.backend.as_ref().and_then(|b| b.events.try_recv().ok()) {
             let v = &msg["value"];
             match msg["type"].as_str() {
+                Some(kind) if kind.starts_with("preview") => {
+                    self.preview.receive(ctx, kind, msg["threadId"].as_str(), v);
+                }
                 Some("ready") => {
                     self.bind_draft_scope(v["draftScope"].as_str(), ctx);
                     self.images.can_upload = v["canUpload"] == true;
@@ -353,6 +360,7 @@ impl Desktop {
                             self.questions.clear();
                             self.chat.clear();
                             self.changes.clear();
+                            self.preview.clear();
                             self.files.interrupt();
                             self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
                             self.opened = false;
@@ -386,6 +394,7 @@ impl Desktop {
                     self.search.reset();
                     self.search_reveal = None;
                     self.changes.clear();
+                    self.preview.clear();
                     self.files.interrupt();
                     self.folder.interrupt();
                     self.approvals.clear();
@@ -1178,6 +1187,19 @@ impl ShellApp for Desktop {
             if self.ready
                 && self.browser.can_interact()
                 && !self.new_thread.is_open()
+                && let Some(thread) = self.browser.selected()
+                && ui
+                    .selectable_label(self.preview.visible(), "Browser preview")
+                    .clicked()
+            {
+                let command = self.preview.toggle(thread);
+                if !self.write_command(&command) {
+                    self.preview.clear();
+                }
+            }
+            if self.ready
+                && self.browser.can_interact()
+                && !self.new_thread.is_open()
                 && ui.selectable_label(self.changes.open, "Changes").clicked()
             {
                 self.changes.open = !self.changes.open;
@@ -1311,6 +1333,16 @@ impl ShellApp for Desktop {
                     .is_some_and(|backend| backend.send_owned(command).is_ok())
             {
                 self.new_thread.interrupt();
+            }
+            return;
+        }
+        if self.ready && self.browser.can_interact() && self.preview.visible() {
+            self.approvals.draft_changed();
+            for command in self.preview.show(ui) {
+                if !self.write_command(&command) {
+                    self.preview.clear();
+                    break;
+                }
             }
             return;
         }

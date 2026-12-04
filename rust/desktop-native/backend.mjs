@@ -20,6 +20,7 @@ import { providerSettingsService } from "./providers.mjs";
 import { defaultsService } from "./settings.mjs";
 import { workspaceFiles } from "./files.mjs";
 import { checkpointChanges } from "./diff.mjs";
+import { previewWorkspace } from "./preview.mjs";
 
 const { randomUUID: id } = NodeCrypto;
 const { createInterface } = NodeReadline;
@@ -427,6 +428,19 @@ try {
       return workspace();
     }
     const ctx = current;
+    if (type === "preview") {
+      if (!ctx || ctx.threadId !== expected) return;
+      ctx.preview ??= previewWorkspace({
+        origin,
+        threadId: ctx.threadId,
+        signal: ctx.abort.signal,
+        scopes,
+        request,
+        rpc,
+        emit: (kind, payload) => emit(kind, payload, ctx.threadId),
+      });
+      return ctx.preview(value);
+    }
     if (type === "stopThread") {
       const meta = { threadId: expected, requestId };
       try {

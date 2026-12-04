@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use async_compression::{Level, tokio::bufread::GzipEncoder};
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -13,7 +14,7 @@ use futures_util::stream::{empty, try_unfold};
 use httpdate::HttpDate;
 use serde::Deserialize;
 use tokio::fs;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 use crate::original::{self, Original};
 
@@ -130,26 +131,35 @@ impl StaticAssets {
         if len >= 1024
             && let Some(encoding) = content_encoding(headers)?
         {
-            if !head {
-                return None;
-            }
             // Keep the compressed length unknown so Axum omits Content-Length.
+            let body = match (head, encoding) {
+                (true, _) => Body::from_stream(empty::<Result<Bytes, io::Error>>()),
+                (false, "gzip") => stream_body(GzipEncoder::with_quality(
+                    BufReader::new(file.take(len)),
+                    Level::Precise(6),
+                )),
+                _ => return None,
+            };
             return response
                 .header(header::CONTENT_ENCODING, encoding)
-                .body(Body::from_stream(empty::<Result<Bytes, io::Error>>()))
+                .body(body)
                 .ok();
         }
         let body = if head {
             Body::empty()
         } else {
-            Body::from_stream(try_unfold(file.take(len), |mut file| async move {
-                let mut buffer = Vec::with_capacity(65_536);
-                let read = file.read_buf(&mut buffer).await?;
-                Ok::<_, io::Error>((read != 0).then_some((buffer, file)))
-            }))
+            stream_body(file.take(len))
         };
         response.header(header::CONTENT_LENGTH, len).body(body).ok()
     }
+}
+
+fn stream_body(reader: impl AsyncRead + Unpin + Send + 'static) -> Body {
+    Body::from_stream(try_unfold(reader, |mut reader| async move {
+        let mut buffer = Vec::with_capacity(65_536);
+        let read = reader.read_buf(&mut buffer).await?;
+        Ok::<_, io::Error>((read != 0).then_some((buffer, reader)))
+    }))
 }
 
 pub async fn handle_static_asset(

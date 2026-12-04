@@ -15,6 +15,7 @@ interface RustHttpFrontendConfig {
   readonly backendPort: number;
   readonly token: string;
   readonly browserOrigins: readonly string[];
+  readonly devRedirectOrigin: string | undefined;
   readonly staticBuild: unknown;
   readonly privateNetworkOnly: boolean;
 }

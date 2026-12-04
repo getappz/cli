@@ -12,3 +12,7 @@
 {"name":"session-denied-origin","method":"GET","path":"/api/auth/session","headers":{"origin":"https://browser.example"}}
 {"name":"session-empty-origin","method":"GET","path":"/api/auth/session","headers":{"origin":""}}
 {"name":"session-originless","method":"GET","path":"/api/auth/session"}
+{"name":"dev-root-redirect","method":"GET","path":"/"}
+{"name":"dev-settings-head-redirect","method":"HEAD","path":"/settings/projects?project=env%3Afixture","headers":{"origin":"https://configured.example"}}
+{"name":"dev-pair-redirect","method":"GET","path":"/pair?environment=fixture","headers":{"origin":"https://browser.example"}}
+{"name":"dev-proxied-miss","method":"GET","path":"/api/migration-route-does-not-exist"}

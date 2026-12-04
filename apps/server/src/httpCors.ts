@@ -23,5 +23,10 @@ export const browserDevOrigins = (
   allowedOrigins: ReadonlyArray<string>,
 ): ReadonlyArray<string> => [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...allowedOrigins];
 
+export const browserDevRedirectOrigin = (url: URL | undefined): string | undefined =>
+  url && (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password
+    ? url.origin
+    : undefined;
+
 /** MCP refuses every browser Origin with 403, so the browser CORS layer must not answer for it. */
 export const MCP_HTTP_PATH = "/mcp";

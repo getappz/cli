@@ -6,25 +6,26 @@ import { fileURLToPath } from "node:url";
 
 const host = "127.0.0.1";
 const testToken = process.env.T3CODE_MIGRATION_WS_TEST_TOKEN;
-const testDevUrl = "http://127.0.0.1:1";
+const testDevUrl = "http://127.0.0.1:1/dev?source=fixture#ignored";
 
 const printConfig = (value) =>
   new Promise((resolve, reject) =>
     process.stdout.write(JSON.stringify(value), (error) => (error ? reject(error) : resolve())),
   );
 
-if (process.argv[2] === "--print-browser-origins") {
-  const devUrl = testToken ? testDevUrl : process.env.VITE_DEV_SERVER_URL;
-  const { browserDevOrigins, parseDevAllowedOrigins } =
+if (process.argv[2] === "--print-browser-config") {
+  const configuredUrl = testToken ? testDevUrl : process.env.VITE_DEV_SERVER_URL;
+  const devUrl = configuredUrl === undefined ? undefined : new URL(configuredUrl);
+  const { browserDevOrigins, browserDevRedirectOrigin, parseDevAllowedOrigins } =
     await import("../../apps/server/src/httpCors.ts");
   const origins =
     devUrl === undefined
       ? []
       : browserDevOrigins(
-          new URL(devUrl).origin,
+          devUrl.origin,
           parseDevAllowedOrigins(process.env.T3CODE_DEV_ALLOWED_ORIGINS ?? ""),
         );
-  await printConfig(origins);
+  await printConfig({ origins, devRedirectOrigin: browserDevRedirectOrigin(devUrl) });
   process.exit(0);
 }
 

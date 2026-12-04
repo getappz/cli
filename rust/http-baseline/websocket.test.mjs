@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { request as sendRequest } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -58,7 +59,7 @@ if (serve) {
     baseDir,
     "--no-browser",
     "--dev-url",
-    "http://127.0.0.1:1",
+    "http://127.0.0.1:1/dev?source=fixture#ignored",
   ];
 }
 const [command, ...args] =
@@ -217,6 +218,55 @@ try {
   const credentialedFallbacks = serve ? await sessionFallbackCount() : 0;
   if (serve) {
     assert.equal(credentialedFallbacks - anonymousFallbacks, originalSession ? 4 : 0);
+  }
+
+  const beforeRedirects = serve ? await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8") : "";
+  for (const [path, method, origin, allowedOrigin] of [
+    ["/", "GET", undefined, "*"],
+    [
+      "/settings/projects?project=env%3Afixture",
+      "HEAD",
+      "https://configured.example",
+      "https://configured.example",
+    ],
+    ["/pair?environment=fixture", "GET", "https://browser.example", null],
+  ]) {
+    const page = await fetch(`${http}${path}`, {
+      method,
+      headers: origin === undefined ? {} : { origin },
+      redirect: "manual",
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(page.status, 302, path);
+    assert.equal(page.headers.get("location"), `http://127.0.0.1:1${path}`, path);
+    assert.equal(page.headers.get("vary"), "Origin", path);
+    assert.equal(page.headers.get("access-control-allow-origin"), allowedOrigin, path);
+    assert.equal(
+      page.headers.get("access-control-allow-credentials"),
+      origin === undefined ? null : "true",
+      path,
+    );
+    assert.equal(await page.text(), "", path);
+  }
+  if (serve) {
+    assert.equal(
+      (await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8")).slice(beforeRedirects.length),
+      "",
+      "loopback development redirects must be served by Rust",
+    );
+    const remote = sendRequest(`${http}/pair`, {
+      headers: { host: "migration.example" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    const pending = once(remote, "response");
+    remote.end();
+    const [page] = await pending;
+    page.resume();
+    assert.equal(page.headers.location, undefined);
+    assert.equal(
+      (await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8")).slice(beforeRedirects.length),
+      "GET /pair\n",
+    );
   }
 
   const session = await fetch(`${http}/api/auth/browser-session`, {

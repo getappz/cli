@@ -1,0 +1,164 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header, uri::Authority};
+use axum::middleware::Next;
+use axum::response::Response;
+use futures_util::stream::empty;
+
+use crate::{cors, original::Original, static_assets};
+
+pub struct DevRedirect {
+    pub original: Original,
+    pub origin: String,
+    pub browser_origins: Arc<[String]>,
+}
+
+pub async fn handle_dev_redirect(
+    State(redirect): State<Arc<DevRedirect>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match redirect.response(&request) {
+        Some(response) => response,
+        None => next.run(request).await,
+    }
+}
+
+impl DevRedirect {
+    fn response(&self, request: &Request) -> Option<Response> {
+        let target = redirect_target(request)?;
+        if !self.original.is_running() {
+            return None;
+        }
+        let mut response = Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, format!("{}{target}", self.origin))
+            .header(header::VARY, "Origin")
+            // Node writes the redirect without a Content-Length.
+            .body(Body::from_stream(empty::<Result<Bytes, Infallible>>()))
+            .ok()?;
+        cors::apply_browser_origin(
+            response.headers_mut(),
+            request.headers(),
+            &self.browser_origins,
+        )?;
+        Some(response)
+    }
+}
+
+fn redirect_target(request: &Request) -> Option<&str> {
+    let uri = request.uri();
+    let headers = request.headers();
+    if !matches!(*request.method(), Method::GET | Method::HEAD)
+        || !request.body().is_end_stream()
+        || uri.scheme().is_some()
+        || uri.authority().is_some()
+        || headers.contains_key(header::EXPECT)
+        || headers.contains_key(header::UPGRADE)
+        || !loopback_host(headers)
+        || !headers.get_all(header::CONNECTION).iter().all(|value| {
+            value.as_bytes().eq_ignore_ascii_case(b"keep-alive")
+                || value.as_bytes().eq_ignore_ascii_case(b"close")
+        })
+    {
+        return None;
+    }
+    let path = uri.path().strip_prefix('/')?;
+    // shortcut: Delegate query spellings that need WHATWG normalization until they have parity coverage.
+    if !static_assets::is_spa_path(path)
+        || uri.query().is_some_and(|query| {
+            query.is_empty()
+                || !query
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"%-._~=&+/:?".contains(&byte))
+        })
+    {
+        return None;
+    }
+    Some(uri.path_and_query()?.as_str())
+}
+
+fn loopback_host(headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(value) = hosts.next().and_then(|host| host.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = value.parse::<Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    hosts.next().is_none()
+        && (matches!(host, "127.0.0.1" | "[::1]") || host.eq_ignore_ascii_case("localhost"))
+        && value.strip_prefix(host).is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix.strip_prefix(':').is_some_and(|port| {
+                    port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()
+                })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: Method, uri: &str, host: &str) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn keeps_raw_path_and_query_for_loopback_browser_requests() {
+        let target = "/settings/projects/?project=env%3Afixture&tab=all";
+        for host in [
+            "localhost",
+            "LOCALHOST:3000",
+            "127.0.0.1:3000",
+            "[::1]:3000",
+        ] {
+            let req = request(Method::HEAD, target, host);
+            assert_eq!(redirect_target(&req), Some(target), "{host}");
+        }
+    }
+
+    #[test]
+    fn delegates_ambiguous_hosts_and_targets() {
+        for host in [
+            "migration.example",
+            "127.1",
+            "localhost:65536",
+            "user@localhost",
+            "localhost:",
+        ] {
+            assert_eq!(
+                redirect_target(&request(Method::GET, "/pair", host)),
+                None,
+                "{host}"
+            );
+        }
+        for path in [
+            "/api/session",
+            "/oauth/mcp/authorize",
+            "/pair?",
+            "/pair?name='example'",
+            "/pair//",
+            "http://localhost/pair",
+        ] {
+            assert_eq!(
+                redirect_target(&request(Method::GET, path, "localhost")),
+                None,
+                "{path}"
+            );
+        }
+        let mut req = request(Method::GET, "/pair", "localhost");
+        req.headers_mut()
+            .append(header::HOST, "localhost".parse().unwrap());
+        assert_eq!(redirect_target(&req), None);
+    }
+}

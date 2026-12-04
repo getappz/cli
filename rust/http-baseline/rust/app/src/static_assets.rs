@@ -138,7 +138,7 @@ impl StaticAssets {
             && let Some(mime) = self.unlisted_types.get(&extension.to_ascii_lowercase())
         {
             (self.root.join(requested), mime, false)
-        } else if is_browser_page(requested) || is_thread_path(requested) {
+        } else if is_spa_path(requested) {
             // Node checks a dotted final segment as a file before falling back to the SPA.
             let mut candidate = self.root.join(requested);
             let has_extension = candidate.extension().is_some();
@@ -293,6 +293,10 @@ fn is_not_modified(headers: &HeaderMap, opaque_tag: &str, modified: HttpDate) ->
     let date: HttpDate = value.parse().ok()?;
     // Node accepts additional date forms, so leave those to the original handler.
     (date.to_string() == value).then_some(modified <= date)
+}
+
+pub(crate) fn is_spa_path(path: &str) -> bool {
+    path.is_empty() || is_browser_page(path) || is_thread_path(path)
 }
 
 fn is_browser_page(path: &str) -> bool {

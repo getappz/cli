@@ -58,7 +58,7 @@ import { describeStaticBuild } from "./assets/buildManifest.ts";
 import { recordRustFrontendPeer } from "./auth/utils.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
-import { browserDevOrigins } from "./httpCors.ts";
+import { browserDevOrigins, browserDevRedirectOrigin } from "./httpCors.ts";
 import {
   bundledRustHttpFrontend,
   RustHttpFrontendError,
@@ -486,6 +486,7 @@ const layerHttpServer = Layer.unwrap(
                 browserOrigins: config.devUrl
                   ? browserDevOrigins(config.devUrl.origin, config.devAllowedOrigins)
                   : [],
+                devRedirectOrigin: browserDevRedirectOrigin(config.devUrl),
                 staticBuild: yield* describeStaticBuild(config.staticDir),
                 privateNetworkOnly,
               });

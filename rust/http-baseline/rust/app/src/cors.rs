@@ -4,21 +4,27 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 
 const MCP_HTTP_PATH: &str = "/mcp";
 
-pub async fn browser_origins() -> Option<Arc<[String]>> {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserConfig {
+    pub origins: Vec<String>,
+    pub dev_redirect_origin: Option<String>,
+}
+
+pub async fn browser_config() -> Option<BrowserConfig> {
     if !uses_browser_cors() {
         return None;
     }
     if std::env::var_os("VITE_DEV_SERVER_URL").is_some()
         || std::env::var_os("T3CODE_MIGRATION_WS_TEST_TOKEN").is_some()
     {
-        return crate::original::launcher_config::<Vec<String>>("--print-browser-origins")
-            .await
-            .map(Arc::from);
+        return crate::original::launcher_config("--print-browser-config").await;
     }
-    Some(Arc::from([]))
+    Some(BrowserConfig::default())
 }
 
 pub fn uses_browser_cors() -> bool {

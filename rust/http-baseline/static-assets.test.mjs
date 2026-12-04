@@ -55,6 +55,7 @@ const unlistedAssets = [
   ["/favicon.ico", "application/octet-stream", binaryFixture],
   ["/manifest.webmanifest", "application/manifest+json", '{"name":"Fixture"}'],
   ["/third-party-licenses.json", "application/json", '{"licenses":[]}'],
+  ["/settings/custom.js", "text/javascript", "console.log('custom settings asset');\n"],
 ];
 const exec = promisify(execFile);
 const indexAtHigherPriority = join(repo, "apps", "server", "src", "client", "index.html");
@@ -167,6 +168,9 @@ async function checkLiveAssets(replayDir, mode) {
       ["/settings/about", settingsHtml],
       ["/settings/about/", settingsHtml, "HEAD"],
       [`/threads/${environmentId}/${nestedThreadId}`, threadHtml],
+      ["/pair", indexHtml],
+      ["/approve-agent/", indexHtml, "HEAD"],
+      ["/usage", indexHtml],
       ["/epub-preview.html", previewHtml],
     ]) {
       const head = method === "HEAD";
@@ -256,7 +260,6 @@ try {
   await writeFixture("index.html", indexHtml);
   await writeFixture("epub-preview.html", previewHtml);
   await writeFixture("settings/about/index.html", settingsHtml);
-  await writeFixture("settings/custom.js", "console.log('custom settings asset');\n");
   await writeFixture(`threads/${environmentId}/${nestedThreadId}/index.html`, threadHtml);
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
@@ -343,6 +346,9 @@ try {
     "static-settings-head",
     "static-thread-link",
     "static-thread-refresh",
+    "static-pair-page",
+    "static-approve-agent-head",
+    "static-usage-page",
   ]) {
     await appendFile(
       join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
@@ -351,11 +357,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /40\/40 cases passed/);
-  assert.match(original, /\(40\/40\)/);
+  assert.match(original, /43\/43 cases passed/);
+  assert.match(original, /\(43\/43\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /40\/40 cases passed/);
-  assert.match(native, /\(5\/40\)/);
+  assert.match(native, /43\/43 cases passed/);
+  assert.match(native, /\(4\/43\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

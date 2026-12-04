@@ -128,17 +128,17 @@ impl StaticAssets {
             (self.root.join(requested), mime, requested != INDEX_HTML)
         } else if let Some(mime) = self.public_files.get(requested) {
             (self.root.join(requested), mime, false)
-        } else if safe_asset_path(requested) {
-            let extension = Path::new(requested)
-                .extension()?
-                .to_str()?
-                .to_ascii_lowercase();
-            (
-                self.root.join(requested),
-                self.unlisted_types.get(&extension)?,
-                false,
-            )
-        } else if is_settings_path(requested) || is_thread_path(requested) {
+        } else if (safe_asset_path(requested)
+            || requested
+                .strip_prefix("settings/")
+                .is_some_and(safe_file_segment))
+            && let Some(extension) = Path::new(requested)
+                .extension()
+                .and_then(|ext| ext.to_str())
+            && let Some(mime) = self.unlisted_types.get(&extension.to_ascii_lowercase())
+        {
+            (self.root.join(requested), mime, false)
+        } else if is_browser_page(requested) || is_thread_path(requested) {
             let nested = self.root.join(requested).join(INDEX_HTML);
             let path = match fs::symlink_metadata(&nested).await {
                 Ok(info) if info.is_file() => nested,
@@ -289,15 +289,29 @@ fn is_not_modified(headers: &HeaderMap, opaque_tag: &str, modified: HttpDate) ->
     (date.to_string() == value).then_some(modified <= date)
 }
 
-fn is_settings_path(path: &str) -> bool {
+fn is_browser_page(path: &str) -> bool {
     let path = path.strip_suffix('/').unwrap_or(path);
-    path == "settings"
-        || path.strip_prefix("settings/").is_some_and(|section| {
-            !section.is_empty()
-                && section
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
+    // Match named pages from apps/web/src/routes before consulting the filesystem.
+    matches!(
+        path,
+        "approve-agent"
+            | "connect"
+            | "connect-agent"
+            | "guest"
+            | "issues"
+            | "new"
+            | "pair"
+            | "pull-requests"
+            | "settings"
+            | "usage"
+            | "welcome"
+            | "workflows"
+    ) || path.strip_prefix("settings/").is_some_and(|section| {
+        !section.is_empty()
+            && section
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 fn is_thread_path(path: &str) -> bool {
@@ -424,16 +438,25 @@ mod tests {
     }
 
     #[test]
-    fn spa_fallback_accepts_settings_pages_and_leaves_other_paths_to_node() {
+    fn spa_fallback_accepts_named_pages_and_settings() {
         for path in [
+            "approve-agent/",
+            "connect",
+            "guest",
+            "pair",
+            "usage",
             "settings",
             "settings/",
             "settings/general",
             "settings/open-source-licenses/",
         ] {
-            assert!(is_settings_path(path), "{path}");
+            assert!(is_browser_page(path), "{path}");
         }
         for path in [
+            "api/connect/link-state",
+            "guest/session",
+            "pair//",
+            "projects/migration/thread",
             "api/settings",
             "settings/nested/page",
             "settings/custom.js",
@@ -441,7 +464,7 @@ mod tests {
             "settings/%2e",
             "settings//",
         ] {
-            assert!(!is_settings_path(path), "{path}");
+            assert!(!is_browser_page(path), "{path}");
         }
     }
 

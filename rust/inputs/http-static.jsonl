@@ -38,3 +38,6 @@
 {"name":"static-public-manifest","method":"GET","path":"/manifest.webmanifest","headers":{"accept-encoding":"identity"}}
 {"name":"static-public-licenses","method":"GET","path":"/third-party-licenses.json","headers":{"if-none-match":"*"}}
 {"name":"static-public-preview","method":"GET","path":"/epub-preview.html","headers":{"accept-encoding":"identity","if-none-match":"*"}}
+{"name":"static-pair-page","method":"GET","path":"/pair?environment=fixture","headers":{"accept-encoding":"identity"}}
+{"name":"static-approve-agent-head","method":"HEAD","path":"/approve-agent/","headers":{"accept-encoding":"identity","if-none-match":"*"}}
+{"name":"static-usage-page","method":"GET","path":"/usage","headers":{"accept-encoding":"identity"}}

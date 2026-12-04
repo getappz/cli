@@ -23,6 +23,7 @@ mod search;
 mod settings;
 mod shortcuts;
 mod sidecar;
+mod terminal_tabs;
 mod terminal_view;
 mod transcript;
 mod workspace;
@@ -41,19 +42,29 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn submit_enter(ui: &mut egui::Ui) -> bool {
-    ui.input_mut(|input| {
-        let position = input.events.iter().position(|event| {
-            matches!(event,
-                egui::Event::Key { key: Key::Enter, modifiers, pressed: true, repeat: false, .. }
-                    if modifiers.is_none()
-            )
-        });
-        if let Some(index) = position {
+    let Some(ime_event) =
+        ui.input_mut(|input| {
+            let index = input.events.iter().position(|event| matches!(event,
+            egui::Event::Key { key: Key::Enter, modifiers, pressed: true, repeat: false, .. }
+                if modifiers.is_none()
+        ))?;
             input.events.remove(index);
-            return true;
-        }
-        false
-    })
+            // Some input methods commit the candidate and deliver Enter in the same frame.
+            Some(input.raw.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Ime(egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_))
+                )
+            }))
+        })
+    else {
+        return false;
+    };
+    !ime_event
+        && !ui
+            .memory(|m| m.focused())
+            .and_then(|id| egui::TextEdit::load_state(ui.ctx(), id))
+            .is_some_and(|state| state.preedit().is_some())
 }
 
 struct Specs;
@@ -92,7 +103,8 @@ struct Desktop {
     screen: vt100::Parser,
     size: (u16, u16),
     opened: bool,
-    opening: bool,
+    terminals: terminal_tabs::Panel,
+    terminal_view_size: Option<(u16, u16)>,
     ready: bool,
     status: String,
     benchmark: Option<bench::Workload>,
@@ -178,7 +190,8 @@ impl Desktop {
             screen: vt100::Parser::new(24, 80, 0),
             size: (24, 80),
             opened: false,
-            opening: false,
+            terminals: Default::default(),
+            terminal_view_size: None,
             ready: false,
             status: String::new(),
             benchmark: benchmark.then(bench::Workload::new),
@@ -194,7 +207,8 @@ impl Desktop {
         self.settings.clear_connection();
         self.ready = false;
         self.opened = false;
-        self.opening = false;
+        self.terminals = Default::default();
+        self.terminal_view_size = None;
         self.browser = workspace::Browser::default();
         self.folder = project_folder::FolderPicker::default();
         self.archive = archive::Panel::default();
@@ -218,7 +232,8 @@ impl Desktop {
     fn connect(&mut self, ctx: &egui::Context) {
         self.ready = false;
         self.opened = false;
-        self.opening = false;
+        self.terminals.detach();
+        self.terminal_view_size = None;
         self.error = None;
         self.browser.pending = None;
         self.status = if self.connection.is_some() {
@@ -312,7 +327,8 @@ impl Desktop {
                             self.files.interrupt();
                             self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
                             self.opened = false;
-                            self.opening = false;
+                            self.terminals.detach();
+                            self.terminal_view_size = None;
                         }
                         if previous_projects
                             .is_some_and(|projects| projects != self.browser.projects)
@@ -347,7 +363,8 @@ impl Desktop {
                     self.new_thread.interrupt();
                     self.backend = None;
                     self.ready = false;
-                    self.opening = false;
+                    self.terminals.detach();
+                    self.terminal_view_size = None;
                     self.status = "Disconnected".into();
                     if self.browser.disconnect() {
                         self.error = Some(
@@ -535,20 +552,54 @@ impl Desktop {
                         }
                     }
                 }
-                Some("snapshot" | "output") => {
+                Some(
+                    kind @ ("terminalDirectory"
+                    | "terminalSnapshot"
+                    | "terminalOutput"
+                    | "terminalResized"
+                    | "terminalActionResult"),
+                ) if self.benchmark.is_none() => {
+                    let Some(thread) = self.browser.selected() else {
+                        continue;
+                    };
+                    if msg["threadId"].as_str() != Some(thread) {
+                        continue;
+                    }
+                    match kind {
+                        "terminalDirectory" => self.terminals.directory(thread, v),
+                        "terminalSnapshot" => {
+                            if let Some((size, history)) = self.terminals.snapshot(thread, v) {
+                                self.size = size;
+                                self.screen = vt100::Parser::new(size.0, size.1, 0);
+                                self.screen.process(history.as_bytes());
+                                self.terminal_view_size = None;
+                            }
+                        }
+                        "terminalOutput" => {
+                            if let Some(data) = self.terminals.output(thread, v) {
+                                self.screen.process(data.as_bytes());
+                            }
+                        }
+                        "terminalResized" => {
+                            if let Some(size) = self.terminals.resized(thread, v) {
+                                self.size = size;
+                                self.screen.screen_mut().set_size(size.0, size.1);
+                            }
+                        }
+                        _ => self.terminals.settle(thread, v),
+                    }
+                }
+                Some("snapshot" | "output") if self.benchmark.is_some() => {
                     if msg["type"] == "snapshot" {
                         self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
-                        self.opening = false;
                         self.opened = true;
                     }
                     self.screen.process(v.as_str().unwrap_or("").as_bytes());
                 }
-                Some("closed") => {
+                Some("closed") if self.benchmark.is_some() => {
                     self.opened = false;
-                    self.opening = false;
                 }
                 Some("error") => {
-                    self.opening = false;
                     self.browser.pending = None;
                     self.error = Some(v.as_str().unwrap_or("Backend error").into());
                 }
@@ -888,19 +939,29 @@ impl Desktop {
     }
 
     fn terminal_ui(&mut self, ui: &mut egui::Ui) {
-        if !self.opened {
-            if ui
-                .add_enabled(!self.opening, egui::Button::new("Open terminal"))
-                .clicked()
-            {
-                self.opening = true;
-                self.send("open", json!({"rows":self.size.0,"cols":self.size.1}));
-            }
+        if !self.ready || !self.browser.can_interact() {
+            ui.weak("Select a connected thread to view its terminals.");
             return;
         }
-        if ui.button("Close terminal").clicked() {
-            self.send("close", Value::Null);
-            return;
+        let benchmark = self.benchmark.is_some();
+        if benchmark {
+            if !self.opened {
+                return;
+            }
+        } else {
+            if let Some(action) = ui
+                .push_id((self.scope, self.browser.selected()), |ui| {
+                    self.terminals.controls(ui, self.size)
+                })
+                .inner
+                && !self.write_command(&action)
+            {
+                self.terminals.detach();
+                return;
+            }
+            if self.terminals.screen_id().is_none() {
+                return;
+            }
         }
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let cell = ui
@@ -912,16 +973,39 @@ impl Desktop {
             (area.y / cell.y).clamp(1., 200.) as u16,
             (area.x / cell.x).clamp(1., 400.) as u16,
         );
-        if size != self.size {
+        if benchmark && size != self.size {
             self.size = size;
             self.screen.screen_mut().set_size(size.0, size.1);
             self.send("resize", json!({"rows":size.0,"cols":size.1}));
+        } else if !benchmark && self.terminals.writable() && self.terminal_view_size != Some(size) {
+            self.terminal_view_size = Some(size);
+            if size != self.size
+                && let Some(command) = self
+                    .terminals
+                    .io_command("terminalResize", json!({"rows":size.0,"cols":size.1}))
+            {
+                self.write_command(&command);
+            }
         }
-        let input = ui.push_id(("terminal", self.browser.selected()), |ui| {
-            terminal_view::show(ui, self.screen.screen(), size)
-        });
+        let input = ui.push_id(
+            (
+                "terminal",
+                self.scope,
+                self.browser.selected(),
+                self.terminals.screen_id(),
+            ),
+            |ui| terminal_view::show(ui, self.screen.screen(), self.size),
+        );
         for data in input.inner {
-            self.send("write", json!(port::chunks(&data).collect::<Vec<_>>()));
+            let chunks = port::chunks(&data).collect::<Vec<_>>();
+            if benchmark {
+                self.send("write", json!(chunks));
+            } else if let Some(command) = self
+                .terminals
+                .io_command("terminalWrite", json!({"data":chunks}))
+            {
+                self.write_command(&command);
+            }
         }
     }
 }
@@ -1350,6 +1434,31 @@ mod composer_keys {
             vec![enter(egui::Modifiers::SHIFT, false)]
         ));
         assert!(draft.contains('\n'));
+        let release_enter = || egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let preedit = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "にほ".into(),
+            active_range_chars: None,
+        });
+        assert!(!frame(&mut draft, vec![release_enter(), preedit]));
+        assert!(!frame(
+            &mut draft,
+            vec![enter(egui::Modifiers::NONE, false)]
+        ));
+        assert!(!frame(
+            &mut draft,
+            vec![
+                release_enter(),
+                egui::Event::Ime(egui::ImeEvent::Commit("日本".into())),
+                enter(egui::Modifiers::NONE, false)
+            ]
+        ));
+        assert!(draft.contains("日本"));
         assert!(!frame(&mut draft, vec![enter(egui::Modifiers::ALT, false)]));
         assert!(!frame(&mut draft, vec![enter(egui::Modifiers::NONE, true)]));
         assert!(frame(

@@ -45,7 +45,7 @@ try {
 }
 ```
 
-Choose an existing project and thread in the workspace selector. The example grants read access. To send messages or open a terminal, ask the server to issue the corresponding `orchestration:operate` or `terminal:operate` scope as well. Drafts stay with their thread while the client is open. After a lost connection, select **Reconnect** to request a new WebSocket ticket and restore the thread if it is still accessible. Native-owned terminals survive ordinary thread switches; terminal IDs are held by the sidecar and are lost if that process disconnects. External connections use the server's existing providers and leave its process running when the window closes.
+Choose an existing project and thread in the workspace selector. The example grants read access. To send messages or open a terminal, ask the server to issue the corresponding `orchestration:operate` or `terminal:operate` scope as well. Drafts stay with their thread while the client is open. After a lost connection, select **Reconnect** to request a new WebSocket ticket and restore the thread if it is still accessible. Named terminal tabs survive thread switches and a client reconnect while the external server keeps their processes alive. Select a tab to restore its screen, or close it explicitly to remove its history. Read-only sessions can observe existing terminals. External connections use the server's existing providers and leave its process running when the window closes.
 
 Use **Add project** to browse folders on the connected server with `filesystem:read`, then open or create the project. Sidebar search includes thread titles and message matches. Choosing a message match takes you to it in Chat. **Changes** reads the selected turn or thread checkpoint diff. Approval and question cards use the same request IDs and response permissions as the server.
 
@@ -74,6 +74,20 @@ node rust/desktop-native/managed-local-smoke.mjs --bundled-runtime "C:/Temp/t3-n
 node rust/desktop-native/external-workspace.test.mjs --bundled-runtime "C:/Temp/t3-native/desktop-runtime/backend.mjs"
 pwsh -File rust/desktop-native/native-window-smoke.ps1 -Executable "C:/Temp/t3-native/t3-desktop-native.exe"
 ```
+
+## Linux x64 development archive
+
+Build from a Linux x86-64 checkout with a GNU toolchain, Rust, Python 3.11 or later, curl, GNU tar, gzip and xz. Install the repository dependencies and build the server with `pnpm install --frozen-lockfile` and `pnpm run build:desktop`. To package from Debian WSL with an already built Windows checkout, use its existing server assets and installed JS sources. The packaging script installs Linux build tools and runtime externals in its Linux cache.
+
+```sh
+python3 rust/desktop-native/package-linux.py
+tar -xzf .t3/t3-desktop-native-linux-x64.tar.gz -C /path/to/extraction-directory
+/path/to/extraction-directory/t3-desktop-native-linux-x64/t3-desktop-native
+```
+
+The script builds the bundled Rust release with one Cargo job, verifies the official Node 26.13.1 archive, and prints the SHA-256 of the finished tarball. Before publishing the tarball in `.t3/`, it extracts a copy, verifies the bundled Node binary and notices, syntax-checks the bridge and runs a real pseudo-terminal. Linux build products and package caches default to a private directory under `/var/tmp`. Set `T3_NATIVE_PACKAGE_CACHE` to reuse a different Linux cache and `CARGO_TARGET_DIR` to reuse an existing Linux Cargo target. [Official Node.js release checksums](https://nodejs.org/dist/v26.13.1/SHASUMS256.txt)
+
+The development build targets a glibc Linux desktop. Use a Wayland or X11 display and an available graphics driver, such as Mesa with Vulkan. On Debian the bundled Node uses the system `libatomic1`, `libstdc++6` and `libgcc-s1`. X11 and Xvfb need `libxkbcommon-x11-0` and `libxcb-xkb1`. A desktop Secret Service supports **Remember this connection**. Check `ldd t3-desktop-native` and `ldd desktop-runtime/node` inside the extracted directory for its link-time requirements. Test production distributions on their target glibc and graphics stacks.
 
 ## Verification
 
@@ -106,11 +120,17 @@ Appearance still lacks the original theme library and editor, typography, contra
 
 Select a thread, open **Files**, and browse its workspace tree. Markdown files open in source mode. Switch to Preview to render the current draft, copy fenced code, or update a task checkbox. Save applies those edits to the file. Text files can be edited when the server grants `filesystem:write`. Save checks the version originally read so an external edit can be reviewed. A read-only session can browse with `filesystem:read`. The `--files-only` integration test exercises reads, saves, version conflicts and permission denial against a disposable project.
 
+The Linux accessibility smoke requires Xvfb, dbus-run-session, Python D-Bus and Python Xlib. With an extracted build, run the following to open the project picker and Settings through AT-SPI, return to the workspace and close the native window.
+
+```sh
+xvfb-run -a dbus-run-session -- python3 rust/desktop-native/native-window-smoke-linux.py /path/to/t3-desktop-native
+```
+
 ## Desktop parity
 
-The native client supports local and remote workspaces, project creation, thread search and rename, pin and unpin, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs, a text file editor with Markdown preview and an interactive terminal. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
+The native client supports local and remote workspaces, project creation, thread search and rename, pin and unpin, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs, a text file editor with Markdown preview and multiple interactive terminal tabs. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
 
-The full Electron workflow still has open areas. These include rich file previews, browser preview, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, multiple terminals and reconnect recovery, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
+The full Electron workflow still has open areas. These include rich file previews, browser preview, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, split terminal groups, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
 
 ## Windows prototype baseline measurements
 

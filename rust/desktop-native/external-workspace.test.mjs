@@ -35,12 +35,14 @@ const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
 const settingsOnly = process.argv.includes("--settings-only");
+const terminalsOnly = process.argv.includes("--terminals-only");
 const filesOnly = process.argv.includes("--files-only");
 const providersOnly = process.argv.includes("--providers-only");
 const stopOnly = process.argv.includes("--stop-only");
 const attachmentsOnly = process.argv.includes("--attachments-only");
 assert.ok(
-  [stopOnly, attachmentsOnly, filesOnly, settingsOnly, providersOnly].filter(Boolean).length <= 1,
+  [stopOnly, attachmentsOnly, filesOnly, settingsOnly, providersOnly, terminalsOnly].filter(Boolean)
+    .length <= 1,
   "Choose one focused fixture",
 );
 const [bundleFlag, bundlePath, ...extraArgs] = process.argv
@@ -51,7 +53,8 @@ const [bundleFlag, bundlePath, ...extraArgs] = process.argv
       arg !== "--attachments-only" &&
       arg !== "--files-only" &&
       arg !== "--providers-only" &&
-      arg !== "--settings-only",
+      arg !== "--settings-only" &&
+      arg !== "--terminals-only",
   );
 assert.ok(
   bundleFlag === undefined ||
@@ -75,8 +78,8 @@ function launchBridge(env) {
   const script = env.T3_NATIVE_SERVER_URL && bundled ? bundled : backend;
   const interpreter =
     script === bundled
-      // oxlint-disable-next-line t3code/no-global-process-runtime -- This relocation check launches the host-specific bundled interpreter.
-      ? NodePath.join(NodePath.dirname(script), NodeOS.platform() === "win32" ? "node.exe" : "node")
+      ? // oxlint-disable-next-line t3code/no-global-process-runtime -- This relocation check launches the host-specific bundled interpreter.
+        NodePath.join(NodePath.dirname(script), NodeOS.platform() === "win32" ? "node.exe" : "node")
       : process.execPath;
   const child = spawn(interpreter, env.T3_NATIVE_SERVER_URL ? [script] : [script, "--replay"], {
     cwd: script === backend ? root : NodePath.dirname(script),
@@ -481,7 +484,7 @@ async function runFixture() {
   assert.equal(workspace.threads.length, 1);
   const { selectedThreadId: firstThread } = workspace;
   const [project] = workspace.projects;
-  if (settingsOnly || (!stopOnly && !attachmentsOnly && !filesOnly)) {
+  if (settingsOnly || (!stopOnly && !attachmentsOnly && !filesOnly && !terminalsOnly)) {
     await verifyDefaults({
       home,
       projectId: project.id,
@@ -495,7 +498,7 @@ async function runFixture() {
     });
     if (settingsOnly) return;
   }
-  if (filesOnly || (!stopOnly && !attachmentsOnly)) {
+  if (filesOnly || (!stopOnly && !attachmentsOnly && !terminalsOnly)) {
     await verifyFiles({
       home,
       threadId: firstThread,
@@ -538,20 +541,22 @@ async function runFixture() {
     return;
   }
 
-  await fixture.next("approvals", (rows) => rows.length === 0);
-  const acceptedId = randomUUID();
-  fixture.send("send", "First fixture prompt", firstThread, acceptedId);
-  assert.deepEqual(await fixture.next("sendResult"), {
-    threadId: firstThread,
-    requestId: acceptedId,
-    ok: true,
-  });
-  await fixture.next("chat", (messages) =>
-    messages.some(
-      ({ role, text }) =>
-        role === "assistant" && text.includes("send it again as often as you need."),
-    ),
-  );
+  if (!terminalsOnly) {
+    await fixture.next("approvals", (rows) => rows.length === 0);
+    const acceptedId = randomUUID();
+    fixture.send("send", "First fixture prompt", firstThread, acceptedId);
+    assert.deepEqual(await fixture.next("sendResult"), {
+      threadId: firstThread,
+      requestId: acceptedId,
+      ok: true,
+    });
+    await fixture.next("chat", (messages) =>
+      messages.some(
+        ({ role, text }) =>
+          role === "assistant" && text.includes("send it again as often as you need."),
+      ),
+    );
+  }
 
   const seedToken = await issue(
     home,
@@ -604,6 +609,20 @@ async function runFixture() {
   } finally {
     await creator.stop();
   }
+  const verifyTerminals = () =>
+    verifyTerminalLifecycle({
+      fixture,
+      rpc,
+      launch: () =>
+        launchBridge({
+          ...environment,
+          T3_NATIVE_SERVER_URL: origin,
+          T3_NATIVE_SESSION_TOKEN: seedToken,
+        }),
+      firstThread,
+      secondThread,
+    });
+  if (terminalsOnly) return verifyTerminals();
   const readToken = await issue(home, "orchestration:read");
   const read = http(origin, { authorization: "Bearer " + readToken });
   const session = await (await read("/api/auth/session")).json();
@@ -642,18 +661,7 @@ async function runFixture() {
     beforeMessages,
   );
 
-  await verifyTerminalLifecycle({
-    fixture,
-    rpc,
-    launch: () =>
-      launchBridge({
-        ...environment,
-        T3_NATIVE_SERVER_URL: origin,
-        T3_NATIVE_SESSION_TOKEN: seedToken,
-      }),
-    firstThread,
-    secondThread,
-  });
+  await verifyTerminals();
 
   const changes = await checkpointFixture(home);
   await verifyFirstSend(origin, seedToken, readToken, project.id, rpc, shell, changes);
@@ -753,15 +761,17 @@ if (providersOnly) {
   assert.deepEqual(fixtureExit, [0, null]);
 }
 console.log(
-  providersOnly
-    ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
-    : settingsOnly
-      ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
-      : filesOnly
-        ? "PASS: file tree, text read/save, edit conflict and permission denial"
-        : stopOnly
-          ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
-          : attachmentsOnly
-            ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
-            : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
+  terminalsOnly
+    ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
+    : providersOnly
+      ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
+      : settingsOnly
+        ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
+        : filesOnly
+          ? "PASS: file tree, text read/save, edit conflict and permission denial"
+          : stopOnly
+            ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
+            : attachmentsOnly
+              ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
+              : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
 );

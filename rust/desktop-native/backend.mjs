@@ -10,7 +10,7 @@ import { openProject, reopenThread } from "./projects.mjs";
 import { launchInput, projectThreadOptions } from "./native-thread.mjs";
 import { startManagedLocal } from "./managed-local.mjs";
 import { seedFixture, startFixture } from "./fixture.mjs";
-import { terminalWriter } from "./terminal-input.mjs";
+import { isTerminalCommand, terminalRegistry } from "./terminal-registry.mjs";
 import { transcriptStream } from "./transcript.mjs";
 import { questionLocks, questionWorkspace } from "./questions.mjs";
 import { runControl } from "./run-control.mjs";
@@ -112,20 +112,19 @@ try {
       eligible: canAnswer ? shell.threads.filter(archiveEligible).map((t) => t.id) : [],
     });
   }
-  const terminals = new Map();
+  const terminals = terminalRegistry(rpc, scopes, emit);
   const locks = approvalLocks();
   const answering = questionLocks();
   function leave() {
     const old = current;
     current = null;
     old?.abort.abort();
+    terminals.select(null);
   }
   shutdown = () => {
     providers.close();
     leave();
-    return Promise.allSettled(
-      [...terminals.values()].map(({ terminal }) => rpc("terminal.close", terminal)),
-    );
+    return terminals.close();
   };
   function select(threadId) {
     const thread = shell.threads.find((t) => t.id === threadId);
@@ -141,7 +140,7 @@ try {
       threadId,
       cwd: thread.worktreePath || project.workspaceRoot,
       abort: new AbortController(),
-      terminal: null,
+      worktreePath: thread.worktreePath ?? null,
     };
     current = ctx;
     workspace();
@@ -191,11 +190,17 @@ try {
       },
       ctx.abort.signal,
     ).catch(scopedError);
-    const saved = terminals.get(threadId);
-    if (saved) void command({ type: "open", value: saved.size, threadId }).catch(scopedError);
+    terminals.select({
+      threadId,
+      cwd: ctx.cwd,
+      worktreePath: ctx.worktreePath,
+      workspaceRoot: project.workspaceRoot,
+    });
   }
   let refreshVersion = 0;
   async function command({ type, value, threadId: expected, requestId, afterDeclines }) {
+    if (isTerminalCommand(type))
+      return terminals.handle({ type, value, threadId: expected, requestId });
     if (type === "providerSettings") return providers.handle(value);
     if (type === "readDefaults" || type === "saveDefaults")
       return emit("settingsDefaults", await defaults(type, requestId, value));
@@ -403,8 +408,7 @@ try {
       if (version !== refreshVersion) return;
       shell = latest;
       const activeThreadIds = new Set(latest.threads.map((thread) => thread.id));
-      for (const threadId of terminals.keys())
-        if (!activeThreadIds.has(threadId)) terminals.delete(threadId);
+      terminals.prune(activeThreadIds);
       if (current && !shell.threads.some((t) => t.id === current.threadId)) return select(null);
       return workspace();
     }
@@ -542,98 +546,9 @@ try {
     }
     if (!ctx || (expected !== undefined && expected !== ctx.threadId))
       throw Error("Select a thread first");
-    const { threadId } = ctx;
     if (type === "workspaceFile" && expected === ctx.threadId)
       return ctx.files.run(requestId, value);
     if (type === "readDiff") return ctx.changes.read(requestId, value);
-    const scopedEmit = (type, value) => {
-      if (current === ctx) emit(type, value);
-    };
-    try {
-      switch (type) {
-        case "open": {
-          if (ctx.terminal) return;
-          const saved = terminals.get(threadId);
-          const terminal = saved?.terminal ?? { threadId, terminalId: id() };
-          const session = saved ?? { terminal };
-          session.size = value;
-          terminals.set(threadId, session);
-          ctx.terminal = terminal;
-          try {
-            await rpc(
-              "terminal.attach",
-              { ...terminal, cwd: ctx.cwd, cols: value.cols, rows: value.rows },
-              (e) => {
-                if (ctx.terminal !== terminal) return;
-                if (e.type === "snapshot") {
-                  const { pid, supportsConditionalWrites } = e.snapshot;
-                  if (!session.write || session.pid !== pid) {
-                    session.pid = pid;
-                    session.write = terminalWriter((input) => {
-                      if (terminals.get(threadId) !== session || session.pid !== pid) return;
-                      const framed = input.bracketedPaste || input.plainWrite;
-                      if (framed && !pid) throw Error("Terminal process unavailable");
-                      if (framed && !supportsConditionalWrites && current?.terminal !== terminal) {
-                        throw Error("Reopen the terminal to finish the interrupted write");
-                      }
-                      return rpc("terminal.write", {
-                        ...terminal,
-                        ...input,
-                        ...(framed && supportsConditionalWrites ? { expectedPid: pid } : {}),
-                      });
-                    });
-                  }
-                  scopedEmit("snapshot", e.snapshot.history);
-                } else if (e.type === "output") scopedEmit("output", e.data);
-                else if (e.type === "error") scopedEmit("error", e.message);
-                else if (e.type === "closed" || e.type === "exited") {
-                  if (terminals.get(threadId)?.terminal === terminal) terminals.delete(threadId);
-                  ctx.terminal = null;
-                  scopedEmit("closed", null);
-                }
-              },
-              ctx.abort.signal,
-            );
-          } catch (e) {
-            if (!saved && terminals.get(threadId)?.terminal === terminal)
-              terminals.delete(threadId);
-            if (ctx.terminal === terminal) ctx.terminal = null;
-            throw e;
-          }
-          return;
-        }
-        case "write": {
-          const session = terminals.get(threadId);
-          const write = session?.write;
-          if (write && ctx.terminal === session.terminal) {
-            await write(
-              value,
-              () => current === ctx && ctx.terminal === session.terminal && session.write === write,
-            );
-          }
-          return;
-        }
-        case "resize":
-          if (ctx.terminal) {
-            await rpc("terminal.resize", { ...ctx.terminal, cols: value.cols, rows: value.rows });
-            if (current === ctx && ctx.terminal) terminals.get(threadId).size = value;
-            scopedEmit("resized", value);
-          }
-          return;
-        case "close": {
-          if (!ctx.terminal) return;
-          const terminal = ctx.terminal;
-          await rpc("terminal.close", terminal);
-          if (terminals.get(threadId)?.terminal === terminal) terminals.delete(threadId);
-          if (ctx.terminal === terminal) {
-            ctx.terminal = null;
-            scopedEmit("closed", null);
-          }
-        }
-      }
-    } catch (e) {
-      scopedEmit("error", String(e));
-    }
   }
   lines.on("line", (line) => {
     try {

@@ -9,7 +9,7 @@ import { stageRuntimeExternals } from "./build-cli-archive.ts";
 import server from "../apps/server/package.json" with { type: "json" };
 
 const root = NodeURL.fileURLToPath(new URL("../", import.meta.url));
-const cache = NodePath.join(root, ".t3");
+const cache = process.argv[3] ? NodePath.resolve(process.argv[3]) : NodePath.join(root, ".t3");
 const resultFile = process.argv[2];
 if (!resultFile) throw Error("Missing native server staging output path.");
 const hostPlatform = Effect.runSync(HostProcess.Platform);

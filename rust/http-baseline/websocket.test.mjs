@@ -21,6 +21,7 @@ const child = spawn(command, args, {
     ...process.env,
     PORT: String(port),
     T3CODE_MIGRATION_WS_TEST_TOKEN: credential,
+    T3CODE_DEV_ALLOWED_ORIGINS: " https://configured.example, ,https://second.example ",
   },
   stdio: "ignore",
   windowsHide: true,
@@ -43,19 +44,32 @@ try {
   }
   assert.ok(ready, "the test server must start");
 
-  for (const origin of ["http://127.0.0.1:1", "https://browser.example", undefined]) {
+  for (const [origin, expected] of [
+    ["http://127.0.0.1:1", "http://127.0.0.1:1"],
+    ["t3code://app", "t3code://app"],
+    ["t3code-dev://app", "t3code-dev://app"],
+    ["https://configured.example", "https://configured.example"],
+    ["https://second.example", "https://second.example"],
+    ["https://browser.example", null],
+    ["", null],
+    [undefined, "*"],
+  ]) {
     const preflight = await fetch(`${http}/api/auth/session`, {
       method: "OPTIONS",
-      headers: origin ? { origin, "access-control-request-method": "GET" } : {},
+      headers: origin === undefined ? {} : { origin, "access-control-request-method": "GET" },
       signal: AbortSignal.timeout(5_000),
     });
     assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), expected, origin);
     assert.equal(
-      preflight.headers.get("access-control-allow-origin"),
-      origin === "https://browser.example" ? null : (origin ?? "*"),
+      preflight.headers.get("access-control-allow-credentials"),
+      origin === undefined ? null : "true",
+      origin,
     );
-    assert.equal(preflight.headers.get("access-control-allow-credentials"), origin ? "true" : null);
     assert.equal(preflight.headers.get("vary"), "Origin");
+    assert.equal(preflight.headers.get("access-control-max-age"), "600");
+    assert.equal(preflight.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS");
+    assert.equal(await preflight.text(), "");
   }
 
   const mcpPreflight = await fetch(`${http}/mcp?migration=1`, {

@@ -12,8 +12,11 @@ async fn main() {
     original::report_fallbacks();
     let original = original::Original::start().await;
     let mut app = units::router().with_state(original.clone());
-    if cors::uses_packaged_policy() {
-        app = app.layer(axum::middleware::from_fn(cors::handle_preflight));
+    if let Some(origins) = cors::browser_origins().await {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            origins,
+            cors::handle_preflight,
+        ));
     }
     if cors::uses_mcp_origin_policy() {
         app = app.layer(axum::middleware::from_fn(cors::reject_mcp_origin));

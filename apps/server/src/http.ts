@@ -71,7 +71,7 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import {
   browserApiCorsAllowedHeaders,
   browserApiCorsAllowedMethods,
-  DESKTOP_RENDERER_ORIGINS,
+  browserDevOrigins,
   MCP_HTTP_PATH,
 } from "./httpCors.ts";
 import { requestUrl } from "./requestUrl.ts";
@@ -293,7 +293,7 @@ export const layerBrowserApiCors = Layer.unwrap(
     });
     const devCors = devOrigin
       ? HttpMiddleware.cors({
-          allowedOrigins: [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...config.devAllowedOrigins],
+          allowedOrigins: browserDevOrigins(devOrigin, config.devAllowedOrigins),
           credentials: true,
           allowedMethods: browserApiCorsAllowedMethods,
           allowedHeaders: browserApiCorsAllowedHeaders,

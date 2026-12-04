@@ -1,0 +1,9 @@
+{"name":"vite-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"http://xn--bcher-kva.example","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"renderer-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"t3code://app","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"renderer-dev-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"t3code-dev://app","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"configured-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"https://configured.example","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"other-configured-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"https://second.example","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"denied-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"https://browser.example","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"empty-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
+{"name":"originless","method":"OPTIONS","path":"/api/auth/session"}
+{"name":"mcp-origin","method":"OPTIONS","path":"/mcp?migration=1","headers":{"origin":"http://xn--bcher-kva.example","access-control-request-method":"POST"}}

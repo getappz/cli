@@ -1,16 +1,22 @@
-use axum::extract::Request;
-use axum::http::{Method, StatusCode, header};
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 const MCP_HTTP_PATH: &str = "/mcp";
 
-pub fn uses_packaged_policy() -> bool {
-    // The loopback launcher can enable credentialed CORS through either of these settings.
-    std::env::var_os("VITE_DEV_SERVER_URL").is_none()
-        && std::env::var_os("T3CODE_MIGRATION_WS_TEST_TOKEN").is_none()
-        && std::env::var_os("RUST_ANYTHING_UNIT_BROWSER_CORS").as_deref()
-            != Some("original".as_ref())
+pub async fn browser_origins() -> Option<Arc<[String]>> {
+    if std::env::var_os("RUST_ANYTHING_UNIT_BROWSER_CORS").as_deref() == Some("original".as_ref()) {
+        return None;
+    }
+    if std::env::var_os("VITE_DEV_SERVER_URL").is_some()
+        || std::env::var_os("T3CODE_MIGRATION_WS_TEST_TOKEN").is_some()
+    {
+        return crate::original::browser_origins().await.map(Arc::from);
+    }
+    Some(Arc::from([]))
 }
 
 pub fn uses_mcp_origin_policy() -> bool {
@@ -42,34 +48,61 @@ fn mcp_origin_rejection(request: &Request) -> Option<Response> {
     .then(|| StatusCode::FORBIDDEN.into_response())
 }
 
-pub async fn handle_preflight(request: Request, next: Next) -> Response {
-    match packaged_preflight(&request) {
+pub async fn handle_preflight(
+    State(origins): State<Arc<[String]>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match browser_preflight(&request, &origins) {
         Some(response) => response,
         None => next.run(request).await,
     }
 }
 
-fn packaged_preflight(request: &Request) -> Option<Response> {
+fn browser_preflight(request: &Request, origins: &[String]) -> Option<Response> {
     // /mcp applies its own Origin policy, including when the URL has a query string.
     if request.method() != Method::OPTIONS || request.uri().path() == MCP_HTTP_PATH {
         return None;
     }
 
-    Some(
-        (
-            StatusCode::NO_CONTENT,
-            [
-                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-                (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS"),
-                (
-                    header::ACCESS_CONTROL_ALLOW_HEADERS,
-                    "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol",
-                ),
-                (header::ACCESS_CONTROL_MAX_AGE, "600"),
-            ],
-        )
-            .into_response(),
+    let mut response = (
+        StatusCode::NO_CONTENT,
+        [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS"),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol",
+            ),
+            (header::ACCESS_CONTROL_MAX_AGE, "600"),
+        ],
     )
+        .into_response();
+    let headers = response.headers_mut();
+    if !origins.is_empty() {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    if origins.is_empty() || !request.headers().contains_key(header::ORIGIN) {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    } else {
+        let mut request_origins = request.headers().get_all(header::ORIGIN).iter();
+        let origin = request_origins.next()?;
+        // The Node transport combines repeated Origin headers and decodes non-ASCII values.
+        if request_origins.next().is_some() {
+            return None;
+        }
+        let value = origin.to_str().ok()?;
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        if origins.iter().any(|allowed| allowed == value) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        }
+    }
+    Some(response)
 }
 
 #[cfg(test)]
@@ -87,7 +120,8 @@ mod tests {
 
     #[test]
     fn packaged_browser_preflight_has_no_credentials() {
-        let response = packaged_preflight(&request(Method::OPTIONS, "/api/auth/session")).unwrap();
+        let response =
+            browser_preflight(&request(Method::OPTIONS, "/api/auth/session"), &[]).unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert_eq!(response.headers()[header::ACCESS_CONTROL_MAX_AGE], "600");
@@ -100,8 +134,49 @@ mod tests {
 
     #[test]
     fn packaged_preflight_skips_mcp_and_regular_requests() {
-        assert!(packaged_preflight(&request(Method::OPTIONS, "/mcp?migration=1")).is_none());
-        assert!(packaged_preflight(&request(Method::GET, "/api/auth/session")).is_none());
+        assert!(browser_preflight(&request(Method::OPTIONS, "/mcp?migration=1"), &[]).is_none());
+        assert!(browser_preflight(&request(Method::GET, "/api/auth/session"), &[]).is_none());
+    }
+
+    #[test]
+    fn development_preflights_vary_by_origin() {
+        let origins = ["https://dev.example".to_owned()];
+        for (origin, expected) in [
+            (None, Some("*")),
+            (Some("https://dev.example"), Some("https://dev.example")),
+            (Some("https://other.example"), None),
+            (Some(""), None),
+        ] {
+            let mut req = request(Method::OPTIONS, "/api/auth/session");
+            if let Some(origin) = origin {
+                req.headers_mut()
+                    .insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            let res = browser_preflight(&req, &origins).unwrap();
+            let headers = res.headers();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+            assert_eq!(headers[header::VARY], "Origin");
+            assert_eq!(
+                headers
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .map(|value| value.to_str().unwrap()),
+                expected,
+            );
+            assert_eq!(
+                headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+                origin.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn development_preflights_delegate_duplicate_origin_headers() {
+        let mut req = request(Method::OPTIONS, "/api/auth/session");
+        for origin in ["https://dev.example", "https://other.example"] {
+            req.headers_mut()
+                .append(header::ORIGIN, origin.parse().unwrap());
+        }
+        assert!(browser_preflight(&req, &["https://dev.example".to_owned()]).is_none());
     }
 
     #[test]

@@ -5,6 +5,26 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const host = "127.0.0.1";
+const testToken = process.env.T3CODE_MIGRATION_WS_TEST_TOKEN;
+const testDevUrl = "http://127.0.0.1:1";
+
+if (process.argv[2] === "--print-browser-origins") {
+  const devUrl = testToken ? testDevUrl : process.env.VITE_DEV_SERVER_URL;
+  const { browserDevOrigins, parseDevAllowedOrigins } =
+    await import("../../apps/server/src/httpCors.ts");
+  const origins =
+    devUrl === undefined
+      ? []
+      : browserDevOrigins(
+          new URL(devUrl).origin,
+          parseDevAllowedOrigins(process.env.T3CODE_DEV_ALLOWED_ORIGINS ?? ""),
+        );
+  await new Promise((resolve, reject) =>
+    process.stdout.write(JSON.stringify(origins), (error) => (error ? reject(error) : resolve())),
+  );
+  process.exit(0);
+}
+
 const replayPort = Number(process.argv[2]);
 if (!Number.isInteger(replayPort) || replayPort < 1 || replayPort > 65535) {
   throw new Error("Pass the Rust Anything replay port as the first argument.");
@@ -22,10 +42,9 @@ reservation.close();
 await once(reservation, "close");
 
 const args = ["serve", "--host", host, "--port", String(port), "--no-browser"];
-const testToken = process.env.T3CODE_MIGRATION_WS_TEST_TOKEN;
 if (testToken) {
   process.env.T3CODE_DEV_AUTH_TOKEN = testToken;
-  args.push("--dev-url", "http://127.0.0.1:1");
+  args.push("--dev-url", testDevUrl);
 }
 process.argv.splice(2, process.argv.length, ...args);
 const { runCliCommand } = await import("../../apps/server/src/binMain.ts");

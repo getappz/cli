@@ -23,7 +23,9 @@ const ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
     Some(root) => root,
     None => concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
 };
-const RUN: &[&str] = &["node", "launch-original.mjs", "{port}"];
+const NODE: &str = "node";
+const LAUNCH_ORIGINAL: &str = "launch-original.mjs";
+const RUN: &[&str] = &[NODE, LAUNCH_ORIGINAL, "{port}"];
 const FALLBACK_LOG: &str = "RUST_ANYTHING_FALLBACK_LOG";
 
 fn resolve(word: &str, port: u16) -> OsString {
@@ -51,6 +53,22 @@ fn log() -> Option<std::fs::File> {
 /// Tells `rust-anything app replay` this build counts its fallbacks, even when it makes none.
 pub fn report_fallbacks() {
     let _ = log();
+}
+
+pub async fn browser_origins() -> Option<Vec<String>> {
+    let mut command = tokio::process::Command::new(NODE);
+    command
+        .args([LAUNCH_ORIGINAL, "--print-browser-origins"])
+        .current_dir(ROOT)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 /// The original server, started on a free port of its own.

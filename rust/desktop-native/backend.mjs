@@ -15,6 +15,7 @@ import { transcriptStream } from "./transcript.mjs";
 import { questionLocks, questionWorkspace } from "./questions.mjs";
 import { runControl } from "./run-control.mjs";
 import { createThreadSearch } from "./search.mjs";
+import { scratchProject } from "./scratch.mjs";
 import { providerSettingsService } from "./providers.mjs";
 import { defaultsService } from "./settings.mjs";
 import { workspaceFiles } from "./files.mjs";
@@ -93,6 +94,7 @@ try {
     };
   }
   const archives = archiveService(canAnswer, readShell, rpc);
+  const scratch = scratchProject(rpc, canAnswer, (value) => emit("scratchAvailability", value));
   const defaults = defaultsService(scopes, rpc, readShell);
   const providers = providerSettingsService(rpc, new Set(scopes), (value) =>
     emit("providerSettings", value),
@@ -206,6 +208,13 @@ try {
       return emit("settingsDefaults", await defaults(type, requestId, value));
     if (type === "searchThreads") return searchThreads(value, shell);
     if (type === "select") return select(value);
+    if (type === "startScratch") {
+      const result = await scratch.open(requestId, async () => {
+        await command({ type: "refresh" });
+        return shell.projects;
+      });
+      return emit("scratchResult", result);
+    }
     if (type === "archivedThreads") {
       try {
         return emit("archivedThreads", { requestId, rows: await archives.list() });
@@ -403,6 +412,7 @@ try {
       return;
     }
     if (type === "refresh") {
+      void scratch.probe();
       const version = ++refreshVersion;
       const latest = await readShell();
       if (version !== refreshVersion) return;
@@ -564,6 +574,7 @@ try {
       : { mode: local ? "local" : "existing", origin, canUpload: canAnswer },
   );
   select(initial);
+  void scratch.probe();
 } catch (e) {
   report(e);
   await stop(1);

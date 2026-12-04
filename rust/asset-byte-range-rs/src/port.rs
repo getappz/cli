@@ -139,6 +139,54 @@ fn trim_header(value: &str) -> &str {
     value.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
 }
 
+pub fn immutable_manifest_assets(source: String) -> Value {
+    read_manifest(&source).unwrap_or(Value::Null)
+}
+
+fn read_manifest(source: &str) -> Option<Value> {
+    let manifest: Value = serde_json::from_str(source).ok()?;
+    let mut paths = Vec::new();
+    for entry in manifest.as_object()?.values() {
+        let entry = entry.as_object()?;
+        paths.push(entry.get("file")?.as_str()?);
+        for field in ["css", "assets"] {
+            if let Some(files) = entry.get(field) {
+                for file in files.as_array()? {
+                    paths.push(file.as_str()?);
+                }
+            }
+        }
+    }
+    paths.retain(|path| is_fingerprinted_asset(path));
+    paths.sort_unstable_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
+    paths.dedup();
+    Some(json!(paths))
+}
+
+fn is_fingerprinted_asset(path: &str) -> bool {
+    let Some(path) = path.strip_prefix("assets/") else {
+        return false;
+    };
+    let filename_start = path.rfind('/').map_or(0, |slash| slash + 1);
+    let prefix_end = path
+        .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .unwrap_or(path.len());
+    let bytes = path.as_bytes();
+    path.match_indices('.').any(|(dot, _)| {
+        let Some(dash) = dot.checked_sub(9) else {
+            return false;
+        };
+        dot >= filename_start
+            && dot + 1 < bytes.len()
+            && dash > 0
+            && dash <= prefix_end
+            && bytes[dash] == b'-'
+            && bytes[dash + 1..dot]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

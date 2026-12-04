@@ -84,3 +84,21 @@ test("static ETag matching uses Rust and preserves original header handling", as
   assert.equal(server.matchesStaticEtag('"\ud800"', '"\ufffd"'), false);
   assert.equal(matches.mock.callCount(), etagCases.length);
 });
+
+test("static manifest decoding uses Rust and preserves the original immutable asset list", async (t) => {
+  const decode = t.mock.method(native, "immutableManifestAssets");
+  const server = await import("../../apps/server/src/assets/assetByteRangeNative.ts");
+  const manifestCases = cases.filter(({ fn }) => fn === "immutableManifestAssets");
+  for (const { args } of manifestCases) {
+    assert.deepEqual(
+      server.immutableManifestAssets(...args),
+      original.immutableManifestAssets(...args),
+    );
+  }
+  const escapedSurrogate = String.raw`{"entry":{"file":"assets/\ud800-12345678.js"}}`;
+  assert.deepEqual(
+    server.immutableManifestAssets(escapedSurrogate),
+    original.immutableManifestAssets(escapedSurrogate),
+  );
+  assert.equal(decode.mock.callCount(), manifestCases.length + 1);
+});

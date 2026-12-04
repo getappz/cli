@@ -44,3 +44,15 @@
 {"fn":"matchesStaticEtag","args":[",W/,,",""]}
 {"fn":"matchesStaticEtag","args":["\u00a0w/\"a-1\"\ufeff","\"a-1\""]}
 {"fn":"matchesStaticEtag","args":["\u0085W/\"a-1\"","\"a-1\""]}
+{"fn":"immutableManifestAssets","args":["{}"]}
+{"fn":"immutableManifestAssets","args":["{ broken json"]}
+{"fn":"immutableManifestAssets","args":["null"]}
+{"fn":"immutableManifestAssets","args":["[]"]}
+{"fn":"immutableManifestAssets","args":["{\"entry\":null}"]}
+{"fn":"immutableManifestAssets","args":["{\"entry\":{\"css\":[]}}"]}
+{"fn":"immutableManifestAssets","args":["{\"entry\":{\"file\":\"assets/entry-aB_1c-dE.js\",\"css\":[\"assets/main-12345678.css\",\"assets/no-hash.css\"],\"assets\":[\"assets/logo-abcdefgh.svg\",\"assets/archive-12345678.tar.gz\",\"assets/entry-aB_1c-dE.js\"],\"imports\":[\"some-shared-key\"]}}"]}
+{"fn":"immutableManifestAssets","args":["{\"entry\":{\"file\":\"assets/nested/app-12345678.js\",\"assets\":[\"assets/a-ABCDEFGH.js\",\"assets/🦀-abcdefgh.png\",\"assets/-abcdefgh.png\",\"assets/-12345678.js\",\"assets/app-1234567.js\",\"assets/app-123456789.js\",\"assets/app-12345678.\",\"noassets/app-12345678.js\",\"assets/base-12345678/sub.js\",\"assets/name -break-12345678.js\",\"assets/name-12345678.js suffix\"]}}"]}
+{"fn":"immutableManifestAssets","args":["{\"valid\":{\"file\":\"assets/ok-12345678.js\"},\"invalid\":{\"file\":\"assets/bad-12345678.js\",\"css\":null}}"]}
+{"fn":"immutableManifestAssets","args":["{\"entry\":{\"file\":\"assets/ok-12345678.js\",\"assets\":[42]}}"]}
+{"fn":"immutableManifestAssets","args":["{\"entry\":{\"file\":\"assets/first-12345678.js\",\"file\":\"assets/last-12345678.js\"}}"]}
+{"fn":"immutableManifestAssets","args":["{\"__proto__\":{\"file\":\"assets/proto-12345678.js\"},\"normal\":{\"file\":\"assets/normal-12345678.js\"}}"]}

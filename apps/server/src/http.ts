@@ -50,6 +50,7 @@ import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.
 import {
   assetByteRange,
   downloadContentDisposition,
+  immutableManifestAssets,
   matchesStaticEtag,
 } from "./assets/assetByteRangeNative.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
@@ -584,19 +585,6 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
   SIGNED_URL_ROUTE_OPTIONS,
 );
 
-const decodeBuildManifest = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
-    Schema.Record(
-      Schema.String,
-      Schema.Struct({
-        file: Schema.String,
-        css: Schema.optional(Schema.Array(Schema.String)),
-        assets: Schema.optional(Schema.Array(Schema.String)),
-      }),
-    ),
-  ),
-);
-
 const loadImmutableBuildAssets = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const staticDir =
@@ -605,17 +593,7 @@ const loadImmutableBuildAssets = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   return yield* fileSystem.readFileString(path.join(staticDir, ".vite", "manifest.json")).pipe(
-    Effect.flatMap(decodeBuildManifest),
-    Effect.map(
-      (manifest) =>
-        new Set(
-          Object.values(manifest).flatMap((entry) => [
-            entry.file,
-            ...(entry.css ?? []),
-            ...(entry.assets ?? []),
-          ]),
-        ),
-    ),
+    Effect.map((source) => new Set(immutableManifestAssets(source) ?? [])),
     Effect.orElseSucceed(() => new Set<string>()),
   );
 });
@@ -737,10 +715,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
 
     // A hash-like name is not enough: custom static files can use the same naming pattern.
     const relativePath = path.relative(staticRoot, filePath).replaceAll("\\", "/");
-    const immutable =
-      !isHtml &&
-      /^assets\/.+-[\w-]{8}\.[^/]+$/.test(relativePath) &&
-      immutableBuildAssets.has(relativePath);
+    const immutable = !isHtml && immutableBuildAssets.has(relativePath);
     const cacheControl = immutable ? "public, max-age=31536000, immutable" : "no-cache";
     const validators = (info: FileSystem.File.Info) => {
       // Deployments can preserve HTML size and mtime while changing its bundle URLs.

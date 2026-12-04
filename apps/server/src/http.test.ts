@@ -391,6 +391,52 @@ it.layer(
     Layer.provideMerge(NodeServices.layer),
   ),
 )("static HTTP responses", (it) => {
+  it.effect("only caches fingerprinted files listed in the build manifest as immutable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const staticDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-static-manifest-" });
+      yield* fs.makeDirectory(path.join(staticDir, "assets"));
+      yield* fs.makeDirectory(path.join(staticDir, ".vite"));
+      const files = [
+        ["entry-aB_1c-dE.js", true],
+        ["theme-12345678.css", true],
+        ["logo-12345678.svg", true],
+        ["archive-12345678.tar.gz", true],
+        ["unlisted-12345678.js", false],
+        ["listed.js", false],
+        ["page-12345678.html", false],
+      ] as const;
+      for (const [file] of files) {
+        yield* fs.writeFileString(path.join(staticDir, "assets", file), "test asset");
+      }
+      yield* fs.writeFileString(
+        path.join(staticDir, ".vite", "manifest.json"),
+        JSON.stringify({
+          entry: {
+            file: "assets/entry-aB_1c-dE.js",
+            css: ["assets/theme-12345678.css"],
+            assets: [
+              "assets/logo-12345678.svg",
+              "assets/archive-12345678.tar.gz",
+              "assets/listed.js",
+              "assets/page-12345678.html",
+            ],
+          },
+        }),
+      );
+      const request = yield* makeStaticRequest(staticDir);
+      for (const [file, immutable] of files) {
+        const response = yield* request(`/assets/${file}`);
+        expect(response.status).toBe(200);
+        expect(response.headers["cache-control"]).toBe(
+          immutable ? "public, max-age=31536000, immutable" : "no-cache",
+        );
+        yield* response.text;
+      }
+    }),
+  );
+
   it.effect("revalidates non-HTML files and returns changed contents", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

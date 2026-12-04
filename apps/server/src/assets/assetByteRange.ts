@@ -1,3 +1,6 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
 export function assetByteRange(header: string, size: bigint) {
   const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
   if (!match || (!match[1] && !match[2])) return null;
@@ -39,4 +42,30 @@ export function matchesStaticEtag(ifNoneMatch: string, opaqueTag: string): boole
     const candidate = value.trim();
     return candidate === "*" || (opaqueTag !== "" && candidate.replace(/^W\//i, "") === opaqueTag);
   });
+}
+
+const decodeBuildManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({
+        file: Schema.String,
+        css: Schema.optional(Schema.Array(Schema.String)),
+        assets: Schema.optional(Schema.Array(Schema.String)),
+      }),
+    ),
+  ),
+);
+
+export function immutableManifestAssets(source: string): ReadonlyArray<string> | null {
+  const manifest = decodeBuildManifest(source);
+  if (Option.isNone(manifest)) return null;
+  const paths = Object.values(manifest.value).flatMap((entry) => [
+    entry.file,
+    ...(entry.css ?? []),
+    ...(entry.assets ?? []),
+  ]);
+  return Array.from(
+    new Set(paths.filter((path) => /^assets\/.+-[\w-]{8}\.[^/]+$/.test(path))),
+  ).sort();
 }

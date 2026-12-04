@@ -1,6 +1,7 @@
 import {
   assetByteRange as parseOriginal,
   downloadContentDisposition as formatOriginal,
+  immutableManifestAssets as readOriginalManifest,
   matchesStaticEtag as matchOriginal,
 } from "./assetByteRange.ts";
 import { loadRustAddon } from "../rustAddon.ts";
@@ -8,6 +9,7 @@ import { loadRustAddon } from "../rustAddon.ts";
 const native = loadRustAddon<{
   assetByteRange(header: string, size: string): string;
   downloadContentDisposition?(fileName: string): string;
+  immutableManifestAssets?(source: string): string;
   matchesStaticEtag?(ifNoneMatch: string, opaqueTag: string): boolean;
 }>("T3CODE_RUST_ASSET_BYTE_RANGE", "RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE", ["assetByteRange"]);
 
@@ -28,6 +30,16 @@ export const matchesStaticEtag: typeof matchOriginal = (ifNoneMatch, opaqueTag) 
     return matchOriginal(ifNoneMatch, opaqueTag);
   }
   return native.matchesStaticEtag(ifNoneMatch, opaqueTag);
+};
+
+export const immutableManifestAssets: typeof readOriginalManifest = (source) => {
+  if (typeof native?.immutableManifestAssets === "function" && source.isWellFormed()) {
+    const assets = JSON.parse(
+      native.immutableManifestAssets(source),
+    ) as ReadonlyArray<string> | null;
+    if (assets !== null) return assets;
+  }
+  return readOriginalManifest(source);
 };
 
 type NativeRange =

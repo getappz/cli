@@ -48,6 +48,7 @@ const fromUnits = (units) => {
 module.exports = { ...native }
 const specs = {
   assetByteRange: [[0, 1], 'json', false],
+  immutableManifestAssets: [[0], 'json', false],
 }
 const classes = {
 
@@ -250,6 +251,49 @@ module.exports.matchesStaticEtag = function matchesStaticEtag (a0, a1) {
   if (illFormed(a1)) throw new TypeError('argument 2 of matchesStaticEtag has a lone surrogate, which a Rust String cannot hold')
   try {
     if (arguments.length <= 2 && encode(a0, a1) && wireCall(call)) return decode()
+    return json(...arguments)
+  } catch (e) {
+    throw jsError(e)
+  }
+}
+}
+
+// `immutableManifestAssets`: binary wire; the JSON version handles inputs of other shapes.
+{
+const json = module.exports.immutableManifestAssets
+const call = native.immutableManifestAssetsWire
+const encode = (a0) => {
+at = 0
+if (typeof a0 !== 'string') return false
+wStr(a0)
+return true
+}
+const decode = () => {
+let t
+{
+const g0 = rU8()
+if (g0 === 0) t = undefined
+else if (g0 === 2) t = null
+else {
+if (rU8() === 0) t = null
+else {
+const n1 = rU32()
+const a1 = new Array(n1)
+for (let i1 = 0; i1 < n1; i1++) {
+let v1
+v1 = rStr()
+a1[i1] = v1
+}
+t = a1
+}
+}
+}
+return t
+}
+module.exports.immutableManifestAssets = function immutableManifestAssets (a0) {
+  if (illFormed(a0)) throw new TypeError('argument 1 of immutableManifestAssets has a lone surrogate, which a Rust String cannot hold')
+  try {
+    if (arguments.length <= 1 && encode(a0) && wireCall(call)) return decode()
     return json(...arguments)
   } catch (e) {
     throw jsError(e)

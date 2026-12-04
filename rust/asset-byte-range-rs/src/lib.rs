@@ -58,6 +58,15 @@ pub fn matches_static_etag(if_none_match: String, opaque_tag: String) -> napi::R
     })
 }
 
+/// `immutableManifestAssets`.
+#[napi(js_name = "immutableManifestAssets")]
+pub fn immutable_manifest_assets(source: String) -> napi::Result<String> {
+    run(move || {
+        let out = port::immutable_manifest_assets(source);
+        crate::js::to_json(&out)
+    })
+}
+
 // ---- the binary wire ------------------------------------------------------------------------
 
 type WireBuffers = (
@@ -183,6 +192,20 @@ pub fn matches_static_etag_wire() -> napi::Result<f64> {
         let opaque_tag: String = r.string16()?;
         let out = &port::matches_static_etag(if_none_match, opaque_tag);
         w.bool(*out);
+        Ok(())
+    })
+}
+
+static S_IMMUTABLE_MANIFEST_ASSETS_OUT: wire::Schema =
+    wire::Schema::OptJs(&wire::Schema::List(&wire::Schema::Str16));
+
+/// `immutableManifestAssets` over the binary wire.
+#[napi(js_name = "immutableManifestAssetsWire")]
+pub fn immutable_manifest_assets_wire() -> napi::Result<f64> {
+    wire_io(|r, w| {
+        let source: String = r.string16()?;
+        let out = &port::immutable_manifest_assets(source);
+        wire::write_value(w, out, &S_IMMUTABLE_MANIFEST_ASSETS_OUT)?;
         Ok(())
     })
 }

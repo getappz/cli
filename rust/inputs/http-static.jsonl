@@ -41,3 +41,7 @@
 {"name":"static-pair-page","method":"GET","path":"/pair?environment=fixture","headers":{"accept-encoding":"identity"}}
 {"name":"static-approve-agent-head","method":"HEAD","path":"/approve-agent/","headers":{"accept-encoding":"identity","if-none-match":"*"}}
 {"name":"static-usage-page","method":"GET","path":"/usage","headers":{"accept-encoding":"identity"}}
+{"name":"static-physical-project-page","method":"GET","path":"/projects/a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e%3Ac%3A%5Cwork%20trees%5Ct3code?review=1","headers":{"accept-encoding":"identity"}}
+{"name":"static-repository-project-page","method":"GET","path":"/projects/github.com%2Ft3tools%2Ft3code","headers":{"accept-encoding":"identity"}}
+{"name":"static-draft-page","method":"GET","path":"/draft/f617bee0-fb33-43a1-8910-c69c9c7a1cf9","headers":{"accept-encoding":"identity"}}
+{"name":"static-linked-page-head","method":"HEAD","path":"/linked/v/e/t/","headers":{"accept-encoding":"identity","if-none-match":"*"}}

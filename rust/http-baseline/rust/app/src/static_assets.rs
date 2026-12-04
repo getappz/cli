@@ -139,9 +139,15 @@ impl StaticAssets {
         {
             (self.root.join(requested), mime, false)
         } else if is_browser_page(requested) || is_thread_path(requested) {
-            let nested = self.root.join(requested).join(INDEX_HTML);
-            let path = match fs::symlink_metadata(&nested).await {
-                Ok(info) if info.is_file() => nested,
+            // Node checks a dotted final segment as a file before falling back to the SPA.
+            let mut candidate = self.root.join(requested);
+            let has_extension = candidate.extension().is_some();
+            if !has_extension {
+                candidate.push(INDEX_HTML);
+            }
+            let path = match fs::symlink_metadata(&candidate).await {
+                Ok(info) if !has_extension && info.is_file() => candidate,
+                Ok(info) if has_extension && info.is_dir() => self.root.join(INDEX_HTML),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => self.root.join(INDEX_HTML),
                 _ => return None,
             };
@@ -292,7 +298,7 @@ fn is_not_modified(headers: &HeaderMap, opaque_tag: &str, modified: HttpDate) ->
 fn is_browser_page(path: &str) -> bool {
     let path = path.strip_suffix('/').unwrap_or(path);
     // Match named pages from apps/web/src/routes before consulting the filesystem.
-    matches!(
+    if matches!(
         path,
         "approve-agent"
             | "connect"
@@ -306,12 +312,51 @@ fn is_browser_page(path: &str) -> bool {
             | "usage"
             | "welcome"
             | "workflows"
-    ) || path.strip_prefix("settings/").is_some_and(|section| {
-        !section.is_empty()
-            && section
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    })
+    ) {
+        return true;
+    }
+    let Some((page, params)) = path.split_once('/') else {
+        return false;
+    };
+    match page {
+        "settings" => {
+            !params.is_empty()
+                && params
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        }
+        "draft" => is_uuid(params),
+        "linked" => {
+            let mut ids = params.split('/');
+            ids.clone().count() == 3
+                && ids.all(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+        }
+        "projects" => is_project_key(params),
+        _ => false,
+    }
+}
+
+fn is_project_key(key: &str) -> bool {
+    let unreserved = |part: &[u8]| {
+        part.iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+    };
+    let mut parts = key.as_bytes().split(|byte| *byte == b'%');
+    // shortcut: Accept common project-key escapes until other encoded values have parity coverage.
+    !key.is_empty()
+        && !key.ends_with('.')
+        && unreserved(parts.next().unwrap_or_default())
+        && parts.all(|part| match part {
+            [b'2', b'0' | b'F' | b'f', rest @ ..]
+            | [b'3', b'A' | b'a', rest @ ..]
+            | [b'5', b'C' | b'c', rest @ ..] => unreserved(rest),
+            _ => false,
+        })
 }
 
 fn is_thread_path(path: &str) -> bool {
@@ -463,6 +508,37 @@ mod tests {
             "settings/..",
             "settings/%2e",
             "settings//",
+        ] {
+            assert!(!is_browser_page(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn spa_fallback_accepts_supported_project_draft_and_linked_paths() {
+        for path in [
+            "projects/env-a%3A%2Fwork%2Ft3code",
+            "projects/env-a%3ac%3a%5cwork%20trees%5ct3code/",
+            "projects/github.com%2Ft3tools%2Ft3code%3A%3Aapps%2Fweb",
+            "draft/f617bee0-fb33-43a1-8910-c69c9c7a1cf9/",
+            "linked/v/e/t",
+            "linked/v_1/e-2/t-3/",
+        ] {
+            assert!(is_browser_page(path), "{path}");
+        }
+        for path in [
+            "projects/",
+            "projects/.",
+            "projects/ends-in-dot.",
+            "projects/%2e%2E",
+            "projects/name%2",
+            "projects/name%FF",
+            "projects/name:stream",
+            "projects/name\\child",
+            "projects/name/child",
+            "draft/fixture",
+            "linked/v/e",
+            "linked/v//t",
+            "linked/v/e/t/extra",
         ] {
             assert!(!is_browser_page(path), "{path}");
         }

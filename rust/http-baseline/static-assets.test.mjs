@@ -31,9 +31,12 @@ const indexHtml = `<!doctype html><p>${"migration fixture ".repeat(100)}</p>`;
 const settingsHtml = `<!doctype html><p>${"nested settings fixture ".repeat(100)}</p>`;
 const threadHtml = `<!doctype html><p>${"nested thread fixture ".repeat(100)}</p>`;
 const previewHtml = `<!doctype html><p>${"EPUB preview fixture ".repeat(100)}</p>`;
+const projectHtml = `<!doctype html><p>${"nested project fixture ".repeat(100)}</p>`;
 const environmentId = "a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e";
 const threadId = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
 const nestedThreadId = "bf900912-bcb9-4b95-b9f0-22402c76a400";
+const projectKey = encodeURIComponent(`${environmentId}:c:\\work trees\\t3code`);
+const repositoryKey = encodeURIComponent("github.com/t3tools/t3code");
 const smallAsset = "console.log('small static fixture');\n";
 const largeAsset = "console.log('streaming fixture');\n".repeat(2600);
 const webAssemblyPath = "/assets/migration-module-12345678.wasm";
@@ -171,6 +174,10 @@ async function checkLiveAssets(replayDir, mode) {
       ["/pair", indexHtml],
       ["/approve-agent/", indexHtml, "HEAD"],
       ["/usage", indexHtml],
+      [`/projects/${projectKey}?review=1`, projectHtml],
+      [`/projects/${repositoryKey}`, indexHtml],
+      [`/draft/${threadId}`, indexHtml],
+      ["/linked/v/e/t/", indexHtml, "HEAD"],
       ["/epub-preview.html", previewHtml],
     ]) {
       const head = method === "HEAD";
@@ -242,6 +249,13 @@ async function checkLiveAssets(replayDir, mode) {
         "live asset requests must be served by Rust",
       );
     }
+    const projectFile = await request("/projects/fixture.txt", { "accept-encoding": "identity" });
+    assert.equal(projectFile.statusCode, 200);
+    assert.equal(projectFile.headers["content-type"], "text/plain");
+    assert.equal((await buffer(projectFile)).toString(), "existing project file\n");
+    if (mode === "rust") {
+      assert.equal(await readFile(fallbackLog, "utf8"), "GET /projects/fixture.txt\n");
+    }
   } finally {
     child.kill();
     await exited;
@@ -257,10 +271,16 @@ try {
   await mkdirFixture(join(dist, "threads"));
   await mkdirFixture(join(dist, "threads", environmentId));
   await mkdirFixture(join(dist, "threads", environmentId, nestedThreadId));
+  await mkdirFixture(join(dist, "projects"));
+  await mkdirFixture(join(dist, "projects", projectKey));
+  await mkdirFixture(join(dist, "projects", repositoryKey));
   await writeFixture("index.html", indexHtml);
   await writeFixture("epub-preview.html", previewHtml);
   await writeFixture("settings/about/index.html", settingsHtml);
   await writeFixture(`threads/${environmentId}/${nestedThreadId}/index.html`, threadHtml);
+  await writeFixture(`projects/${projectKey}/index.html`, projectHtml);
+  await writeFixture(`projects/${repositoryKey}/index.html`, projectHtml);
+  await writeFixture("projects/fixture.txt", "existing project file\n");
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
   await writeFixture(webAssemblyPath.slice(1), binaryFixture);
@@ -349,6 +369,9 @@ try {
     "static-pair-page",
     "static-approve-agent-head",
     "static-usage-page",
+    "static-repository-project-page",
+    "static-draft-page",
+    "static-linked-page-head",
   ]) {
     await appendFile(
       join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
@@ -357,11 +380,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /43\/43 cases passed/);
-  assert.match(original, /\(43\/43\)/);
+  assert.match(original, /47\/47 cases passed/);
+  assert.match(original, /\(47\/47\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /43\/43 cases passed/);
-  assert.match(native, /\(4\/43\)/);
+  assert.match(native, /47\/47 cases passed/);
+  assert.match(native, /\(4\/47\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

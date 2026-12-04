@@ -160,8 +160,13 @@ try {
       (command) => rpc("orchestration.dispatchCommand", command),
       answering,
     );
-    ctx.files = workspaceFiles(ctx.cwd, scopes, ctx.abort.signal, rpc, (result) =>
-      emit("fileResult", result, threadId),
+    ctx.files = workspaceFiles(
+      ctx.cwd,
+      scopes,
+      ctx.abort.signal,
+      rpc,
+      (result) => emit("fileResult", result, threadId),
+      transcript.planContents,
     );
     emit("fileAccess", ctx.files.access, threadId);
     ctx.changes = checkpointChanges(threadId, ctx.abort.signal, rpc, (type, value) =>

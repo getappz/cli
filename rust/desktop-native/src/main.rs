@@ -380,6 +380,7 @@ impl Desktop {
                     self.rename = None;
                     self.images.interrupt();
                     self.chat.images = Default::default();
+                    self.chat.interrupt_plan_save();
                     self.images.can_upload = false;
                     self.archive = archive::Panel::default();
                     self.search.reset();
@@ -566,7 +567,10 @@ impl Desktop {
                         && msg["threadId"].as_str() == Some(thread)
                     {
                         if kind == "fileAccess" {
+                            self.chat.can_write = v["write"].as_bool().unwrap_or(false);
                             self.files.access(thread, v);
+                        } else if v["op"] == "savePlan" {
+                            self.chat.saved_plan(v);
                         } else {
                             self.files.result(v);
                         }
@@ -988,6 +992,7 @@ impl Desktop {
             && !self.write_command(&request)
         {
             self.chat.images.cancel_request();
+            self.chat.interrupt_plan_save();
         }
     }
 
@@ -1097,6 +1102,7 @@ impl ShellApp for Desktop {
             }
             return;
         }
+        self.chat.poll_downloads();
         self.images.pump(ui.ctx());
         self.new_thread
             .pump_images(ui.ctx(), self.images.can_upload);

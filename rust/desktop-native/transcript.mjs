@@ -1,6 +1,8 @@
 import {
+  buildProposedPlanMarkdownFilename,
   collapsedPlanMarkdown,
   proposedPlanTitle,
+  normalizePlanMarkdownForExport,
   stripDisplayedPlanMarkdown,
 } from "../../packages/shared/src/proposedPlanText.ts";
 
@@ -28,6 +30,7 @@ export function transcriptStream(threadId, signal, publish) {
       id: item.id,
       planId: item.planId,
       text,
+      filename: buildProposedPlanMarkdownFilename(text),
       title: proposedPlanTitle(text) ?? "Proposed plan",
       body: stripDisplayedPlanMarkdown(text),
       preview:
@@ -46,6 +49,7 @@ export function transcriptStream(threadId, signal, publish) {
         role: "plan",
         text: item.text,
         planTitle: item.title,
+        planFilename: item.filename,
         planBody: item.body,
         planPreview: item.preview,
         streaming: false,
@@ -122,6 +126,8 @@ export function transcriptStream(threadId, signal, publish) {
       if (!signal.aborted) publish(rows());
     });
   };
+  receive.planContents = (id) =>
+    plans.has(id) ? normalizePlanMarkdownForExport(plans.get(id).text) : undefined;
   receive.image = (messageId, attachmentId) =>
     messages.get(messageId)?.attachments?.find((attachment) => attachment.id === attachmentId);
   return receive;

@@ -14,6 +14,7 @@ base64 = "0.22.1"
 png = "0.18.1"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47" }
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47" }
 craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47", features = ["clipboard-system"] }
 icu_properties = '=2.3.0'
 pulldown-cmark = { version = "0.13.6", default-features = false }

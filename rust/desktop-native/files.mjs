@@ -17,7 +17,7 @@ class FileFailure extends Error {}
 const digest = (contents) => createHash("sha256").update(contents).digest("hex");
 
 // A selection owns its cwd, access rights, and revisions. The server performs final authorization.
-export function workspaceFiles(cwd, scopes, signal, rpc, emit) {
+export function workspaceFiles(cwd, scopes, signal, rpc, emit, planContents) {
   const access = {
     cwd,
     read: scopes.includes("filesystem:read"),
@@ -25,6 +25,11 @@ export function workspaceFiles(cwd, scopes, signal, rpc, emit) {
   };
   const opened = new Map();
   const saving = new Set();
+
+  async function write(path, contents) {
+    const result = await rpc("projects.writeFile", { cwd, relativePath: path, contents });
+    if (result.relativePath !== path) throw Error();
+  }
 
   async function read(path) {
     /** @type {import("@t3tools/contracts").ProjectReadFileResult} */
@@ -56,6 +61,18 @@ export function workspaceFiles(cwd, scopes, signal, rpc, emit) {
       throw new FileFailure(message);
     };
     try {
+      if (op === "savePlan") {
+        if (!access.write) fail("This session cannot write workspace files.");
+        if (!relative(path)) fail("Invalid workspace path.");
+        const contents = planContents?.(value.itemId);
+        if (typeof contents !== "string") fail("This plan is no longer available.");
+        if (saving.has(path)) fail("A save to this path is already in progress.");
+        saving.add(path);
+        locked = true;
+        await write(path, contents);
+        reply({});
+        return;
+      }
       if (!access.read) fail("This session cannot read workspace files.");
       if (!(op === "list" && path === "") && !relative(path)) fail("Invalid workspace path.");
       if (op === "list") {
@@ -86,12 +103,7 @@ export function workspaceFiles(cwd, scopes, signal, rpc, emit) {
         if (!file.editable || file.revision !== value.revision)
           fail("The file changed or became read-only. Reload before saving.");
         /** @type {import("@t3tools/contracts").ProjectWriteFileResult} */
-        const result = await rpc("projects.writeFile", {
-          cwd,
-          relativePath: path,
-          contents: value.contents,
-        });
-        if (result.relativePath !== path) throw Error();
+        await write(path, value.contents);
         const revision = digest(value.contents);
         opened.set(path, revision);
         reply({ revision });
@@ -101,7 +113,7 @@ export function workspaceFiles(cwd, scopes, signal, rpc, emit) {
         error:
           error instanceof FileFailure
             ? error.message
-            : op === "save"
+            : op === "save" || op === "savePlan"
               ? "Save was not confirmed. Reload to check the server copy."
               : "Could not load this workspace path. Check access and file type, then retry.",
       });

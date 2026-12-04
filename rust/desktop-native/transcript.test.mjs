@@ -147,6 +147,7 @@ NodeTest.test(
       role: "plan",
       text: "# Revised",
       planTitle: "Revised",
+      planFilename: "revised.md",
       planBody: "",
       planPreview: null,
       streaming: false,

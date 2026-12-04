@@ -13,6 +13,8 @@ struct WireMessage<'a> {
     plan_status: &'a str,
     #[serde(default, rename = "planTitle")]
     plan_title: &'a str,
+    #[serde(default, rename = "planFilename")]
+    plan_filename: &'a str,
     #[serde(default, rename = "planBody")]
     plan_body: Option<&'a str>,
     #[serde(default, rename = "planPreview")]
@@ -309,6 +311,8 @@ impl MarkdownView {
 
 struct PlanCard {
     title: String,
+    filename: String,
+    last_path: String,
     preview: Option<Vec<Row>>,
     expanded: bool,
 }
@@ -339,6 +343,8 @@ impl Message {
             plan_status: wire.plan_status.into(),
             plan: (wire.role == "plan").then(|| PlanCard {
                 title: wire.plan_title.into(),
+                filename: wire.plan_filename.into(),
+                last_path: String::new(),
                 preview: wire
                     .plan_preview
                     .map(|md| parse(md).into_iter().map(Row::new).collect()),
@@ -351,7 +357,13 @@ impl Message {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        downloads: &mut Option<craft_dialogs::Dialogs<String>>,
+        can_write: bool,
+    ) -> Option<PlanSave> {
+        let mut save = None;
         let role = match self.role.as_str() {
             "assistant" => "Assistant",
             "user" => "You",
@@ -396,21 +408,117 @@ impl Message {
                 if ui.button("Copy plan").clicked() {
                     ui.ctx().copy_text(format!("{}\n", self.text.trim_end()));
                 }
+                if can_write && ui.button("Save to workspace").clicked() {
+                    save = Some(PlanSave {
+                        item: self.id.clone(),
+                        path: if plan.last_path.is_empty() {
+                            plan.filename.clone()
+                        } else {
+                            plan.last_path.clone()
+                        },
+                        pending: None,
+                        error: None,
+                    });
+                }
+                if ui.button("Download as Markdown").clicked() {
+                    let ctx = ui.ctx().clone();
+                    downloads
+                        .get_or_insert_with(|| {
+                            craft_dialogs::Dialogs::new(craft_dialogs::Wake::new(move || {
+                                ctx.request_repaint()
+                            }))
+                        })
+                        .ask(
+                            craft_dialogs::FileDialog::save()
+                                .title("Download plan")
+                                .file_name(&plan.filename)
+                                .filter("Markdown", &["md"]),
+                            format!("{}\n", self.text.trim_end()),
+                        );
+                }
             });
         }
+        save
     }
+}
+
+struct PlanSave {
+    item: String,
+    path: String,
+    pending: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Transcript {
     messages: Vec<Message>,
+    downloads: Option<craft_dialogs::Dialogs<String>>,
+    download_error: Option<String>,
+    pub can_write: bool,
+    save: Option<PlanSave>,
+    saved: Option<String>,
     reveal: Option<usize>,
     highlighted: Option<usize>,
     pub images: TranscriptImages,
 }
 
 impl Transcript {
+    pub fn poll_downloads(&mut self) {
+        if let Some(downloads) = self.downloads.as_mut() {
+            for (contents, answer) in downloads.take_answers() {
+                match answer {
+                    craft_dialogs::Answer::Saved { path, .. } => {
+                        self.download_error =
+                            craft_atomic::atomic_write(&path, contents.as_bytes())
+                                .err()
+                                .map(|e| e.to_string());
+                    }
+                    craft_dialogs::Answer::Unavailable(reason) => {
+                        self.download_error = Some(reason)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn interrupt_plan_save(&mut self) {
+        if let Some(save) = &mut self.save
+            && save.pending.take().is_some()
+        {
+            save.error =
+                Some("Save was not confirmed. Check the workspace file before retrying.".into());
+        }
+    }
+
+    pub fn saved_plan(&mut self, value: &Value) {
+        let Some(save) = &mut self.save else {
+            return;
+        };
+        if save.pending.is_none() || save.pending.as_deref() != value["requestId"].as_str() {
+            return;
+        }
+        save.pending = None;
+        if let Some(error) = value["error"].as_str() {
+            save.error = Some(error.into());
+        } else {
+            if let Some(plan) = self
+                .messages
+                .iter_mut()
+                .find(|message| message.id == save.item)
+                .and_then(|m| m.plan.as_mut())
+            {
+                plan.last_path = save.path.clone();
+            }
+            self.saved = Some(format!("Plan saved to {}", save.path));
+            self.save = None;
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.can_write = false;
+        self.save = None;
+        self.saved = None;
         self.messages.clear();
         self.images = TranscriptImages::default();
         self.reveal = None;
@@ -458,6 +566,7 @@ impl Transcript {
                 if wire.id == old.id && wire.role == old.role {
                     if let (Some(previous), Some(plan)) = (&old.plan, next.plan.as_mut()) {
                         plan.expanded = previous.expanded;
+                        plan.last_path.clone_from(&previous.last_path);
                     }
                     for (new, prev) in next.rows.iter_mut().zip(&old.rows) {
                         if new.block == prev.block {
@@ -481,6 +590,9 @@ impl Transcript {
     ) -> Option<Value> {
         self.images.pump(ui.ctx());
         let mut request = None;
+        if let Some(error) = &self.download_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         let reveal = self.reveal.take();
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("transcript", thread))
@@ -498,7 +610,10 @@ impl Transcript {
                     if self.highlighted == Some(index) {
                         ui.weak("Search result");
                     }
-                    message.show(ui);
+                    if let Some(save) = message.show(ui, &mut self.downloads, self.can_write) {
+                        self.save = Some(save);
+                        self.saved = None;
+                    }
                     if let Some(thread) = thread {
                         for attachment in &message.attachments {
                             ui.push_id(egui::IdSalt::new(&attachment.id), |ui| {
@@ -516,6 +631,31 @@ impl Transcript {
                 }
             }
         });
+        if let Some(message) = &self.saved {
+            ui.label(message);
+        }
+        if let (Some(save), Some(thread_id)) = (&mut self.save, thread) {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::unique(("save-plan", thread_id))).show(ui.ctx(), |ui| {
+                ui.heading("Save plan to workspace");
+                ui.label("Workspace path");
+                ui.add_enabled(save.pending.is_none(), egui::TextEdit::singleline(&mut save.path));
+                if let Some(error) = &save.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+                ui.horizontal(|ui| {
+                    close = ui.add_enabled(save.pending.is_none(), egui::Button::new("Cancel")).clicked();
+                    if ui.add_enabled(self.can_write && save.pending.is_none() && !save.path.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                        let id = crate::new_thread::request_id();
+                        save.path = save.path.trim().to_owned();
+                        request = Some(serde_json::json!({"type":"workspaceFile","threadId":thread_id,"requestId":id,
+                          "value":{"op":"savePlan","path":save.path,"itemId":save.item}}));
+                        save.pending = Some(id); save.error = None;
+                    }
+                });
+            });
+            if close || (save.pending.is_none() && modal.should_close()) {
+                self.save = None;
+            }
+        }
         self.images.show_viewer(ui.ctx());
         request
     }
@@ -608,6 +748,34 @@ mod tests {
         view.update(&row).unwrap();
         assert_eq!(view.messages[0].plan_status, "superseded");
         assert_eq!(cached, view.messages[0].rows.as_ptr());
+    }
+
+    #[test]
+    fn save_result_tracks_the_selected_plan_and_only_the_current_request() {
+        let mut view = Transcript::default();
+        view.update(&json!([{"id":"plan-item","role":"plan","text":"Do the work","planFilename":"plan.md"}])).unwrap();
+        view.save = Some(PlanSave {
+            item: "plan-item".into(),
+            path: "docs/plan.md".into(),
+            pending: Some("save-1".into()),
+            error: None,
+        });
+        view.saved_plan(&json!({"requestId":"stale"}));
+        assert_eq!(
+            view.save.as_ref().unwrap().pending.as_deref(),
+            Some("save-1")
+        );
+        view.interrupt_plan_save();
+        assert!(view.save.as_ref().unwrap().error.is_some());
+        view.save.as_mut().unwrap().pending = Some("retry".into());
+        view.saved_plan(&json!({"requestId":"retry"}));
+        assert!(view.save.is_none());
+        assert_eq!(
+            view.messages[0].plan.as_ref().unwrap().last_path,
+            "docs/plan.md"
+        );
+        view.clear();
+        assert!(view.saved.is_none());
     }
 
     #[test]

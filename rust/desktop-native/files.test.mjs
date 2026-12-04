@@ -102,3 +102,34 @@ test("selection interruption during preflight prevents write dispatch and late r
   assert.deepEqual(calls, ["projects.readFile", "projects.readFile"]);
   assert.equal(out.length, 1);
 });
+
+test("plan exports resolve selected server content, require write access and a relative destination", async () => {
+  const calls = [];
+  const results = [];
+  const files = (scopes) =>
+    workspaceFiles(
+      "/worktree",
+      scopes,
+      new AbortController().signal,
+      async (method, input) => {
+        calls.push([method, input]);
+        return { relativePath: input.relativePath };
+      },
+      (result) => results.push(result),
+      (id) => (id === "visible" ? "# Current plan\n" : undefined),
+    );
+  const input = { op: "savePlan", path: "plans/current.md", itemId: "visible", contents: "forged" };
+  const writer = files(["filesystem:write"]);
+  await files(["filesystem:read"]).run("denied", input);
+  await writer.run("path", { ...input, path: "../escape.md" });
+  await writer.run("stale", { ...input, itemId: "other" });
+  assert.ok(results.every((result) => result.error));
+  await writer.run("saved", input);
+  assert.deepEqual(calls, [
+    [
+      "projects.writeFile",
+      { cwd: "/worktree", relativePath: "plans/current.md", contents: "# Current plan\n" },
+    ],
+  ]);
+  assert.equal(results.at(-1).error, undefined);
+});

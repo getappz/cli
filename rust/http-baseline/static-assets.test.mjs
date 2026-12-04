@@ -30,6 +30,7 @@ const modifiedAt = new Date("2001-02-03T04:05:06Z");
 const indexHtml = `<!doctype html><p>${"migration fixture ".repeat(100)}</p>`;
 const settingsHtml = `<!doctype html><p>${"nested settings fixture ".repeat(100)}</p>`;
 const threadHtml = `<!doctype html><p>${"nested thread fixture ".repeat(100)}</p>`;
+const previewHtml = `<!doctype html><p>${"EPUB preview fixture ".repeat(100)}</p>`;
 const environmentId = "a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e";
 const threadId = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
 const nestedThreadId = "bf900912-bcb9-4b95-b9f0-22402c76a400";
@@ -50,6 +51,10 @@ const unlistedAssets = [
     "image/svg+xml",
     '<svg xmlns="http://www.w3.org/2000/svg"/>',
   ],
+  ["/apple-touch-icon.png", "image/png", binaryFixture],
+  ["/favicon.ico", "application/octet-stream", binaryFixture],
+  ["/manifest.webmanifest", "application/manifest+json", '{"name":"Fixture"}'],
+  ["/third-party-licenses.json", "application/json", '{"licenses":[]}'],
 ];
 const exec = promisify(execFile);
 const indexAtHigherPriority = join(repo, "apps", "server", "src", "client", "index.html");
@@ -162,6 +167,7 @@ async function checkLiveAssets(replayDir, mode) {
       ["/settings/about", settingsHtml],
       ["/settings/about/", settingsHtml, "HEAD"],
       [`/threads/${environmentId}/${nestedThreadId}`, threadHtml],
+      ["/epub-preview.html", previewHtml],
     ]) {
       const head = method === "HEAD";
       const page = await request(
@@ -194,7 +200,7 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(unlisted.headers["cache-control"], "no-cache", path);
       assert.equal(unlisted.headers.etag, tag, path);
       assert.equal(unlisted.headers["last-modified"], modifiedAt.toUTCString(), path);
-      assert.equal((await buffer(unlisted)).toString(), content, path);
+      assert.deepEqual(await buffer(unlisted), Buffer.from(content), path);
       const unchanged = await request(path, { "if-none-match": tag });
       assert.equal(unchanged.statusCode, 304, path);
       assert.equal(unchanged.headers["cache-control"], "no-cache", path);
@@ -248,6 +254,7 @@ try {
   await mkdirFixture(join(dist, "threads", environmentId));
   await mkdirFixture(join(dist, "threads", environmentId, nestedThreadId));
   await writeFixture("index.html", indexHtml);
+  await writeFixture("epub-preview.html", previewHtml);
   await writeFixture("settings/about/index.html", settingsHtml);
   await writeFixture("settings/custom.js", "console.log('custom settings asset');\n");
   await writeFixture(`threads/${environmentId}/${nestedThreadId}/index.html`, threadHtml);
@@ -344,11 +351,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /36\/36 cases passed/);
-  assert.match(original, /\(36\/36\)/);
+  assert.match(original, /40\/40 cases passed/);
+  assert.match(original, /\(40\/40\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /36\/36 cases passed/);
-  assert.match(native, /\(5\/36\)/);
+  assert.match(native, /40\/40 cases passed/);
+  assert.match(native, /\(5\/40\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

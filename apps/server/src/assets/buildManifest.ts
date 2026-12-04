@@ -25,7 +25,19 @@ export const describeStaticBuild = Effect.fnUntraced(function* (root: string | u
     const mime = Option.getOrNull(Mime.getType(`asset.${extension}`));
     return mime === null ? [] : [[extension, mime]];
   });
-  return { root, files: files.filter(([, mime]) => mime !== null), unlistedTypes };
+  // The Rust middleware runs before app routing and needs exact static URLs.
+  const publicFiles = [
+    "apple-touch-icon.png",
+    "epub-preview.html",
+    "favicon-16x16.png",
+    "favicon-32x32.png",
+    "favicon.ico",
+    "icon-192x192.png",
+    "icon-512x512.png",
+    "manifest.webmanifest",
+    "third-party-licenses.json",
+  ].map((path) => [path, Option.getOrElse(Mime.getType(path), () => "application/octet-stream")]);
+  return { root, files: files.filter(([, mime]) => mime !== null), unlistedTypes, publicFiles };
 });
 
 export const describePackagedBuild = () =>

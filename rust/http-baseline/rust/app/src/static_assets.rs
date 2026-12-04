@@ -34,6 +34,8 @@ pub(crate) struct BuildDescription {
     files: Vec<(String, String)>,
     #[serde(default, rename = "unlistedTypes")]
     unlisted_types: Vec<(String, String)>,
+    #[serde(default, rename = "publicFiles")]
+    public_files: Vec<(String, String)>,
 }
 
 pub struct StaticAssets {
@@ -41,6 +43,7 @@ pub struct StaticAssets {
     root: PathBuf,
     files: HashMap<String, HeaderValue>,
     unlisted_types: HashMap<String, HeaderValue>,
+    public_files: HashMap<String, HeaderValue>,
 }
 
 impl StaticAssets {
@@ -69,11 +72,25 @@ impl StaticAssets {
             .into_iter()
             .filter_map(|(extension, mime)| Some((extension, HeaderValue::from_str(&mime).ok()?)))
             .collect();
+        let public_files = build
+            .public_files
+            .into_iter()
+            .filter(|(path, _)| safe_file_segment(path))
+            .filter_map(|(path, mime)| {
+                let mime = if mime == "text/html" {
+                    HeaderValue::from_static(HTML_MIME)
+                } else {
+                    HeaderValue::from_str(&mime).ok()?
+                };
+                Some((path, mime))
+            })
+            .collect();
         Some(Arc::new(Self {
             original,
             root,
             files,
             unlisted_types,
+            public_files,
         }))
     }
 
@@ -109,6 +126,8 @@ impl StaticAssets {
     async fn response(&self, requested: &str, head: bool, headers: &HeaderMap) -> Option<Response> {
         let (path, mime, immutable) = if let Some(mime) = self.files.get(requested) {
             (self.root.join(requested), mime, requested != INDEX_HTML)
+        } else if let Some(mime) = self.public_files.get(requested) {
+            (self.root.join(requested), mime, false)
         } else if safe_asset_path(requested) {
             let extension = Path::new(requested)
                 .extension()?
@@ -300,14 +319,15 @@ fn is_uuid(id: &str) -> bool {
 }
 
 fn safe_asset_path(path: &str) -> bool {
-    path.strip_prefix("assets/").is_some_and(|path| {
-        path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        })
-    })
+    path.strip_prefix("assets/")
+        .is_some_and(|path| path.split('/').all(safe_file_segment))
+}
+
+fn safe_file_segment(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn content_encoding(headers: &HeaderMap) -> Option<Option<&'static str>> {
@@ -432,6 +452,9 @@ mod tests {
         assert!(!safe_asset_path("assets//app-aB_1c-dE.js"));
         assert!(!safe_asset_path("assets/./app-aB_1c-dE.js"));
         assert!(!safe_asset_path("assets/a%20b-aB_1c-dE.js"));
+        assert!(safe_file_segment("manifest.webmanifest"));
+        assert!(!safe_file_segment("api/report.json"));
+        assert!(!safe_file_segment("..\\favicon.ico"));
     }
 
     #[test]

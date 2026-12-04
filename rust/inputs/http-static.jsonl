@@ -34,3 +34,7 @@
 {"name":"static-date-stale","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"Sat, 03 Feb 2001 04:05:05 GMT"}}
 {"name":"static-date-legacy","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"2001-02-03T04:05:06Z"}}
 {"name":"static-date-malformed","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"not-a-date"}}
+{"name":"static-public-icon","method":"HEAD","path":"/favicon.ico","headers":{"accept-encoding":"gzip"}}
+{"name":"static-public-manifest","method":"GET","path":"/manifest.webmanifest","headers":{"accept-encoding":"identity"}}
+{"name":"static-public-licenses","method":"GET","path":"/third-party-licenses.json","headers":{"if-none-match":"*"}}
+{"name":"static-public-preview","method":"GET","path":"/epub-preview.html","headers":{"accept-encoding":"identity","if-none-match":"*"}}

@@ -92,14 +92,8 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
     let mut command = Command::new(resolve(program));
     command.args(rest.iter().map(|w| resolve(w))).args(args);
     if args.first().is_some_and(|arg| arg == "serve") {
-        let frontend = std::env::var_os(HTTP_FRONTEND).or_else(|| {
-            let executable = std::env::current_exe().ok()?;
-            let companion = executable.with_file_name(format!(
-                "t3-migration-baseline{}",
-                std::env::consts::EXE_SUFFIX
-            ));
-            companion.is_file().then(|| companion.into_os_string())
-        });
+        let frontend = std::env::var_os(HTTP_FRONTEND)
+            .or_else(|| std::env::current_exe().ok().map(PathBuf::into_os_string));
         if let Some(frontend) = frontend {
             command
                 .env(HTTP_FRONTEND, frontend)

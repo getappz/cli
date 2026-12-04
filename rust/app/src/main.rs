@@ -1,5 +1,6 @@
 mod cli;
 mod original;
+mod ssh_port;
 mod units;
 
 use std::ffi::OsString;
@@ -8,6 +9,18 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if matches!(&argv[1..], [mode] if mode == "--attach") {
+        return match t3_http::run_attached() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("t3 HTTP frontend: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Some(code) = ssh_port::dispatch(&argv[1..]) {
+        return code;
+    }
     if is_version_request(&argv[1..]) {
         println!("t3 v{}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

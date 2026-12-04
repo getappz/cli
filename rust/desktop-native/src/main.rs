@@ -19,6 +19,7 @@ mod questions;
 mod rename;
 mod run_control;
 mod saved_connection;
+mod scratch;
 mod search;
 mod settings;
 mod shortcuts;
@@ -95,6 +96,7 @@ struct Desktop {
     rename: Option<rename::Rename>,
     folder: project_folder::FolderPicker,
     new_thread: new_thread::Dialog,
+    scratch: scratch::Start,
     draft: String,
     images: attachments::Images,
     browser: workspace::Browser,
@@ -179,6 +181,7 @@ impl Desktop {
             rename: None,
             folder: project_folder::FolderPicker::default(),
             new_thread: new_thread::Dialog::default(),
+            scratch: scratch::Start::default(),
             draft: String::new(),
             images: attachments::Images::default(),
             browser: workspace::Browser::default(),
@@ -215,6 +218,7 @@ impl Desktop {
         self.rename = None;
         self.pins = Default::default();
         self.new_thread.reset();
+        self.scratch = scratch::Start::default();
         self.search.reset();
         self.search_reveal = None;
         self.approvals.clear();
@@ -361,6 +365,7 @@ impl Desktop {
                     self.run_control.clear();
                     self.questions.clear();
                     self.new_thread.interrupt();
+                    self.scratch.interrupt();
                     self.backend = None;
                     self.ready = false;
                     self.terminals.detach();
@@ -379,6 +384,16 @@ impl Desktop {
                             self.select(id.to_owned());
                             continue;
                         }
+                        self.new_thread.open();
+                        let command = self.new_thread.choose_project(project);
+                        if !self.write_command(&command) {
+                            self.new_thread.interrupt();
+                        }
+                    }
+                }
+                Some("scratchAvailability") => self.scratch.availability(v),
+                Some("scratchResult") => {
+                    if let Some(project) = self.scratch.result(v) {
                         self.new_thread.open();
                         let command = self.new_thread.choose_project(project);
                         if !self.write_command(&command) {
@@ -619,7 +634,7 @@ impl Desktop {
     fn navigation(&mut self, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
-                !self.folder.visible && !self.new_thread.is_pending(),
+                !self.folder.visible && !self.new_thread.is_pending() && !self.scratch.is_pending(),
                 egui::Button::new("Add project"),
             )
             .clicked()
@@ -830,7 +845,15 @@ impl Desktop {
             return;
         }
         if self.browser.selected().is_none() {
-            ui.weak("Select a thread or start a new one.");
+            if self.browser.projects.is_empty() && !self.folder.visible {
+                if let Some(command) = self.scratch.show(ui)
+                    && !self.write_command(&command)
+                {
+                    self.scratch.interrupt();
+                }
+            } else {
+                ui.weak("Select a thread or start a new one.");
+            }
             return;
         }
 

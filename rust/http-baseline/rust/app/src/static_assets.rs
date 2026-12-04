@@ -59,13 +59,7 @@ impl StaticAssets {
         let mut files: HashMap<_, _> = build
             .files
             .into_iter()
-            .filter(|(path, mime)| {
-                safe_asset_path(path)
-                    && matches!(
-                        mime.as_str(),
-                        "application/javascript" | "text/javascript" | "text/css" | "image/svg+xml"
-                    )
-            })
+            .filter(|(path, mime)| safe_asset_path(path) && mime != "text/html")
             .filter_map(|(path, mime)| Some((path, HeaderValue::from_str(&mime).ok()?)))
             .collect();
         files.insert(
@@ -154,8 +148,7 @@ impl StaticAssets {
         };
         let response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::CACHE_CONTROL, cache_control)
-            .header(header::VARY, "Accept-Encoding");
+            .header(header::CACHE_CONTROL, cache_control);
         let response = if relative == INDEX_HTML {
             // The bundle URLs can change even when the HTML size and mtime match.
             response
@@ -176,14 +169,20 @@ impl StaticAssets {
             if is_not_modified(headers, &opaque_tag, modified)? {
                 return response
                     .status(StatusCode::NOT_MODIFIED)
+                    .header(header::VARY, "Accept-Encoding")
                     .body(Body::empty())
                     .ok();
             }
             response
         };
-        let response = response.header(header::CONTENT_TYPE, mime);
+        let compressible = mime.to_str().is_ok_and(is_compressible);
+        let mut response = response.header(header::CONTENT_TYPE, mime);
+        if compressible {
+            response = response.header(header::VARY, "Accept-Encoding");
+        }
         // Effect defaults to a 1 KiB minimum for response compression.
-        if len >= 1024
+        if compressible
+            && len >= 1024
             && let Some(encoding) = content_encoding(headers)?
         {
             // Keep the compressed length unknown so Axum omits Content-Length.
@@ -210,6 +209,17 @@ impl StaticAssets {
         };
         response.header(header::CONTENT_LENGTH, len).body(body).ok()
     }
+}
+
+fn is_compressible(mime: &str) -> bool {
+    // Build MIME types come from Effect without parameters, except for the HTML charset.
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json" | "application/javascript" | "application/xml" | "application/wasm"
+        )
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
 }
 
 fn stream_body(reader: impl AsyncRead + Unpin + Send + 'static) -> Body {

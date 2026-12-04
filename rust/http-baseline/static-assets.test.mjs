@@ -12,7 +12,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { get } from "node:http";
+import { request as sendRequest } from "node:http";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -33,6 +33,9 @@ const threadId = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
 const nestedThreadId = "bf900912-bcb9-4b95-b9f0-22402c76a400";
 const smallAsset = "console.log('small static fixture');\n";
 const largeAsset = "console.log('streaming fixture');\n".repeat(2600);
+const webAssemblyPath = "/assets/migration-module-12345678.wasm";
+const imagePath = "/assets/migration-image-12345678.png";
+const binaryFixture = Buffer.alloc(2048, 164);
 const unlistedAssets = [
   [
     "/assets/migration-unlisted-12345678.js",
@@ -113,14 +116,15 @@ async function checkLiveAssets(replayDir, mode) {
   try {
     const base = `http://127.0.0.1:${port}`;
     const asset = "/assets/migration-large-12345678.js";
-    const request = async (path, headers) => {
-      const [response] = await once(
-        get(new URL(path, base), {
-          headers,
-          signal: AbortSignal.timeout(2_000),
-        }),
-        "response",
-      );
+    const request = async (path, headers, method = "GET") => {
+      const pending = sendRequest(new URL(path, base), {
+        headers,
+        method,
+        signal: AbortSignal.timeout(2_000),
+      });
+      const received = once(pending, "response");
+      pending.end();
+      const [response] = await received;
       return response;
     };
     const deadline = Date.now() + 180_000;
@@ -182,6 +186,30 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(unchanged.headers.etag, tag, path);
       assert.equal((await buffer(unchanged)).length, 0, path);
     }
+    const acceptGzip = { "accept-encoding": "gzip" };
+    for (const method of ["GET", "HEAD"]) {
+      const expectedBody = method === "GET" ? binaryFixture : Buffer.alloc(0);
+      const wasm = await request(webAssemblyPath, acceptGzip, method);
+      assert.equal(wasm.statusCode, 200, method);
+      assert.equal(wasm.headers["content-type"], "application/wasm", method);
+      assert.equal(wasm.headers["content-encoding"], "gzip", method);
+      assert.equal(wasm.headers.vary, "Accept-Encoding", method);
+      const wasmBody = await buffer(wasm);
+      assert.deepEqual(method === "GET" ? gunzipSync(wasmBody) : wasmBody, expectedBody, method);
+
+      const png = await request(imagePath, acceptGzip, method);
+      assert.equal(png.statusCode, 200, method);
+      assert.equal(png.headers["content-type"], "image/png", method);
+      assert.equal(png.headers["content-encoding"], undefined, method);
+      assert.equal(png.headers["content-length"], String(binaryFixture.length), method);
+      assert.equal(png.headers["cache-control"], "public, max-age=31536000, immutable");
+      assert.equal(png.headers.vary, undefined, method);
+      assert.deepEqual(await buffer(png), expectedBody, method);
+    }
+    const unchangedImage = await request(imagePath, { ...acceptGzip, "if-none-match": "*" });
+    assert.equal(unchangedImage.statusCode, 304);
+    assert.equal(unchangedImage.headers.vary, "Accept-Encoding");
+    assert.equal((await buffer(unchangedImage)).length, 0);
     if (mode === "rust") {
       assert.equal(
         await readFile(fallbackLog, "utf8"),
@@ -213,6 +241,8 @@ try {
   );
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
+  await writeFixture(webAssemblyPath.slice(1), binaryFixture);
+  await writeFixture(imagePath.slice(1), binaryFixture);
   for (const [path, , content] of unlistedAssets) {
     await writeFixture(path.slice(1), content);
   }
@@ -227,7 +257,11 @@ try {
       entry: {
         file: "assets/migration-small-12345678.js",
         css: ["assets/migration-style-12345678.css"],
-        assets: ["assets/migration-image-12345678.svg"],
+        assets: [
+          "assets/migration-image-12345678.svg",
+          webAssemblyPath.slice(1),
+          imagePath.slice(1),
+        ],
       },
       chunk: { file: "assets/migration-large-12345678.js" },
     }),

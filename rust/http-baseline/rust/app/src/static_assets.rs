@@ -25,6 +25,8 @@ use crate::original::{self, Original};
 #[path = "../../../../asset-byte-range-rs/src/http_validators.rs"]
 mod http_validators;
 
+const INDEX_HTML: &str = "index.html";
+
 #[derive(Deserialize)]
 struct BuildDescription {
     root: PathBuf,
@@ -46,7 +48,7 @@ impl StaticAssets {
         }
         let build: BuildDescription = original::launcher_config("--print-static-build").await?;
         let root = fs::canonicalize(build.root).await.ok()?;
-        let files: HashMap<_, _> = build
+        let mut files: HashMap<_, _> = build
             .files
             .into_iter()
             .filter(|(path, mime)| {
@@ -58,13 +60,15 @@ impl StaticAssets {
             })
             .filter_map(|(path, mime)| Some((path, HeaderValue::from_str(&mime).ok()?)))
             .collect();
-        (!files.is_empty()).then(|| {
-            Arc::new(Self {
-                original,
-                root,
-                files,
-            })
-        })
+        files.insert(
+            INDEX_HTML.to_owned(),
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        Some(Arc::new(Self {
+            original,
+            root,
+            files,
+        }))
     }
 
     fn asset_for(&self, request: &Request) -> Option<(&str, &HeaderValue)> {
@@ -85,6 +89,11 @@ impl StaticAssets {
             return None;
         }
         let relative = request.uri().path().strip_prefix('/')?;
+        let relative = if relative.is_empty() {
+            INDEX_HTML
+        } else {
+            relative
+        };
         let (relative, mime) = self.files.get_key_value(relative)?;
         if !self.original.is_running() {
             return None;
@@ -109,26 +118,36 @@ impl StaticAssets {
         if !info.is_file() {
             return None;
         }
-        let modified = info.modified().ok()?;
-        let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
-        // httpdate formats years through 9999 and cannot represent earlier or later dates here.
-        if since_epoch.as_secs() >= 253_402_300_800 {
-            return None;
-        }
-        let modified = HttpDate::from(modified);
-        let opaque_tag = format!("\"{len:x}-{:x}\"", since_epoch.as_millis());
         let response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .header(header::VARY, "Accept-Encoding")
-            .header(header::ETAG, format!("W/{opaque_tag}"))
-            .header(header::LAST_MODIFIED, modified.to_string());
-        if is_not_modified(headers, &opaque_tag, modified)? {
-            return response
-                .status(StatusCode::NOT_MODIFIED)
-                .body(Body::empty())
-                .ok();
-        }
+            .header(header::VARY, "Accept-Encoding");
+        let response = if relative == INDEX_HTML {
+            // The bundle URLs can change even when the HTML size and mtime match.
+            response
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")
+                .header(header::X_FRAME_OPTIONS, "DENY")
+        } else {
+            let modified = info.modified().ok()?;
+            let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+            // httpdate formats years through 9999 and cannot represent earlier or later dates here.
+            if since_epoch.as_secs() >= 253_402_300_800 {
+                return None;
+            }
+            let modified = HttpDate::from(modified);
+            let opaque_tag = format!("\"{len:x}-{:x}\"", since_epoch.as_millis());
+            let response = response
+                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .header(header::ETAG, format!("W/{opaque_tag}"))
+                .header(header::LAST_MODIFIED, modified.to_string());
+            if is_not_modified(headers, &opaque_tag, modified)? {
+                return response
+                    .status(StatusCode::NOT_MODIFIED)
+                    .body(Body::empty())
+                    .ok();
+            }
+            response
+        };
         let response = response.header(header::CONTENT_TYPE, mime);
         // Effect defaults to a 1 KiB minimum for response compression.
         if len >= 1024

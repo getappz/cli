@@ -14,7 +14,9 @@
 {"name":"static-stream-encoding-unsupported","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"zstd, foo+bar; q=1."}}
 {"name":"static-revalidation","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"*"}}
 {"name":"static-unlisted","method":"GET","path":"/assets/migration-unlisted-12345678.js"}
-{"name":"static-spa","method":"GET","path":"/"}
+{"name":"static-spa","method":"GET","path":"/","headers":{"accept-encoding":"identity"}}
+{"name":"static-index-head","method":"HEAD","path":"/index.html","headers":{"accept-encoding":"identity","if-modified-since":"Sun, 04 Feb 2001 04:05:06 GMT"}}
+{"name":"static-spa-deep-link","method":"GET","path":"/projects/migration/thread","headers":{"accept-encoding":"identity"}}
 {"name":"static-etag-weak","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip","if-none-match":"\"other\", w/\"15950-e472797550\""}}
 {"name":"static-etag-precedence","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"\"different\"","if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}
 {"name":"static-etag-empty-precedence","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"","if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}

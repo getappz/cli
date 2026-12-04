@@ -27,6 +27,7 @@ const builtServer = resolve(
 );
 const dist = join(repo, "apps", "web", "dist");
 const modifiedAt = new Date("2001-02-03T04:05:06Z");
+const indexHtml = `<!doctype html><p>${"migration fixture ".repeat(100)}</p>`;
 const smallAsset = "console.log('small static fixture');\n";
 const largeAsset = "console.log('streaming fixture');\n".repeat(2600);
 const exec = promisify(execFile);
@@ -73,14 +74,14 @@ async function rustAnything(args, context) {
   return stdout;
 }
 
-async function checkCompressedAssets(replayDir, mode) {
+async function checkLiveAssets(replayDir, mode) {
   const reservation = createServer().listen(0, "127.0.0.1");
   await once(reservation, "listening");
   const { port } = reservation.address();
   reservation.close();
   await once(reservation, "close");
 
-  const fallbackLog = join(replayDir, `${mode}-compression-fallback.log`);
+  const fallbackLog = join(replayDir, `${mode}-live-fallback.log`);
   const child = spawn(builtServer, {
     cwd: repo,
     env: replayEnv({
@@ -94,11 +95,12 @@ async function checkCompressedAssets(replayDir, mode) {
   const exited = once(child, "exit");
   void exited.catch(() => {});
   try {
-    const url = `http://127.0.0.1:${port}/assets/migration-large-12345678.js`;
-    const request = async (encoding) => {
+    const base = `http://127.0.0.1:${port}`;
+    const asset = "/assets/migration-large-12345678.js";
+    const request = async (path, headers) => {
       const [response] = await once(
-        get(url, {
-          headers: { "accept-encoding": encoding },
+        get(new URL(path, base), {
+          headers,
           signal: AbortSignal.timeout(2_000),
         }),
         "response",
@@ -108,7 +110,7 @@ async function checkCompressedAssets(replayDir, mode) {
     const deadline = Date.now() + 180_000;
     let gzip;
     while (!gzip && Date.now() < deadline && child.exitCode === null) {
-      gzip = await request("gzip").catch(() => undefined);
+      gzip = await request(asset, { "accept-encoding": "gzip" }).catch(() => undefined);
       if (!gzip) await sleep(100);
     }
     assert.ok(gzip, "the test server must start");
@@ -118,7 +120,8 @@ async function checkCompressedAssets(replayDir, mode) {
       br: brotliDecompressSync,
       deflate: inflateSync,
     })) {
-      const response = encoding === "gzip" ? gzip : await request(encoding);
+      const response =
+        encoding === "gzip" ? gzip : await request(asset, { "accept-encoding": encoding });
       assert.equal(response.statusCode, 200, encoding);
       assert.equal(response.headers["content-encoding"], encoding);
       assert.equal(response.headers["content-length"], undefined, encoding);
@@ -130,11 +133,27 @@ async function checkCompressedAssets(replayDir, mode) {
       assert.equal(response.headers["last-modified"], modifiedAt.toUTCString(), encoding);
       assert.deepEqual(decode(await buffer(response)), expected, encoding);
     }
+    const page = await request("/index.html", {
+      "accept-encoding": "gzip",
+      "if-none-match": "*",
+    });
+    assert.equal(page.statusCode, 200);
+    assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
+    assert.equal(page.headers["content-encoding"], "gzip");
+    assert.equal(page.headers["content-length"], undefined);
+    assert.equal(page.headers["cache-control"], "no-cache");
+    assert.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
+    assert.equal(page.headers["x-frame-options"], "DENY");
+    assert.equal(page.headers["access-control-allow-origin"], "*");
+    assert.equal(page.headers.vary, "Accept-Encoding");
+    assert.equal(page.headers.etag, undefined);
+    assert.equal(page.headers["last-modified"], undefined);
+    assert.deepEqual(gunzipSync(await buffer(page)), Buffer.from(indexHtml));
     if (mode === "rust") {
       assert.equal(
         await readFile(fallbackLog, "utf8"),
         "",
-        "compressed GETs must be served by Rust",
+        "live asset requests must be served by Rust",
       );
     }
   } finally {
@@ -147,7 +166,7 @@ try {
   await mkdirFixture(dist);
   await mkdirFixture(join(dist, "assets"));
   await mkdirFixture(join(dist, ".vite"));
-  await writeFixture("index.html", "<!doctype html><p>migration fixture</p>");
+  await writeFixture("index.html", indexHtml);
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
   await writeFixture("assets/migration-unlisted-12345678.js", "console.log('unlisted fixture');\n");
@@ -172,8 +191,8 @@ try {
   await mkdir(scratch, { recursive: true });
   const replayDir = await mkdtemp(join(scratch, "migration-static-replay-"));
   // Encoded bytes can differ between compressors for the same asset.
-  await checkCompressedAssets(replayDir, "rust");
-  await checkCompressedAssets(replayDir, "original");
+  await checkLiveAssets(replayDir, "rust");
+  await checkLiveAssets(replayDir, "original");
   const launcher = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
   await rustAnything([
     "app",
@@ -217,13 +236,19 @@ try {
       `\n${lengthHeader}etag = 'W/"${length.toString(16)}-${modifiedAt.getTime().toString(16)}"'\nlast-modified = "${modifiedAt.toUTCString()}"\n`,
     );
   }
+  for (const name of ["static-spa", "static-index-head"]) {
+    await appendFile(
+      join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
+      `\ncontent-length = "${Buffer.byteLength(indexHtml)}"\n`,
+    );
+  }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /25\/25 cases passed/);
-  assert.match(original, /\(25\/25\)/);
+  assert.match(original, /27\/27 cases passed/);
+  assert.match(original, /\(27\/27\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /25\/25 cases passed/);
-  assert.match(native, /\(4\/25\)/);
+  assert.match(native, /27\/27 cases passed/);
+  assert.match(native, /\(4\/27\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

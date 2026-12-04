@@ -1,4 +1,5 @@
 use crate::new_thread::request_id;
+use crate::transcript::MarkdownView;
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
 use craft_ui_shell::{
     contract::{Bind, CollectionEvent, Props as _, Show as _, ShowCollection as _, Sizing},
@@ -94,10 +95,41 @@ impl Draft {
     }
 }
 
+fn markdown_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["md", "mdx", "markdown", "mdown", "mkd"]
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
 struct Document {
     path: String,
     server: Snapshot,
     draft: Draft,
+    preview: Option<MarkdownView>,
+}
+
+impl Document {
+    fn can_preview(&self) -> bool {
+        // The native files protocol reads up to one MiB. Never present partial Markdown as complete.
+        markdown_path(&self.path)
+            && !self.server.truncated
+            && self.draft.text.len() <= 64 * 1024 * 1024
+    }
+
+    fn change_task(&mut self, offset: usize, checked: bool) {
+        if !self.server.editable || self.server.revision != self.draft.revision {
+            return;
+        }
+        let end = offset.saturating_add(3);
+        if let Some("[ ]" | "[x]" | "[X]") = self.draft.text.get(offset..end) {
+            self.draft
+                .text
+                .replace_range(offset + 1..offset + 2, if checked { "x" } else { " " });
+            self.preview = None;
+        }
+    }
 }
 
 struct Request {
@@ -244,6 +276,7 @@ impl Panel {
                     path: path.clone(),
                     server,
                     draft,
+                    preview: None,
                 });
             }
             "save" => {
@@ -509,11 +542,44 @@ impl Panel {
                 }
                 if ui.button("Discard my edits").clicked() {
                     doc.draft = Draft::from_server(&doc.server);
+                    doc.preview = None;
                     self.discard = false;
                 }
             });
         }
-        if writable {
+        // This preference follows Files across documents and connections in this window.
+        let preference = egui::Id::unique("t3.files.render-markdown");
+        let mut rendered = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(preference))
+            .unwrap_or(false);
+        let can_preview = doc.can_preview();
+        if can_preview
+            && ui
+                .button(if rendered {
+                    "Show markdown source"
+                } else {
+                    "Show rendered markdown"
+                })
+                .clicked()
+        {
+            rendered = !rendered;
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(preference, rendered));
+        }
+        if can_preview && rendered {
+            let preview = doc
+                .preview
+                .get_or_insert_with(|| MarkdownView::new(&doc.draft.text));
+            let edit = egui::ScrollArea::vertical()
+                .id_salt(("markdown-preview", &self.access.cwd, &path))
+                .show(ui, |ui| preview.show(ui, writable))
+                .inner;
+            if writable && let Some((offset, checked)) = edit {
+                doc.change_task(offset, checked);
+            }
+        } else if writable {
+            doc.preview = None;
             TextField::new("File contents", Bind::bound(&mut doc.draft.text))
                 .mono()
                 .id(ui.make_persistent_id(("file-contents", &self.access.cwd, &path)))
@@ -601,11 +667,11 @@ mod tests {
         let (_, root) = frame(&mut panel, vec![]);
         let root = root.unwrap();
         assert_eq!(root["value"]["op"], "list");
-        panel.result(&json!({"path":"","op":"list","requestId":root["requestId"],"entries":[{"kind":"file","path":"example.txt"}]}));
+        panel.result(&json!({"path":"","op":"list","requestId":root["requestId"],"entries":[{"kind":"file","path":"example.md"}]}));
         let (tree, _) = frame(&mut panel, vec![]);
         let row = tree
             .iter()
-            .find_map(|s| center(&s.shape, "example.txt"))
+            .find_map(|s| center(&s.shape, "example.md"))
             .unwrap();
         let read = click(&mut panel, row).expect("tree selection must read the clicked row");
         assert_eq!(read["value"]["op"], "read");
@@ -631,6 +697,77 @@ mod tests {
         let save = click(&mut panel, button).expect("Save must send the edited text");
         assert_eq!(save["value"]["op"], "save");
         assert!(save["value"]["contents"].as_str().unwrap().contains('!'));
+        panel.result(&json!({"op":"save","path":"example.md","requestId":save["requestId"],"revision":"two"}));
+        let read = panel.open_file("example.md");
+        let source = "## Heading\n\n- [ ] Task";
+        panel.result(&file(&read, source, "three"));
+        let (view, _) = frame(&mut panel, vec![]);
+        let toggle = view
+            .iter()
+            .find_map(|s| center(&s.shape, "Show rendered markdown"))
+            .unwrap();
+        assert!(click(&mut panel, toggle).is_none());
+        let (view, _) = frame(&mut panel, vec![]);
+        assert!(view.iter().any(|s| center(&s.shape, "Heading").is_some()));
+        let task = view
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Text(text) = &s.shape
+                    && text.galley.job.text == "Task"
+                {
+                    Some(s.shape.visual_bounding_rect().left_center() - egui::vec2(14., 0.))
+                } else {
+                    None
+                }
+            })
+            .expect("rendered task body");
+        assert!(click(&mut panel, task).is_none());
+        assert_eq!(
+            panel.doc.as_ref().unwrap().draft.text,
+            "## Heading\n\n- [x] Task"
+        );
+        assert!(panel.has_edits());
+        let (view, _) = frame(&mut panel, vec![]);
+        let toggle = view
+            .iter()
+            .find_map(|s| center(&s.shape, "Show markdown source"))
+            .unwrap();
+        assert!(click(&mut panel, toggle).is_none());
+        frame(&mut panel, vec![]);
+        assert!(panel.doc.as_ref().unwrap().preview.is_none());
+    }
+
+    #[test]
+    fn markdown_preview_matches_supported_paths_and_keeps_source_edits() {
+        for path in [
+            ".md",
+            "README.md",
+            "docs/guide.MDX",
+            "doc.MARKDOWN",
+            "doc.mdown",
+            "doc.mkd",
+        ] {
+            assert!(markdown_path(path));
+        }
+        for path in ["README", "foo.md.txt", "docs.md/info", "image.svg"] {
+            assert!(!markdown_path(path));
+        }
+        let mut p = Panel::default();
+        p.access("t", &access("cwd"));
+        let read = p.open_file("notes.md");
+        p.result(&file(&read, "# Saved", "1"));
+        let doc = p.doc.as_mut().unwrap();
+        doc.draft.text = "# Unsaved\n\n- [ ] Task\n".into();
+        assert!(doc.can_preview());
+        let viewed = doc.draft.text.clone();
+        doc.change_task(viewed.find("[ ]").unwrap(), true);
+        assert_eq!(doc.draft.text, "# Unsaved\n\n- [x] Task\n");
+        assert_eq!(doc.draft.base, "# Saved");
+        doc.server.editable = false;
+        doc.change_task(viewed.find("[ ]").unwrap(), false);
+        assert!(doc.draft.text.contains("[x]"));
+        doc.server.truncated = true;
+        assert!(!doc.can_preview());
     }
 
     #[test]

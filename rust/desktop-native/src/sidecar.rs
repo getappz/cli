@@ -35,7 +35,8 @@ fn node_path(executable: &Path, packaged: bool) -> PathBuf {
     if packaged {
         executable
             .with_file_name("desktop-runtime")
-            .join("node.exe")
+            .join("node")
+            .with_extension(std::env::consts::EXE_EXTENSION)
     } else {
         PathBuf::from("node")
     }
@@ -55,7 +56,8 @@ impl Sidecar {
                 "Replay requires a source checkout. Launch normally to use the packaged local server.",
             ));
         }
-        let mut command = Command::new(node_path(&executable, packaged));
+        let interpreter = node_path(&executable, packaged);
+        let mut command = Command::new(&interpreter);
         if let Some((origin, token)) = credentials.filter(|_| !replay) {
             command
                 .env("T3_NATIVE_SERVER_URL", origin)
@@ -79,7 +81,12 @@ impl Sidecar {
         }
         let mut child = command.spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                if packaged { io::Error::new(e.kind(), "Could not launch desktop-runtime/node.exe. Extract the complete desktop bundle.") } else { io::Error::new(e.kind(), "Node.js was not found. Install Node 26.13.1 on PATH and restart the desktop client.") }
+                let message = if packaged {
+                    format!("Could not launch {}. Extract the complete desktop bundle.", interpreter.display())
+                } else {
+                    "Node.js was not found. Install Node 26.13.1 on PATH and restart the desktop client.".into()
+                };
+                io::Error::new(e.kind(), message)
             } else {
                 e
             }
@@ -145,10 +152,13 @@ mod paths {
     #[test]
     fn packaged_node_is_resolved_beside_the_client() {
         let root = Path::new("portable client");
-        let executable = root.join("t3-desktop-native.exe");
+        let executable = root
+            .join("t3-desktop-native")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let binary = if cfg!(windows) { "node.exe" } else { "node" };
         assert_eq!(
             node_path(&executable, true),
-            root.join("desktop-runtime").join("node.exe")
+            root.join("desktop-runtime").join(binary)
         );
         assert_eq!(node_path(&executable, false), Path::new("node"));
         assert_eq!(

@@ -33,6 +33,7 @@ struct Span {
 struct Prose {
     heading: u8,
     spans: Vec<Span>,
+    task: Option<(usize, bool)>,
 }
 
 impl Prose {
@@ -50,14 +51,14 @@ impl Prose {
     }
 
     fn finish(&mut self, blocks: &mut Vec<Block>) {
-        if !self.spans.is_empty() {
+        if !self.spans.is_empty() || self.task.is_some() {
             blocks.push(Block::Prose(std::mem::take(self)));
         } else {
             self.heading = 0;
         }
     }
 
-    fn show(&self, ui: &mut egui::Ui) {
+    fn show(&self, ui: &mut egui::Ui) -> egui::Response {
         let mut job = egui::text::LayoutJob::default();
         for span in &self.spans {
             let mut text = RichText::new(&span.text);
@@ -89,7 +90,7 @@ impl Prose {
                 egui::Align::Center,
             );
         }
-        ui.add(egui::Label::new(job).wrap().selectable(true));
+        ui.add(egui::Label::new(job).wrap().selectable(true))
     }
 }
 
@@ -101,12 +102,16 @@ enum Block {
 }
 
 fn parse(source: &str) -> Vec<Block> {
+    parse_blocks(source, false)
+}
+
+fn parse_blocks(source: &str, file_tasks: bool) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut prose = Prose::default();
     let mut marks = Marks::default();
     let mut lists = Vec::<Option<u64>>::new();
-    let mut events = Parser::new_ext(source, Options::ENABLE_TASKLISTS);
-    while let Some(event) = events.next() {
+    let mut events = Parser::new_ext(source, Options::ENABLE_TASKLISTS).into_offset_iter();
+    while let Some((event, range)) = events.next() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 prose.finish(&mut blocks);
@@ -124,7 +129,7 @@ fn parse(source: &str) -> Vec<Block> {
                     CodeBlockKind::Indented => String::new(),
                 };
                 let mut text = String::new();
-                for event in events.by_ref() {
+                for (event, _) in events.by_ref() {
                     match event {
                         Event::End(TagEnd::CodeBlock) => break,
                         Event::Text(s) => text.push_str(&s),
@@ -167,6 +172,11 @@ fn parse(source: &str) -> Vec<Block> {
             ),
             Event::SoftBreak => prose.append(" ", marks),
             Event::HardBreak => prose.append("\n", marks),
+            Event::TaskListMarker(checked) if file_tasks => {
+                // This event starts the item. Its checkbox replaces the synthetic list prefix.
+                prose.spans.clear();
+                prose.task = Some((range.start, checked));
+            }
             Event::TaskListMarker(checked) => {
                 prose.append(if checked { "[x] " } else { "[ ] " }, marks)
             }
@@ -213,7 +223,14 @@ struct Row {
 }
 
 impl Row {
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn new(block: Block) -> Self {
+        Self {
+            block,
+            height: None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, editable: bool) -> Option<(usize, bool)> {
         let width = ui.available_width();
         let font = ui.text_style_height(&egui::TextStyle::Body);
         if let Some((old_width, old_font, height)) = self.height
@@ -225,10 +242,25 @@ impl Row {
             ))
         {
             ui.allocate_space(egui::vec2(0., height));
-            return;
+            return None;
         }
+        let mut edit = None;
         let row = ui.vertical(|ui| match &self.block {
-            Block::Prose(p) => p.show(ui),
+            Block::Prose(p) => {
+                if let Some((offset, mut checked)) = p.task {
+                    ui.horizontal_top(|ui| {
+                        let response =
+                            ui.add_enabled(editable, egui::Checkbox::without_text(&mut checked));
+                        if response.changed() {
+                            edit = Some((offset, checked));
+                        }
+                        let label = p.show(ui);
+                        response.labelled_by(label.id);
+                    });
+                } else {
+                    p.show(ui);
+                }
+            }
             Block::Code { language, text } => {
                 code_block(ui, language, text);
             }
@@ -237,6 +269,33 @@ impl Row {
             }
         });
         self.height = Some((width, font, row.response.rect.height()));
+        edit
+    }
+}
+
+/// File previews reuse transcript block layout and code-copy behavior.
+pub(crate) struct MarkdownView {
+    rows: Vec<Row>,
+}
+
+impl MarkdownView {
+    pub(crate) fn new(source: &str) -> Self {
+        Self {
+            rows: parse_blocks(source, true)
+                .into_iter()
+                .map(Row::new)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, editable: bool) -> Option<(usize, bool)> {
+        let mut edit = None;
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            if let Some(change) = ui.push_id(index, |ui| row.show(ui, editable)).inner {
+                edit = Some(change);
+            }
+        }
+        edit
     }
 }
 
@@ -264,13 +323,7 @@ impl Message {
             text: wire.text.into(),
             streaming: wire.streaming,
             attachments: wire.attachments.clone(),
-            rows: blocks
-                .into_iter()
-                .map(|block| Row {
-                    block,
-                    height: None,
-                })
-                .collect(),
+            rows: blocks.into_iter().map(Row::new).collect(),
         }
     }
 
@@ -288,7 +341,7 @@ impl Message {
             }
         });
         for (index, row) in self.rows.iter_mut().enumerate() {
-            ui.push_id(index, |ui| row.show(ui));
+            ui.push_id(index, |ui| row.show(ui, false));
         }
     }
 }
@@ -507,6 +560,30 @@ mod tests {
         frame(vec![egui::Event::PointerMoved(pos), click(true)]);
         let (_, commands) = frame(vec![click(false)]);
         assert!(matches!(&commands[..], [egui::OutputCommand::CopyText(text)] if text == code));
+    }
+
+    #[test]
+    fn file_task_markers_use_utf8_source_offsets_and_ignore_code() {
+        let source = "é\r\n\r\n- [ ] First\r\n- [X] Second\r\n\r\n```text\n- [ ] Example\n```";
+        let view = MarkdownView::new(source);
+        let markers: Vec<_> = view
+            .rows
+            .iter()
+            .filter_map(|row| {
+                if let Block::Prose(p) = &row.block {
+                    p.task
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            markers,
+            vec![
+                (source.find("[ ]").unwrap(), false),
+                (source.find("[X]").unwrap(), true)
+            ]
+        );
     }
 
     #[test]

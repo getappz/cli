@@ -21,6 +21,7 @@ mod run_control;
 mod saved_connection;
 mod search;
 mod settings;
+mod shortcuts;
 mod sidecar;
 mod terminal_view;
 mod transcript;
@@ -993,8 +994,9 @@ impl ShellApp for Desktop {
             b.step(self, ui.ctx());
             self.benchmark = Some(b);
         }
+        let open_settings = ui.input_mut(|input| shortcuts::take_settings(&mut input.events));
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Settings").clicked() {
+            if ui.button("Settings").clicked() || open_settings {
                 self.settings.visible = true;
             }
             if !self.status.is_empty() {

@@ -1,7 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -15,8 +14,10 @@ assert.ok(!args.length || (args.length === 2 && args[0] === "--bundled-runtime")
 const script = args.length
   ? NodePath.resolve(args[1])
   : NodeURL.fileURLToPath(new URL("./backend.mjs", import.meta.url));
-const sibling = NodePath.join(NodePath.dirname(script), "node.exe");
-const node = args.length && NodeFS.existsSync(sibling) ? sibling : process.execPath;
+const node = args.length
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- This relocation check launches the host-specific bundled interpreter.
+  ? NodePath.join(NodePath.dirname(script), NodeOS.platform() === "win32" ? "node.exe" : "node")
+  : process.execPath;
 const env = { ...process.env, T3_NATIVE_PROFILE_DIR: home };
 delete env.T3_NATIVE_SERVER_URL;
 delete env.T3_NATIVE_SESSION_TOKEN;

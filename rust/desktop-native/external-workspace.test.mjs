@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
@@ -73,7 +74,10 @@ delete environment.T3_NATIVE_SESSION_TOKEN;
 function launchBridge(env) {
   const script = env.T3_NATIVE_SERVER_URL && bundled ? bundled : backend;
   const interpreter =
-    script === bundled ? NodePath.join(NodePath.dirname(script), "node.exe") : process.execPath;
+    script === bundled
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- This relocation check launches the host-specific bundled interpreter.
+      ? NodePath.join(NodePath.dirname(script), NodeOS.platform() === "win32" ? "node.exe" : "node")
+      : process.execPath;
   const child = spawn(interpreter, env.T3_NATIVE_SERVER_URL ? [script] : [script, "--replay"], {
     cwd: script === backend ? root : NodePath.dirname(script),
     env,

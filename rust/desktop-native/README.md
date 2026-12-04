@@ -104,11 +104,11 @@ Appearance still lacks the original theme library and editor, typography, contra
 
 ## Workspace files
 
-Select a thread, open **Files**, and browse its workspace tree. Text files can be edited when the server grants `filesystem:write`. Save checks the version originally read so an external edit can be reviewed. A read-only session can browse with `filesystem:read`. The `--files-only` integration test exercises reads, saves, version conflicts and permission denial against a disposable project.
+Select a thread, open **Files**, and browse its workspace tree. Markdown files open in source mode. Switch to Preview to render the current draft, copy fenced code, or update a task checkbox. Save applies those edits to the file. Text files can be edited when the server grants `filesystem:write`. Save checks the version originally read so an external edit can be reviewed. A read-only session can browse with `filesystem:read`. The `--files-only` integration test exercises reads, saves, version conflicts and permission denial against a disposable project.
 
 ## Desktop parity
 
-The native client supports local and remote workspaces, project creation, thread search and rename, pin and unpin, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs, a text file editor and an interactive terminal. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
+The native client supports local and remote workspaces, project creation, thread search and rename, pin and unpin, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs, a text file editor with Markdown preview and an interactive terminal. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
 
 The full Electron workflow still has open areas. These include rich file previews, browser preview, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, multiple terminals and reconnect recovery, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
 

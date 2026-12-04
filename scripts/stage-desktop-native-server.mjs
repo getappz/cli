@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import { stageRuntimeExternals } from "./build-cli-archive.ts";
@@ -11,6 +12,12 @@ const root = NodeURL.fileURLToPath(new URL("../", import.meta.url));
 const cache = NodePath.join(root, ".t3");
 const resultFile = process.argv[2];
 if (!resultFile) throw Error("Missing native server staging output path.");
+const hostPlatform = Effect.runSync(HostProcess.Platform);
+const platform = { win32: "win", linux: "linux", darwin: "mac" }[hostPlatform];
+const arch = Effect.runSync(HostProcess.Architecture);
+if (!platform || !["arm64", "x64"].includes(arch)) {
+  throw Error("Unsupported desktop staging target " + hostPlatform + "/" + arch);
+}
 const fingerprint = NodeCrypto.createHash("sha256");
 for (const file of [
   import.meta.filename,
@@ -30,7 +37,7 @@ for (const file of [
 }
 const destination = NodePath.join(
   cache,
-  "native-server-deps-" + fingerprint.digest("hex").slice(0, 20),
+  `native-server-deps-${platform}-${arch}-${fingerprint.digest("hex").slice(0, 20)}`,
 );
 if (
   !(await NodeFSP.stat(destination).catch((error) => {
@@ -43,8 +50,8 @@ if (
       stageRuntimeExternals({
         repoRoot: root,
         stageDir: stage,
-        platform: "win",
-        arch: "x64",
+        platform,
+        arch,
         version: server.version,
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     );

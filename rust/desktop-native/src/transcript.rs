@@ -1,0 +1,451 @@
+use eframe::egui::{self, RichText};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize)]
+struct WireMessage<'a> {
+    #[serde(default)]
+    id: &'a str,
+    role: &'a str,
+    text: &'a str,
+    #[serde(default)]
+    streaming: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Marks {
+    strong: usize,
+    italic: usize,
+    code: bool,
+}
+
+#[derive(PartialEq)]
+struct Span {
+    text: String,
+    marks: Marks,
+}
+
+#[derive(Default, PartialEq)]
+struct Prose {
+    heading: u8,
+    spans: Vec<Span>,
+}
+
+impl Prose {
+    fn append(&mut self, text: &str, marks: Marks) {
+        if let Some(last) = self.spans.last_mut()
+            && last.marks == marks
+        {
+            last.text.push_str(text);
+        } else {
+            self.spans.push(Span {
+                text: text.into(),
+                marks,
+            });
+        }
+    }
+
+    fn finish(&mut self, blocks: &mut Vec<Block>) {
+        if !self.spans.is_empty() {
+            blocks.push(Block::Prose(std::mem::take(self)));
+        } else {
+            self.heading = 0;
+        }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        let mut job = egui::text::LayoutJob::default();
+        for span in &self.spans {
+            let mut text = RichText::new(&span.text);
+            if self.heading > 0 {
+                let size = ui.text_style_height(&egui::TextStyle::Body);
+                text = text
+                    .size(
+                        size * match self.heading {
+                            1 => 1.5,
+                            2 => 1.3,
+                            _ => 1.12,
+                        },
+                    )
+                    .strong();
+            }
+            if span.marks.strong > 0 {
+                text = text.strong();
+            }
+            if span.marks.italic > 0 {
+                text = text.italics();
+            }
+            if span.marks.code {
+                text = text.code();
+            }
+            text.append_to(
+                &mut job,
+                ui.style(),
+                egui::FontSelection::Default,
+                egui::Align::Center,
+            );
+        }
+        ui.add(egui::Label::new(job).wrap().selectable(true));
+    }
+}
+
+#[derive(PartialEq)]
+enum Block {
+    Prose(Prose),
+    Code { language: String, text: String },
+    Rule,
+}
+
+fn parse(source: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut prose = Prose::default();
+    let mut marks = Marks::default();
+    let mut lists = Vec::<Option<u64>>::new();
+    let mut events = Parser::new_ext(source, Options::ENABLE_TASKLISTS);
+    while let Some(event) = events.next() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                prose.finish(&mut blocks);
+                prose.heading = level as u8;
+            }
+            Event::End(
+                TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item | TagEnd::HtmlBlock,
+            ) => prose.finish(&mut blocks),
+            Event::Start(Tag::CodeBlock(kind)) => {
+                prose.finish(&mut blocks);
+                let language = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or("").to_owned()
+                    }
+                    CodeBlockKind::Indented => String::new(),
+                };
+                let mut text = String::new();
+                for event in events.by_ref() {
+                    match event {
+                        Event::End(TagEnd::CodeBlock) => break,
+                        Event::Text(s) => text.push_str(&s),
+                        _ => {}
+                    }
+                }
+                blocks.push(Block::Code { language, text });
+            }
+            Event::Start(Tag::List(start)) => {
+                prose.finish(&mut blocks);
+                lists.push(start);
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                prose.finish(&mut blocks);
+                let mut prefix = "    ".repeat(lists.len().saturating_sub(1));
+                if let Some(Some(n)) = lists.last_mut() {
+                    prefix.push_str(&format!("{n}. "));
+                    *n = n.saturating_add(1);
+                } else {
+                    prefix.push_str("• ");
+                }
+                prose.append(&prefix, marks);
+            }
+            Event::Start(Tag::Strong) => marks.strong += 1,
+            Event::End(TagEnd::Strong) => marks.strong -= 1,
+            Event::Start(Tag::Emphasis) => marks.italic += 1,
+            Event::End(TagEnd::Emphasis) => marks.italic -= 1,
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                prose.append(&text, marks)
+            }
+            Event::Code(text) => prose.append(
+                &text,
+                Marks {
+                    code: true,
+                    ..marks
+                },
+            ),
+            Event::SoftBreak => prose.append(" ", marks),
+            Event::HardBreak => prose.append("\n", marks),
+            Event::TaskListMarker(checked) => {
+                prose.append(if checked { "[x] " } else { "[ ] " }, marks)
+            }
+            Event::Rule => {
+                prose.finish(&mut blocks);
+                blocks.push(Block::Rule);
+            }
+            _ => {}
+        }
+    }
+    prose.finish(&mut blocks);
+    blocks
+}
+
+fn code_block(ui: &mut egui::Ui, language: &str, text: &str) -> egui::Response {
+    egui::Frame::group(ui.style())
+        .show(ui, |ui| {
+            let copy = ui
+                .horizontal(|ui| {
+                    if !language.is_empty() {
+                        ui.weak(language);
+                    }
+                    ui.small_button("Copy code")
+                })
+                .inner;
+            if copy.clicked() {
+                ui.ctx().copy_text(text.to_owned());
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text.strip_suffix('\n').unwrap_or(text)).monospace(),
+                )
+                .wrap()
+                .selectable(true),
+            );
+            copy
+        })
+        .inner
+}
+
+struct Row {
+    block: Block,
+    height: Option<(f32, f32, f32)>,
+}
+
+impl Row {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let font = ui.text_style_height(&egui::TextStyle::Body);
+        if let Some((old_width, old_font, height)) = self.height
+            && width == old_width
+            && font == old_font
+            && !ui.is_rect_visible(egui::Rect::from_min_size(
+                ui.next_widget_position(),
+                egui::vec2(width, height),
+            ))
+        {
+            ui.allocate_space(egui::vec2(0., height));
+            return;
+        }
+        let row = ui.vertical(|ui| match &self.block {
+            Block::Prose(p) => p.show(ui),
+            Block::Code { language, text } => {
+                code_block(ui, language, text);
+            }
+            Block::Rule => {
+                ui.separator();
+            }
+        });
+        self.height = Some((width, font, row.response.rect.height()));
+    }
+}
+
+struct Message {
+    id: String,
+    role: String,
+    text: String,
+    streaming: bool,
+    rows: Vec<Row>,
+}
+
+impl Message {
+    fn new(wire: &WireMessage<'_>) -> Self {
+        let blocks = if wire.role == "assistant" {
+            parse(wire.text)
+        } else {
+            let mut p = Prose::default();
+            p.append(wire.text, Marks::default());
+            vec![Block::Prose(p)]
+        };
+        Self {
+            id: wire.id.into(),
+            role: wire.role.into(),
+            text: wire.text.into(),
+            streaming: wire.streaming,
+            rows: blocks
+                .into_iter()
+                .map(|block| Row {
+                    block,
+                    height: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let role = match self.role.as_str() {
+            "assistant" => "Assistant",
+            "user" => "You",
+            "system" => "System",
+            other => other,
+        };
+        ui.horizontal(|ui| {
+            ui.strong(role);
+            if self.streaming {
+                ui.weak("Streaming");
+            }
+        });
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            ui.push_id(index, |ui| row.show(ui));
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    messages: Vec<Message>,
+}
+
+impl Transcript {
+    pub fn clear(&mut self) {
+        self.messages.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.messages.iter().map(|m| m.text.as_str())
+    }
+
+    pub fn update(&mut self, value: &Value) -> Result<(), serde_json::Error> {
+        let snapshot = Vec::<WireMessage<'_>>::deserialize(value)?;
+        self.messages.truncate(snapshot.len());
+        for (index, wire) in snapshot.iter().enumerate() {
+            if let Some(old) = self.messages.get_mut(index) {
+                if wire.id == old.id && wire.role == old.role && wire.text == old.text {
+                    old.streaming = wire.streaming;
+                    continue;
+                }
+                let mut next = Message::new(wire);
+                if wire.id == old.id && wire.role == old.role {
+                    for (new, prev) in next.rows.iter_mut().zip(&old.rows) {
+                        if new.block == prev.block {
+                            new.height = prev.height;
+                        }
+                    }
+                }
+                *old = next;
+            } else {
+                self.messages.push(Message::new(wire));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, thread: Option<&str>, offset: Option<f32>) {
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("transcript", thread))
+            .stick_to_bottom(true);
+        if let Some(offset) = offset {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show(ui, |ui| {
+            for (index, message) in self.messages.iter_mut().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let key = egui::IdSalt::new((index, &message.id));
+                ui.push_id(key, |ui| message.show(ui));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn blocks_keep_headings_list_numbers_and_separate_copyable_code() {
+        let rows = parse(
+            "## Install\n\n3. First\n4. Next\n\n```rust\n\tfn main() {}\n```\n\n```sh\necho ok\n```",
+        );
+        let Block::Prose(heading) = &rows[0] else {
+            panic!("expected heading")
+        };
+        assert_eq!(heading.heading, 2);
+        assert_eq!(heading.spans[0].text, "Install");
+        let text = |block: &Block| match block {
+            Block::Prose(p) => p
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            _ => String::new(),
+        };
+        assert_eq!(text(&rows[1]), "3. First");
+        assert_eq!(text(&rows[2]), "4. Next");
+        assert!(
+            matches!(&rows[3], Block::Code { language, text } if language == "rust" && text == "\tfn main() {}\n")
+        );
+        assert!(
+            matches!(&rows[4], Block::Code { language, text } if language == "sh" && text == "echo ok\n")
+        );
+    }
+
+    #[test]
+    fn a_stream_snapshot_replaces_only_the_changed_message() {
+        let mut transcript = Transcript::default();
+        let snapshot = |text: &str, streaming: bool| {
+            json!([
+                {"id":"user","role":"user","text":"# literal prompt"},
+                {"id":"reply","role":"assistant","text":text,"streaming":streaming}
+            ])
+        };
+        transcript.update(&snapshot("almost", true)).unwrap();
+        let original = transcript.messages[0].rows.as_ptr();
+        transcript.update(&snapshot("all done", false)).unwrap();
+        assert_eq!(transcript.messages[0].rows.as_ptr(), original);
+        assert_eq!(
+            transcript.iter().collect::<Vec<_>>(),
+            ["# literal prompt", "all done"]
+        );
+        assert!(!transcript.messages[1].streaming);
+        transcript.update(&json!([])).unwrap();
+        assert!(transcript.messages.is_empty());
+    }
+
+    #[test]
+    fn code_copies_exactly_on_click() {
+        let ctx = egui::Context::default();
+        let code = "\tprintln!(\"hello\");\n";
+        let frame = |events| {
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    rect = code_block(ui, "rust", code).rect;
+                },
+            );
+            out.textures_delta.clear();
+            (rect, out.platform_output.commands)
+        };
+        let (rect, commands) = frame(vec![]);
+        assert!(commands.is_empty());
+        let pos = rect.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+        let (_, commands) = frame(vec![click(false)]);
+        assert!(matches!(&commands[..], [egui::OutputCommand::CopyText(text)] if text == code));
+    }
+
+    #[test]
+    fn links_images_and_html_are_only_text() {
+        let rows = parse("[local](file:///tmp/x) ![picture](https://example.org/a.png) <b>tag</b>");
+        let Block::Prose(p) = &rows[0] else {
+            panic!("expected prose")
+        };
+        let text = p
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("local"));
+        assert!(text.contains("picture"));
+        assert!(text.contains("<b>tag</b>"));
+    }
+}

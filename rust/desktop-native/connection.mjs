@@ -5,6 +5,7 @@ export function existingConnection(env) {
   if (raw === undefined && token === undefined) return null;
   if (!raw || !token?.trim())
     throw Error("Set both T3_NATIVE_SERVER_URL and T3_NATIVE_SESSION_TOKEN");
+  if (/[^!-~]/.test(token.trim())) throw Error("Invalid session token format");
   let url;
   try {
     url = new URL(raw);

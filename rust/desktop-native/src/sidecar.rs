@@ -2,6 +2,7 @@ use eframe::egui;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -13,16 +14,50 @@ pub struct Sidecar {
     pub events: Receiver<Value>,
 }
 
+/// Development bundles place the sidecar next to the executable. A source build
+/// uses the checkout to launch its isolated Replay server.
+fn script_path(executable: &Path, packaged: bool) -> io::Result<PathBuf> {
+    if !packaged {
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("backend.mjs"));
+    }
+    let script = executable
+        .with_file_name("desktop-runtime")
+        .join("backend.mjs");
+    if !script.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Desktop bundle is missing desktop-runtime/backend.mjs",
+        ));
+    }
+    Ok(script)
+}
+
 impl Sidecar {
-    pub fn start(ctx: &egui::Context, benchmark: bool) -> io::Result<Self> {
+    pub fn start(
+        ctx: &egui::Context,
+        benchmark: bool,
+        credentials: Option<(&str, &str)>,
+    ) -> io::Result<Self> {
+        let executable = std::env::current_exe()?;
+        let packaged = cfg!(feature = "bundled-runtime");
+        if packaged && (benchmark || credentials.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Connect this desktop bundle to an existing T3 server. Replay runs from the checkout.",
+            ));
+        }
         let mut command = Command::new("node");
-        if benchmark {
+        if let Some((origin, token)) = credentials.filter(|_| !benchmark) {
+            command
+                .env("T3_NATIVE_SERVER_URL", origin)
+                .env("T3_NATIVE_SESSION_TOKEN", token);
+        } else {
             command
                 .env_remove("T3_NATIVE_SERVER_URL")
                 .env_remove("T3_NATIVE_SESSION_TOKEN");
         }
         command
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/backend.mjs"))
+            .arg(script_path(&executable, packaged)?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         #[cfg(windows)]
@@ -30,7 +65,13 @@ impl Sidecar {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(e.kind(), "Node.js was not found. Install Node 26.13.1 on PATH and restart the desktop client.")
+            } else {
+                e
+            }
+        })?;
         let input = child.stdin.take();
         let out = child.stdout.take().expect("sidecar stdout was piped");
         let (tx, events) = mpsc::channel();

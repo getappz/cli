@@ -1,11 +1,15 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeReadline from "node:readline";
 import { existingConnection, http, openRpc } from "./connection.mjs";
+import { launchInput, threadOptions } from "./native-thread.mjs";
 import { seedFixture, startFixture } from "./fixture.mjs";
+import { terminalWriter } from "./terminal-input.mjs";
+import { transcriptStream } from "./transcript.mjs";
 
 const { randomUUID: id } = NodeCrypto;
 const { createInterface } = NodeReadline;
-const emit = (type, value) => process.stdout.write(JSON.stringify({ type, value }) + "\n");
+const emit = (type, value, threadId) =>
+  process.stdout.write(JSON.stringify({ type, value, threadId }) + "\n");
 const report = (err) => emit("error", String(err));
 const lines = createInterface({ input: process.stdin });
 let shutdown = () => {};
@@ -94,34 +98,13 @@ try {
     };
     current = ctx;
     workspace();
-    let refreshing = false,
-      dirty = false;
-    async function refreshChat() {
-      dirty = true;
-      if (refreshing) return;
-      refreshing = true;
-      try {
-        while (dirty) {
-          if (current !== ctx) return;
-          dirty = false;
-          const { messages } = await rpc("orchestration.getThreadProjection", { threadId });
-          if (current === ctx)
-            emit(
-              "chat",
-              messages.map(({ role, text }) => ({ role, text })),
-            );
-        }
-      } finally {
-        refreshing = false;
-      }
-    }
     const scopedError = (err) => {
       if (current === ctx) report(err);
     };
     rpc(
       "orchestration.subscribeThread",
       { threadId },
-      () => refreshChat().catch(scopedError),
+      transcriptStream(threadId, ctx.abort.signal, (messages) => emit("chat", messages, threadId)),
       ctx.abort.signal,
     ).catch(scopedError);
     const saved = terminals.get(threadId);
@@ -130,6 +113,54 @@ try {
   let refreshVersion = 0;
   async function command({ type, value, threadId: expected, requestId }) {
     if (type === "select") return select(value);
+    if (type === "threadOptions" || type === "createThread") {
+      const projectId = value?.projectId;
+      const requestId = value?.requestId;
+      const creating = type === "createThread";
+      const response = creating ? "threadCreated" : "threadOptions";
+      const base = creating
+        ? { projectId, requestId }
+        : { projectId, models: [], defaultSelection: null };
+      let choices;
+      try {
+        const latest = await readShell();
+        const project = latest.projects.find((p) => p.id === projectId);
+        if (!project) return emit(response, { ...base, error: "Select an active project." });
+        choices = threadOptions(project, await rpc("server.getConfig", {}));
+      } catch {
+        return emit(response, {
+          ...base,
+          error: "Could not read this project's configured models.",
+        });
+      }
+      if (!creating) return emit(response, { projectId, ...choices });
+      let input;
+      try {
+        input = launchInput(value, choices);
+      } catch (e) {
+        return emit(response, { ...base, error: e.message });
+      }
+      try {
+        const { threadId, projection } = await rpc("orchestration.launchThread", input);
+        ++refreshVersion;
+        shell.threads = [...shell.threads.filter((t) => t.id !== threadId), projection.thread];
+        emit(response, { ...base, threadId });
+        select(threadId);
+      } catch (err) {
+        if (String(err).includes("orchestration:operate")) {
+          return emit(response, {
+            ...base,
+            error: "Creating a thread requires orchestration:operate permission.",
+          });
+        }
+        emit(response, {
+          ...base,
+          uncertain: true,
+          error: "Thread creation was not confirmed. Refresh the workspace or retry this request.",
+        });
+      }
+      return;
+    }
     if (type === "refresh") {
       const version = ++refreshVersion;
       const latest = await readShell();
@@ -182,7 +213,9 @@ try {
           if (ctx.terminal) return;
           const saved = terminals.get(threadId);
           const terminal = saved?.terminal ?? { threadId, terminalId: id() };
-          terminals.set(threadId, { terminal, size: value });
+          const session = saved ?? { terminal };
+          session.size = value;
+          terminals.set(threadId, session);
           ctx.terminal = terminal;
           try {
             await rpc(
@@ -190,8 +223,26 @@ try {
               { ...terminal, cwd: ctx.cwd, cols: value.cols, rows: value.rows },
               (e) => {
                 if (ctx.terminal !== terminal) return;
-                if (e.type === "snapshot") scopedEmit("snapshot", e.snapshot.history);
-                else if (e.type === "output") scopedEmit("output", e.data);
+                if (e.type === "snapshot") {
+                  const { pid, supportsConditionalWrites } = e.snapshot;
+                  if (!session.write || session.pid !== pid) {
+                    session.pid = pid;
+                    session.write = terminalWriter((input) => {
+                      if (terminals.get(threadId) !== session || session.pid !== pid) return;
+                      const framed = input.bracketedPaste || input.plainWrite;
+                      if (framed && !pid) throw Error("Terminal process unavailable");
+                      if (framed && !supportsConditionalWrites && current?.terminal !== terminal) {
+                        throw Error("Reopen the terminal to finish the interrupted write");
+                      }
+                      return rpc("terminal.write", {
+                        ...terminal,
+                        ...input,
+                        ...(framed && supportsConditionalWrites ? { expectedPid: pid } : {}),
+                      });
+                    });
+                  }
+                  scopedEmit("snapshot", e.snapshot.history);
+                } else if (e.type === "output") scopedEmit("output", e.data);
                 else if (e.type === "error") scopedEmit("error", e.message);
                 else if (e.type === "closed" || e.type === "exited") {
                   if (terminals.get(threadId)?.terminal === terminal) terminals.delete(threadId);
@@ -209,9 +260,17 @@ try {
           }
           return;
         }
-        case "write":
-          if (ctx.terminal) await rpc("terminal.write", { ...ctx.terminal, data: value });
+        case "write": {
+          const session = terminals.get(threadId);
+          const write = session?.write;
+          if (write && ctx.terminal === session.terminal) {
+            await write(
+              value,
+              () => current === ctx && ctx.terminal === session.terminal && session.write === write,
+            );
+          }
           return;
+        }
         case "resize":
           if (ctx.terminal) {
             await rpc("terminal.resize", { ...ctx.terminal, cols: value.cols, rows: value.rows });

@@ -73,6 +73,36 @@ fn key_input(key: Key, mods: egui::Modifiers, application_cursor: bool) -> Optio
     Some(sequence.into())
 }
 
+// Match the Ghostty clipboard encoder used by the web client. Control keys typed
+// at the terminal still pass through key_input.
+fn encode_paste(text: &str, bracketed: bool) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+    if bracketed {
+        out.push_str("\x1b[200~");
+    }
+    for ch in text.chars() {
+        out.push(match ch {
+            '\0'
+            | '\x03'..='\x05'
+            | '\x08'
+            | '\x0f'
+            | '\x11'..='\x13'
+            | '\x15'..='\x17'
+            | '\x1a'..='\x1c'
+            | '\x7f' => ' ',
+            '\n' if !bracketed => '\r',
+            other => other,
+        });
+    }
+    if bracketed {
+        out.push_str("\x1b[201~");
+    }
+    out
+}
+
 pub fn show(ui: &mut egui::Ui, screen: &Screen, (rows, cols): (u16, u16)) -> Vec<String> {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let fg = ui.visuals().text_color();
@@ -217,7 +247,8 @@ pub fn show(ui: &mut egui::Ui, screen: &Screen, (rows, cols): (u16, u16)) -> Vec
             .events
             .iter()
             .filter_map(|event| match event {
-                Event::Text(s) | Event::Paste(s) if !s.is_empty() => Some(s.clone()),
+                Event::Text(s) if !s.is_empty() => Some(s.clone()),
+                Event::Paste(s) if !s.is_empty() => Some(encode_paste(s, screen.bracketed_paste())),
                 Event::Copy if selection.is_none() && !cfg!(target_os = "macos") => {
                     Some("\x03".into())
                 }
@@ -246,6 +277,22 @@ pub fn show(ui: &mut egui::Ui, screen: &Screen, (rows, cols): (u16, u16)) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paste_matches_ghostty_for_controls_and_preserves_unicode() {
+        // Recorded from the web client's bundled ghostty_paste_encode for every C0 character.
+        let controls: String = (0u8..32).map(char::from).collect();
+        let expected =
+            " \x01\x02   \x06\x07 \t\n\x0b\x0c\r\x0e \x10   \x14   \x18\x19   \x1d\x1e\x1f";
+        assert_eq!(encode_paste(&controls, false), expected.replace('\n', "\r"));
+        assert_eq!(
+            encode_paste(&controls, true),
+            format!("\x1b[200~{expected}\x1b[201~")
+        );
+        assert_eq!(encode_paste("\u{feff}😀\r\n\x7f", false), "\u{feff}😀\r\r ");
+        assert_eq!(encode_paste("\x1b[201~", true), "\x1b[200~ [201~\x1b[201~");
+        assert_eq!(encode_paste("", true), "");
+    }
+
     #[test]
     fn application_cursor_and_modified_arrows() {
         let mut vt = vt100::Parser::new(2, 8, 0);

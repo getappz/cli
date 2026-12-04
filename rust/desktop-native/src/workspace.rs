@@ -79,6 +79,7 @@ struct PendingSend {
 pub struct Browser {
     selected_thread_id: Option<String>,
     entries: Vec<TreeEntry<PickerKey>>,
+    pub projects: Vec<(String, String)>,
     last_selected: Option<String>,
     pub pending: Option<String>,
     drafts: HashMap<String, String>,
@@ -180,6 +181,11 @@ impl Browser {
             .clone()
             .or_else(|| self.restore_candidate(&next));
         self.selected_thread_id = next.selected_thread_id.clone();
+        self.projects = next
+            .projects
+            .iter()
+            .map(|p| (p.id.clone(), p.title.clone()))
+            .collect();
         self.entries = next.into_entries();
         changed
     }

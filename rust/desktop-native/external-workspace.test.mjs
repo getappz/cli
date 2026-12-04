@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
@@ -23,13 +24,29 @@ const backend = fileURLToPath(new URL("./backend.mjs", import.meta.url));
 const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.meta.url))
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
+const [bundleFlag, bundlePath, ...extraArgs] = process.argv.slice(2);
+assert.ok(
+  bundleFlag === undefined ||
+    (bundleFlag === "--bundled-runtime" && bundlePath && extraArgs.length === 0),
+  "Use --bundled-runtime <path to extracted desktop-runtime/backend.mjs>",
+);
+const bundled = bundlePath && NodePath.resolve(bundlePath);
+if (bundled) {
+  const relative = NodePath.relative(root, bundled);
+  assert.ok(
+    NodePath.isAbsolute(relative) || relative.startsWith(".." + NodePath.sep),
+    "Extract the bundle outside the checkout",
+  );
+}
+
 const environment = { ...process.env };
 delete environment.T3_NATIVE_SERVER_URL;
 delete environment.T3_NATIVE_SESSION_TOKEN;
 
 function launchBridge(env) {
-  const child = spawn(process.execPath, [backend], {
-    cwd: root,
+  const script = env.T3_NATIVE_SERVER_URL && bundled ? bundled : backend;
+  const child = spawn(process.execPath, [script], {
+    cwd: script === backend ? root : NodePath.dirname(script),
     env,
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
@@ -131,6 +148,23 @@ async function browseExisting(origin, token, expected, firstThread, secondThread
       ok: false,
       error: "Send was not confirmed. Check the thread and session permissions before retrying.",
     });
+    const projectId = expected.projects[0].id;
+    bridge.send("threadOptions", { projectId });
+    const choices = await bridge.next("threadOptions");
+    const option = choices.models.find((m) => m.instanceId === "native-replay");
+    assert.ok(option, "fixture's configured model is readable");
+    const createId = randomUUID();
+    bridge.send("createThread", {
+      projectId,
+      requestId: createId,
+      title: "Refused thread",
+      instanceId: option.instanceId,
+      model: option.model,
+    });
+    const refused = await bridge.next("threadCreated");
+    assert.equal(refused.requestId, createId);
+    assert.match(refused.error, /orchestration:operate/);
+    assert.equal(refused.threadId, undefined);
     bridge.send("open", { cols: 80, rows: 24 }, secondThread);
     assert.match(await bridge.next("error"), /terminal:operate/);
 
@@ -177,18 +211,47 @@ try {
   );
   const request = http(origin, { authorization: "Bearer " + seedToken });
   const rpc = await openRpc(origin, request, () => {});
-  const secondThread = randomUUID();
   const secondTitle = "Second existing session";
-  await rpc("orchestration.launchThread", {
-    threadId: secondThread,
-    projectId: project.id,
-    commandId: randomUUID(),
-    title: secondTitle,
-    modelSelection: { instanceId: "native-replay", model: "showcase" },
-    runtimeMode: "approval-required",
-    interactionMode: "default",
-    workspaceStrategy: { type: "root" },
+  const creator = launchBridge({
+    ...environment,
+    T3_NATIVE_SERVER_URL: origin,
+    T3_NATIVE_SESSION_TOKEN: seedToken,
   });
+  let secondThread;
+  try {
+    await creator.next("ready");
+    await creator.next("workspace");
+    creator.send("threadOptions", { projectId: project.id });
+    const opts = await creator.next("threadOptions");
+    const replay = opts.models.find((m) => m.instanceId === "native-replay");
+    assert.ok(replay, "server advertises its configured replay model");
+    const create = {
+      projectId: project.id,
+      requestId: randomUUID(),
+      title: secondTitle,
+      instanceId: replay.instanceId,
+      model: replay.model,
+    };
+    creator.send("createThread", create);
+    const result = await creator.next("threadCreated");
+    assert.equal(result.requestId, create.requestId);
+    assert.ok(result.threadId, result.error);
+    secondThread = result.threadId;
+    assert.equal((await creator.next("workspace")).selectedThreadId, secondThread);
+    creator.send("createThread", create);
+    assert.equal(
+      (await creator.next("threadCreated")).threadId,
+      secondThread,
+      "explicit retry reuses its receipt",
+    );
+    const { thread } = await rpc("orchestration.getThreadProjection", { threadId: secondThread });
+    assert.equal(thread.runtimeMode, "approval-required");
+    assert.equal(thread.interactionMode, "default");
+    assert.equal(thread.modelSelection.instanceId, replay.instanceId);
+    assert.equal(thread.modelSelection.model, replay.model);
+  } finally {
+    await creator.stop();
+  }
   const readToken = await issue(home, "orchestration:read");
   const read = http(origin, { authorization: "Bearer " + readToken });
   const session = await (await read("/api/auth/session")).json();

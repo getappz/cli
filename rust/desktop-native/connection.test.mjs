@@ -37,3 +37,21 @@ NodeTest.test("bearer requests require an HTTPS origin or HTTP loopback", () => 
     );
   }
 });
+
+NodeTest.test("rejects malformed bearer tokens with a credential-free validation message", () => {
+  for (const token of [
+    "private\r\nsecret",
+    "private secret",
+    "private\u0000secret",
+    "private🐈secret",
+  ]) {
+    NodeAssert.throws(
+      () =>
+        existingConnection({
+          T3_NATIVE_SERVER_URL: "https://example.org",
+          T3_NATIVE_SESSION_TOKEN: token,
+        }),
+      { message: "Invalid session token format" },
+    );
+  }
+});

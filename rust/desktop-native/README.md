@@ -10,7 +10,7 @@ cargo run --release --locked --manifest-path rust/desktop-native/Cargo.toml
 
 Send a message in Chat to play the existing showcase ACP recording. Open the Terminal tab, select **Open terminal**, and click the terminal surface to give it keyboard focus. Type a command, resize the dock, and close the session with **Close terminal**. Drag either tab to split the workspace.
 
-In Replay mode each launch creates its own temporary T3 home, project, thread and loopback port. The Node sidecar starts the compiled server when available and falls back to the server source. It authenticates with a browser session cookie and a single-use WebSocket ticket. Closing the native window closes its pipe and ends the fixture server tree on Windows. The temporary state stays on disk for inspection. This prototype runs from a checkout.
+In Replay mode each launch creates its own temporary T3 home, project, thread and loopback port. The Node sidecar starts the compiled server when available and falls back to the server source. It authenticates with a browser session cookie and a single-use WebSocket ticket. Closing the native window closes its pipe and ends the fixture server tree on Windows. The temporary state stays on disk for inspection. Replay runs from a checkout.
 
 ## Connect to an existing T3 server
 
@@ -28,12 +28,32 @@ try {
 
 Choose an existing project and thread in the workspace selector. The example grants read access. To send messages or open a terminal, ask the server to issue the corresponding `orchestration:operate` or `terminal:operate` scope as well. Drafts stay with their thread while the client is open. After a lost connection, select **Reconnect** to request a new WebSocket ticket and restore the thread if it is still accessible. Native-owned terminals survive ordinary thread switches; terminal IDs are held by the sidecar and are lost if that process disconnects. External connections use the server's existing providers and leave its process running when the window closes.
 
+With `orchestration:operate`, select **New thread**, choose an existing project and ready provider/model, enter a title, then select **Create thread**. New threads use the project folder and Approval required permissions.
+
+## Portable Windows x64 development bundle
+
+Build the ZIP from a Windows x64 checkout with PowerShell 7 and Rust. The script respects Cargo's configured target directory, including `CARGO_TARGET_DIR`.
+
+```powershell
+pwsh -File rust/desktop-native/package-windows.ps1
+```
+
+The archive is `.t3/t3-desktop-native-windows-x64.zip`. Extract it anywhere and keep `desktop-runtime/` beside `t3-desktop-native.exe`. The target machine needs Node 26.13.1 on PATH and access to an existing T3 server. The bundle contains the native client, runtime JavaScript and licenses. It is unsigned and designed for development testing.
+
+Launch `t3-desktop-native.exe`, enter **Server URL** and **Session token**, and select **Connect**. The masked token stays in memory. To auto-connect from PowerShell, set `T3_NATIVE_SERVER_URL` and `T3_NATIVE_SESSION_TOKEN` as shown above, run `./t3-desktop-native.exe` from the extraction directory, and clear the variables after exit. Credentials and local data stay outside the archive. Replay requires the checkout and its backend.
+
+To verify a relocated runtime against an isolated synthetic server, extract the ZIP to a path outside the checkout and run from the checkout:
+
+```powershell
+node rust/desktop-native/external-workspace.test.mjs --bundled-runtime "C:/Temp/t3-native/desktop-runtime/backend.mjs"
+```
+
 ## Verification
 
 ```powershell
 cargo test --locked --manifest-path rust/desktop-native/Cargo.toml
 cargo tree --locked --manifest-path rust/desktop-native/Cargo.toml -d
-node --test rust/desktop-native/connection.test.mjs
+node --test rust/desktop-native/connection.test.mjs rust/desktop-native/transcript.test.mjs rust/desktop-native/terminal-input.test.mjs rust/desktop-native/native-thread.test.mjs
 node rust/desktop-native/external-workspace.test.mjs
 node rust/desktop-native/live.test.mjs
 rust-anything build rust/desktop-native/terminal-write
@@ -48,7 +68,7 @@ Craft is pinned to `dfd48d5e` and its egui fork to `399fc6e0`, with egui/eframe 
 
 ## Remaining gaps
 
-Replay mode creates a fresh conversation each launch. Existing-server mode browses previously created projects and threads. The terminal renders ANSI colors, shows the cursor, and supports drag-to-copy. The transcript renders plain text, and event-driven updates fetch the current thread projection. Rich tool cards, incremental updates for long conversations, IME, full keyboard parity, distributable packaging and recovery of terminal sessions after a transport failure remain open.
+Replay mode creates a fresh conversation each launch. Existing-server mode browses previously created projects and threads. The terminal renders ANSI colors, shows the cursor, and supports drag-to-copy. Clipboard input follows the Ghostty plain and bracketed paste encoding. Split writes wait for each chunk acknowledgement and recover the paste boundary after interruption. Assistant replies render headings, lists, inline styles and fenced code with a copy button. User prompts stay literal. The sidecar reads the initial thread subscription snapshot and applies later message changes by ID. It still sends the complete text row list to Rust on each coalesced update. Rich tool cards, IME, full keyboard parity, production installers and terminal recovery after a transport failure remain open.
 
 ## Windows measurements
 

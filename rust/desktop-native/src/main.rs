@@ -1,9 +1,12 @@
 mod bench;
+mod connection_form;
+mod new_thread;
 #[allow(dead_code)]
 #[path = "../terminal-write/src/port.rs"]
 mod port;
 mod sidecar;
 mod terminal_view;
+mod transcript;
 mod workspace;
 use craft_behavior::dock::{Layout, Node, Workspace};
 use craft_behavior::placement::Defaults;
@@ -28,8 +31,10 @@ impl PanelSpecs<bool> for Specs {
 }
 struct Desktop {
     backend: Option<sidecar::Sidecar>,
-    external: bool,
-    chat: Vec<String>,
+    connection: Option<connection_form::ConnectionForm>,
+    scope: u64,
+    chat: transcript::Transcript,
+    new_thread: new_thread::Dialog,
     draft: String,
     browser: workspace::Browser,
     error: Option<String>,
@@ -46,13 +51,30 @@ struct Desktop {
 impl Desktop {
     fn new(ctx: &egui::Context) -> Self {
         let benchmark = std::env::args().any(|arg| arg == "--benchmark");
-        let external = !benchmark
-            && (std::env::var_os("T3_NATIVE_SERVER_URL").is_some()
-                || std::env::var_os("T3_NATIVE_SESSION_TOKEN").is_some());
-        let mut desktop = Self {
+        let connection = connection_form::ConnectionForm::launch(
+            cfg!(feature = "bundled-runtime"),
+            benchmark,
+            std::env::var("T3_NATIVE_SERVER_URL").ok(),
+            std::env::var("T3_NATIVE_SESSION_TOKEN").ok(),
+        );
+        let mut desktop = Self::initial(connection, benchmark);
+        if !desktop
+            .connection
+            .as_ref()
+            .is_some_and(|form| form.is_editing())
+        {
+            desktop.connect(ctx);
+        }
+        desktop
+    }
+
+    fn initial(connection: Option<connection_form::ConnectionForm>, benchmark: bool) -> Self {
+        Self {
             backend: None,
-            external,
-            chat: vec![],
+            connection,
+            scope: 0,
+            chat: transcript::Transcript::default(),
+            new_thread: new_thread::Dialog::default(),
             draft: String::new(),
             browser: workspace::Browser::default(),
             error: None,
@@ -67,9 +89,24 @@ impl Desktop {
             ready: false,
             status: String::new(),
             benchmark: benchmark.then(bench::Workload::new),
-        };
-        desktop.connect(ctx);
-        desktop
+        }
+    }
+
+    fn apply_credentials(&mut self, changed: bool) -> bool {
+        if !changed {
+            return !self.ready;
+        }
+        self.backend = None;
+        self.scope += 1;
+        self.ready = false;
+        self.opened = false;
+        self.opening = false;
+        self.browser = workspace::Browser::default();
+        self.new_thread.reset();
+        self.chat.clear();
+        self.draft.clear();
+        self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
+        true
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
@@ -78,13 +115,14 @@ impl Desktop {
         self.opening = false;
         self.error = None;
         self.browser.pending = None;
-        self.status = if self.external {
+        self.status = if self.connection.is_some() {
             "Connecting to T3 server…"
         } else {
             "Starting isolated T3 server…"
         }
         .into();
-        match sidecar::Sidecar::start(ctx, self.benchmark.is_some()) {
+        let credentials = self.connection.as_ref().and_then(|form| form.values());
+        match sidecar::Sidecar::start(ctx, self.benchmark.is_some(), credentials) {
             Ok(backend) => self.backend = Some(backend),
             Err(e) => {
                 self.status = "Disconnected".into();
@@ -132,7 +170,7 @@ impl Desktop {
                 }
                 Some("workspace") => match workspace::Directory::deserialize(v) {
                     Ok(directory) => {
-                        let restore = if self.external && !self.ready {
+                        let restore = if self.connection.is_some() && !self.ready {
                             self.browser.restore_candidate(&directory)
                         } else {
                             None
@@ -151,6 +189,7 @@ impl Desktop {
                     Err(e) => self.error = Some(format!("Invalid workspace: {e}")),
                 },
                 Some("disconnected") => {
+                    self.new_thread.interrupt();
                     self.backend = None;
                     self.ready = false;
                     self.opening = false;
@@ -161,6 +200,22 @@ impl Desktop {
                         );
                     }
                 }
+                Some("threadOptions") => match new_thread::Options::deserialize(v) {
+                    Ok(options) => self.new_thread.options(options),
+                    Err(e) => {
+                        self.new_thread.interrupt();
+                        self.error = Some(format!("Invalid thread options: {e}"));
+                    }
+                },
+                Some("threadCreated") => match new_thread::Created::deserialize(v) {
+                    Ok(result) => {
+                        self.new_thread.created(result);
+                    }
+                    Err(e) => {
+                        self.new_thread.interrupt();
+                        self.error = Some(format!("Invalid thread creation response: {e}"));
+                    }
+                },
                 Some("sendResult") => match workspace::SendResult::deserialize(v) {
                     Ok(result) => {
                         if self.browser.finish_send(
@@ -180,12 +235,12 @@ impl Desktop {
                     Err(e) => self.error = Some(format!("Invalid send acknowledgement: {e}")),
                 },
                 Some("chat") => {
-                    self.chat.clear();
-                    for m in v.as_array().into_iter().flatten() {
-                        self.chat
-                            .push(format!("{}:", m["role"].as_str().unwrap_or("")));
-                        self.chat
-                            .extend(m["text"].as_str().unwrap_or("").lines().map(str::to_owned));
+                    if msg["threadId"]
+                        .as_str()
+                        .is_none_or(|id| Some(id) == self.browser.selected())
+                        && let Err(e) = self.chat.update(v)
+                    {
+                        self.error = Some(format!("Invalid transcript: {e}"));
                     }
                 }
                 Some("snapshot" | "output") => {
@@ -235,19 +290,8 @@ impl Desktop {
                 entry.request_focus();
             }
         });
-        let height = ui.text_style_height(&egui::TextStyle::Body);
-        self.benchmark
-            .as_ref()
-            .and_then(|b| b.offset())
-            .map(|offset| egui::ScrollArea::both().vertical_scroll_offset(offset))
-            .unwrap_or_else(egui::ScrollArea::both)
-            .id_salt(("transcript", self.browser.selected()))
-            .stick_to_bottom(true)
-            .show_rows(ui, height, self.chat.len(), |ui, range| {
-                for row in &self.chat[range] {
-                    ui.label(row);
-                }
-            });
+        let offset = self.benchmark.as_ref().and_then(|b| b.offset());
+        self.chat.show(ui, self.browser.selected(), offset);
     }
 
     fn terminal_ui(&mut self, ui: &mut egui::Ui) {
@@ -284,9 +328,7 @@ impl Desktop {
             terminal_view::show(ui, self.screen.screen(), size)
         });
         for data in input.inner {
-            for chunk in port::chunks(&data) {
-                self.send("write", json!(chunk));
-            }
+            self.send("write", json!(port::chunks(&data).collect::<Vec<_>>()));
         }
     }
 }
@@ -302,9 +344,23 @@ impl ShellApp for Desktop {
             self.benchmark = Some(b);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(&self.status);
-            if self.external && self.backend.is_none() && ui.button("Reconnect").clicked() {
-                self.connect(ui.ctx());
+            if !self.status.is_empty() {
+                ui.label(&self.status);
+            }
+            if self
+                .connection
+                .as_ref()
+                .is_some_and(|form| !form.is_editing())
+            {
+                if self.backend.is_none() && ui.button("Reconnect").clicked() {
+                    self.connect(ui.ctx());
+                }
+                if (self.ready || self.backend.is_none())
+                    && ui.button("Edit connection").clicked()
+                    && let Some(form) = &mut self.connection
+                {
+                    form.edit();
+                }
             }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -313,9 +369,28 @@ impl ShellApp for Desktop {
                 }
             }
         });
+        if let Some(form) = &mut self.connection
+            && form.is_editing()
+        {
+            if let Some(changed) = form.show(ui)
+                && self.apply_credentials(changed)
+            {
+                self.connect(ui.ctx());
+            }
+            return;
+        }
         if self.ready {
             ui.add_enabled_ui(self.browser.pending.is_none(), |ui| {
                 ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.browser.projects.is_empty(),
+                            egui::Button::new("New thread"),
+                        )
+                        .clicked()
+                    {
+                        self.new_thread.open();
+                    }
                     if let Some(id) = self.browser.picker(ui) {
                         self.select(id);
                     }
@@ -328,6 +403,13 @@ impl ShellApp for Desktop {
                     }
                 });
             });
+        }
+        if self.ready
+            && self.new_thread.is_open()
+            && let Some(command) = self.new_thread.show(ui, &self.browser.projects)
+            && !self.write_command(&command)
+        {
+            self.new_thread.interrupt();
         }
         let mut dock = self.dock.clone();
         DockArea::new(
@@ -350,12 +432,15 @@ impl DockPanels<bool> for Desktop {
             ui.weak("Choose a thread to open its chat and terminal.");
             return;
         }
-        ui.add_enabled_ui(self.ready && self.browser.can_interact(), |ui| {
-            if *terminal {
-                self.terminal_ui(ui);
-            } else {
-                self.chat_ui(ui);
-            }
+        let scope = egui::IdSalt::new((self.scope, self.browser.selected()));
+        ui.push_id(scope, |ui| {
+            ui.add_enabled_ui(self.ready && self.browser.can_interact(), |ui| {
+                if *terminal {
+                    self.terminal_ui(ui);
+                } else {
+                    self.chat_ui(ui);
+                }
+            });
         });
     }
 }
@@ -368,4 +453,45 @@ fn main() -> eframe::Result {
         ),
         Desktop::new,
     )
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    fn directory(id: &str) -> workspace::Directory {
+        serde_json::from_value(json!({
+            "projects":[{"id":"p","title":"Work"}],
+            "threads":[{"id":"a","title":"First","projectId":"p"},{"id":"b","title":"Second","projectId":"p"}],
+            "selectedThreadId":id
+        })).unwrap()
+    }
+
+    #[test]
+    fn switching_credentials_discards_cached_and_current_thread_data() {
+        let mut app = Desktop::initial(None, false);
+        app.ready = true;
+        app.browser.update(directory("a"), &mut app.draft);
+        app.draft.push_str("first account draft");
+        app.browser.update(directory("b"), &mut app.draft);
+        app.draft.push_str("second draft");
+        app.chat
+            .update(&json!([{"role":"user","text":"cached transcript"}]))
+            .unwrap();
+        app.opened = true;
+        app.screen.process(b"old terminal contents");
+        assert!(!app.apply_credentials(false));
+        assert_eq!(app.draft, "second draft");
+        assert!(app.opened);
+        assert!(app.apply_credentials(true));
+        assert!(!app.ready);
+        assert!(!app.opened);
+        assert!(app.chat.iter().next().is_none());
+        assert!(app.screen.screen().contents().is_empty());
+        assert_eq!(app.browser.selected(), None);
+        assert!(app.draft.is_empty());
+        app.browser.update(directory("a"), &mut app.draft);
+        assert!(app.draft.is_empty());
+        assert_eq!(app.scope, 1);
+    }
 }

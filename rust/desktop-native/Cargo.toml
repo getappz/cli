@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+bundled-runtime = []
+
 [dependencies]
+pulldown-cmark = { version = "0.13.6", default-features = false }
 craft-ui-patterns = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47" }
 craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47" }
 eframe = { version = "0.37", default-features = false, features = [

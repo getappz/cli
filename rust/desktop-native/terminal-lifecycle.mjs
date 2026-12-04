@@ -66,7 +66,7 @@ export async function verifyTerminalLifecycle({ fixture, launch, rpc, firstThrea
     await bridge.next("snapshot");
     bridge.send(
       "write",
-      win ? "echo ($nativeTest * 6)\r" : "echo $((nativeTest * 6))\r",
+      win ? ["echo ($nativeTest", " * 6)\r"] : ["echo $((nativeTest", " * 6))\r"],
       firstThread,
     );
     await waitOutput(bridge, "427404");

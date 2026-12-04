@@ -7,7 +7,7 @@ mod static_assets;
 mod units;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::serve::ListenerExt;
@@ -33,7 +33,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let anonymous_session =
-        session::AnonymousSession::load(original.clone(), browser_origins.clone()).await;
+        session::AnonymousSession::load(original.clone(), browser_origins.clone())
+            .await
+            .map(|session| Arc::new(OnceLock::from(session)));
     let app = router(original.clone(), assets, anonymous_session, browser_origins);
     let port = std::env::var("PORT")
         .ok()
@@ -60,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn router(
     original: Original,
     assets: Option<Arc<static_assets::StaticAssets>>,
-    anonymous_session: Option<Arc<session::AnonymousSession>>,
+    anonymous_session: Option<Arc<OnceLock<session::AnonymousSession>>>,
     browser_origins: Option<Arc<[String]>>,
 ) -> Router {
     let mut app = units::router().with_state(original);

@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -13,6 +13,7 @@ use axum::serve::{Listener as _, ListenerExt};
 use serde::Deserialize;
 
 use crate::original::{self, Original};
+use crate::session::AnonymousSession;
 use crate::static_assets::{BuildDescription, StaticAssets};
 
 #[derive(Deserialize)]
@@ -53,9 +54,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let ready = Arc::new(AtomicBool::new(false));
-    let app = crate::router(original.clone(), assets, None, origins).layer(
-        middleware::from_fn_with_state((original.clone(), ready.clone()), wait_for_backend),
-    );
+    let session = Arc::new(OnceLock::new());
+    let app = crate::router(
+        original.clone(),
+        assets,
+        Some(session.clone()),
+        origins.clone(),
+    )
+    .layer(middleware::from_fn_with_state(
+        (original.clone(), ready.clone()),
+        wait_for_backend,
+    ));
     tokio::spawn(async move {
         loop {
             if matches!(
@@ -66,6 +75,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(response) = AnonymousSession::load(original, origins).await {
+            let _ = session.set(response);
         }
     });
     let (supervisor_lost, supervisor) = tokio::sync::oneshot::channel();

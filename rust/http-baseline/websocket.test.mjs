@@ -75,7 +75,27 @@ child.stderr?.setEncoding("utf8").on("data", (chunk) => {
 const exited = once(child, "exit");
 void exited.catch(() => {});
 const http = `http://127.0.0.1:${port}`;
+const originalSession = env.RUST_ANYTHING_UNIT_ANONYMOUS_SESSION === "original";
 let socket;
+
+async function sessionFallbackCount() {
+  const log = await readFile(env.RUST_ANYTHING_FALLBACK_LOG, "utf8");
+  return log.match(/^(?:GET|HEAD) \/api\/auth\/session$/gm)?.length ?? 0;
+}
+
+async function getAnonymousSession() {
+  const deadline = Date.now() + 8_000;
+  while (true) {
+    const before = serve && !originalSession ? await sessionFallbackCount() : 0;
+    const response = await fetch(`${http}/api/auth/session`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!serve || originalSession || (await sessionFallbackCount()) === before) return response;
+    await response.body?.cancel();
+    assert.ok(Date.now() < deadline, "the Rust frontend must serve anonymous sessions");
+    await sleep(100);
+  }
+}
 
 try {
   const deadline = Date.now() + 180_000;
@@ -168,11 +188,12 @@ try {
   assert.equal(mcpPreflight.headers.get("access-control-allow-origin"), null);
   assert.equal(await mcpPreflight.text(), "");
 
-  const anonymous = await fetch(`${http}/api/auth/session`);
+  const anonymous = await getAnonymousSession();
   assert.equal(anonymous.status, 200);
   assert.equal(anonymous.headers.get("access-control-allow-origin"), "*");
   const anonymousState = await anonymous.json();
   assert.equal(anonymousState.authenticated, false);
+  const anonymousFallbacks = serve ? await sessionFallbackCount() : 0;
 
   const anonymousHead = await fetch(`${http}/api/auth/session`, { method: "HEAD" });
   assert.equal(anonymousHead.status, anonymous.status);
@@ -192,6 +213,10 @@ try {
     assert.equal(browserSession.headers.get("access-control-allow-credentials"), "true");
     assert.equal(browserSession.headers.get("access-control-allow-origin"), allowedOrigin);
     assert.deepEqual(await browserSession.json(), anonymousState);
+  }
+  const credentialedFallbacks = serve ? await sessionFallbackCount() : 0;
+  if (serve) {
+    assert.equal(credentialedFallbacks - anonymousFallbacks, originalSession ? 4 : 0);
   }
 
   const session = await fetch(`${http}/api/auth/browser-session`, {
@@ -214,6 +239,7 @@ try {
   const authenticatedState = await authenticated.json();
   assert.equal(authenticatedState.authenticated, true);
   assert.deepEqual(authenticatedState.auth, anonymousState.auth);
+  if (serve) assert.equal(await sessionFallbackCount(), credentialedFallbacks + 1);
 
   const response = await fetch(`${http}/api/auth/websocket-ticket/rpc`, {
     method: "POST",

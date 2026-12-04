@@ -144,11 +144,14 @@ impl Original {
     }
 
     pub async fn probe_anonymous_session(&self) -> Option<Response> {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .uri(self.target_uri(crate::session::PATH).ok()?)
             .header(header::ACCEPT_ENCODING, "br, gzip, deflate")
             .body(Body::empty())
             .ok()?;
+        if let Some(token) = &self.frontend_token {
+            request.headers_mut().insert(FRONTEND_TOKEN, token.clone());
+        }
         let mut response = self.client.request(request).await.ok()?;
         strip_connection_headers(response.headers_mut(), false);
         Some(response.map(Body::new))

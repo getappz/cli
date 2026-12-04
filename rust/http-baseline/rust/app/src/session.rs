@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::{cors, original::Original};
@@ -19,10 +19,7 @@ pub struct AnonymousSession {
 }
 
 impl AnonymousSession {
-    pub async fn load(
-        original: Original,
-        browser_origins: Option<Arc<[String]>>,
-    ) -> Option<Arc<Self>> {
+    pub async fn load(original: Original, browser_origins: Option<Arc<[String]>>) -> Option<Self> {
         if std::env::var_os("RUST_ANYTHING_UNIT_ANONYMOUS_SESSION").as_deref()
             == Some("original".as_ref())
         {
@@ -32,12 +29,12 @@ impl AnonymousSession {
             tokio::time::timeout(Duration::from_secs(5), load_response(&original))
                 .await
                 .ok()??;
-        Some(Arc::new(Self {
+        Some(Self {
             original,
             body,
             headers,
             browser_origins,
-        }))
+        })
     }
 }
 
@@ -75,10 +72,13 @@ fn is_anonymous_body(body: &[u8]) -> bool {
 }
 
 pub async fn handle_anonymous_session(
-    State(session): State<Arc<AnonymousSession>>,
+    State(session): State<Arc<OnceLock<AnonymousSession>>>,
     request: Request,
     next: Next,
 ) -> Response {
+    let Some(session) = session.get() else {
+        return next.run(request).await;
+    };
     if !eligible(&request) || !session.original.is_running() {
         return next.run(request).await;
     }

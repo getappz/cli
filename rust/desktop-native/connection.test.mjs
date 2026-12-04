@@ -2,15 +2,18 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 import { existingConnection } from "./connection.mjs";
 
-NodeTest.test("an unconfigured remote allows local launch, and incomplete credentials are rejected", () => {
-  NodeAssert.equal(existingConnection({}), null);
-  for (const env of [
-    { T3_NATIVE_SERVER_URL: "https://example.org" },
-    { T3_NATIVE_SESSION_TOKEN: "x" },
-  ]) {
-    NodeAssert.throws(() => existingConnection(env));
-  }
-});
+NodeTest.test(
+  "an unconfigured remote allows local launch, and incomplete credentials are rejected",
+  () => {
+    NodeAssert.equal(existingConnection({}), null);
+    for (const env of [
+      { T3_NATIVE_SERVER_URL: "https://example.org" },
+      { T3_NATIVE_SESSION_TOKEN: "x" },
+    ]) {
+      NodeAssert.throws(() => existingConnection(env));
+    }
+  },
+);
 
 NodeTest.test("bearer requests require an HTTPS origin or HTTP loopback", () => {
   for (const url of [

@@ -24,16 +24,31 @@ export async function verifyArchive({ launch, threadId, projectId, title, messag
     }
     const rename = async (bridge, original, title) => {
       const id = randomUUID();
-      bridge.send("renameThread",{threadId,original,title},null,id);
-      return bridge.next("renameResult",v=>v.requestId === id);
+      bridge.send("renameThread", { threadId, original, title }, null, id);
+      return bridge.next("renameResult", (v) => v.requestId === id);
     };
-    const edited = "Renamed native thread";
-    assert.ok((await rename(reader,title,edited)).error);
-    assert.equal((await rename(operator,title,edited)).error,undefined);
-    assert.ok((await rename(operator,title,"Stale edit")).error);
+    const pin = async (bridge, pinned) => {
+      const id = randomUUID();
+      bridge.send("togglePin", { threadId, projectId, pinned }, null, id);
+      return bridge.next("pinResult", (v) => v.requestId === id);
+    };
+    assert.equal((await pin(reader, false)).ok, false);
+    assert.equal((await pin(operator, false)).ok, true);
+    assert.equal((await pin(operator, false)).ok, false);
     reader.send("refresh");
-    assert.equal((await reader.next("workspace")).threads.find(t=>t.id===threadId).title,edited);
-    assert.equal((await rename(operator,edited,title)).error,undefined);
+    const state = await reader.next("pinnedThreads", (v) => v.ids.includes(threadId));
+    assert.equal(state.rows.find((row) => row.id === threadId).title, title);
+    assert.equal((await pin(operator, true)).ok, true);
+    const edited = "Renamed native thread";
+    assert.ok((await rename(reader, title, edited)).error);
+    assert.equal((await rename(operator, title, edited)).error, undefined);
+    assert.ok((await rename(operator, title, "Stale edit")).error);
+    reader.send("refresh");
+    assert.equal(
+      (await reader.next("workspace")).threads.find((t) => t.id === threadId).title,
+      edited,
+    );
+    assert.equal((await rename(operator, edited, title)).error, undefined);
     const before = await messages(threadId);
     assert.ok(before.length > 0, "archive an existing conversation");
     const target = { threadId, projectId, title };

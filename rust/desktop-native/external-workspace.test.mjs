@@ -10,10 +10,14 @@ import * as NodeUtil from "node:util";
 import { http, openRpc } from "./connection.mjs";
 import { verifyArchive } from "./archive-smoke.mjs";
 import { verifyAttachments } from "./attachments-smoke.mjs";
+import { verifyFiles } from "./files-smoke.mjs";
+import { verifyDefaults } from "./settings-smoke.mjs";
 import { checkpointFixture } from "./diff-smoke.mjs";
 import { verifyStop } from "./stop-smoke.mjs";
 import { verifySidebarSearch } from "./search-smoke.mjs";
 import { verifyTerminalLifecycle } from "./terminal-lifecycle.mjs";
+import { startFixture } from "./fixture.mjs";
+import { providerFixtureSettings, verifyProviderSettings } from "./provider-settings-smoke.mjs";
 
 const assert = NodeAssert;
 const { execFile, spawn } = NodeChildProcess;
@@ -29,12 +33,25 @@ const backend = fileURLToPath(new URL("./backend.mjs", import.meta.url));
 const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.meta.url))
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
+const settingsOnly = process.argv.includes("--settings-only");
+const filesOnly = process.argv.includes("--files-only");
+const providersOnly = process.argv.includes("--providers-only");
 const stopOnly = process.argv.includes("--stop-only");
 const attachmentsOnly = process.argv.includes("--attachments-only");
-assert.ok(!stopOnly || !attachmentsOnly, "Choose one focused fixture");
+assert.ok(
+  [stopOnly, attachmentsOnly, filesOnly, settingsOnly, providersOnly].filter(Boolean).length <= 1,
+  "Choose one focused fixture",
+);
 const [bundleFlag, bundlePath, ...extraArgs] = process.argv
   .slice(2)
-  .filter((arg) => arg !== "--stop-only" && arg !== "--attachments-only");
+  .filter(
+    (arg) =>
+      arg !== "--stop-only" &&
+      arg !== "--attachments-only" &&
+      arg !== "--files-only" &&
+      arg !== "--providers-only" &&
+      arg !== "--settings-only",
+  );
 assert.ok(
   bundleFlag === undefined ||
     (bundleFlag === "--bundled-runtime" && bundlePath && extraArgs.length === 0),
@@ -450,7 +467,7 @@ async function verifyQuestion(origin, token, projectId) {
   }
 }
 
-const fixture = launchBridge(environment);
+const fixture = providersOnly ? null : launchBridge(environment);
 let fixtureExit;
 async function runFixture() {
   const { mode, origin, home } = await fixture.next("ready");
@@ -460,6 +477,34 @@ async function runFixture() {
   assert.equal(workspace.threads.length, 1);
   const { selectedThreadId: firstThread } = workspace;
   const [project] = workspace.projects;
+  if (settingsOnly || (!stopOnly && !attachmentsOnly && !filesOnly)) {
+    await verifyDefaults({
+      home,
+      projectId: project.id,
+      issue,
+      launch: (token) =>
+        launchBridge({
+          ...environment,
+          T3_NATIVE_SERVER_URL: origin,
+          T3_NATIVE_SESSION_TOKEN: token,
+        }),
+    });
+    if (settingsOnly) return;
+  }
+  if (filesOnly || (!stopOnly && !attachmentsOnly)) {
+    await verifyFiles({
+      home,
+      threadId: firstThread,
+      issue,
+      launch: (token) =>
+        launchBridge({
+          ...environment,
+          T3_NATIVE_SERVER_URL: origin,
+          T3_NATIVE_SESSION_TOKEN: token,
+        }),
+    });
+    if (filesOnly) return;
+  }
   if (stopOnly || attachmentsOnly) {
     const writer = await issue(home, "orchestration:operate", "orchestration:read");
     const reader = await issue(home, "orchestration:read");
@@ -679,16 +724,40 @@ async function runFixture() {
     assert.deepEqual(await unauthorized.stop(), [1, null]);
   }
 }
-try {
-  await runFixture();
-} finally {
-  fixtureExit = await fixture.stop();
+if (providersOnly) {
+  // The provider setup smoke uses a fresh profile with both default providers disabled.
+  const profile = await startFixture({ initialSettings: providerFixtureSettings });
+  try {
+    const reader = await issue(profile.home, "orchestration:read");
+    const manager = await issue(profile.home, "orchestration:read", "providers:manage");
+    await verifyProviderSettings((canManage) =>
+      launchBridge({
+        ...environment,
+        T3_NATIVE_SERVER_URL: profile.origin,
+        T3_NATIVE_SESSION_TOKEN: canManage ? manager : reader,
+      }),
+    );
+  } finally {
+    profile.stop();
+  }
+} else {
+  try {
+    await runFixture();
+  } finally {
+    fixtureExit = await fixture.stop();
+  }
+  assert.deepEqual(fixtureExit, [0, null]);
 }
-assert.deepEqual(fixtureExit, [0, null]);
 console.log(
-  stopOnly
-    ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
-    : attachmentsOnly
-      ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
-      : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
+  providersOnly
+    ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
+    : settingsOnly
+      ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
+      : filesOnly
+        ? "PASS: file tree, text read/save, edit conflict and permission denial"
+        : stopOnly
+          ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
+          : attachmentsOnly
+            ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
+            : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
 );

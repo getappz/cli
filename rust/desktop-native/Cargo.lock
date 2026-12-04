@@ -4898,6 +4898,8 @@ dependencies = [
  "craft-behavior",
  "craft-dialogs",
  "craft-platform",
+ "craft-settings",
+ "craft-theme",
  "craft-ui-patterns",
  "craft-ui-shell",
  "eframe",

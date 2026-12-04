@@ -14,11 +14,15 @@ const { fileURLToPath } = NodeURL;
 const env = { ...process.env };
 delete env.T3_NATIVE_SERVER_URL;
 delete env.T3_NATIVE_SESSION_TOKEN;
-const child = spawn(process.execPath, [fileURLToPath(new URL("./backend.mjs", import.meta.url)), "--replay"], {
-  stdio: ["pipe", "pipe", "inherit"],
-  windowsHide: true,
-  env,
-});
+const child = spawn(
+  process.execPath,
+  [fileURLToPath(new URL("./backend.mjs", import.meta.url)), "--replay"],
+  {
+    stdio: ["pipe", "pipe", "inherit"],
+    windowsHide: true,
+    env,
+  },
+);
 const exited = once(child, "exit");
 const prompt = "Play the recorded response.";
 const requestId = "live-replay-prompt";

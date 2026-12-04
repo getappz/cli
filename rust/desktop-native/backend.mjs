@@ -1,3 +1,4 @@
+import { pinnedRows, togglePin } from "./pins.mjs";
 import { readImage } from "./image-preview.mjs";
 import * as NodeCrypto from "node:crypto";
 import * as NodeReadline from "node:readline";
@@ -14,6 +15,9 @@ import { transcriptStream } from "./transcript.mjs";
 import { questionLocks, questionWorkspace } from "./questions.mjs";
 import { runControl } from "./run-control.mjs";
 import { createThreadSearch } from "./search.mjs";
+import { providerSettingsService } from "./providers.mjs";
+import { defaultsService } from "./settings.mjs";
+import { workspaceFiles } from "./files.mjs";
 import { checkpointChanges } from "./diff.mjs";
 
 const { randomUUID: id } = NodeCrypto;
@@ -62,14 +66,13 @@ try {
       ?.split(";")[0];
     if (!headers.cookie) throw Error("Session cookie missing");
   }
-  const canAnswer = await request("/api/auth/session")
+  const scopes = await request("/api/auth/session")
     .then((res) => res.json())
-    .then(
-      (session) =>
-        session.authenticated === true &&
-        (session.permissions ?? session.scopes ?? []).includes("orchestration:operate"),
+    .then((session) =>
+      session.authenticated === true ? (session.permissions ?? session.scopes ?? []) : [],
     )
-    .catch(() => false);
+    .catch(() => []);
+  const canAnswer = scopes.includes("orchestration:operate");
   const rpc = await openRpc(origin, request, () => {
     if (!exiting) {
       report("Disconnected from T3 server");
@@ -90,11 +93,19 @@ try {
     };
   }
   const archives = archiveService(canAnswer, readShell, rpc);
+  const defaults = defaultsService(scopes, rpc, readShell);
+  const providers = providerSettingsService(rpc, new Set(scopes), (value) =>
+    emit("providerSettings", value),
+  );
   function workspace() {
     emit("workspace", {
       projects: shell.projects.map(({ id, title }) => ({ id, title })),
       threads: shell.threads.map(({ id, projectId, title }) => ({ id, projectId, title })),
       selectedThreadId: current?.threadId ?? null,
+    });
+    emit("pinnedThreads", {
+      rows: pinnedRows(shell.threads),
+      ids: shell.threads.filter((t) => t.pinnedAt).map((t) => t.id),
     });
     emit("archiveState", {
       canOperate: canAnswer,
@@ -110,6 +121,7 @@ try {
     old?.abort.abort();
   }
   shutdown = () => {
+    providers.close();
     leave();
     return Promise.allSettled(
       [...terminals.values()].map(({ terminal }) => rpc("terminal.close", terminal)),
@@ -148,6 +160,10 @@ try {
       (command) => rpc("orchestration.dispatchCommand", command),
       answering,
     );
+    ctx.files = workspaceFiles(ctx.cwd, scopes, ctx.abort.signal, rpc, (result) =>
+      emit("fileResult", result, threadId),
+    );
+    emit("fileAccess", ctx.files.access, threadId);
     ctx.changes = checkpointChanges(threadId, ctx.abort.signal, rpc, (type, value) =>
       emit(type, value, threadId),
     );
@@ -180,6 +196,9 @@ try {
   }
   let refreshVersion = 0;
   async function command({ type, value, threadId: expected, requestId, afterDeclines }) {
+    if (type === "providerSettings") return providers.handle(value);
+    if (type === "readDefaults" || type === "saveDefaults")
+      return emit("settingsDefaults", await defaults(type, requestId, value));
     if (type === "searchThreads") return searchThreads(value, shell);
     if (type === "select") return select(value);
     if (type === "archivedThreads") {
@@ -188,6 +207,20 @@ try {
       } catch {
         return emit("archivedThreads", { requestId, error: "Could not load archived threads." });
       }
+    }
+    if (type === "togglePin") {
+      try {
+        await togglePin(value, requestId, canAnswer, readShell, rpc);
+        await command({ type: "refresh" });
+        emit("pinResult", { requestId, ok: true });
+      } catch {
+        emit("pinResult", {
+          requestId,
+          ok: false,
+          error: "Could not change the pin. Refresh the workspace and check your permissions.",
+        });
+      }
+      return;
     }
     if (type === "renameThread") {
       try {
@@ -510,6 +543,8 @@ try {
     if (!ctx || (expected !== undefined && expected !== ctx.threadId))
       throw Error("Select a thread first");
     const { threadId } = ctx;
+    if (type === "workspaceFile" && expected === ctx.threadId)
+      return ctx.files.run(requestId, value);
     if (type === "readDiff") return ctx.changes.read(requestId, value);
     const scopedEmit = (type, value) => {
       if (current === ctx) emit(type, value);

@@ -6,17 +6,21 @@ mod attachments;
 mod bench;
 mod connection_form;
 mod diff;
+mod files;
 mod image_preview;
 mod new_thread;
+mod pins;
 #[allow(dead_code)]
 #[path = "../terminal-write/src/port.rs"]
 mod port;
 mod project_folder;
+mod providers;
 mod questions;
 mod rename;
 mod run_control;
 mod saved_connection;
 mod search;
+mod settings;
 mod sidecar;
 mod terminal_view;
 mod transcript;
@@ -62,16 +66,20 @@ struct Desktop {
     backend: Option<sidecar::Sidecar>,
     keyring: saved_connection::Keyring,
     keyring_status: String,
+    settings: settings::Panel,
     connection: Option<connection_form::ConnectionForm>,
     scope: u64,
     chat: transcript::Transcript,
     changes: diff::Panel,
+    files: files::Panel,
+    confirm_file_exit: bool,
     approvals: approvals::Panel,
     archive: archive::Panel,
     questions: questions::Panel,
     search: search::Search,
     run_control: run_control::Stop,
     search_reveal: Option<search::Row>,
+    pins: pins::Pins,
     rename: Option<rename::Rename>,
     folder: project_folder::FolderPicker,
     new_thread: new_thread::Dialog,
@@ -110,6 +118,17 @@ impl Desktop {
         };
         let mut desktop = Self::initial(form, benchmark);
         desktop.replay = replay;
+        if !replay {
+            let location = std::env::var_os("T3_NATIVE_PROFILE_DIR").map_or(
+                craft_settings::Location::Auto,
+                |path| {
+                    craft_settings::Location::Dir(
+                        std::path::PathBuf::from(path).join("desktop-preferences"),
+                    )
+                },
+            );
+            desktop.settings = settings::Panel::new(location);
+        }
         if lookup {
             desktop
                 .keyring
@@ -128,18 +147,22 @@ impl Desktop {
         Self {
             keyring: Default::default(),
             keyring_status: String::new(),
+            settings: settings::Panel::new(craft_settings::Location::Memory),
             backend: None,
             replay: benchmark,
             connection,
             scope: 0,
             chat: transcript::Transcript::default(),
             changes: diff::Panel::default(),
+            files: Default::default(),
+            confirm_file_exit: false,
             approvals: approvals::Panel::default(),
             archive: archive::Panel::default(),
             questions: questions::Panel::default(),
             search: search::Search::default(),
             run_control: run_control::Stop::default(),
             search_reveal: None,
+            pins: Default::default(),
             rename: None,
             folder: project_folder::FolderPicker::default(),
             new_thread: new_thread::Dialog::default(),
@@ -167,6 +190,7 @@ impl Desktop {
         }
         self.backend = None;
         self.scope += 1;
+        self.settings.clear_connection();
         self.ready = false;
         self.opened = false;
         self.opening = false;
@@ -174,6 +198,7 @@ impl Desktop {
         self.folder = project_folder::FolderPicker::default();
         self.archive = archive::Panel::default();
         self.rename = None;
+        self.pins = Default::default();
         self.new_thread.reset();
         self.search.reset();
         self.search_reveal = None;
@@ -182,6 +207,7 @@ impl Desktop {
         self.questions.clear();
         self.chat.clear();
         self.changes.clear();
+        self.files = Default::default();
         self.draft.clear();
         self.images = attachments::Images::default();
         self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
@@ -282,6 +308,7 @@ impl Desktop {
                             self.questions.clear();
                             self.chat.clear();
                             self.changes.clear();
+                            self.files.interrupt();
                             self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
                             self.opened = false;
                             self.opening = false;
@@ -297,7 +324,12 @@ impl Desktop {
                     }
                     Err(e) => self.error = Some(format!("Invalid workspace: {e}")),
                 },
+                Some(event @ ("settingsDefaults" | "providerSettings")) => {
+                    self.settings.receive(event, v)
+                }
                 Some("disconnected") => {
+                    self.pins = Default::default();
+                    self.settings.clear_connection();
                     self.rename = None;
                     self.images.interrupt();
                     self.chat.images = Default::default();
@@ -306,6 +338,7 @@ impl Desktop {
                     self.search.reset();
                     self.search_reveal = None;
                     self.changes.clear();
+                    self.files.interrupt();
                     self.folder.interrupt();
                     self.approvals.clear();
                     self.run_control.clear();
@@ -333,6 +366,12 @@ impl Desktop {
                         if !self.write_command(&command) {
                             self.new_thread.interrupt();
                         }
+                    }
+                }
+                Some("pinnedThreads") => self.pins.receive(v),
+                Some("pinResult") => {
+                    if let Some(error) = self.pins.result(v) {
+                        self.error = Some(error);
                     }
                 }
                 Some("renameResult") => {
@@ -459,6 +498,17 @@ impl Desktop {
                         approvals::Settlement::Ignore => {}
                     }
                 }
+                Some(kind @ ("fileAccess" | "fileResult")) => {
+                    if let Some(thread) = self.browser.selected()
+                        && msg["threadId"].as_str() == Some(thread)
+                    {
+                        if kind == "fileAccess" {
+                            self.files.access(thread, v);
+                        } else {
+                            self.files.result(v);
+                        }
+                    }
+                }
                 Some(kind @ ("diffTurns" | "diffResult")) => {
                     if self.browser.selected().is_some()
                         && msg["threadId"].as_str() == self.browser.selected()
@@ -531,6 +581,12 @@ impl Desktop {
             return;
         }
         let mut selected = None;
+        let mut pin_action = None;
+        if let Some(command) = self.pins.undo(ui)
+            && !self.write_command(&command)
+        {
+            self.pins = Default::default();
+        }
         let mut rename_action = None;
         let mut new_project = None;
         let mut search_action = None;
@@ -547,7 +603,6 @@ impl Desktop {
                     new_project = Some(self.browser.projects[0].0.clone());
                 }
             }
-            selected = self.browser.picker(ui);
             ui.horizontal(|ui| {
                 ui.strong("Projects");
                 if ui.small_button("Refresh").clicked() { self.send("refresh", Value::Null); }
@@ -557,6 +612,35 @@ impl Desktop {
                 return;
             }
             egui::ScrollArea::vertical().id_salt(("sidebar", self.scope)).show(ui, |ui| {
+                let mut show_row=|ui:&mut egui::Ui,id:&str,label:&str,project:&str,title:&str,pinned:bool|{
+                                if let Some(rename)=&mut self.rename && rename.matches(id) {
+                                    rename_action=rename.field(ui);
+                                    return;
+                                }
+                                let response=ui.selectable_label(!self.new_thread.is_open() && self.browser.selected() == Some(id), label);
+                                response.context_menu(|ui|{
+                                    if ui.add_enabled(self.archive.can_operate,egui::Button::new("Rename")).clicked() {
+                                        self.rename=Some(rename::Rename::new(id,label));ui.close();
+                                    }
+                                    if ui.add_enabled(self.archive.can_operate && !self.pins.pending(),egui::Button::new(if pinned {"Unpin"}else{"Pin"})).clicked() {
+                                        pin_action=Some((id.to_owned(),project.to_owned(),pinned));ui.close();
+                                    }
+                                    self.archive.context_menu(ui,id,label,project,title)
+                                });
+                                if self.archive.can_operate && response.double_clicked() {self.rename=Some(rename::Rename::new(id,label));}
+                                if response.clicked() {
+                                    selected = Some(id.to_owned());
+                                }
+                };
+                if !self.pins.rows.is_empty() {
+                    egui::CollapsingHeader::new("Pinned").default_open(true).show(ui,|ui|{
+                        for row in &self.pins.rows {
+                            if let Some((_,project)) = self.browser.projects.iter().find(|(id,_)|*id==row.project_id) {
+                                ui.push_id(&row.id,|ui|show_row(ui,&row.id,&row.title,&row.project_id,project,true));
+                            }
+                        }
+                    });
+                }
                 for (project, title) in &self.browser.projects {
                     ui.push_id(project, |ui| {
                         let section = egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -568,21 +652,7 @@ impl Desktop {
                             }
                         }).body(|ui| {
                             for (id, label) in self.browser.project_threads(project) {
-                                if let Some(rename)=&mut self.rename && rename.matches(id) {
-                                    rename_action=rename.field(ui);
-                                    continue;
-                                }
-                                let response=ui.selectable_label(!self.new_thread.is_open() && self.browser.selected() == Some(id.as_str()), label);
-                                response.context_menu(|ui|{
-                                    if ui.add_enabled(self.archive.can_operate,egui::Button::new("Rename")).clicked() {
-                                        self.rename=Some(rename::Rename::new(id,label));ui.close();
-                                    }
-                                    self.archive.context_menu(ui,id,label,project,title)
-                                });
-                                if self.archive.can_operate && response.double_clicked() {self.rename=Some(rename::Rename::new(id,label));}
-                                if response.clicked() {
-                                    selected = Some(id.clone());
-                                }
+                                if !self.pins.in_section(id) {show_row(ui,id,label,project,title,self.pins.is_pinned(id));}
                             }
                         });
                     });
@@ -599,6 +669,12 @@ impl Desktop {
                 search::Action::Select(row) => self.open_search_result(row),
             }
             return;
+        }
+        if let Some((thread, project, was_pinned)) = pin_action {
+            let cmd = self.pins.change(&thread, &project, was_pinned);
+            if !self.write_command(&cmd) {
+                self.pins = Default::default();
+            }
         }
         if let Some(action) = rename_action {
             match action {
@@ -849,12 +925,34 @@ impl Desktop {
     }
 }
 impl ShellApp for Desktop {
+    fn close_requested(&mut self) -> craft_ui_shell::shell::embed::CloseDecision {
+        use craft_ui_shell::shell::embed::CloseDecision;
+        if self.files.has_edits() {
+            self.confirm_file_exit = true;
+            CloseDecision::Hold
+        } else {
+            CloseDecision::Close
+        }
+    }
+
     fn frame_input(&mut self) -> FrameInput {
-        FrameInput::new(Default::default())
+        FrameInput::new(self.settings.root())
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
         let started = std::time::Instant::now();
         self.pump(ui.ctx());
+        if self.confirm_file_exit {
+            ui.heading("Close with unsaved file edits?");
+            if ui.button("Keep editing").clicked() {
+                self.confirm_file_exit = false;
+            }
+            if ui.button("Discard edits and close").clicked() {
+                self.files = Default::default();
+                self.confirm_file_exit = false;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
         self.images.pump(ui.ctx());
         self.new_thread
             .pump_images(ui.ctx(), self.images.can_upload);
@@ -896,6 +994,9 @@ impl ShellApp for Desktop {
             self.benchmark = Some(b);
         }
         ui.horizontal_wrapped(|ui| {
+            if ui.button("Settings").clicked() {
+                self.settings.visible = true;
+            }
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
@@ -929,6 +1030,24 @@ impl ShellApp for Desktop {
                 && ui.selectable_label(self.changes.open, "Changes").clicked()
             {
                 self.changes.open = !self.changes.open;
+                self.files.open = false;
+            }
+            if self.ready
+                && self.browser.can_interact()
+                && !self.new_thread.is_open()
+                && ui
+                    .selectable_label(
+                        self.files.open,
+                        if self.files.has_edits() {
+                            "Files •"
+                        } else {
+                            "Files"
+                        },
+                    )
+                    .clicked()
+            {
+                self.files.open = !self.files.open;
+                self.changes.open = false;
             }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -972,10 +1091,22 @@ impl ShellApp for Desktop {
                 });
             }
         }
+        if self.settings.visible {
+            self.approvals.draft_changed();
+            if let Some(command) = self.settings.show(ui, &self.browser.projects, self.ready)
+                && !self.write_command(&command)
+            {
+                self.settings.clear_connection();
+            }
+            return;
+        }
         if let Some(form) = &mut self.connection
             && form.is_editing()
         {
             self.approvals.draft_changed();
+            if self.files.has_edits() {
+                ui.label("Changing the connection discards unsaved file edits.");
+            }
             if !self.replay && ui.button("Use local workspace").clicked() {
                 let switching = form.values().is_some();
                 self.connection = None;
@@ -1048,6 +1179,25 @@ impl ShellApp for Desktop {
                 && !self.write_command(&command)
             {
                 self.changes.clear();
+            }
+        }
+        if self.ready
+            && self.browser.can_interact()
+            && self.files.open
+            && let Some(thread) = self.browser.selected()
+        {
+            let command = egui::Panel::right("workspace-files")
+                .default_size(460.0)
+                .size_range(220.0..=900.0)
+                .show(ui, |ui| {
+                    ui.push_id((self.scope, thread), |ui| self.files.show(ui))
+                        .inner
+                })
+                .inner;
+            if let Some(command) = command
+                && !self.write_command(&command)
+            {
+                self.files.interrupt();
             }
         }
         let mut dock = self.dock.clone();

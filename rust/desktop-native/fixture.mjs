@@ -11,7 +11,7 @@ import * as NodeURL from "node:url";
 const { spawn, spawnSync } = NodeChildProcess;
 const { randomUUID: id } = NodeCrypto;
 const { once } = NodeEvents;
-const { mkdtemp, mkdir } = NodeFSP;
+const { mkdtemp, mkdir, writeFile } = NodeFSP;
 const { existsSync } = NodeFS;
 const { createServer } = NodeNet;
 const { tmpdir } = NodeOS;
@@ -20,10 +20,17 @@ const { setTimeout: sleep } = NodeTimersPromises;
 const { fileURLToPath } = NodeURL;
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-export async function startFixture() {
+export async function startFixture({ initialSettings } = {}) {
   const home = await mkdtemp(join(tmpdir(), "t3-native-"));
   const cwd = join(home, "project");
   await mkdir(cwd);
+  if (initialSettings) {
+    const userdata = join(home, "userdata");
+    await mkdir(userdata, { recursive: true });
+    await writeFile(join(userdata, "settings.json"), JSON.stringify(initialSettings), {
+      flag: "wx",
+    });
+  }
   const reservation = createServer().listen(0, "127.0.0.1");
   await once(reservation, "listening");
   const port = reservation.address().port;
@@ -79,7 +86,7 @@ export async function startFixture() {
     if (!ready) await sleep(250);
   }
   if (!ready) throw Error("Server startup timed out");
-  return { origin, credential, cwd, port, home };
+  return { origin, credential, cwd, port, home, stop };
 }
 
 export async function seedFixture(rpc, post, cwd) {

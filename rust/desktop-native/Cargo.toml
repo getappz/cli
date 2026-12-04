@@ -8,6 +8,8 @@ publish = false
 bundled-runtime = []
 
 [dependencies]
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47" }
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "dfd48d5e99db89d2b7f5acc9daab54418b686b47" }
 base64 = "0.22.1"
 png = "0.18.1"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }

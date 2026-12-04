@@ -49,6 +49,8 @@ Choose an existing project and thread in the workspace selector. The example gra
 
 Use **Add project** to browse folders on the connected server with `filesystem:read`, then open or create the project. Sidebar search includes thread titles and message matches. Choosing a message match takes you to it in Chat. **Changes** reads the selected turn or thread checkpoint diff. Approval and question cards use the same request IDs and response permissions as the server.
 
+Select **Files** with a thread open to browse its server-side worktree. Expand a folder and select a text file to read it. Sessions with `filesystem:read` and `filesystem:write` can edit and select **Save**. Truncated previews and links that resolve outside the workspace are read-only. Unsaved edits stay in memory when switching files or threads. If the server copy changes, reload it to compare versions before saving.
+
 With `orchestration:operate`, open **New thread** from the project sidebar. Compose the first message, choose a ready model, and select **Send**. Opening the composer leaves the server unchanged. The first send creates the thread and its message in one request. New threads use the project folder. The permissions menu uses the project or server default and shows provider-supported modes. Organization and folder restrictions are checked again on send.
 
 ## Portable Windows x64 development bundle
@@ -92,11 +94,23 @@ The live test checks multiple distinct assistant transcript updates, the recorde
 
 Craft is pinned to `dfd48d5e` and its egui fork to `399fc6e0`, with egui/eframe 0.37.0 and wgpu 30.0.2. The client uses Craft's shell and dock tabs, virtualized transcript rows and the vt100 screen parser. Rust Anything generated the verification bridge for `chunkTerminalWrite`. The native input path uses the same Rust implementation directly. All 226 original cases matched, including long strings and non-BMP characters at the split point. The N-API microbenchmark measured 54 ns per TypeScript call and 12,116 ns across the Rust bridge. The native client does not pay that bridge cost.
 
+## Native Settings
+
+Open **Settings** in the top bar. **Appearance** can follow the system or use light or dark mode. Apply saves the choice on this device. Replay keeps it in memory, and an explicit `T3_NATIVE_PROFILE_DIR` keeps it with that profile.
+
+In **Project defaults**, choose **This server** or a project. Edit automatic pulls, removal of agent credits on merge, the default pull request merge method, and worktree submodules. **Use server default** clears an individual project override. **Save defaults** writes to the connected server with the active session’s permissions. Cancel drops the draft. A conflict or an unconfirmed save requires a reload. Run `node rust/desktop-native/external-workspace.test.mjs --settings-only` to exercise these operations in a disposable Replay profile.
+
+Appearance still lacks the original theme library and editor, typography, contrast, glass opacity, size and layout controls, math rendering, panel animations and environment identification. Thread and project settings still need model, fallback, effort, permission and workspace defaults, and multi-environment or grouped-checkout editing. Other original Settings routes awaiting native pages include General, Chat, Threads, Diffs, Worktrees, Source Control, Keybindings, Browser, Voice, Connections, Access, Devices, Secrets, Integrations, Scheduled Tasks, Snap Shot, Storage, Maintenance, Diagnostics, Labs, Beta, About and Open Source Licenses. Archived threads already have a separate native view.
+
+## Workspace files
+
+Select a thread, open **Files**, and browse its workspace tree. Text files can be edited when the server grants `filesystem:write`. Save checks the version originally read so an external edit can be reviewed. A read-only session can browse with `filesystem:read`. The `--files-only` integration test exercises reads, saves, version conflicts and permission denial against a disposable project.
+
 ## Desktop parity
 
-The native client supports local and remote workspaces, project creation, thread search and rename, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs and an interactive terminal. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
+The native client supports local and remote workspaces, project creation, thread search and rename, pin and unpin, archive and restore, provider permissions on first send, streamed chat, approval and question responses, image attachments, checkpoint diffs, a text file editor and an interactive terminal. The workspace integration suite exercises these against the T3 server using disposable profiles. The formatter in `approval-text/` carries its Rust Anything comparison cases.
 
-The full Electron workflow still has open areas. These include the Files editor and browser preview, settings and provider setup, SSH and WSL environments, worktrees, tool cards and rich timeline actions, multiple terminals and reconnect recovery, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
+The full Electron workflow still has open areas. These include rich file previews, browser preview, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, multiple terminals and reconnect recovery, keyboard and IME parity, and signed installers, upgrades and rollback. Native accessibility and platform behavior need testing on Windows, macOS and Linux before a production cutover.
 
 ## Windows prototype baseline measurements
 

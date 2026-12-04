@@ -2,26 +2,29 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
 import { openProject, reopenThread } from "./projects.mjs";
 
-NodeTest.test("project paths use the destination platform and restore an archived project", async () => {
-  const mutations = [];
-  const rpc = async (method, value) => {
-    if (method === "server.getConfig") return { environment: { platform: { os: "linux" } } };
-    NodeAssert.equal(method, "projects.mutate");
-    mutations.push(value);
-  };
-  const open = (path, root, projects) =>
-    openProject({ path, requestId: "sample" }, root, projects, rpc);
-  await NodeAssert.rejects(open("./child", null, []), /active project/);
-  await NodeAssert.rejects(open("C:\\\\test", null, []), /only supported on Windows/);
-  const existing = { id: "existing", workspaceRoot: "/work/child" };
-  NodeAssert.equal(await open("./child", "/work", [existing]), "existing");
-  NodeAssert.deepEqual(mutations, []);
-  await open("./child", "/work", [{ ...existing, archivedAt: "2026-01-01" }]);
-  NodeAssert.equal(mutations[0].archived, false);
-  NodeAssert.equal(await open("./new", "/work", []), "native-project-sample");
-  NodeAssert.equal(mutations[1].workspaceRoot, "/work/new");
-  NodeAssert.equal(mutations[1].title, "new");
-});
+NodeTest.test(
+  "project paths use the destination platform and restore an archived project",
+  async () => {
+    const mutations = [];
+    const rpc = async (method, value) => {
+      if (method === "server.getConfig") return { environment: { platform: { os: "linux" } } };
+      NodeAssert.equal(method, "projects.mutate");
+      mutations.push(value);
+    };
+    const open = (path, root, projects) =>
+      openProject({ path, requestId: "sample" }, root, projects, rpc);
+    await NodeAssert.rejects(open("./child", null, []), /active project/);
+    await NodeAssert.rejects(open("C:\\\\test", null, []), /only supported on Windows/);
+    const existing = { id: "existing", workspaceRoot: "/work/child" };
+    NodeAssert.equal(await open("./child", "/work", [existing]), "existing");
+    NodeAssert.deepEqual(mutations, []);
+    await open("./child", "/work", [{ ...existing, archivedAt: "2026-01-01" }]);
+    NodeAssert.equal(mutations[0].archived, false);
+    NodeAssert.equal(await open("./new", "/work", []), "native-project-sample");
+    NodeAssert.equal(mutations[1].workspaceRoot, "/work/new");
+    NodeAssert.equal(mutations[1].title, "new");
+  },
+);
 
 NodeTest.test("reopening a project selects the most recent active thread or starts a draft", () => {
   const base = {

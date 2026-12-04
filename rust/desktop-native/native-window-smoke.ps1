@@ -39,7 +39,13 @@ try {
     $cancel = Wait-Control 'Cancel'
     $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Add project')
-    Write-Output 'PASS: packaged local startup with no Node on PATH, accessible project picker and cancel.'
+    $settings = Wait-Control 'Settings'
+    $settings.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    [void](Wait-Control 'Appearance on this device')
+    $back = Wait-Control 'Back to workspace'
+    $back.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    [void](Wait-Control 'Add project')
+    Write-Output 'PASS: packaged local startup with no Node on PATH, accessible project picker, Settings and return to workspace.'
 } finally {
     if (-not $client.HasExited) {
         [void]$client.CloseMainWindow()

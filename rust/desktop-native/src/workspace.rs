@@ -1,8 +1,3 @@
-use craft_ui_shell::{
-    contract::{Bind, Props as _, Show as _},
-    pickers::{TreeEntry, TreePicker},
-};
-use eframe::egui;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -28,39 +23,6 @@ pub struct Directory {
     selected_thread_id: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum PickerKey {
-    Project(String),
-    Thread(String),
-}
-
-impl Directory {
-    fn into_entries(self) -> Vec<TreeEntry<PickerKey>> {
-        let mut entries = Vec::with_capacity(self.projects.len() + self.threads.len());
-        let mut threads = HashMap::<_, Vec<_>>::new();
-        for thread in self.threads {
-            threads
-                .entry(thread.project_id)
-                .or_default()
-                .push((thread.id, thread.title));
-        }
-        for project in self.projects {
-            let children = threads.remove(&project.id).unwrap_or_default();
-            let folder = PickerKey::Project(project.id);
-            let title = if children.is_empty() {
-                format!("{} (no threads)", project.title)
-            } else {
-                project.title
-            };
-            entries.push(TreeEntry::folder(folder.clone(), title));
-            for (id, title) in children {
-                entries.push(TreeEntry::new(PickerKey::Thread(id), title).within(folder.clone()));
-            }
-        }
-        entries
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendResult {
@@ -78,7 +40,6 @@ struct PendingSend {
 #[derive(Default)]
 pub struct Browser {
     selected_thread_id: Option<String>,
-    entries: Vec<TreeEntry<PickerKey>>,
     pub projects: Vec<(String, String)>,
     threads_by_project: HashMap<String, Vec<(String, String)>>,
     last_selected: Option<String>,
@@ -181,20 +142,15 @@ impl Browser {
             .selected_thread_id
             .clone()
             .or_else(|| self.restore_candidate(&next));
-        self.selected_thread_id = next.selected_thread_id.clone();
-        self.projects = next
-            .projects
-            .iter()
-            .map(|p| (p.id.clone(), p.title.clone()))
-            .collect();
+        self.selected_thread_id = next.selected_thread_id;
+        self.projects = next.projects.into_iter().map(|p| (p.id, p.title)).collect();
         self.threads_by_project.clear();
-        for thread in &next.threads {
+        for thread in next.threads {
             self.threads_by_project
-                .entry(thread.project_id.clone())
+                .entry(thread.project_id)
                 .or_default()
-                .push((thread.id.clone(), thread.title.clone()));
+                .push((thread.id, thread.title));
         }
-        self.entries = next.into_entries();
         changed
     }
 
@@ -202,32 +158,6 @@ impl Browser {
         self.threads_by_project
             .get(project)
             .map_or(&[], Vec::as_slice)
-    }
-
-    pub fn picker(&self, ui: &mut egui::Ui) -> Option<String> {
-        let placeholder = if self.pending.is_some() {
-            "Opening thread…"
-        } else if self.entries.is_empty() {
-            "No projects"
-        } else {
-            "Browse projects and threads"
-        };
-        let active = if self.pending.is_none() {
-            self.selected_thread_id.clone().map(PickerKey::Thread)
-        } else {
-            None
-        };
-        let response = TreePicker::new("Project and thread", Bind::given(active), &self.entries)
-            .id_salt("workspace-thread")
-            .placeholder(placeholder)
-            .enabled(!self.entries.is_empty() && self.pending.is_none())
-            .show(ui);
-        match response.events.committed() {
-            Some(Some(PickerKey::Thread(id))) if self.selected() != Some(id.as_str()) => {
-                Some(id.clone())
-            }
-            _ => None,
-        }
     }
 }
 

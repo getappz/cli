@@ -1,4 +1,6 @@
+use crate::composer_drafts::{Drafts, Target};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 
 #[derive(Deserialize)]
@@ -33,6 +35,7 @@ pub struct SendResult {
 }
 
 struct PendingSend {
+    target: Target,
     id: String,
     draft_edited: bool,
 }
@@ -44,7 +47,8 @@ pub struct Browser {
     threads_by_project: HashMap<String, Vec<(String, String)>>,
     last_selected: Option<String>,
     pub pending: Option<String>,
-    drafts: HashMap<String, String>,
+    pub drafts: Drafts,
+    target: Option<Target>,
     sends: HashMap<String, PendingSend>,
     send_sequence: u64,
 }
@@ -73,6 +77,7 @@ impl Browser {
         self.sends.insert(
             thread_id.clone(),
             PendingSend {
+                target: self.target.clone()?,
                 id: id.clone(),
                 draft_edited: false,
             },
@@ -80,7 +85,17 @@ impl Browser {
         Some(id)
     }
 
-    pub fn draft_edited(&mut self) {
+    fn save_text(&self, text: &str) {
+        if let Some(key) = &self.target {
+            self.drafts.put(
+                key.clone(),
+                (!text.is_empty()).then(|| Value::String(text.into())),
+            );
+        }
+    }
+
+    pub fn draft_edited(&mut self, text: &str) {
+        self.save_text(text);
         if let Some(send) = self
             .selected_thread_id
             .as_ref()
@@ -98,10 +113,10 @@ impl Browser {
             return false;
         }
         if ok && !pending.draft_edited {
-            if self.selected() == Some(thread_id) {
+            self.drafts.put(pending.target.clone(), None);
+            self.drafts.checkpoint();
+            if self.target.as_ref() == Some(&pending.target) {
                 draft.clear();
-            } else {
-                self.drafts.remove(thread_id);
             }
         }
         self.sends.remove(thread_id);
@@ -122,18 +137,25 @@ impl Browser {
     }
 
     pub fn update(&mut self, next: Directory, draft: &mut String) -> bool {
-        let changed = self.selected_thread_id != next.selected_thread_id;
+        let target = next.selected_thread_id.as_ref().and_then(|id| {
+            let thread = next.threads.iter().find(|thread| &thread.id == id)?;
+            Some(Target::Thread {
+                project: thread.project_id.clone(),
+                thread: id.clone(),
+            })
+        });
+        let changed = self.target != target;
         if changed {
-            if let Some(previous) = self.selected_thread_id.take()
-                && !draft.is_empty()
-            {
-                self.drafts.insert(previous, std::mem::take(draft));
-            }
-            *draft = next
-                .selected_thread_id
+            self.save_text(draft);
+            *draft = target
                 .as_ref()
-                .and_then(|id| self.drafts.remove(id))
+                .and_then(|key| self.drafts.get(key))
+                .and_then(|value| match value {
+                    Value::String(text) => Some(text),
+                    _ => None,
+                })
                 .unwrap_or_default();
+            self.target = target;
         }
         if self.pending == next.selected_thread_id {
             self.pending = None;
@@ -276,7 +298,7 @@ mod tests {
         draft.push_str("first");
         let first = browser.begin_send().unwrap();
         draft.push_str(" revised");
-        browser.draft_edited();
+        browser.draft_edited(&draft);
         assert!(browser.finish_send("a", &first, true, &mut draft));
         assert_eq!(draft, "first revised");
         let second = browser.begin_send().unwrap();

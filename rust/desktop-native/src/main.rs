@@ -4,6 +4,7 @@ mod approvals;
 mod archive;
 mod attachments;
 mod bench;
+mod composer_drafts;
 mod connection_form;
 mod diff;
 mod files;
@@ -79,6 +80,8 @@ struct Desktop {
     backend: Option<sidecar::Sidecar>,
     keyring: saved_connection::Keyring,
     keyring_status: String,
+    draft_location: craft_settings::Location,
+    draft_scope: Option<String>,
     settings: settings::Panel,
     connection: Option<connection_form::ConnectionForm>,
     scope: u64,
@@ -142,6 +145,7 @@ impl Desktop {
                     )
                 },
             );
+            desktop.draft_location = location.clone();
             desktop.settings = settings::Panel::new(location);
         }
         if lookup {
@@ -162,6 +166,8 @@ impl Desktop {
         Self {
             keyring: Default::default(),
             keyring_status: String::new(),
+            draft_location: craft_settings::Location::Memory,
+            draft_scope: None,
             settings: settings::Panel::new(craft_settings::Location::Memory),
             backend: None,
             replay: benchmark,
@@ -207,6 +213,7 @@ impl Desktop {
         }
         self.backend = None;
         self.scope += 1;
+        self.draft_scope = None;
         self.settings.clear_connection();
         self.ready = false;
         self.opened = false;
@@ -231,6 +238,23 @@ impl Desktop {
         self.images = attachments::Images::default();
         self.screen = vt100::Parser::new(self.size.0, self.size.1, 0);
         true
+    }
+
+    fn bind_draft_scope(&mut self, scope: Option<&str>, ctx: &egui::Context) {
+        let scope = scope.filter(|_| !self.replay);
+        if self.draft_scope.as_deref() == scope {
+            return;
+        }
+        // A server can authenticate the same supplied credentials as a different session on reconnect.
+        let backend = self.backend.take();
+        self.apply_credentials(true);
+        self.backend = backend;
+        self.draft_scope = scope.map(str::to_owned);
+        if let Some(scope) = scope {
+            let drafts = composer_drafts::Drafts::open(&self.draft_location, scope, ctx);
+            self.browser.drafts = drafts.clone();
+            self.new_thread.drafts = drafts;
+        }
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
@@ -300,6 +324,7 @@ impl Desktop {
             let v = &msg["value"];
             match msg["type"].as_str() {
                 Some("ready") => {
+                    self.bind_draft_scope(v["draftScope"].as_str(), ctx);
                     self.images.can_upload = v["canUpload"] == true;
                     self.status = if v["mode"] == "existing" {
                         format!(
@@ -350,6 +375,7 @@ impl Desktop {
                 }
                 Some("disconnected") => {
                     self.pins = Default::default();
+                    self.draft_scope = None;
                     self.settings.clear_connection();
                     self.rename = None;
                     self.images.interrupt();
@@ -525,7 +551,11 @@ impl Desktop {
                     }
                     let selected = self.browser.selected().filter(|_| self.redirect_visible());
                     match self.approvals.settle(v, bulk, selected, &self.draft) {
-                        approvals::Settlement::Feedback => self.draft.clear(),
+                        approvals::Settlement::Feedback => {
+                                self.draft.clear();
+                                self.browser.draft_edited(&self.draft);
+                                self.browser.drafts.checkpoint();
+                            }
                         approvals::Settlement::Redirect(id) => self.send_draft(Some(&id)),
                         approvals::Settlement::Failed => self.error = Some("The approval response was not confirmed. Review the remaining requests before retrying.".into()),
                         approvals::Settlement::Ignore => {}
@@ -913,7 +943,7 @@ impl Desktop {
             );
             if entry.changed() {
                 self.approvals.draft_changed();
-                self.browser.draft_edited();
+                self.browser.draft_edited(&self.draft);
             }
             let sending = self.browser.is_sending();
             let can_send = self.ready
@@ -1035,6 +1065,9 @@ impl Desktop {
 impl ShellApp for Desktop {
     fn close_requested(&mut self) -> craft_ui_shell::shell::embed::CloseDecision {
         use craft_ui_shell::shell::embed::CloseDecision;
+        if let Some(error) = self.browser.drafts.save(true) {
+            self.error = Some(error.into());
+        }
         if self.files.has_edits() {
             self.confirm_file_exit = true;
             CloseDecision::Hold
@@ -1049,6 +1082,9 @@ impl ShellApp for Desktop {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let started = std::time::Instant::now();
         self.pump(ui.ctx());
+        if let Some(error) = self.browser.drafts.save(false) {
+            self.error = Some(error.into());
+        }
         if self.confirm_file_exit {
             ui.heading("Close with unsaved file edits?");
             if ui.button("Keep editing").clicked() {
@@ -1205,6 +1241,7 @@ impl ShellApp for Desktop {
             if let Some(command) = self.settings.show(ui, &self.browser.projects, self.ready)
                 && !self.write_command(&command)
             {
+                self.draft_scope = None;
                 self.settings.clear_connection();
             }
             return;
@@ -1368,6 +1405,55 @@ mod connection_tests {
             "threads":[{"id":"a","title":"First","projectId":"p"},{"id":"b","title":"Second","projectId":"p"}],
             "selectedThreadId":id
         })).unwrap()
+    }
+
+    #[test]
+    fn scoped_text_restores_after_restart_and_only_confirmed_unchanged_sends_clear_it() {
+        let path = std::env::temp_dir().join(new_thread::request_id());
+        let profile = craft_settings::Location::Dir(path.clone());
+        let ctx = egui::Context::default();
+        let first = "1".repeat(64);
+        let other = "2".repeat(64);
+        let launch = |scope: &str| {
+            let mut app = Desktop::initial(None, false);
+            app.draft_location = profile.clone();
+            app.bind_draft_scope(Some(scope), &ctx);
+            app.browser.update(directory("a"), &mut app.draft);
+            app
+        };
+        let mut app = launch(&first);
+        app.draft = "pending send".into();
+        app.browser.draft_edited(&app.draft);
+        let request = app.browser.begin_send().unwrap();
+        assert!(
+            app.browser
+                .finish_send("a", &request, false, &mut app.draft)
+        );
+        app.browser.update(directory("b"), &mut app.draft);
+        app.draft = "other thread".into();
+        app.browser.draft_edited(&app.draft);
+        drop(app);
+        let mut app = launch(&first);
+        assert_eq!(app.draft, "pending send");
+        let request = app.browser.begin_send().unwrap();
+        app.browser.update(directory("b"), &mut app.draft);
+        assert!(app.browser.finish_send("a", &request, true, &mut app.draft));
+        assert_eq!(app.draft, "other thread");
+        app.bind_draft_scope(Some(&other), &ctx);
+        app.browser.update(directory("b"), &mut app.draft);
+        assert!(app.draft.is_empty());
+        app.bind_draft_scope(Some(&first), &ctx);
+        app.browser.update(directory("b"), &mut app.draft);
+        assert_eq!(app.draft, "other thread");
+        app.browser.update(directory("a"), &mut app.draft);
+        assert!(app.draft.is_empty());
+        app.bind_draft_scope(None, &ctx);
+        app.browser.update(directory("a"), &mut app.draft);
+        app.draft = "unidentified in RAM".into();
+        app.browser.draft_edited(&app.draft);
+        drop(app);
+        assert!(launch(&first).draft.is_empty());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

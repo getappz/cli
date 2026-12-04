@@ -1,7 +1,9 @@
 """Exercise an extracted Linux bundle in a disposable X11 and D-Bus session."""
 
+from contextlib import closing
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -68,6 +70,14 @@ def run(executable, profile):
             button("Appearance on this device")
             click("Back to workspace")
             button("Add project")
+            button("What should we work on?")
+            click("Start without a project")
+            button("Workspace: Project folder")
+            button("No project")
+            click("Cancel")
+            wait_for(lambda: control(bus, "Workspace: Project folder") is None,
+                     "the scratch draft to close", child)
+            button("No project")
             event = protocol.event.ClientMessage(
                 window=window, client_type=x11.intern_atom("WM_PROTOCOLS"),
                 data=(32, [x11.intern_atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0]),
@@ -82,9 +92,20 @@ def run(executable, profile):
             x11.close()
 
 
+def verify_scratch(profile):
+    home = Path(profile)
+    database = (home / "userdata" / "statev2.sqlite").as_uri()
+    with closing(sqlite3.connect(database + "?mode=ro", uri=True)) as db:
+        [(title, workspace)] = db.execute("SELECT title, workspace_root FROM projection_projects")
+        assert title == "No project" and Path(workspace).resolve() == (home / "scratch").resolve()
+        [(total,)] = db.execute("SELECT count(*) FROM orchestration_v2_projection_threads")
+        assert total == 0, "Opening and cancelling a scratch draft created a thread"
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not os.environ.get("DBUS_SESSION_BUS_ADDRESS") or not os.environ.get("DISPLAY"):
         sys.exit("Usage: xvfb-run -a dbus-run-session -- python3 native-window-smoke-linux.py <executable>")
     with tempfile.TemporaryDirectory(prefix="t3-native-linux-ui-") as profile:
         run(Path(sys.argv[1]).resolve(strict=True), profile)
-    print("PASS Linux local startup, accessible Settings navigation and clean window close")
+        verify_scratch(profile)
+    print("PASS Linux local startup, project picker, Settings and an unsent draft in the canonical scratch project")

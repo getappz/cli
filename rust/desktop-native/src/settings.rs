@@ -17,6 +17,8 @@ struct Device {
     mode: ModeChoice,
     confirm_archive: bool,
     confirm_unpin: bool,
+    project_grouping: bool,
+    working_shelf: bool,
 }
 impl Default for Device {
     fn default() -> Self {
@@ -24,6 +26,8 @@ impl Default for Device {
             mode: ModeChoice::System,
             confirm_archive: false,
             confirm_unpin: false,
+            project_grouping: true,
+            working_shelf: true,
         }
     }
 }
@@ -542,6 +546,12 @@ impl Panel {
             self.defaults.receive(v);
         }
     }
+    pub fn project_grouping(&self) -> bool {
+        self.device.get().project_grouping
+    }
+    pub fn working_shelf(&self) -> bool {
+        self.device.get().working_shelf
+    }
     pub fn confirm_thread_archive(&self) -> bool {
         self.device.get().confirm_archive
     }
@@ -773,8 +783,37 @@ impl Panel {
                     });
                     ui.add_space(18.);
                 }
-                section(ui, "Confirmations");
                 let mut device = self.device.get().clone();
+                section(ui, "Sidebar");
+                card(ui, |ui| {
+                    setting_row(
+                        ui,
+                        "Project grouping",
+                        "Combine matching repositories in the project filter.",
+                        46.,
+                        |ui| {
+                            Switch::new(Bind::bound(&mut device.project_grouping))
+                                .id_salt("project-grouping")
+                                .show(ui)
+                                .response
+                        },
+                    );
+                    ui.separator();
+                    setting_row(
+                        ui,
+                        "Working section",
+                        "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you.",
+                        46.,
+                        |ui| {
+                            Switch::new(Bind::bound(&mut device.working_shelf))
+                                .id_salt("working-shelf")
+                                .show(ui)
+                                .response
+                        },
+                    );
+                });
+                ui.add_space(18.);
+                section(ui, "Confirmations");
                 card(ui, |ui| {
                     setting_row(
                         ui,
@@ -924,6 +963,7 @@ mod tests {
     fn existing_appearance_profiles_upgrade_with_default_confirmations() {
         let dev: Device = serde_json::from_value(json!({"mode":ModeChoice::Dark})).unwrap();
         assert_eq!(dev.mode, ModeChoice::Dark);
+        assert!(dev.project_grouping && dev.working_shelf);
         assert!(!dev.confirm_archive && !dev.confirm_unpin);
         let mut panel = Panel::new(Location::Memory);
         panel.persist(Device {

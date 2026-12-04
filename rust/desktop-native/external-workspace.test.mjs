@@ -36,6 +36,7 @@ const backend = fileURLToPath(new URL("./backend.mjs", import.meta.url));
 const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.meta.url))
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
+const sidebarOnly = process.argv.includes("--sidebar-only");
 const previewOnly = process.argv.includes("--preview-only");
 const scratchOnly = process.argv.includes("--scratch-only");
 const settingsOnly = process.argv.includes("--settings-only");
@@ -47,6 +48,7 @@ const attachmentsOnly = process.argv.includes("--attachments-only");
 assert.ok(
   [
     scratchOnly,
+    sidebarOnly,
     previewOnly,
     stopOnly,
     attachmentsOnly,
@@ -61,6 +63,7 @@ const [bundleFlag, bundlePath, ...extraArgs] = process.argv
   .slice(2)
   .filter(
     (arg) =>
+      arg !== "--sidebar-only" &&
       arg !== "--scratch-only" &&
       arg !== "--preview-only" &&
       arg !== "--stop-only" &&
@@ -499,6 +502,37 @@ async function runFixture() {
   assert.equal(workspace.projects.length, 1);
   assert.equal(workspace.threads.length, 1);
   const { selectedThreadId: firstThread } = workspace;
+  if (sidebarOnly) {
+    const token = await issue(home, "orchestration:read", "orchestration:operate");
+    const rpc = await openRpc(origin, http(origin, { authorization: "Bearer " + token }), () => {});
+    const first = await fixture.next("sidebar");
+    assert.ok(first?.combined.includes(firstThread), "Initial active thread from the real shell");
+    assert.ok(first.groups.some((g) => g.members.includes(workspace.projects[0].id)));
+    await rpc("orchestration.dispatchCommand", {
+      type: "thread.settle",
+      commandId: randomUUID(),
+      threadId: firstThread,
+    });
+    const settled = await fixture.next("sidebar", (v) => v?.settled.includes(firstThread));
+    assert.ok(!settled.combined.includes(firstThread));
+    fixture.send("refresh");
+    assert.equal(
+      (await fixture.next("workspace")).selectedThreadId,
+      firstThread,
+      "repository enrichment and live shelf movement preserve thread selection",
+    );
+    await rpc("orchestration.dispatchCommand", {
+      type: "thread.unsettle",
+      commandId: randomUUID(),
+      threadId: firstThread,
+      reason: "user",
+    });
+    await fixture.next(
+      "sidebar",
+      (v) => v?.combined.includes(firstThread) && !v.settled.includes(firstThread),
+    );
+    return;
+  }
   if (previewOnly) {
     const read = await issue(home, "orchestration:read");
     const operate = await issue(home, "orchestration:read", "preview:operate");
@@ -818,21 +852,23 @@ if (scratchOnly) {
   assert.deepEqual(fixtureExit, [0, null]);
 }
 console.log(
-  previewOnly
-    ? "PASS: server-hosted preview, scoped input, JPEG frames and remote navigation"
-    : scratchOnly
-      ? "PASS: empty profile scratch project, scoped access, draft and first Replay send"
-      : terminalsOnly
-        ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
-        : providersOnly
-          ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
-          : settingsOnly
-            ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
-            : filesOnly
-              ? "PASS: file tree, text read/save, edit conflict and permission denial"
-              : stopOnly
-                ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
-                : attachmentsOnly
-                  ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
-                  : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
+  sidebarOnly
+    ? "PASS: read, settle and restore updated the native sidebar from the live shell stream."
+    : previewOnly
+      ? "PASS: server-hosted preview, scoped input, JPEG frames and remote navigation"
+      : scratchOnly
+        ? "PASS: empty profile scratch project, scoped access, draft and first Replay send"
+        : terminalsOnly
+          ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
+          : providersOnly
+            ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
+            : settingsOnly
+              ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
+              : filesOnly
+                ? "PASS: file tree, text read/save, edit conflict and permission denial"
+                : stopOnly
+                  ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
+                  : attachmentsOnly
+                    ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
+                    : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
 );

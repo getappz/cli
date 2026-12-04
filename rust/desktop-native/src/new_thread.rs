@@ -1,11 +1,12 @@
 use crate::attachments::Images;
+use crate::composer_drafts::{Drafts, Target};
 use craft_behavior::Value as BoundValue;
 use craft_ui_shell::{
     contract::{Bind, Entry, Props as _, Show as _},
     pickers::Select,
 };
 use eframe::egui;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -14,7 +15,7 @@ use std::{
 
 const UNCONFIRMED: &str = "Creation was not confirmed. Refresh the workspace before starting another thread. Retrying this draft uses the same request.";
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Selection {
     instance_id: String,
@@ -59,7 +60,7 @@ pub struct Created {
     uncertain: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct Draft {
     image_revision: Option<String>,
     mode: Option<String>,
@@ -68,14 +69,17 @@ struct Draft {
     selection: Selection,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 struct SavedDraft {
+    #[serde(default)]
+    explicit_model: bool,
     mode: Option<String>,
     prompt: String,
     selection: Option<Selection>,
     retry: Option<Request>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 struct Request {
     draft: Draft,
     id: String,
@@ -94,6 +98,8 @@ pub(crate) fn request_id() -> String {
 
 #[derive(Default)]
 pub struct Dialog {
+    pub drafts: Drafts,
+    explicit_model: bool,
     images: Images,
     modes: std::collections::HashMap<String, Vec<Permission>>,
     mode: Option<String>,
@@ -138,7 +144,7 @@ impl Dialog {
 
     pub fn interrupt(&mut self) {
         if let Some(request) = self.pending.take() {
-            self.retry = Some(request);
+            self.remember_retry(request);
             self.error = Some(UNCONFIRMED.into());
         } else if self.loading {
             self.error =
@@ -147,12 +153,51 @@ impl Dialog {
         self.loading = false;
     }
 
+    fn remember_retry(&mut self, request: Request) {
+        if self.project.as_ref() == Some(&request.draft.project_id) {
+            self.retry = Some(request);
+        } else if let Some(saved) = self.saved.get_mut(&request.draft.project_id) {
+            saved.retry = Some(request);
+        }
+    }
+
+    fn save_draft(&self) {
+        let Some(project) = &self.project else { return };
+        let retry = self
+            .pending
+            .as_ref()
+            .or(self.retry.as_ref())
+            .filter(|r| {
+                r.draft.image_revision.is_none()
+                    && r.draft.prompt == self.prompt.trim()
+                    && r.draft.project_id == *project
+                    && self.selection.as_ref() == Some(&r.draft.selection)
+            })
+            .cloned();
+        let value = (!self.prompt.is_empty()
+            || self.explicit_model
+            || self.mode.is_some()
+            || retry.is_some())
+        .then(|| {
+            json!(SavedDraft {
+                explicit_model: self.explicit_model,
+                mode: self.mode.clone(),
+                prompt: self.prompt.clone(),
+                selection: self.selection.clone(),
+                retry,
+            })
+        });
+        self.drafts.put(Target::Project(project.clone()), value);
+    }
+
     pub fn choose_project(&mut self, project_id: String) -> Value {
         if self.project.as_ref() != Some(&project_id) {
+            self.save_draft();
             if let Some(old) = self.project.take() {
                 self.saved.insert(
                     old,
                     SavedDraft {
+                        explicit_model: self.explicit_model,
                         mode: self.mode.take(),
                         prompt: std::mem::take(&mut self.prompt),
                         selection: self.selection.take(),
@@ -160,7 +205,15 @@ impl Dialog {
                     },
                 );
             }
-            let saved = self.saved.remove(&project_id).unwrap_or_default();
+            let saved = self
+                .saved
+                .remove(&project_id)
+                .or_else(|| {
+                    serde_json::from_value(self.drafts.get(&Target::Project(project_id.clone()))?)
+                        .ok()
+                })
+                .unwrap_or_default();
+            self.explicit_model = saved.explicit_model;
             self.mode = saved.mode;
             self.prompt = saved.prompt;
             self.selection = saved.selection;
@@ -275,6 +328,8 @@ impl Dialog {
             command["value"]["images"] = Value::Array(images);
         }
         self.pending = Some(Request { draft, id });
+        self.save_draft();
+        self.drafts.checkpoint();
         Some(command)
     }
 
@@ -286,22 +341,45 @@ impl Dialog {
         }
         let request = self.pending.take()?;
         if let Some(thread_id) = result.thread_id {
-            let saved = std::mem::take(&mut self.saved);
+            self.saved.remove(&result.project_id);
             self.images.discard(&result.project_id);
+            self.drafts
+                .put(Target::Project(result.project_id.clone()), None);
+            self.drafts.checkpoint();
+            if self.project.as_ref() != Some(&result.project_id) {
+                return Some(thread_id);
+            }
+            let saved = std::mem::take(&mut self.saved);
             let images = std::mem::take(&mut self.images);
+            let drafts = self.drafts.clone();
             self.reset();
+            self.drafts = drafts;
             self.saved = saved;
             self.images = images;
             return Some(thread_id);
         }
+        if self.project.as_ref() != Some(&result.project_id) {
+            if result.uncertain {
+                // The text-only receipt was checkpointed before dispatch.
+                self.remember_retry(request);
+            } else {
+                let target = Target::Project(result.project_id);
+                if let Some(mut value) = self.drafts.get(&target) {
+                    value["retry"] = Value::Null;
+                    self.drafts.put(target, Some(value));
+                }
+            }
+            return None;
+        }
         if result.uncertain {
-            self.retry = Some(request);
+            self.remember_retry(request);
             self.error = Some(UNCONFIRMED.into());
         } else {
             self.error = result
                 .error
                 .or_else(|| Some("Thread creation failed.".into()));
         }
+        self.save_draft();
         None
     }
 
@@ -315,7 +393,10 @@ impl Dialog {
                 .as_ref()
                 .is_some_and(|project| !projects.iter().any(|(id, _)| id == project))
         {
+            self.save_draft();
             self.project = None;
+            self.explicit_model = false;
+            self.mode = None;
             self.prompt.clear();
             self.retry = None;
             self.selection = None;
@@ -355,7 +436,9 @@ impl Dialog {
                         &self.selection,
                         &models,
                     ) {
+                        self.explicit_model = true;
                         self.selection = Some(selection);
+                        self.save_draft();
                     }
                     if self.project.is_some() && ui.button("Refresh models").clicked() {
                         command = Some(self.request_models());
@@ -381,6 +464,9 @@ impl Dialog {
                         .desired_width(f32::INFINITY)
                         .hint_text("Message"),
                 );
+                if input.changed() {
+                    self.save_draft();
+                }
                 if input.has_focus() && self.can_submit() && crate::submit_enter(ui) {
                     command = self.submit();
                 }
@@ -420,6 +506,7 @@ impl Dialog {
             );
             if let Some(mode) = next {
                 self.mode = Some(mode);
+                self.save_draft();
             }
 
             if let Some(error) = &self.error {
@@ -516,6 +603,50 @@ mod tests {
         dialog.selection = Some(dialog.models[0].selection.clone());
         dialog.prompt = "  First review  ".into();
         dialog
+    }
+
+    #[test]
+    fn acknowledgement_after_switch_preserves_the_active_project_and_forgets_the_submitted_draft() {
+        let mut d = filled_dialog();
+        let request = d.submit().unwrap();
+        d.choose_project("b".into());
+        d.prompt = "other project".into();
+        d.created(result(&request, json!({"threadId":"new"})));
+        assert_eq!(d.prompt, "other project");
+        d.choose_project("a".into());
+        assert!(d.prompt.is_empty());
+        d.choose_project("b".into());
+        assert_eq!(d.prompt, "other project");
+    }
+
+    #[test]
+    fn cold_project_draft_restores_text_choices_and_text_only_creation_identity() {
+        let path = std::env::temp_dir().join(request_id());
+        let location = craft_settings::Location::Dir(path.clone());
+        let store = || Drafts::open(&location, &"a".repeat(64), &egui::Context::default());
+        let mut first = filled_dialog();
+        first.drafts = store();
+        first.mode = Some("auto".into());
+        first.explicit_model = true;
+        let request = first.submit().unwrap();
+        drop(first);
+        let mut cold = Dialog {
+            drafts: store(),
+            ..Default::default()
+        };
+        cold.choose_project("b".into());
+        assert!(cold.prompt.is_empty());
+        cold.choose_project("a".into());
+        assert_eq!(cold.prompt, "  First review  ");
+        assert_eq!(cold.mode.as_deref(), Some("auto"));
+        assert!(cold.explicit_model);
+        cold.options(options("a"));
+        let retry = cold.submit().unwrap();
+        assert_eq!(request["value"]["requestId"], retry["value"]["requestId"]);
+        cold.created(result(&retry, json!({"threadId":"new"})));
+        drop(cold);
+        assert!(store().get(&Target::Project("a".into())).is_none());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

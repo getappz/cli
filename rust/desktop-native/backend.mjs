@@ -5,7 +5,7 @@ import * as NodeReadline from "node:readline";
 import { archiveEligible, archiveService } from "./archive.mjs";
 import { checkedImages, sendWithImages, uploadImages } from "./attachments.mjs";
 import { approvalLocks, approvalWorkspace } from "./approval.mjs";
-import { existingConnection, http, openRpc } from "./connection.mjs";
+import { composerDraftScope, existingConnection, http, openRpc } from "./connection.mjs";
 import { openProject, reopenThread } from "./projects.mjs";
 import { launchInput, projectThreadOptions } from "./native-thread.mjs";
 import { startManagedLocal } from "./managed-local.mjs";
@@ -66,12 +66,11 @@ try {
       ?.split(";")[0];
     if (!headers.cookie) throw Error("Session cookie missing");
   }
-  const scopes = await request("/api/auth/session")
+  const session = await request("/api/auth/session")
     .then((res) => res.json())
-    .then((session) =>
-      session.authenticated === true ? (session.permissions ?? session.scopes ?? []) : [],
-    )
-    .catch(() => []);
+    .catch(() => null);
+  const scopes =
+    session?.authenticated === true ? (session.permissions ?? session.scopes ?? []) : [];
   const canAnswer = scopes.includes("orchestration:operate");
   const rpc = await openRpc(origin, request, () => {
     if (!exiting) {
@@ -561,7 +560,12 @@ try {
     "ready",
     fixture
       ? { mode: "fixture", origin, port: fixture.port, home: fixture.home, canUpload: canAnswer }
-      : { mode: local ? "local" : "existing", origin, canUpload: canAnswer },
+      : {
+          mode: local ? "local" : "existing",
+          origin,
+          canUpload: canAnswer,
+          draftScope: composerDraftScope(origin, session, local?.home),
+        },
   );
   select(initial);
 } catch (e) {

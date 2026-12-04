@@ -220,7 +220,7 @@ export async function startManagedLocal(setStop) {
   child.stdio[3].end(JSON.stringify(bootstrap) + "\n");
   try {
     const headers = await bootstrapLocalSession(origin, bootstrap, fetch, () => status);
-    return { origin, headers };
+    return { origin, headers, home };
   } catch (error) {
     await stop();
     throw error;

@@ -1,4 +1,19 @@
+import { createHash } from "node:crypto";
 import * as NodeEvents from "node:events";
+
+export function composerDraftScope(origin, session, localHome) {
+  if (session?.authenticated !== true) return null;
+  const identity = localHome
+    ? ["managed", localHome]
+    : typeof session.sessionId === "string" && session.sessionId.trim()
+      ? ["remote", new URL(origin).origin, session.sessionId]
+      : null;
+  return identity
+    ? createHash("sha256")
+        .update(JSON.stringify(["t3-native/composer-drafts/v1", ...identity]))
+        .digest("hex")
+    : null;
+}
 
 export function existingConnection(env) {
   const { T3_NATIVE_SERVER_URL: raw, T3_NATIVE_SESSION_TOKEN: token } = env;

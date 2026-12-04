@@ -1,6 +1,26 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeTest from "node:test";
-import { existingConnection } from "./connection.mjs";
+import { composerDraftScope, existingConnection } from "./connection.mjs";
+
+NodeTest.test("draft identities require confirmed remote sessions or a managed profile", () => {
+  const session = { authenticated: true, sessionId: "account-session" };
+  const scope = (origin, s = session, home) => composerDraftScope(origin, s, home);
+  const first = scope("https://EXAMPLE.org:443/");
+  NodeAssert.match(first, /^[a-f0-9]{64}$/);
+  NodeAssert.equal(first, scope("https://example.org"));
+  NodeAssert.notEqual(first, scope("https://other.org"));
+  NodeAssert.notEqual(first, scope("https://example.org", { ...session, sessionId: "another" }));
+  NodeAssert.equal(scope("https://example.org", { authenticated: true }), null);
+  NodeAssert.equal(scope("https://example.org", null), null);
+  NodeAssert.equal(
+    scope("http://localhost:1", session, "/home/me"),
+    scope("http://localhost:2", { authenticated: true }, "/home/me"),
+  );
+  NodeAssert.notEqual(
+    scope("http://localhost:1", session, "/home/me"),
+    scope("http://localhost:1", session, "/home/other"),
+  );
+});
 
 NodeTest.test(
   "an unconfigured remote allows local launch, and incomplete credentials are rejected",

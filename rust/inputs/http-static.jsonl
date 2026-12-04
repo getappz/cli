@@ -2,6 +2,10 @@
 {"name":"static-stylesheet","method":"GET","path":"/assets/migration-style-12345678.css"}
 {"name":"static-image","method":"GET","path":"/assets/migration-image-12345678.svg"}
 {"name":"static-head","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"identity"}}
+{"name":"static-head-gzip","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip"}}
+{"name":"static-head-browser","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip, deflate, br, zstd"}}
+{"name":"static-head-deflate","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"deflate"}}
+{"name":"static-head-weighted","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"br;q=0, gzip;q=0.5"}}
 {"name":"static-stream","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"identity"}}
 {"name":"static-compression","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip"}}
 {"name":"static-revalidation","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"*"}}

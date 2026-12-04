@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
-use futures_util::stream::try_unfold;
+use futures_util::stream::{empty, try_unfold};
 use httpdate::HttpDate;
 use serde::Deserialize;
 use tokio::fs;
@@ -125,9 +125,18 @@ impl StaticAssets {
                 .body(Body::empty())
                 .ok();
         }
+        let response = response.header(header::CONTENT_TYPE, mime);
         // Effect defaults to a 1 KiB minimum for response compression.
         if len >= 1024 && !accepts_only_identity(headers) {
-            return None;
+            if !head {
+                return None;
+            }
+            let encoding = head_content_encoding(headers)?;
+            // Keep the compressed length unknown so Axum omits Content-Length.
+            return response
+                .header(header::CONTENT_ENCODING, encoding)
+                .body(Body::from_stream(empty::<Result<Bytes, io::Error>>()))
+                .ok();
         }
         let body = if head {
             Body::empty()
@@ -138,11 +147,7 @@ impl StaticAssets {
                 Ok::<_, io::Error>((read != 0).then_some((buffer, file)))
             }))
         };
-        response
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::CONTENT_LENGTH, len)
-            .body(body)
-            .ok()
+        response.header(header::CONTENT_LENGTH, len).body(body).ok()
     }
 }
 
@@ -209,6 +214,30 @@ fn accepts_only_identity(headers: &HeaderMap) -> bool {
         })
 }
 
+fn head_content_encoding(headers: &HeaderMap) -> Option<&'static str> {
+    // shortcut: Effect's order for unweighted browser lists, extend when porting compressed GET.
+    const ENCODINGS: [&str; 3] = ["br", "gzip", "deflate"];
+    let mut values = headers.get_all(header::ACCEPT_ENCODING).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let mut preference = ENCODINGS.len();
+    for coding in value.split(',').map(str::trim) {
+        if coding.is_empty()
+            || coding.eq_ignore_ascii_case("identity")
+            || coding.eq_ignore_ascii_case("zstd")
+        {
+            continue;
+        }
+        let rank = ENCODINGS
+            .iter()
+            .position(|encoding| coding.eq_ignore_ascii_case(encoding))?;
+        preference = preference.min(rank);
+    }
+    ENCODINGS.get(preference).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_representations_are_left_to_the_original_server() {
+    fn identity_encoding_is_recognized() {
         let mut headers = header::HeaderMap::new();
         assert!(accepts_only_identity(&headers));
         headers.insert(

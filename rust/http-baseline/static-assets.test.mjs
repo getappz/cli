@@ -107,6 +107,10 @@ try {
   // The recorder omits validators and length, but this fixture has fixed values.
   for (const [name, content, hasLength] of [
     ["static-head", largeAsset, true],
+    ["static-head-gzip", largeAsset, false],
+    ["static-head-browser", largeAsset, false],
+    ["static-head-deflate", largeAsset, false],
+    ["static-head-weighted", largeAsset, false],
     ["static-stream", largeAsset, true],
     ["static-revalidation", smallAsset, false],
     ["static-etag-weak", largeAsset, false],
@@ -122,11 +126,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /17\/17 cases passed/);
-  assert.match(original, /\(17\/17\)/);
+  assert.match(original, /21\/21 cases passed/);
+  assert.match(original, /\(21\/21\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /17\/17 cases passed/);
-  assert.match(native, /\(5\/17\)/);
+  assert.match(native, /21\/21 cases passed/);
+  assert.match(native, /\(6\/21\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

@@ -106,6 +106,12 @@ fn redirectable_path(path: &str, proxied_path_prefixes: &[String]) -> bool {
         return true;
     }
     // Older backend launchers omit the prefixes, so only known browser pages qualify.
+    // Vite uses /@fs/C:/... for absolute Windows module paths.
+    let relative = relative
+        .strip_prefix("@fs/")
+        .and_then(|path| path.split_once(":/"))
+        .filter(|(drive, _)| drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
+        .map_or(relative, |(_, path)| path);
     !proxied_path_prefixes.is_empty()
         && relative
             .strip_suffix('/')
@@ -174,6 +180,7 @@ mod tests {
             "/@react-refresh",
             "/src/main.tsx",
             "/node_modules/.vite/deps/react.js",
+            "/@fs/C:/work/main.tsx",
             "/apiary",
         ] {
             assert!(redirectable_path(path, &prefixes), "{path}");
@@ -190,7 +197,8 @@ mod tests {
             "/src/../api/auth/session",
             "//api/auth/session",
             "/src\\main.tsx",
-            "/@fs/C:/work/main.tsx",
+            "/@fs/C:/work/../main.tsx",
+            "/@fs/CC:/work/main.tsx",
         ] {
             assert!(!redirectable_path(path, &prefixes), "{path}");
         }

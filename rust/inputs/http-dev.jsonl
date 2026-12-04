@@ -19,3 +19,4 @@
 {"name":"dev-vite-client-redirect","method":"GET","path":"/@vite/client"}
 {"name":"dev-react-refresh-head-redirect","method":"HEAD","path":"/@react-refresh"}
 {"name":"dev-source-redirect","method":"GET","path":"/src/main.tsx?t=1700000000000"}
+{"name":"dev-windows-source-redirect","method":"GET","path":"/@fs/C:/work/main.tsx?t=1700000000000"}

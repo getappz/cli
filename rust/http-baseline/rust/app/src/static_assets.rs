@@ -127,11 +127,12 @@ impl StaticAssets {
         }
         let response = response.header(header::CONTENT_TYPE, mime);
         // Effect defaults to a 1 KiB minimum for response compression.
-        if len >= 1024 && !accepts_only_identity(headers) {
+        if len >= 1024
+            && let Some(encoding) = content_encoding(headers)?
+        {
             if !head {
                 return None;
             }
-            let encoding = head_content_encoding(headers)?;
             // Keep the compressed length unknown so Axum omits Content-Length.
             return response
                 .header(header::CONTENT_ENCODING, encoding)
@@ -203,39 +204,70 @@ fn safe_asset_path(path: &str) -> bool {
     })
 }
 
-fn accepts_only_identity(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::ACCEPT_ENCODING)
-        .iter()
-        .all(|value| {
-            value
-                .to_str()
-                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-        })
-}
-
-fn head_content_encoding(headers: &HeaderMap) -> Option<&'static str> {
-    // shortcut: Effect's order for unweighted browser lists, extend when porting compressed GET.
-    const ENCODINGS: [&str; 3] = ["br", "gzip", "deflate"];
+fn content_encoding(headers: &HeaderMap) -> Option<Option<&'static str>> {
     let mut values = headers.get_all(header::ACCEPT_ENCODING).iter();
-    let value = values.next()?.to_str().ok()?;
+    let Some(value) = values.next() else {
+        return Some(None);
+    };
+    // shortcut: Delegate repeated and non-ASCII fields until Node's header joining is ported.
     if values.next().is_some() {
         return None;
     }
-    let mut preference = ENCODINGS.len();
-    for coding in value.split(',').map(str::trim) {
-        if coding.is_empty()
-            || coding.eq_ignore_ascii_case("identity")
-            || coding.eq_ignore_ascii_case("zstd")
-        {
-            continue;
-        }
-        let rank = ENCODINGS
+    Some(negotiate_content_encoding(value.to_str().ok()?))
+}
+
+fn negotiate_content_encoding(value: &str) -> Option<&'static str> {
+    // Effect uses server preference order among codings with a positive quality.
+    const ENCODINGS: [&str; 3] = ["br", "gzip", "deflate"];
+    let mut accepted = [None; ENCODINGS.len()];
+    let mut wildcard = None;
+    for member in value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let (coding, allowed) = match member.split_once(';') {
+            Some((coding, quality)) => (
+                coding.trim_end_matches([' ', '\t']),
+                quality_allows_encoding(quality.trim_start_matches([' ', '\t']))?,
+            ),
+            None => (member, true),
+        };
+        if coding == "*" {
+            wildcard = Some(allowed);
+        } else if let Some(index) = ENCODINGS
             .iter()
-            .position(|encoding| coding.eq_ignore_ascii_case(encoding))?;
-        preference = preference.min(rank);
+            .position(|encoding| coding.eq_ignore_ascii_case(encoding))
+        {
+            accepted[index] = Some(allowed);
+        } else if coding.is_empty()
+            || !coding
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&byte))
+        {
+            return None;
+        }
     }
-    ENCODINGS.get(preference).copied()
+    ENCODINGS
+        .into_iter()
+        .zip(accepted)
+        .find_map(|(coding, allowed)| allowed.or(wildcard).unwrap_or(false).then_some(coding))
+}
+
+fn quality_allows_encoding(parameter: &str) -> Option<bool> {
+    let quality = parameter
+        .strip_prefix("q=")
+        .or_else(|| parameter.strip_prefix("Q="))?;
+    let (whole, fraction) = quality.split_once('.').unwrap_or((quality, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let nonzero_fraction = fraction.bytes().any(|byte| byte != b'0');
+    match whole {
+        "0" => Some(nonzero_fraction),
+        "1" if !nonzero_fraction => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -252,16 +284,42 @@ mod tests {
     }
 
     #[test]
-    fn identity_encoding_is_recognized() {
+    fn accepts_single_ascii_encoding_fields() {
         let mut headers = header::HeaderMap::new();
-        assert!(accepts_only_identity(&headers));
+        assert_eq!(content_encoding(&headers), Some(None));
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
         );
-        assert!(accepts_only_identity(&headers));
+        assert_eq!(content_encoding(&headers), Some(None));
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-        assert!(!accepts_only_identity(&headers));
+        assert_eq!(content_encoding(&headers), Some(Some("gzip")));
+        headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        assert_eq!(content_encoding(&headers), None);
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_bytes(b"br, \xa0gzip").unwrap(),
+        );
+        assert_eq!(content_encoding(&headers), None);
+    }
+
+    #[test]
+    fn encoding_qualities_follow_effects_preference_and_validation() {
+        for (header, expected) in [
+            ("gzip;q=1, BR ; Q=0.001", Some("br")),
+            ("br;q=0, *;q=0.2", Some("gzip")),
+            ("gzip, GZIP;q=0, *;q=0.", None),
+            ("br;q=1., br;q=0.000, deflate", Some("deflate")),
+            (",, gzip;q=1.000, ,", Some("gzip")),
+            ("zstd, foo+bar;q=1.", None),
+            ("gzip, foo+bar;q=1.", Some("gzip")),
+            ("br, gzip;q=1.001", None),
+            ("br, gzip;q=0.0001", None),
+            ("br, gzip;q =0.5", None),
+            ("br, unknown token", None),
+        ] {
+            assert_eq!(negotiate_content_encoding(header), expected, "{header:?}");
+        }
     }
 
     #[test]

@@ -111,7 +111,12 @@ try {
     ["static-head-browser", largeAsset, false],
     ["static-head-deflate", largeAsset, false],
     ["static-head-weighted", largeAsset, false],
+    ["static-head-wildcard", largeAsset, false],
+    ["static-head-encoding-priority", largeAsset, false],
     ["static-stream", largeAsset, true],
+    ["static-stream-encoding-excluded", largeAsset, true],
+    ["static-stream-encoding-malformed", largeAsset, true],
+    ["static-stream-encoding-unsupported", largeAsset, true],
     ["static-revalidation", smallAsset, false],
     ["static-etag-weak", largeAsset, false],
     ["static-date-current", smallAsset, false],
@@ -126,11 +131,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /21\/21 cases passed/);
-  assert.match(original, /\(21\/21\)/);
+  assert.match(original, /26\/26 cases passed/);
+  assert.match(original, /\(26\/26\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /21\/21 cases passed/);
-  assert.match(native, /\(6\/21\)/);
+  assert.match(native, /26\/26 cases passed/);
+  assert.match(native, /\(5\/26\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

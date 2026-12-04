@@ -1,11 +1,21 @@
-import { assetByteRange as parseOriginal } from "./assetByteRange.ts";
+import {
+  assetByteRange as parseOriginal,
+  downloadContentDisposition as formatOriginal,
+} from "./assetByteRange.ts";
 import { loadRustAddon } from "../rustAddon.ts";
 
-const native = loadRustAddon<{ assetByteRange(header: string, size: string): string }>(
-  "T3CODE_RUST_ASSET_BYTE_RANGE",
-  "RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE",
-  ["assetByteRange"],
-);
+const native = loadRustAddon<{
+  assetByteRange(header: string, size: string): string;
+  downloadContentDisposition?(fileName: string): string;
+}>("T3CODE_RUST_ASSET_BYTE_RANGE", "RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE", ["assetByteRange"]);
+
+export function downloadContentDisposition(fileName?: string): string {
+  if (fileName === undefined) return "attachment";
+  if (typeof native?.downloadContentDisposition !== "function") {
+    return formatOriginal(fileName);
+  }
+  return native.downloadContentDisposition(fileName.toWellFormed());
+}
 
 type NativeRange =
   | { _tag: "Unsatisfiable" }

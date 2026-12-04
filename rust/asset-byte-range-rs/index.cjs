@@ -201,6 +201,32 @@ module.exports.assetByteRange = function assetByteRange (a0, a1) {
   }
 }
 }
+
+// `downloadContentDisposition`: binary wire; the JSON version handles inputs of other shapes.
+{
+const json = module.exports.downloadContentDisposition
+const call = native.downloadContentDispositionWire
+const encode = (a0) => {
+at = 0
+if (typeof a0 !== 'string') return false
+wStr(a0)
+return true
+}
+const decode = () => {
+let t
+t = rStr()
+return t
+}
+module.exports.downloadContentDisposition = function downloadContentDisposition (a0) {
+  if (illFormed(a0)) throw new TypeError('argument 1 of downloadContentDisposition has a lone surrogate, which a Rust String cannot hold')
+  try {
+    if (arguments.length <= 1 && encode(a0) && wireCall(call)) return decode()
+    return json(...arguments)
+  } catch (e) {
+    throw jsError(e)
+  }
+}
+}
 const guards = {
 
 }

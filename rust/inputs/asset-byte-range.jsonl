@@ -22,3 +22,12 @@
 {"fn":"assetByteRange","args":["bytes=0-99999999999999999999999999999999999999999999999",{"$bigint":"10"}]}
 {"fn":"assetByteRange","args":["bytes=100000000000000000000000000000000000000000000000-99999999999999999999999999999999999999999999999",{"$bigint":"10"}]}
 {"fn":"assetByteRange","args":["bytes=-3",{"$bigint":"-1"}]}
+{"fn":"downloadContentDisposition","args":[""]}
+{"fn":"downloadContentDisposition","args":["report.pdf"]}
+{"fn":"downloadContentDisposition","args":["report\"\\.pdf"]}
+{"fn":"downloadContentDisposition","args":["a\u0000\r\n\u007f\u0085\u009f.txt"]}
+{"fn":"downloadContentDisposition","args":["résumé '(*).pdf"]}
+{"fn":"downloadContentDisposition","args":["a🦀b.txt"]}
+{"fn":"downloadContentDisposition","args":["日本語 東京.csv"]}
+{"fn":"downloadContentDisposition","args":["é!#$%&+,-./:;<=>?@[\\]^_`{|}~.txt"]}
+{"fn":"downloadContentDisposition","args":["e\u0301\u200d\ufeff.txt"]}

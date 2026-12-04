@@ -1,4 +1,4 @@
-//! JS bindings for `assetByteRange.ts`: generated from the signatures in `port.rs` by rust-anything.
+//! JS bindings for `apps/server/src/assets/assetByteRange.ts`: generated from the signatures in `port.rs` by rust-anything.
 //! Regenerate with `rust-anything refresh` after changing them.
 
 use napi_derive::napi;
@@ -37,6 +37,15 @@ pub fn asset_byte_range(header: String, size: String) -> napi::Result<String> {
         let size = crate::js::from_json(&size)?;
         let out = port::asset_byte_range(header, size)?;
         crate::js::to_json(&out)
+    })
+}
+
+/// `downloadContentDisposition`.
+#[napi(js_name = "downloadContentDisposition")]
+pub fn download_content_disposition(file_name: String) -> napi::Result<String> {
+    run(move || {
+        let out = port::download_content_disposition(file_name);
+        Ok(out)
     })
 }
 
@@ -139,9 +148,20 @@ static S_ASSET_BYTE_RANGE_OUT: wire::Schema = wire::Schema::Dyn;
 pub fn asset_byte_range_wire() -> napi::Result<f64> {
     wire_io(|r, w| {
         let header: String = r.string16()?;
-        let size: serde_json::Value = wire::read_value(r, &S_ASSET_BYTE_RANGE_1)?;
+        let size: Value = wire::read_value(r, &S_ASSET_BYTE_RANGE_1)?;
         let out = &port::asset_byte_range(header, size)?;
         wire::write_value(w, out, &S_ASSET_BYTE_RANGE_OUT)?;
+        Ok(())
+    })
+}
+
+/// `downloadContentDisposition` over the binary wire.
+#[napi(js_name = "downloadContentDispositionWire")]
+pub fn download_content_disposition_wire() -> napi::Result<f64> {
+    wire_io(|r, w| {
+        let file_name: String = r.string16()?;
+        let out = &port::download_content_disposition(file_name);
+        w.string16(out);
         Ok(())
     })
 }

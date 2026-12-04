@@ -47,7 +47,7 @@ import { OtlpTracer, OtlpSerialization } from "effect/observability";
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
-import { assetByteRange } from "./assets/assetByteRangeNative.ts";
+import { assetByteRange, downloadContentDisposition } from "./assets/assetByteRangeNative.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
@@ -98,22 +98,7 @@ const inlineAssetMimeType = (filePath: string, claimed: string | undefined): str
   );
 };
 
-export function downloadContentDisposition(fileName?: string): string {
-  if (fileName === undefined) {
-    return "attachment";
-  }
-  // toWellFormed: encodeURIComponent throws URIError on unpaired surrogates.
-  const sanitized = fileName.toWellFormed().replace(/[\p{Cc}"\\]/gu, "_");
-  const asciiFallback = sanitized.replace(/[^\u0020-\u007e]/g, "_");
-  const needsExtended = asciiFallback !== sanitized;
-  const extendedName = encodeURIComponent(sanitized).replace(
-    /['()*]/g,
-    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `attachment; filename="${asciiFallback}"${
-    needsExtended ? `; filename*=UTF-8''${extendedName}` : ""
-  }`;
-}
+export { downloadContentDisposition };
 
 export function assetResponseHeaders(
   filePath: string,

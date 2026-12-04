@@ -16,11 +16,14 @@ test("the asset handler receives native range decisions with bigint offsets", as
     new URL("../inputs/asset-byte-range.jsonl", import.meta.url),
     "utf8",
   );
-  const cases = fixtures.trim().split(/\r?\n/);
-  for (const line of cases) {
-    const {
-      args: [header, size],
-    } = JSON.parse(line);
+  const cases = fixtures
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => JSON.parse(line))
+    .filter(({ fn }) => fn === "assetByteRange");
+  for (const {
+    args: [header, size],
+  } of cases) {
     const fileSize = BigInt(size.$bigint);
     assert.deepEqual(
       server.assetByteRange(header, fileSize),
@@ -39,4 +42,33 @@ test("the rollback switch restores the original asset parser", async () => {
     server.assetByteRange("bytes=-3", 10n),
     original.assetByteRange("bytes=-3", 10n),
   );
+  assert.equal(
+    server.downloadContentDisposition("a🦀b.txt"),
+    `attachment; filename="a__b.txt"; filename*=UTF-8''a%F0%9F%A6%80b.txt`,
+  );
+});
+
+test("download headers use Rust and match TypeScript for Unicode and control characters", async (t) => {
+  delete process.env.RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE;
+  process.env.T3CODE_RUST_ASSET_BYTE_RANGE = addonPath;
+  const format = t.mock.method(native, "downloadContentDisposition");
+  const { downloadContentDisposition } = await import("../../apps/server/src/http.ts");
+  const filenames = [
+    "",
+    "report.pdf",
+    'report"\\.pdf',
+    "résumé '(*).pdf",
+    "a🦀b.txt",
+    "bad\ud800name\udfff.txt",
+    ...Array.from({ length: 256 }, (_, code) => `é${String.fromCharCode(code)}.txt`),
+  ];
+  for (const filename of filenames) {
+    assert.equal(
+      downloadContentDisposition(filename),
+      original.downloadContentDisposition(filename),
+      JSON.stringify(filename),
+    );
+  }
+  assert.equal(downloadContentDisposition(), "attachment");
+  assert.equal(format.mock.callCount(), filenames.length);
 });

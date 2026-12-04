@@ -2,9 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 
 const MAX_SAFE_OFFSET: i128 = (1 << 53) - 1;
+const FILENAME_ENCODING: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'!')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 pub fn asset_byte_range(header: String, size: Value) -> Result<Value, String> {
     let header =
@@ -86,6 +93,36 @@ fn saturating_decimal(input: &str) -> i128 {
             i128::MAX
         }
     })
+}
+
+pub fn download_content_disposition(file_name: String) -> String {
+    let sanitized: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if sanitized.is_ascii() {
+        return format!("attachment; filename=\"{sanitized}\"");
+    }
+
+    // JavaScript replaces each UTF-16 code unit, including both halves of a surrogate pair.
+    let fallback: String = sanitized
+        .encode_utf16()
+        .map(|unit| {
+            if (0x20..=0x7e).contains(&unit) {
+                char::from(unit as u8)
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = utf8_percent_encode(&sanitized, FILENAME_ENCODING);
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 #[cfg(test)]

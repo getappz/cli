@@ -19,3 +19,17 @@ export function assetByteRange(header: string, size: bigint) {
     contentRange: `bytes ${start}-${end}/${size}`,
   };
 }
+
+export function downloadContentDisposition(fileName: string): string {
+  // toWellFormed: encodeURIComponent throws URIError on unpaired surrogates.
+  const sanitized = fileName.toWellFormed().replace(/[\p{Cc}"\\]/gu, "_");
+  const asciiFallback = sanitized.replace(/[^\u0020-\u007e]/g, "_");
+  const needsExtended = asciiFallback !== sanitized;
+  const extendedName = encodeURIComponent(sanitized).replace(
+    /['()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallback}"${
+    needsExtended ? `; filename*=UTF-8''${extendedName}` : ""
+  }`;
+}

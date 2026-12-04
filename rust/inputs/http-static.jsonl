@@ -22,6 +22,10 @@
 {"name":"static-settings-head","method":"HEAD","path":"/settings/general/","headers":{"accept-encoding":"identity","if-none-match":"*"}}
 {"name":"static-settings-nested-index","method":"GET","path":"/settings/about","headers":{"accept-encoding":"identity"}}
 {"name":"static-settings-file","method":"GET","path":"/settings/custom.js","headers":{"accept-encoding":"identity"}}
+{"name":"static-thread-link","method":"GET","path":"/threads/a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e/f617bee0-fb33-43a1-8910-c69c9c7a1cf9?focus=latest","headers":{"accept-encoding":"identity"}}
+{"name":"static-thread-refresh","method":"HEAD","path":"/a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e/f617bee0-fb33-43a1-8910-c69c9c7a1cf9/","headers":{"accept-encoding":"identity","if-none-match":"*"}}
+{"name":"static-thread-nested-index","method":"GET","path":"/threads/a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e/bf900912-bcb9-4b95-b9f0-22402c76a400","headers":{"accept-encoding":"identity"}}
+{"name":"static-thread-incomplete","method":"GET","path":"/threads/a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e","headers":{"accept-encoding":"identity"}}
 {"name":"static-etag-weak","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip","if-none-match":"\"other\", w/\"15950-e472797550\""}}
 {"name":"static-etag-precedence","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"\"different\"","if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}
 {"name":"static-etag-empty-precedence","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"","if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}

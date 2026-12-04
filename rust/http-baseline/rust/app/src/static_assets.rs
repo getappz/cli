@@ -99,7 +99,7 @@ impl StaticAssets {
     async fn response(&self, requested: &str, head: bool, headers: &HeaderMap) -> Option<Response> {
         let (relative, mime) = if let Some(file) = self.files.get_key_value(requested) {
             file
-        } else if is_settings_path(requested)
+        } else if (is_settings_path(requested) || is_thread_path(requested))
             // An actual nested page takes precedence over the SPA entry page.
             && matches!(
                 fs::symlink_metadata(self.root.join(requested).join(INDEX_HTML)).await,
@@ -241,6 +241,24 @@ fn is_settings_path(path: &str) -> bool {
         })
 }
 
+fn is_thread_path(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_prefix("threads/").unwrap_or(path);
+    path.split_once('/')
+        .is_some_and(|(environment, thread)| is_uuid(environment) && is_uuid(thread))
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
 fn safe_asset_path(path: &str) -> bool {
     path.strip_prefix("assets/").is_some_and(|path| {
         path.split('/').all(|part| {
@@ -321,6 +339,29 @@ fn quality_allows_encoding(parameter: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spa_fallback_recognizes_copied_and_direct_uuid_thread_links() {
+        let environment = "a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e";
+        let thread = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
+        for path in [
+            format!("{environment}/{thread}"),
+            format!("threads/{environment}/{thread}"),
+            format!("threads/{environment}/{thread}/"),
+        ] {
+            assert!(is_thread_path(&path), "{path}");
+        }
+        for path in [
+            format!("api/{thread}"),
+            format!("threads/{environment}"),
+            format!("threads/{environment}/{thread}.js"),
+            format!("threads/{environment}/../{thread}"),
+            format!("threads/{environment}/x617bee0-fb33-43a1-8910-c69c9c7a1cf9"),
+            format!("threads/{environment}/f617bee0-fb33-43a1-8910-c69c9c7a1cf-"),
+        ] {
+            assert!(!is_thread_path(&path), "{path}");
+        }
+    }
 
     #[test]
     fn spa_fallback_accepts_settings_pages_and_leaves_other_paths_to_node() {

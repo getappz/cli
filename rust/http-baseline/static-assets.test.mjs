@@ -28,6 +28,9 @@ const builtServer = resolve(
 const dist = join(repo, "apps", "web", "dist");
 const modifiedAt = new Date("2001-02-03T04:05:06Z");
 const indexHtml = `<!doctype html><p>${"migration fixture ".repeat(100)}</p>`;
+const environmentId = "a3ae1c8d-e1c5-4ab6-b733-73ff4561c54e";
+const threadId = "f617bee0-fb33-43a1-8910-c69c9c7a1cf9";
+const nestedThreadId = "bf900912-bcb9-4b95-b9f0-22402c76a400";
 const smallAsset = "console.log('small static fixture');\n";
 const largeAsset = "console.log('streaming fixture');\n".repeat(2600);
 const exec = promisify(execFile);
@@ -133,7 +136,7 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(response.headers["last-modified"], modifiedAt.toUTCString(), encoding);
       assert.deepEqual(decode(await buffer(response)), expected, encoding);
     }
-    for (const path of ["/index.html", "/settings/general"]) {
+    for (const path of ["/index.html", "/settings/general", `/${environmentId}/${threadId}`]) {
       const page = await request(path, {
         "accept-encoding": "gzip",
         "if-none-match": "*",
@@ -170,9 +173,16 @@ try {
   await mkdirFixture(join(dist, ".vite"));
   await mkdirFixture(join(dist, "settings"));
   await mkdirFixture(join(dist, "settings", "about"));
+  await mkdirFixture(join(dist, "threads"));
+  await mkdirFixture(join(dist, "threads", environmentId));
+  await mkdirFixture(join(dist, "threads", environmentId, nestedThreadId));
   await writeFixture("index.html", indexHtml);
   await writeFixture("settings/about/index.html", "<!doctype html><p>nested settings page</p>");
   await writeFixture("settings/custom.js", "console.log('custom settings asset');\n");
+  await writeFixture(
+    `threads/${environmentId}/${nestedThreadId}/index.html`,
+    "<!doctype html><p>nested thread page</p>",
+  );
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
   await writeFixture("assets/migration-unlisted-12345678.js", "console.log('unlisted fixture');\n");
@@ -248,6 +258,8 @@ try {
     "static-settings-page",
     "static-settings-deep-link",
     "static-settings-head",
+    "static-thread-link",
+    "static-thread-refresh",
   ]) {
     await appendFile(
       join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
@@ -256,11 +268,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /32\/32 cases passed/);
-  assert.match(original, /\(32\/32\)/);
+  assert.match(original, /36\/36 cases passed/);
+  assert.match(original, /\(36\/36\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /32\/32 cases passed/);
-  assert.match(native, /\(6\/32\)/);
+  assert.match(native, /36\/36 cases passed/);
+  assert.match(native, /\(8\/36\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

@@ -81,6 +81,20 @@ try {
   assert.equal(mcpPreflight.headers.get("access-control-allow-origin"), null);
   assert.equal(await mcpPreflight.text(), "");
 
+  const anonymous = await fetch(`${http}/api/auth/session`);
+  assert.equal(anonymous.status, 200);
+  assert.equal(anonymous.headers.get("access-control-allow-origin"), "*");
+  const anonymousState = await anonymous.json();
+  assert.equal(anonymousState.authenticated, false);
+
+  const anonymousHead = await fetch(`${http}/api/auth/session`, { method: "HEAD" });
+  assert.equal(anonymousHead.status, anonymous.status);
+  assert.equal(
+    anonymousHead.headers.get("content-length"),
+    anonymous.headers.get("content-length"),
+  );
+  assert.equal(await anonymousHead.text(), "");
+
   const session = await fetch(`${http}/api/auth/browser-session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -93,6 +107,14 @@ try {
     .find((value) => value.startsWith("t3_dev_session_"));
   assert.ok(cookie);
   await session.body?.cancel();
+
+  const authenticated = await fetch(`${http}/api/auth/session`, {
+    headers: { cookie: cookie.split(";", 1)[0] },
+  });
+  assert.equal(authenticated.status, 200);
+  const authenticatedState = await authenticated.json();
+  assert.equal(authenticatedState.authenticated, true);
+  assert.deepEqual(authenticatedState.auth, anonymousState.auth);
 
   const response = await fetch(`${http}/api/auth/websocket-ticket/rpc`, {
     method: "POST",

@@ -1,0 +1,11 @@
+[request]
+method = "HEAD"
+path = "/api/auth/session"
+
+[response]
+status = 200
+
+[response.headers]
+access-control-allow-origin = "*"
+content-type = "application/json"
+vary = "Accept-Encoding"

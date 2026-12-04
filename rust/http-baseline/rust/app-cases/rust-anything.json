@@ -15,6 +15,9 @@
   },
   "recorded": [
     "anonymous-session",
+    "anonymous-session-head",
+    "anonymous-session-query",
+    "anonymous-session-with-origin",
     "anonymous-websocket-ticket",
     "browser-api-preflight",
     "environment-descriptor",
@@ -31,6 +34,7 @@
     "mcp-trailing-slash-preflight",
     "missing-api-route",
     "originless-preflight",
+    "session-with-unrecognized-cookie",
     "unknown-route-preflight"
   ]
 }

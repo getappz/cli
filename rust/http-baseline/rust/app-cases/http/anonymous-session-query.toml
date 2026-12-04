@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/auth/session?migration=1"
+
+[request.headers]
+accept-encoding = "br, gzip, deflate"
+
+[response]
+status = 200
+
+[response.headers]
+access-control-allow-origin = "*"
+content-type = "application/json"
+vary = "Accept-Encoding"

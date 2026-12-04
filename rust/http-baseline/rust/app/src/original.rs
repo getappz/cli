@@ -124,6 +124,31 @@ impl Original {
         }
     }
 
+    fn target_uri(&self, path: &str) -> Result<Uri, axum::http::Error> {
+        Uri::builder()
+            .scheme("http")
+            .authority(self.authority.clone())
+            .path_and_query(path)
+            .build()
+    }
+
+    pub async fn probe_anonymous_session(&self) -> Option<Response> {
+        let request = Request::builder()
+            .uri(self.target_uri(crate::session::PATH).ok()?)
+            .header(header::ACCEPT_ENCODING, "br, gzip, deflate")
+            .body(Body::empty())
+            .ok()?;
+        let mut response = self.client.request(request).await.ok()?;
+        strip_connection_headers(response.headers_mut(), false);
+        Some(response.map(Body::new))
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.child
+            .lock()
+            .is_ok_and(|mut child| matches!(child.as_mut().map(Child::try_wait), Some(Ok(None))))
+    }
+
     pub fn stop(&self) {
         if let Ok(mut slot) = self.child.lock()
             && let Some(mut child) = slot.take()
@@ -148,12 +173,7 @@ pub async fn proxy(State(original): State<Original>, mut req: Request) -> Respon
         .uri()
         .path_and_query()
         .map_or("/", uri::PathAndQuery::as_str);
-    let Ok(uri) = Uri::builder()
-        .scheme("http")
-        .authority(original.authority.clone())
-        .path_and_query(target)
-        .build()
-    else {
+    let Ok(uri) = original.target_uri(target) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     *req.uri_mut() = uri;

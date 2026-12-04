@@ -133,22 +133,24 @@ async function checkLiveAssets(replayDir, mode) {
       assert.equal(response.headers["last-modified"], modifiedAt.toUTCString(), encoding);
       assert.deepEqual(decode(await buffer(response)), expected, encoding);
     }
-    const page = await request("/index.html", {
-      "accept-encoding": "gzip",
-      "if-none-match": "*",
-    });
-    assert.equal(page.statusCode, 200);
-    assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
-    assert.equal(page.headers["content-encoding"], "gzip");
-    assert.equal(page.headers["content-length"], undefined);
-    assert.equal(page.headers["cache-control"], "no-cache");
-    assert.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
-    assert.equal(page.headers["x-frame-options"], "DENY");
-    assert.equal(page.headers["access-control-allow-origin"], "*");
-    assert.equal(page.headers.vary, "Accept-Encoding");
-    assert.equal(page.headers.etag, undefined);
-    assert.equal(page.headers["last-modified"], undefined);
-    assert.deepEqual(gunzipSync(await buffer(page)), Buffer.from(indexHtml));
+    for (const path of ["/index.html", "/settings/general"]) {
+      const page = await request(path, {
+        "accept-encoding": "gzip",
+        "if-none-match": "*",
+      });
+      assert.equal(page.statusCode, 200, path);
+      assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
+      assert.equal(page.headers["content-encoding"], "gzip");
+      assert.equal(page.headers["content-length"], undefined);
+      assert.equal(page.headers["cache-control"], "no-cache");
+      assert.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
+      assert.equal(page.headers["x-frame-options"], "DENY");
+      assert.equal(page.headers["access-control-allow-origin"], "*");
+      assert.equal(page.headers.vary, "Accept-Encoding");
+      assert.equal(page.headers.etag, undefined);
+      assert.equal(page.headers["last-modified"], undefined);
+      assert.deepEqual(gunzipSync(await buffer(page)), Buffer.from(indexHtml), path);
+    }
     if (mode === "rust") {
       assert.equal(
         await readFile(fallbackLog, "utf8"),
@@ -166,7 +168,11 @@ try {
   await mkdirFixture(dist);
   await mkdirFixture(join(dist, "assets"));
   await mkdirFixture(join(dist, ".vite"));
+  await mkdirFixture(join(dist, "settings"));
+  await mkdirFixture(join(dist, "settings", "about"));
   await writeFixture("index.html", indexHtml);
+  await writeFixture("settings/about/index.html", "<!doctype html><p>nested settings page</p>");
+  await writeFixture("settings/custom.js", "console.log('custom settings asset');\n");
   await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
   await writeFixture("assets/migration-unlisted-12345678.js", "console.log('unlisted fixture');\n");
@@ -236,7 +242,13 @@ try {
       `\n${lengthHeader}etag = 'W/"${length.toString(16)}-${modifiedAt.getTime().toString(16)}"'\nlast-modified = "${modifiedAt.toUTCString()}"\n`,
     );
   }
-  for (const name of ["static-spa", "static-index-head"]) {
+  for (const name of [
+    "static-spa",
+    "static-index-head",
+    "static-settings-page",
+    "static-settings-deep-link",
+    "static-settings-head",
+  ]) {
     await appendFile(
       join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
       `\ncontent-length = "${Buffer.byteLength(indexHtml)}"\n`,
@@ -244,11 +256,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /27\/27 cases passed/);
-  assert.match(original, /\(27\/27\)/);
+  assert.match(original, /32\/32 cases passed/);
+  assert.match(original, /\(32\/32\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /27\/27 cases passed/);
-  assert.match(native, /\(4\/27\)/);
+  assert.match(native, /32\/32 cases passed/);
+  assert.match(native, /\(6\/32\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

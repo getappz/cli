@@ -71,7 +71,7 @@ impl StaticAssets {
         }))
     }
 
-    fn asset_for(&self, request: &Request) -> Option<(&str, &HeaderValue)> {
+    fn requested_asset(request: &Request) -> Option<&str> {
         let headers = request.headers();
         if !matches!(*request.method(), Method::GET | Method::HEAD)
             || !request.body().is_end_stream()
@@ -89,25 +89,30 @@ impl StaticAssets {
             return None;
         }
         let relative = request.uri().path().strip_prefix('/')?;
-        let relative = if relative.is_empty() {
+        Some(if relative.is_empty() {
             INDEX_HTML
         } else {
             relative
+        })
+    }
+
+    async fn response(&self, requested: &str, head: bool, headers: &HeaderMap) -> Option<Response> {
+        let (relative, mime) = if let Some(file) = self.files.get_key_value(requested) {
+            file
+        } else if is_settings_path(requested)
+            // An actual nested page takes precedence over the SPA entry page.
+            && matches!(
+                fs::symlink_metadata(self.root.join(requested).join(INDEX_HTML)).await,
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            )
+        {
+            self.files.get_key_value(INDEX_HTML)?
+        } else {
+            return None;
         };
-        let (relative, mime) = self.files.get_key_value(relative)?;
         if !self.original.is_running() {
             return None;
         }
-        Some((relative, mime))
-    }
-
-    async fn response(
-        &self,
-        relative: &str,
-        mime: &HeaderValue,
-        head: bool,
-        headers: &HeaderMap,
-    ) -> Option<Response> {
         let path = fs::canonicalize(self.root.join(relative)).await.ok()?;
         if !path.starts_with(&self.root) || !fs::metadata(&path).await.ok()?.is_file() {
             return None;
@@ -121,7 +126,7 @@ impl StaticAssets {
         let response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::VARY, "Accept-Encoding");
-        let response = if relative == INDEX_HTML {
+        let response = if relative.as_str() == INDEX_HTML {
             // The bundle URLs can change even when the HTML size and mtime match.
             response
                 .header(header::CACHE_CONTROL, "no-cache")
@@ -192,14 +197,11 @@ pub async fn handle_static_asset(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some((relative, mime)) = assets.asset_for(&request) else {
+    let Some(requested) = StaticAssets::requested_asset(&request) else {
         return next.run(request).await;
     };
     let head = request.method() == Method::HEAD;
-    match assets
-        .response(relative, mime, head, request.headers())
-        .await
-    {
+    match assets.response(requested, head, request.headers()).await {
         Some(response) => response,
         None => next.run(request).await,
     }
@@ -226,6 +228,17 @@ fn is_not_modified(headers: &HeaderMap, opaque_tag: &str, modified: HttpDate) ->
     let date: HttpDate = value.parse().ok()?;
     // Node accepts additional date forms, so leave those to the original handler.
     (date.to_string() == value).then_some(modified <= date)
+}
+
+fn is_settings_path(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path == "settings"
+        || path.strip_prefix("settings/").is_some_and(|section| {
+            !section.is_empty()
+                && section
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 fn safe_asset_path(path: &str) -> bool {
@@ -308,6 +321,28 @@ fn quality_allows_encoding(parameter: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spa_fallback_accepts_settings_pages_and_leaves_other_paths_to_node() {
+        for path in [
+            "settings",
+            "settings/",
+            "settings/general",
+            "settings/open-source-licenses/",
+        ] {
+            assert!(is_settings_path(path), "{path}");
+        }
+        for path in [
+            "api/settings",
+            "settings/nested/page",
+            "settings/custom.js",
+            "settings/..",
+            "settings/%2e",
+            "settings//",
+        ] {
+            assert!(!is_settings_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn native_paths_are_relative_build_assets() {

@@ -7,3 +7,11 @@
 {"name":"static-revalidation","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"*"}}
 {"name":"static-unlisted","method":"GET","path":"/assets/migration-unlisted-12345678.js"}
 {"name":"static-spa","method":"GET","path":"/"}
+{"name":"static-etag-weak","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip","if-none-match":"\"other\", w/\"15950-e472797550\""}}
+{"name":"static-etag-precedence","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"\"different\"","if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}
+{"name":"static-etag-empty-precedence","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"","if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}
+{"name":"static-date-current","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"Sat, 03 Feb 2001 04:05:06 GMT"}}
+{"name":"static-date-head","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip","if-modified-since":"Sun, 04 Feb 2001 04:05:06 GMT"}}
+{"name":"static-date-stale","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"Sat, 03 Feb 2001 04:05:05 GMT"}}
+{"name":"static-date-legacy","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"2001-02-03T04:05:06Z"}}
+{"name":"static-date-malformed","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-modified-since":"not-a-date"}}

@@ -20,6 +20,7 @@ const builtServer = resolve(
 );
 const dist = join(repo, "apps", "web", "dist");
 const modifiedAt = new Date("2001-02-03T04:05:06Z");
+const smallAsset = "console.log('small static fixture');\n";
 const largeAsset = "console.log('streaming fixture');\n".repeat(2600);
 const exec = promisify(execFile);
 const indexAtHigherPriority = join(repo, "apps", "server", "src", "client", "index.html");
@@ -62,10 +63,7 @@ try {
   await mkdirFixture(join(dist, "assets"));
   await mkdirFixture(join(dist, ".vite"));
   await writeFixture("index.html", "<!doctype html><p>migration fixture</p>");
-  await writeFixture(
-    "assets/migration-small-12345678.js",
-    "console.log('small static fixture');\n",
-  );
+  await writeFixture("assets/migration-small-12345678.js", smallAsset);
   await writeFixture("assets/migration-large-12345678.js", largeAsset);
   await writeFixture("assets/migration-unlisted-12345678.js", "console.log('unlisted fixture');\n");
   await writeFixture("assets/migration-style-12345678.css", "body { color: blue; }\n");
@@ -107,20 +105,28 @@ try {
     "{port}",
   ]);
   // The recorder omits validators and length, but this fixture has fixed values.
-  const length = Buffer.byteLength(largeAsset);
-  for (const name of ["static-head", "static-stream"]) {
+  for (const [name, content, hasLength] of [
+    ["static-head", largeAsset, true],
+    ["static-stream", largeAsset, true],
+    ["static-revalidation", smallAsset, false],
+    ["static-etag-weak", largeAsset, false],
+    ["static-date-current", smallAsset, false],
+    ["static-date-head", largeAsset, false],
+  ]) {
+    const length = Buffer.byteLength(content);
+    const lengthHeader = hasLength ? `content-length = "${length}"\n` : "";
     await appendFile(
       join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
-      `\ncontent-length = "${length}"\netag = 'W/"${length.toString(16)}-${modifiedAt.getTime().toString(16)}"'\nlast-modified = "${modifiedAt.toUTCString()}"\n`,
+      `\n${lengthHeader}etag = 'W/"${length.toString(16)}-${modifiedAt.getTime().toString(16)}"'\nlast-modified = "${modifiedAt.toUTCString()}"\n`,
     );
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /9\/9 cases passed/);
-  assert.match(original, /\(9\/9\)/);
+  assert.match(original, /17\/17 cases passed/);
+  assert.match(original, /\(17\/17\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /9\/9 cases passed/);
-  assert.match(native, /\(4\/9\)/);
+  assert.match(native, /17\/17 cases passed/);
+  assert.match(native, /\(5\/17\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

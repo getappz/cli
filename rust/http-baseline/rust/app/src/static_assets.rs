@@ -6,15 +6,20 @@ use std::time::UNIX_EPOCH;
 
 use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use futures_util::stream::try_unfold;
+use httpdate::HttpDate;
 use serde::Deserialize;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
 use crate::original::{self, Original};
+
+// Use the same weak comparison as the Node asset addon.
+#[path = "../../../../asset-byte-range-rs/src/http_validators.rs"]
+mod http_validators;
 
 #[derive(Deserialize)]
 struct BuildDescription {
@@ -63,8 +68,6 @@ impl StaticAssets {
         if !matches!(*request.method(), Method::GET | Method::HEAD)
             || !request.body().is_end_stream()
             || [
-                header::IF_NONE_MATCH,
-                header::IF_MODIFIED_SINCE,
                 header::IF_MATCH,
                 header::IF_UNMODIFIED_SINCE,
                 header::IF_RANGE,
@@ -90,7 +93,7 @@ impl StaticAssets {
         relative: &str,
         mime: &HeaderValue,
         head: bool,
-        identity_only: bool,
+        headers: &HeaderMap,
     ) -> Option<Response> {
         let path = fs::canonicalize(self.root.join(relative)).await.ok()?;
         if !path.starts_with(&self.root) || !fs::metadata(&path).await.ok()?.is_file() {
@@ -99,8 +102,7 @@ impl StaticAssets {
         let file = fs::File::open(path).await.ok()?;
         let info = file.metadata().await.ok()?;
         let len = info.len();
-        // Effect defaults to a 1 KiB minimum for response compression.
-        if !info.is_file() || (len >= 1024 && !identity_only) {
+        if !info.is_file() {
             return None;
         }
         let modified = info.modified().ok()?;
@@ -109,7 +111,24 @@ impl StaticAssets {
         if since_epoch.as_secs() >= 253_402_300_800 {
             return None;
         }
-        let etag = format!("W/\"{len:x}-{:x}\"", since_epoch.as_millis());
+        let modified = HttpDate::from(modified);
+        let opaque_tag = format!("\"{len:x}-{:x}\"", since_epoch.as_millis());
+        let response = Response::builder()
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .header(header::VARY, "Accept-Encoding")
+            .header(header::ETAG, format!("W/{opaque_tag}"))
+            .header(header::LAST_MODIFIED, modified.to_string());
+        if is_not_modified(headers, &opaque_tag, modified)? {
+            return response
+                .status(StatusCode::NOT_MODIFIED)
+                .body(Body::empty())
+                .ok();
+        }
+        // Effect defaults to a 1 KiB minimum for response compression.
+        if len >= 1024 && !accepts_only_identity(headers) {
+            return None;
+        }
         let body = if head {
             Body::empty()
         } else {
@@ -119,14 +138,9 @@ impl StaticAssets {
                 Ok::<_, io::Error>((read != 0).then_some((buffer, file)))
             }))
         };
-        Response::builder()
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .header(header::VARY, "Accept-Encoding")
+        response
             .header(header::CONTENT_TYPE, mime)
             .header(header::CONTENT_LENGTH, len)
-            .header(header::ETAG, etag)
-            .header(header::LAST_MODIFIED, httpdate::fmt_http_date(modified))
             .body(body)
             .ok()
     }
@@ -141,11 +155,36 @@ pub async fn handle_static_asset(
         return next.run(request).await;
     };
     let head = request.method() == Method::HEAD;
-    let identity_only = accepts_only_identity(request.headers());
-    match assets.response(relative, mime, head, identity_only).await {
+    match assets
+        .response(relative, mime, head, request.headers())
+        .await
+    {
         Some(response) => response,
         None => next.run(request).await,
     }
+}
+
+fn is_not_modified(headers: &HeaderMap, opaque_tag: &str, modified: HttpDate) -> Option<bool> {
+    let has_etag = headers.contains_key(header::IF_NONE_MATCH);
+    let name = if has_etag {
+        header::IF_NONE_MATCH
+    } else {
+        header::IF_MODIFIED_SINCE
+    };
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Some(false);
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let value = value.to_str().ok()?;
+    if has_etag {
+        return Some(http_validators::matches_static_etag(value, opaque_tag));
+    }
+    let date: HttpDate = value.parse().ok()?;
+    // Node accepts additional date forms, so leave those to the original handler.
+    (date.to_string() == value).then_some(modified <= date)
 }
 
 fn safe_asset_path(path: &str) -> bool {
@@ -159,7 +198,7 @@ fn safe_asset_path(path: &str) -> bool {
     })
 }
 
-fn accepts_only_identity(headers: &header::HeaderMap) -> bool {
+fn accepts_only_identity(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
@@ -194,5 +233,34 @@ mod tests {
         assert!(accepts_only_identity(&headers));
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         assert!(!accepts_only_identity(&headers));
+    }
+
+    #[test]
+    fn weak_etags_and_canonical_dates_follow_original_precedence() {
+        let mut headers = header::HeaderMap::new();
+        let current = "Sat, 03 Feb 2001 04:05:06 GMT";
+        let modified = current.parse::<httpdate::HttpDate>().unwrap();
+        let opaque_tag = "\"123-abc\"";
+        assert_eq!(is_not_modified(&headers, opaque_tag, modified), Some(false));
+        headers.insert(header::IF_MODIFIED_SINCE, HeaderValue::from_static(current));
+        assert_eq!(is_not_modified(&headers, opaque_tag, modified), Some(true));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
+        assert_eq!(is_not_modified(&headers, opaque_tag, modified), Some(false));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"other\", w/\"123-abc\""),
+        );
+        assert_eq!(is_not_modified(&headers, opaque_tag, modified), Some(true));
+        headers.append(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"duplicate\""),
+        );
+        assert_eq!(is_not_modified(&headers, opaque_tag, modified), None);
+        headers.remove(header::IF_NONE_MATCH);
+        headers.insert(
+            header::IF_MODIFIED_SINCE,
+            HeaderValue::from_static("2001-02-03T04:05:06Z"),
+        );
+        assert_eq!(is_not_modified(&headers, opaque_tag, modified), None);
     }
 }

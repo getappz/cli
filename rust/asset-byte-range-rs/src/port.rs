@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "http_validators.rs"]
+mod http_validators;
+
+use http_validators::trim_header;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 
@@ -125,18 +129,7 @@ pub fn download_content_disposition(file_name: String) -> String {
 }
 
 pub fn matches_static_etag(if_none_match: String, opaque_tag: String) -> bool {
-    if_none_match.split(',').any(|value| {
-        let candidate = trim_header(value);
-        let candidate_tag = candidate
-            .strip_prefix("W/")
-            .or_else(|| candidate.strip_prefix("w/"))
-            .unwrap_or(candidate);
-        candidate == "*" || (!opaque_tag.is_empty() && candidate_tag == opaque_tag)
-    })
-}
-
-fn trim_header(value: &str) -> &str {
-    value.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+    http_validators::matches_static_etag(&if_none_match, &opaque_tag)
 }
 
 pub fn immutable_manifest_assets(source: String) -> Value {

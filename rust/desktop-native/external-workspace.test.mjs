@@ -177,7 +177,9 @@ async function browseExisting(origin, token, expected, firstThread, secondThread
   });
   let exit;
   try {
-    assert.deepEqual(await bridge.next("ready"), { mode: "existing", origin, canUpload: false });
+    const { draftScope, ...ready } = await bridge.next("ready");
+    assert.match(draftScope, /^[0-9a-f]{64}$/);
+    assert.deepEqual(ready, { mode: "existing", origin, canUpload: false });
     assert.deepEqual(await bridge.next("workspace"), { ...expected, selectedThreadId: null });
 
     bridge.send("select", firstThread);

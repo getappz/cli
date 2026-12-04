@@ -3,6 +3,8 @@
 {"name":"anonymous-session-head","method":"HEAD","path":"/api/auth/session"}
 {"name":"anonymous-session-query","method":"GET","path":"/api/auth/session?migration=1","headers":{"accept-encoding":"br, gzip, deflate"}}
 {"name":"anonymous-session-with-origin","method":"GET","path":"/api/auth/session","headers":{"origin":"https://browser.example"}}
+{"name":"anonymous-session-origin-head","method":"HEAD","path":"/api/auth/session","headers":{"origin":"https://browser.example"}}
+{"name":"anonymous-session-empty-origin","method":"GET","path":"/api/auth/session","headers":{"origin":""}}
 {"name":"session-with-unrecognized-cookie","method":"GET","path":"/api/auth/session","headers":{"cookie":"migration-test=none"}}
 {"name":"anonymous-websocket-ticket","method":"POST","path":"/api/auth/websocket-ticket","headers":{"content-type":"application/json"},"body":"{}"}
 {"name":"missing-api-route","method":"GET","path":"/api/migration-route-does-not-exist"}

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -81,28 +81,40 @@ fn browser_preflight(request: &Request, origins: &[String]) -> Option<Response> 
     if !origins.is_empty() {
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
-    if origins.is_empty() || !request.headers().contains_key(header::ORIGIN) {
-        headers.insert(
+    apply_browser_origin(headers, request.headers(), origins)?;
+    Some(response)
+}
+
+pub fn apply_browser_origin(
+    response: &mut HeaderMap,
+    request: &HeaderMap,
+    origins: &[String],
+) -> Option<()> {
+    if origins.is_empty() || !request.contains_key(header::ORIGIN) {
+        response.insert(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("*"),
         );
-    } else {
-        let mut request_origins = request.headers().get_all(header::ORIGIN).iter();
-        let origin = request_origins.next()?;
-        // The Node transport combines repeated Origin headers and decodes non-ASCII values.
-        if request_origins.next().is_some() {
-            return None;
-        }
-        let value = origin.to_str().ok()?;
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
-            HeaderValue::from_static("true"),
-        );
-        if origins.iter().any(|allowed| allowed == value) {
-            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
-        }
+        response.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        return Some(());
     }
-    Some(response)
+    let mut request_origins = request.get_all(header::ORIGIN).iter();
+    let origin = request_origins.next()?;
+    // The Node transport combines repeated Origin headers and decodes non-ASCII values.
+    if request_origins.next().is_some() {
+        return None;
+    }
+    let value = origin.to_str().ok()?;
+    response.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    if origins.iter().any(|allowed| allowed == value) {
+        response.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    } else {
+        response.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    }
+    Some(())
 }
 
 #[cfg(test)]

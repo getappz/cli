@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::original::Original;
+use crate::{cors, original::Original};
 
 pub const PATH: &str = "/api/auth/session";
 
@@ -15,10 +15,14 @@ pub struct AnonymousSession {
     original: Original,
     body: Bytes,
     headers: HeaderMap,
+    browser_origins: Option<Arc<[String]>>,
 }
 
 impl AnonymousSession {
-    pub async fn load(original: Original) -> Option<Arc<Self>> {
+    pub async fn load(
+        original: Original,
+        browser_origins: Option<Arc<[String]>>,
+    ) -> Option<Arc<Self>> {
         if std::env::var_os("RUST_ANYTHING_UNIT_ANONYMOUS_SESSION").as_deref()
             == Some("original".as_ref())
         {
@@ -32,6 +36,7 @@ impl AnonymousSession {
             original,
             body,
             headers,
+            browser_origins,
         }))
     }
 }
@@ -77,6 +82,13 @@ pub async fn handle_anonymous_session(
     if !eligible(&request) || !session.original.is_running() {
         return next.run(request).await;
     }
+    let Some(headers) = headers_for_request(
+        &session.headers,
+        request.headers(),
+        session.browser_origins.as_deref(),
+    ) else {
+        return next.run(request).await;
+    };
 
     let body = if request.method() == Method::HEAD {
         Body::empty()
@@ -84,8 +96,20 @@ pub async fn handle_anonymous_session(
         Body::from(session.body.clone())
     };
     let mut response = Response::new(body);
-    response.headers_mut().clone_from(&session.headers);
+    *response.headers_mut() = headers;
     response
+}
+
+fn headers_for_request(
+    probe_headers: &HeaderMap,
+    request_headers: &HeaderMap,
+    browser_origins: Option<&[String]>,
+) -> Option<HeaderMap> {
+    let mut headers = probe_headers.clone();
+    if request_headers.contains_key(header::ORIGIN) {
+        cors::apply_browser_origin(&mut headers, request_headers, browser_origins?)?;
+    }
+    Some(headers)
 }
 
 fn eligible(request: &Request) -> bool {
@@ -97,7 +121,6 @@ fn eligible(request: &Request) -> bool {
             header::AUTHORIZATION,
             header::COOKIE,
             HeaderName::from_static("dpop"),
-            header::ORIGIN,
             header::EXPECT,
             header::UPGRADE,
         ]
@@ -122,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn admits_only_credential_free_originless_session_reads() {
+    fn admits_only_credential_free_session_reads() {
         assert!(eligible(&request(Method::GET, PATH)));
         assert!(eligible(&request(
             Method::HEAD,
@@ -133,7 +156,6 @@ mod tests {
         for name in [
             header::AUTHORIZATION,
             header::COOKIE,
-            header::ORIGIN,
             HeaderName::from_static("dpop"),
         ] {
             let mut req = request(Method::GET, PATH);
@@ -157,5 +179,30 @@ mod tests {
         assert!(!is_anonymous_body(
             br#"{"authenticated":false,"auth":null}"#
         ));
+    }
+
+    #[test]
+    fn development_session_headers_replace_the_probe_wildcard() {
+        let mut probe = HeaderMap::new();
+        probe.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+        probe.insert(header::VARY, "Accept-Encoding, Origin".parse().unwrap());
+        let origins = ["https://dev.example".to_owned()];
+        for (origin, expected) in [
+            ("https://dev.example", Some("https://dev.example")),
+            ("https://other.example", None),
+        ] {
+            let mut request = HeaderMap::new();
+            request.insert(header::ORIGIN, origin.parse().unwrap());
+            let headers = headers_for_request(&probe, &request, Some(&origins)).unwrap();
+            assert_eq!(headers[header::VARY], "Accept-Encoding, Origin");
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+            assert_eq!(
+                headers
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .map(|value| value.to_str().unwrap()),
+                expected,
+            );
+            assert!(headers_for_request(&probe, &request, None).is_none());
+        }
     }
 }

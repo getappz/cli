@@ -95,6 +95,18 @@ try {
   );
   assert.equal(await anonymousHead.text(), "");
 
+  for (const [origin, allowedOrigin] of [
+    ["https://configured.example", "https://configured.example"],
+    ["https://browser.example", null],
+    ["", null],
+  ]) {
+    const browserSession = await fetch(`${http}/api/auth/session`, { headers: { origin } });
+    assert.equal(browserSession.status, 200);
+    assert.equal(browserSession.headers.get("access-control-allow-credentials"), "true");
+    assert.equal(browserSession.headers.get("access-control-allow-origin"), allowedOrigin);
+    assert.deepEqual(await browserSession.json(), anonymousState);
+  }
+
   const session = await fetch(`${http}/api/auth/browser-session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -109,7 +121,7 @@ try {
   await session.body?.cancel();
 
   const authenticated = await fetch(`${http}/api/auth/session`, {
-    headers: { cookie: cookie.split(";", 1)[0] },
+    headers: { cookie: cookie.split(";", 1)[0], origin: "https://configured.example" },
   });
   assert.equal(authenticated.status, 200);
   const authenticatedState = await authenticated.json();

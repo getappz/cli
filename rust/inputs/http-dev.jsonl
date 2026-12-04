@@ -7,3 +7,8 @@
 {"name":"empty-origin","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop"}}
 {"name":"originless","method":"OPTIONS","path":"/api/auth/session"}
 {"name":"mcp-origin","method":"OPTIONS","path":"/mcp?migration=1","headers":{"origin":"http://xn--bcher-kva.example","access-control-request-method":"POST"}}
+{"name":"session-vite-origin","method":"GET","path":"/api/auth/session","headers":{"origin":"http://xn--bcher-kva.example"}}
+{"name":"session-configured-origin-head","method":"HEAD","path":"/api/auth/session","headers":{"origin":"https://configured.example"}}
+{"name":"session-denied-origin","method":"GET","path":"/api/auth/session","headers":{"origin":"https://browser.example"}}
+{"name":"session-empty-origin","method":"GET","path":"/api/auth/session","headers":{"origin":""}}
+{"name":"session-originless","method":"GET","path":"/api/auth/session"}

@@ -15,7 +15,9 @@
   },
   "recorded": [
     "anonymous-session",
+    "anonymous-session-empty-origin",
     "anonymous-session-head",
+    "anonymous-session-origin-head",
     "anonymous-session-query",
     "anonymous-session-with-origin",
     "anonymous-websocket-ticket",

@@ -13,13 +13,16 @@ async fn main() {
     original::report_fallbacks();
     let original = original::Original::start().await;
     let mut app = units::router().with_state(original.clone());
-    if let Some(anonymous_session) = session::AnonymousSession::load(original.clone()).await {
+    let browser_origins = cors::browser_origins().await;
+    if let Some(anonymous_session) =
+        session::AnonymousSession::load(original.clone(), browser_origins.clone()).await
+    {
         app = app.layer(axum::middleware::from_fn_with_state(
             anonymous_session,
             session::handle_anonymous_session,
         ));
     }
-    if let Some(origins) = cors::browser_origins().await {
+    if let Some(origins) = browser_origins {
         app = app.layer(axum::middleware::from_fn_with_state(
             origins,
             cors::handle_preflight,

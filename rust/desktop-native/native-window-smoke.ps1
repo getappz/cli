@@ -58,7 +58,6 @@ function Close-Client {
 }
 $draftText = "Unsent restart check $([guid]::NewGuid())"
 try {
-    [void](Wait-Control 'Local workspace')
     $add = Wait-Control 'Add project'
     $add.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Folder on the connected server')
@@ -68,8 +67,11 @@ try {
     [void](Wait-Control 'Folder on the connected server' -Absent)
     $settings = Wait-Control 'Settings'
     $settings.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    [void](Wait-Control 'Appearance on this device')
-    $back = Wait-Control 'Back to workspace'
+    [void](Wait-Control 'Confirmations')
+    $appearance = Wait-Control 'Appearance'
+    $appearance.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    [void](Wait-Control 'Color scheme')
+    $back = Wait-Control 'Close settings'
     $back.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     [void](Wait-Control 'Add project')
     [void](Wait-Control 'What should we work on?')
@@ -96,7 +98,7 @@ try {
 if ($DraftRestore) {
     $client = [Diagnostics.Process]::Start($launch)
     try {
-        [void](Wait-Control 'Local workspace')
+        [void](Wait-Control 'Add project')
         $newThread = Wait-Control 'New thread'
         $newThread.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         [void](Wait-Control 'No project')

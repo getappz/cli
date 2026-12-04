@@ -59,6 +59,12 @@ const unlistedAssets = [
   ["/manifest.webmanifest", "application/manifest+json", '{"name":"Fixture"}'],
   ["/third-party-licenses.json", "application/json", '{"licenses":[]}'],
   ["/settings/custom.js", "text/javascript", "console.log('custom settings asset');\n"],
+  [
+    "/.well-known/apple-app-site-association.json",
+    "application/json",
+    '{"applinks":{"details":[]}}',
+  ],
+  ["/.well-known/assetlinks.json", "application/json", "[]"],
 ];
 const exec = promisify(execFile);
 const indexAtHigherPriority = join(repo, "apps", "server", "src", "client", "index.html");
@@ -253,8 +259,21 @@ async function checkLiveAssets(replayDir, mode) {
     assert.equal(projectFile.statusCode, 200);
     assert.equal(projectFile.headers["content-type"], "text/plain");
     assert.equal((await buffer(projectFile)).toString(), "existing project file\n");
+    const discoveryPaths = [
+      "/.well-known/t3/environment",
+      "/.well-known/oauth-authorization-server",
+    ];
+    for (const path of discoveryPaths) {
+      const discovery = await request(path, { "accept-encoding": "identity" });
+      assert.equal(discovery.statusCode, 200, path);
+      assert.match(discovery.headers["content-type"], /^application\/json\b/, path);
+      await buffer(discovery);
+    }
     if (mode === "rust") {
-      assert.equal(await readFile(fallbackLog, "utf8"), "GET /projects/fixture.txt\n");
+      assert.equal(
+        await readFile(fallbackLog, "utf8"),
+        ["/projects/fixture.txt", ...discoveryPaths].map((path) => `GET ${path}\n`).join(""),
+      );
     }
   } finally {
     child.kill();
@@ -266,6 +285,7 @@ try {
   await mkdirFixture(dist);
   await mkdirFixture(join(dist, "assets"));
   await mkdirFixture(join(dist, ".vite"));
+  await mkdirFixture(join(dist, ".well-known"));
   await mkdirFixture(join(dist, "settings"));
   await mkdirFixture(join(dist, "settings", "about"));
   await mkdirFixture(join(dist, "threads"));
@@ -380,11 +400,11 @@ try {
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /47\/47 cases passed/);
-  assert.match(original, /\(47\/47\)/);
+  assert.match(original, /49\/49 cases passed/);
+  assert.match(original, /\(49\/49\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /47\/47 cases passed/);
-  assert.match(native, /\(4\/47\)/);
+  assert.match(native, /49\/49 cases passed/);
+  assert.match(native, /\(4\/49\)/);
   process.stdout.write(native);
 } finally {
   for (const path of files.reverse()) await unlink(path);

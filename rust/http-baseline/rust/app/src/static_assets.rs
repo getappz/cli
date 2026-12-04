@@ -75,7 +75,7 @@ impl StaticAssets {
         let public_files = build
             .public_files
             .into_iter()
-            .filter(|(path, _)| safe_file_segment(path))
+            .filter(|(path, _)| safe_public_path(path))
             .filter_map(|(path, mime)| {
                 let mime = if mime == "text/html" {
                     HeaderValue::from_static(HTML_MIME)
@@ -382,6 +382,13 @@ fn safe_asset_path(path: &str) -> bool {
         .is_some_and(|path| path.split('/').all(safe_file_segment))
 }
 
+fn safe_public_path(path: &str) -> bool {
+    if let Some(name) = path.strip_prefix(".well-known/") {
+        return name.ends_with(".json") && safe_file_segment(name);
+    }
+    safe_file_segment(path)
+}
+
 fn safe_file_segment(part: &str) -> bool {
     !matches!(part, "" | "." | "..")
         && part
@@ -554,6 +561,10 @@ mod tests {
         assert!(safe_file_segment("manifest.webmanifest"));
         assert!(!safe_file_segment("api/report.json"));
         assert!(!safe_file_segment("..\\favicon.ico"));
+        assert!(safe_public_path(".well-known/assetlinks.json"));
+        assert!(!safe_public_path(".well-known/t3/environment"));
+        assert!(!safe_public_path(".well-known/oauth-authorization-server"));
+        assert!(!safe_public_path(".well-known/../assetlinks.json"));
     }
 
     #[test]

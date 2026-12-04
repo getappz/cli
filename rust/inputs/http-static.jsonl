@@ -45,3 +45,5 @@
 {"name":"static-repository-project-page","method":"GET","path":"/projects/github.com%2Ft3tools%2Ft3code","headers":{"accept-encoding":"identity"}}
 {"name":"static-draft-page","method":"GET","path":"/draft/f617bee0-fb33-43a1-8910-c69c9c7a1cf9","headers":{"accept-encoding":"identity"}}
 {"name":"static-linked-page-head","method":"HEAD","path":"/linked/v/e/t/","headers":{"accept-encoding":"identity","if-none-match":"*"}}
+{"name":"static-apple-association","method":"GET","path":"/.well-known/apple-app-site-association.json","headers":{"accept-encoding":"identity"}}
+{"name":"static-android-association-head","method":"HEAD","path":"/.well-known/assetlinks.json","headers":{"accept-encoding":"identity"}}

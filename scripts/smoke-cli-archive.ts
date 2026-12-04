@@ -178,15 +178,40 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   const httpClient = yield* HttpClient.HttpClient;
   const origin = `http://127.0.0.1:${String(port)}`;
   const environmentPath = "/.well-known/t3/environment";
+  const associationPaths = [
+    "/.well-known/apple-app-site-association.json",
+    "/.well-known/assetlinks.json",
+  ];
+  const associationFiles = yield* Effect.forEach(associationPaths, (pathname) =>
+    fs
+      .readFileString(path.join(contentDir, "client", pathname.slice(1)))
+      .pipe(Effect.map((body) => [pathname, body] as const)),
+  );
+  const readFallbacks = fs.readFileString(fallbackLog).pipe(Effect.orElseSucceed(() => ""));
   // Probes can hang during server initialization; bound each request as SSH readiness does.
-  const probe = (pathname: string) =>
+  const probe = (pathname: string, expectedJson?: string) =>
     httpClient.execute(HttpClientRequest.get(`${origin}${pathname}`)).pipe(
-      Effect.map((response) => response.status === 200),
+      Effect.flatMap((response) => {
+        if (response.status !== 200) return Effect.succeed(false);
+        if (expectedJson === undefined) return Effect.succeed(true);
+        return response.text.pipe(Effect.map((body) => body === expectedJson));
+      }),
       Effect.timeout(Duration.seconds(2)),
       Effect.orElseSucceed(() => false),
     );
+  const probeAssociations = Effect.gen(function* () {
+    const before = yield* readFallbacks;
+    for (const [pathname, body] of associationFiles) {
+      if (!(yield* probe(pathname, body))) return false;
+    }
+    return (yield* readFallbacks) === before;
+  });
   const pollUntilReady = Effect.gen(function* () {
-    while (!(yield* probe("/")) || !(yield* probe(environmentPath))) {
+    while (
+      !(yield* probe("/")) ||
+      !(yield* probe(environmentPath)) ||
+      !(yield* probeAssociations)
+    ) {
       yield* Effect.sleep(Duration.millis(250));
     }
     return true;
@@ -204,10 +229,10 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   if (!ready) {
     return yield* new CliArchiveSmokeError({
       step: "serving from the extracted archive",
-      detail: `did not get HTTP 200 from both / and ${environmentPath} within 30s\n${stdout}${stderr}`,
+      detail: `did not get HTTP 200 from / and ${environmentPath} and both app association files through Rust within 30s\n${stdout}${stderr}`,
     });
   }
-  const fallbacks = yield* fs.readFileString(fallbackLog).pipe(Effect.orElseSucceed(() => ""));
+  const fallbacks = yield* readFallbacks;
   if (!fallbacks.split(/\r?\n/).includes(`GET ${environmentPath}`)) {
     return yield* new CliArchiveSmokeError({
       step: "checking the Rust frontend",

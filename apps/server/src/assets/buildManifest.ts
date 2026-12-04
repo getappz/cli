@@ -27,6 +27,8 @@ export const describeStaticBuild = Effect.fnUntraced(function* (root: string | u
   });
   // The Rust middleware runs before app routing and needs exact static URLs.
   const publicFiles = [
+    ".well-known/apple-app-site-association.json",
+    ".well-known/assetlinks.json",
     "apple-touch-icon.png",
     "epub-preview.html",
     "favicon-16x16.png",

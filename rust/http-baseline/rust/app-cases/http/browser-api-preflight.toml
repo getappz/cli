@@ -1,0 +1,17 @@
+[request]
+method = "OPTIONS"
+path = "/api/auth/session"
+
+[request.headers]
+access-control-request-headers = "authorization,dpop,x-t3-orchestration-protocol"
+access-control-request-method = "GET"
+origin = "https://browser.example"
+
+[response]
+status = 204
+
+[response.headers]
+access-control-allow-headers = "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol"
+access-control-allow-methods = "GET, POST, OPTIONS"
+access-control-allow-origin = "*"
+access-control-max-age = "600"

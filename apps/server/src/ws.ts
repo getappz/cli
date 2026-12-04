@@ -227,7 +227,7 @@ import {
   chatAttachmentStableKey,
   createDeterministicAttachmentId,
 } from "./attachmentStore.ts";
-import { parseBase64DataUrl } from "./imageMime.ts";
+import { parseBase64DataUrl } from "./imageMimeNative.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";

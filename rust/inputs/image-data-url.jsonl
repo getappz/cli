@@ -1,0 +1,38 @@
+{"fn":"parseBase64DataUrl","args":["data:image/png;charset=utf-8;base64,SGVsbG8="]}
+{"fn":"parseBase64DataUrl","args":["DATA:IMAGE/JPEG;BASE64,SGVsbA=="]}
+{"fn":"parseBase64DataUrl","args":["data:image/svg+xml;base64,SGVsbG8h"]}
+{"fn":"parseBase64DataUrl","args":["data:; image/png ;;base64;;,SGVs\tbG8=\n"]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs\nbG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs\fbG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs\rbG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs bG8="]}
+{"fn":"parseBase64DataUrl","args":["\ufeffDATA:\u00a0IMAGE/PNG\u2028;Base64,SGVsbG8=\u2003"]}
+{"fn":"parseBase64DataUrl","args":["data:image/ΟΣ;base64,ZA=="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs\u000bbG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs\u00a0bG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs\u2003bG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs!bG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs,bG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGV=bG8="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,===="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVsbG8"]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,\t \n"]}
+{"fn":"parseBase64DataUrl","args":["data:image/png,ZA=="]}
+{"fn":"parseBase64DataUrl","args":["data:;base64,ZA=="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64;other,ZA=="]}
+{"fn":"parseBase64DataUrl","args":["data:image/png;base64,SGVs_bG8"]}
+{"fn":"inferImageExtension","args":[{"mimeType":"IMAGE/TIFF","fileName":"photo.jpg"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"image/tiff; profile=1","fileName":"photo.jpg"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":" image/tiff ","fileName":"photo.tif"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":" IMAGE/PNG ; profile=1","fileName":"photo.webp"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"image/jpg; profile=1"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"image/vnd.microsoft.icon","fileName":"photo.ICO"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"image/x-icon"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"image/svg+xml; charset=utf-8","fileName":"photo.jpg"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"application/octet-stream","fileName":"photo.htm"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"application/octet-stream","fileName":" C:\\dir\\a.b.HeIf \n"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"constructor"}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"unknown","fileName":null}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"unknown","fileName":7}]}
+{"fn":"inferImageExtension","args":[{"mimeType":"image/png","fileName":7}]}
+{"fn":"inferImageExtension","args":[{"fileName":"image.png"}]}

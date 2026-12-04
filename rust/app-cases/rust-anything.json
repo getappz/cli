@@ -1,0 +1,20 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "t3-migration-baseline",
+  "run": [
+    "node",
+    "apps/server/src/bin.ts"
+  ],
+  "timeout_secs": 35,
+  "recorded": [
+    "version",
+    "version-short",
+    "version-explicit-true",
+    "serve-version",
+    "serve-version-short",
+    "help-takes-precedence-over-version",
+    "help",
+    "serve-help",
+    "serve-invalid-port"
+  ]
+}

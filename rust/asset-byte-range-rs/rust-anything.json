@@ -1,0 +1,36 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "D:\\workspace\\appz-cli\\t3code",
+  "unit": "apps/server/src/assets/assetByteRange.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "asset-byte-range-rs",
+  "exports": [
+    {
+      "name": "assetByteRange",
+      "file": "apps/server/src/assets/assetByteRange.ts",
+      "line": 1,
+      "params": [
+        {
+          "name": "header",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "size",
+          "ts_type": "bigint",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

@@ -1,0 +1,223 @@
+use std::ffi::OsString;
+use std::io::Write;
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header, uri};
+use axum::response::{IntoResponse, Response};
+use hyper::body::Incoming;
+use hyper::upgrade::{OnUpgrade, on};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+
+#[cfg(test)]
+#[path = "streaming_tests.rs"]
+mod streaming_tests;
+
+const ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
+    Some(root) => root,
+    None => concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
+};
+const RUN: &[&str] = &["node", "launch-original.mjs", "{port}"];
+const FALLBACK_LOG: &str = "RUST_ANYTHING_FALLBACK_LOG";
+
+fn resolve(word: &str, port: u16) -> OsString {
+    let word = word.replace("{port}", &port.to_string());
+    if word.starts_with('-') {
+        return word.into();
+    }
+    let path = Path::new(ROOT).join(&word);
+    let looks_like_path = word.contains('/') || word.contains('\\') || path.is_file();
+    if looks_like_path && path.exists() {
+        return std::path::absolute(&path).unwrap_or(path).into_os_string();
+    }
+    word.into()
+}
+
+fn log() -> Option<std::fs::File> {
+    let path = std::env::var_os(FALLBACK_LOG)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+/// Tells `rust-anything app replay` this build counts its fallbacks, even when it makes none.
+pub fn report_fallbacks() {
+    let _ = log();
+}
+
+/// The original server, started on a free port of its own.
+#[derive(Clone)]
+pub struct Original {
+    authority: uri::Authority,
+    client: Client<HttpConnector, Body>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Original {
+    pub async fn start() -> Self {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .expect("a free port");
+        let (program, rest) = RUN.split_first().expect("the original's command");
+        let mut child = Command::new(resolve(program, port))
+            .args(rest.iter().map(|w| resolve(w, port)))
+            .args(std::env::args_os().skip(1))
+            .current_dir(ROOT)
+            .env("PORT", port.to_string())
+            .env_remove(FALLBACK_LOG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("starting the original");
+        let deadline = Instant::now() + Duration::from_secs(170);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("the original exited ({status}) before listening on port {port}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the original did not listen on port {port}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Self::for_port(port, Some(child))
+    }
+
+    fn for_port(port: u16, child: Option<Child>) -> Self {
+        Self {
+            authority: format!("127.0.0.1:{port}")
+                .parse()
+                .expect("a loopback address"),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+            child: Arc::new(Mutex::new(child)),
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Sends the request to the original and passes its answer through. Each call is one fallback.
+pub async fn proxy(State(original): State<Original>, mut req: Request) -> Response {
+    let websocket = req
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let upgrade = websocket.then(|| on(&mut req));
+    if let Some(mut file) = log() {
+        let _ = writeln!(file, "{} {}", req.method(), req.uri().path());
+    }
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or("/", uri::PathAndQuery::as_str);
+    let Ok(uri) = Uri::builder()
+        .scheme("http")
+        .authority(original.authority.clone())
+        .path_and_query(target)
+        .build()
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    *req.uri_mut() = uri;
+    *req.version_mut() = Version::HTTP_11;
+    req.headers_mut().remove(header::HOST);
+    strip_connection_headers(req.headers_mut(), websocket);
+
+    match original.client.request(req).await {
+        Ok(answer) if answer.status() == StatusCode::SWITCHING_PROTOCOLS => match upgrade {
+            Some(downstream) => relay_websocket(answer, downstream),
+            None => StatusCode::BAD_GATEWAY.into_response(),
+        },
+        Ok(mut answer) => {
+            strip_connection_headers(answer.headers_mut(), false);
+            answer.map(Body::new)
+        }
+        Err(_) => (
+            StatusCode::BAD_GATEWAY,
+            "front door: the original did not answer",
+        )
+            .into_response(),
+    }
+}
+
+fn strip_connection_headers(headers: &mut HeaderMap, websocket: bool) {
+    let connection_headers: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
+        .collect();
+    for name in connection_headers {
+        if !websocket || name != header::UPGRADE {
+            headers.remove(name);
+        }
+    }
+    for name in [
+        header::CONNECTION,
+        header::TRANSFER_ENCODING,
+        header::TE,
+        header::PROXY_AUTHENTICATE,
+        header::PROXY_AUTHORIZATION,
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+    ] {
+        headers.remove(name);
+    }
+    if websocket {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    } else {
+        headers.remove(header::UPGRADE);
+    }
+}
+
+fn relay_websocket(mut answer: hyper::Response<Incoming>, downstream: OnUpgrade) -> Response {
+    strip_connection_headers(answer.headers_mut(), true);
+    let upstream = on(&mut answer);
+    tokio::spawn(async move {
+        if let Ok((upstream, downstream)) = tokio::try_join!(upstream, downstream) {
+            let _ = tokio::io::copy_bidirectional(
+                &mut TokioIo::new(upstream),
+                &mut TokioIo::new(downstream),
+            )
+            .await;
+        }
+    });
+    answer.map(|_| Body::empty())
+}
+
+/// Ctrl-C or SIGTERM: stop taking requests and finish the open ones.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("a SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

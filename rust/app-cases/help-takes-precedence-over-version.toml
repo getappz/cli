@@ -1,0 +1,4 @@
+bin.name = "t3-migration-baseline"
+args = ["--help", "--version"]
+status.code = 0
+fs.sandbox = true

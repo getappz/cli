@@ -1,0 +1,13 @@
+{
+  "schema": "rust-anything/front-door@1",
+  "name": "t3-migration-baseline",
+  "commands": [],
+  "units": [],
+  "kind": "http",
+  "routes": [
+    "GET /api/auth/session",
+    "POST /api/auth/websocket-ticket",
+    "GET /.well-known/t3/environment",
+    "GET /api/migration-route-does-not-exist"
+  ]
+}

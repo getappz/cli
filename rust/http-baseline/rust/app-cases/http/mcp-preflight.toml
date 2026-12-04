@@ -1,0 +1,10 @@
+[request]
+method = "OPTIONS"
+path = "/mcp?migration=1"
+
+[request.headers]
+access-control-request-method = "POST"
+origin = "https://browser.example"
+
+[response]
+status = 403

@@ -1,0 +1,8 @@
+{"name":"environment-descriptor","method":"GET","path":"/.well-known/t3/environment"}
+{"name":"anonymous-session","method":"GET","path":"/api/auth/session"}
+{"name":"anonymous-websocket-ticket","method":"POST","path":"/api/auth/websocket-ticket","headers":{"content-type":"application/json"},"body":"{}"}
+{"name":"missing-api-route","method":"GET","path":"/api/migration-route-does-not-exist"}
+{"name":"browser-api-preflight","method":"OPTIONS","path":"/api/auth/session","headers":{"origin":"https://browser.example","access-control-request-method":"GET","access-control-request-headers":"authorization,dpop,x-t3-orchestration-protocol"}}
+{"name":"originless-preflight","method":"OPTIONS","path":"/.well-known/t3/environment"}
+{"name":"unknown-route-preflight","method":"OPTIONS","path":"/api/migration-route-does-not-exist","headers":{"origin":"null","access-control-request-method":"PATCH","access-control-request-headers":"x-custom"}}
+{"name":"mcp-preflight","method":"OPTIONS","path":"/mcp?migration=1","headers":{"origin":"https://browser.example","access-control-request-method":"POST"}}

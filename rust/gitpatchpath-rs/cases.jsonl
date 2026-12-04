@@ -1,0 +1,460 @@
+{"fn":"quoteGitPatchPath","args":[".leading"],"ok":".leading"}
+{"fn":"quoteGitPatchPath","args":["a"],"ok":"a"}
+{"fn":"quoteGitPatchPath","args":["  padded  "],"ok":"  padded  "}
+{"fn":"quoteGitPatchPath","args":["ünïcödéab"],"ok":"ünïcödéab"}
+{"fn":"quoteGitPatchPath","args":["hello"],"ok":"hello"}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mix"],"ok":"emoji 👍🏽 mix"}
+{"fn":"quoteGitPatchPath","args":["é"],"ok":"é"}
+{"fn":"quoteGitPatchPath","args":["hello world"],"ok":"hello world"}
+{"fn":"quoteGitPatchPath","args":["ΣΊΣΥΦΟΣ"],"ok":"ΣΊΣΥΦΟΣ"}
+{"fn":"quoteGitPatchPath","args":[""],"ok":""}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.json"],"ok":"./x/**/*.json"}
+{"fn":"quoteGitPatchPath","args":["😀trailing."],"ok":"😀trailing."}
+{"fn":"quoteGitPatchPath","args":["ünïcödé"],"ok":"ünïcödé"}
+{"fn":"quoteGitPatchPath","args":["tab\tseparated"],"ok":"\"tab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["line1\nline2"],"ok":"\"line1\\nline2\""}
+{"fn":"quoteGitPatchPath","args":["abc"],"ok":"abc"}
+{"fn":"quoteGitPatchPath","args":["  padded  .leading"],"ok":"  padded  .leading"}
+{"fn":"quoteGitPatchPath","args":["a:b:c😀"],"ok":"a:b:c😀"}
+{"fn":"quoteGitPatchPath","args":["a😀b😀cé"],"ok":"a😀b😀cé"}
+{"fn":"quoteGitPatchPath","args":["日本語のテキスト"],"ok":"日本語のテキスト"}
+{"fn":"quoteGitPatchPath","args":["Hello World"],"ok":"Hello World"}
+{"fn":"quoteGitPatchPath","args":["a..b"],"ok":"a..b"}
+{"fn":"quoteGitPatchPath","args":[":"],"ok":":"}
+{"fn":"quoteGitPatchPath","args":["hello  padded  "],"ok":"hello  padded  "}
+{"fn":"quoteGitPatchPath","args":["trailing."],"ok":"trailing."}
+{"fn":"quoteGitPatchPath","args":["﻿bom"],"ok":"﻿bom"}
+{"fn":"quoteGitPatchPath","args":["HELLO"],"ok":"HELLO"}
+{"fn":"quoteGitPatchPath","args":["absrc/a/b.ts"],"ok":"absrc/a/b.ts"}
+{"fn":"quoteGitPatchPath","args":["a:b:cHELLO"],"ok":"a:b:cHELLO"}
+{"fn":"quoteGitPatchPath","args":["  padded  Hello World"],"ok":"  padded  Hello World"}
+{"fn":"quoteGitPatchPath","args":["key_name-1a:b:c"],"ok":"key_name-1a:b:c"}
+{"fn":"quoteGitPatchPath","args":["😀"],"ok":"😀"}
+{"fn":"quoteGitPatchPath","args":["İstanbul"],"ok":"İstanbul"}
+{"fn":"quoteGitPatchPath","args":["a:b:c"],"ok":"a:b:c"}
+{"fn":"quoteGitPatchPath","args":["ns:key.path"],"ok":"ns:key.path"}
+{"fn":"quoteGitPatchPath","args":["straßeline1\nline2"],"ok":"\"straßeline1\\nline2\""}
+{"fn":"quoteGitPatchPath","args":["a.b.c"],"ok":"a.b.c"}
+{"fn":"quoteGitPatchPath","args":["İstanbul:"],"ok":"İstanbul:"}
+{"fn":"quoteGitPatchPath","args":["straße"],"ok":"straße"}
+{"fn":"quoteGitPatchPath","args":["ab"],"ok":"ab"}
+{"fn":"quoteGitPatchPath","args":["İstanbultrailing."],"ok":"İstanbultrailing."}
+{"fn":"quoteGitPatchPath","args":["key_name-1"],"ok":"key_name-1"}
+{"fn":"quoteGitPatchPath","args":["😀{name} has {count} items"],"ok":"😀{name} has {count} items"}
+{"fn":"quoteGitPatchPath","args":["﻿bomHello World"],"ok":"﻿bomHello World"}
+{"fn":"quoteGitPatchPath","args":["  padded  abc"],"ok":"  padded  abc"}
+{"fn":"quoteGitPatchPath","args":["éİstanbul"],"ok":"éİstanbul"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} items"],"ok":"{name} has {count} items"}
+{"fn":"quoteGitPatchPath","args":["a😀b😀c"],"ok":"a😀b😀c"}
+{"fn":"quoteGitPatchPath","args":["src/a/b.ts"],"ok":"src/a/b.ts"}
+{"fn":"quoteGitPatchPath","args":["abtab\tseparated"],"ok":"\"abtab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["trailing.  padded  "],"ok":"trailing.  padded  "}
+{"fn":"quoteGitPatchPath","args":["a.b.c  padded  "],"ok":"a.b.c  padded  "}
+{"fn":"quoteGitPatchPath","args":["😀hello world"],"ok":"😀hello world"}
+{"fn":"quoteGitPatchPath","args":[":hello"],"ok":":hello"}
+{"fn":"quoteGitPatchPath","args":["﻿bom﻿bom"],"ok":"﻿bom﻿bom"}
+{"fn":"quoteGitPatchPath","args":["a😀b😀ctrailing."],"ok":"a😀b😀ctrailing."}
+{"fn":"quoteGitPatchPath","args":["ünïcödéa:b:c"],"ok":"ünïcödéa:b:c"}
+{"fn":"quoteGitPatchPath","args":["trailing.日本語のテキスト"],"ok":"trailing.日本語のテキスト"}
+{"fn":"quoteGitPatchPath","args":["Hello Worldtab\tseparated"],"ok":"\"Hello Worldtab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["HELLO:"],"ok":"HELLO:"}
+{"fn":"quoteGitPatchPath","args":["aİstanbul"],"ok":"aİstanbul"}
+{"fn":"quoteGitPatchPath","args":["HELLOa:b:c"],"ok":"HELLOa:b:c"}
+{"fn":"quoteGitPatchPath","args":["trailing.İstanbul"],"ok":"trailing.İstanbul"}
+{"fn":"quoteGitPatchPath","args":["line1\nline2a..b"],"ok":"\"line1\\nline2a..b\""}
+{"fn":"quoteGitPatchPath","args":["  padded  a:b:c"],"ok":"  padded  a:b:c"}
+{"fn":"quoteGitPatchPath","args":["  padded  ./x/**/*.json"],"ok":"  padded  ./x/**/*.json"}
+{"fn":"quoteGitPatchPath","args":["a:b:c./x/**/*.json"],"ok":"a:b:c./x/**/*.json"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} itemstrailing."],"ok":"{name} has {count} itemstrailing."}
+{"fn":"quoteGitPatchPath","args":["a..btab\tseparated"],"ok":"\"a..btab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["é😀"],"ok":"é😀"}
+{"fn":"quoteGitPatchPath","args":["abcab"],"ok":"abcab"}
+{"fn":"quoteGitPatchPath","args":[":日本語のテキスト"],"ok":":日本語のテキスト"}
+{"fn":"quoteGitPatchPath","args":["src/a/b.tsa😀b😀c"],"ok":"src/a/b.tsa😀b😀c"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} itemsé"],"ok":"{name} has {count} itemsé"}
+{"fn":"quoteGitPatchPath","args":["İstanbula.b.c"],"ok":"İstanbula.b.c"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsona"],"ok":"./x/**/*.jsona"}
+{"fn":"quoteGitPatchPath","args":["Hello World:"],"ok":"Hello World:"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} itemsa.b.c"],"ok":"{name} has {count} itemsa.b.c"}
+{"fn":"quoteGitPatchPath","args":["日本語のテキストkey_name-1"],"ok":"日本語のテキストkey_name-1"}
+{"fn":"quoteGitPatchPath","args":["İstanbul日本語のテキスト"],"ok":"İstanbul日本語のテキスト"}
+{"fn":"quoteGitPatchPath","args":["src/a/b.tsstraße"],"ok":"src/a/b.tsstraße"}
+{"fn":"quoteGitPatchPath","args":["Hello Worlda"],"ok":"Hello Worlda"}
+{"fn":"quoteGitPatchPath","args":["a..b﻿bom"],"ok":"a..b﻿bom"}
+{"fn":"quoteGitPatchPath","args":["ns:key.pathns:key.path"],"ok":"ns:key.pathns:key.path"}
+{"fn":"quoteGitPatchPath","args":["abca:b:c"],"ok":"abca:b:c"}
+{"fn":"quoteGitPatchPath","args":["abemoji 👍🏽 mix"],"ok":"abemoji 👍🏽 mix"}
+{"fn":"quoteGitPatchPath","args":["ünïcödéa.b.c"],"ok":"ünïcödéa.b.c"}
+{"fn":"quoteGitPatchPath","args":[".leadingab"],"ok":".leadingab"}
+{"fn":"quoteGitPatchPath","args":["key_name-1a.b.c"],"ok":"key_name-1a.b.c"}
+{"fn":"quoteGitPatchPath","args":["abline1\nline2"],"ok":"\"abline1\\nline2\""}
+{"fn":"quoteGitPatchPath","args":["a.b.cstraße"],"ok":"a.b.cstraße"}
+{"fn":"quoteGitPatchPath","args":["line1\nline2straße"],"ok":"\"line1\\nline2straße\""}
+{"fn":"quoteGitPatchPath","args":["abc:"],"ok":"abc:"}
+{"fn":"quoteGitPatchPath","args":["src/a/b.tsHello World"],"ok":"src/a/b.tsHello World"}
+{"fn":"quoteGitPatchPath","args":["trailing.trailing."],"ok":"trailing.trailing."}
+{"fn":"quoteGitPatchPath","args":["tab\tseparateda:b:c"],"ok":"\"tab\\tseparateda:b:c\""}
+{"fn":"quoteGitPatchPath","args":["a..bhello world"],"ok":"a..bhello world"}
+{"fn":"quoteGitPatchPath","args":["  padded  tab\tseparated"],"ok":"\"  padded  tab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["HELLOé"],"ok":"HELLOé"}
+{"fn":"quoteGitPatchPath","args":["日本語のテキスト  padded  "],"ok":"日本語のテキスト  padded  "}
+{"fn":"quoteGitPatchPath","args":["a:b:ca.b.c"],"ok":"a:b:ca.b.c"}
+{"fn":"quoteGitPatchPath","args":["😀日本語のテキスト"],"ok":"😀日本語のテキスト"}
+{"fn":"quoteGitPatchPath","args":["a😀b😀cHELLO"],"ok":"a😀b😀cHELLO"}
+{"fn":"quoteGitPatchPath","args":[":a.b.c"],"ok":":a.b.c"}
+{"fn":"quoteGitPatchPath","args":["tab\tseparatedHELLO"],"ok":"\"tab\\tseparatedHELLO\""}
+{"fn":"quoteGitPatchPath","args":["ns:key.pathtrailing."],"ok":"ns:key.pathtrailing."}
+{"fn":"quoteGitPatchPath","args":[".leading﻿bom"],"ok":".leading﻿bom"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} itemsns:key.path"],"ok":"{name} has {count} itemsns:key.path"}
+{"fn":"quoteGitPatchPath","args":["straßeünïcödé"],"ok":"straßeünïcödé"}
+{"fn":"quoteGitPatchPath","args":["ns:key.pathab"],"ok":"ns:key.pathab"}
+{"fn":"quoteGitPatchPath","args":["ns:key.pathhello"],"ok":"ns:key.pathhello"}
+{"fn":"quoteGitPatchPath","args":["hello world:"],"ok":"hello world:"}
+{"fn":"quoteGitPatchPath","args":[":﻿bom"],"ok":":﻿bom"}
+{"fn":"quoteGitPatchPath","args":["İstanbulline1\nline2"],"ok":"\"İstanbulline1\\nline2\""}
+{"fn":"quoteGitPatchPath","args":["ünïcödé😀"],"ok":"ünïcödé😀"}
+{"fn":"quoteGitPatchPath","args":[".leadingtab\tseparated"],"ok":"\".leadingtab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["HELLOHELLO"],"ok":"HELLOHELLO"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} itemssrc/a/b.ts"],"ok":"{name} has {count} itemssrc/a/b.ts"}
+{"fn":"quoteGitPatchPath","args":["😀emoji 👍🏽 mix"],"ok":"😀emoji 👍🏽 mix"}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mixhello world"],"ok":"emoji 👍🏽 mixhello world"}
+{"fn":"quoteGitPatchPath","args":["abİstanbul"],"ok":"abİstanbul"}
+{"fn":"quoteGitPatchPath","args":["a..b:"],"ok":"a..b:"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsonhello world"],"ok":"./x/**/*.jsonhello world"}
+{"fn":"quoteGitPatchPath","args":["  padded    padded  "],"ok":"  padded    padded  "}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mix.leading"],"ok":"emoji 👍🏽 mix.leading"}
+{"fn":"quoteGitPatchPath","args":["a:b:cab"],"ok":"a:b:cab"}
+{"fn":"quoteGitPatchPath","args":["a:b:c{name} has {count} items"],"ok":"a:b:c{name} has {count} items"}
+{"fn":"quoteGitPatchPath","args":["abcsrc/a/b.ts"],"ok":"abcsrc/a/b.ts"}
+{"fn":"quoteGitPatchPath","args":["hellotrailing."],"ok":"hellotrailing."}
+{"fn":"quoteGitPatchPath","args":["﻿bomstraße"],"ok":"﻿bomstraße"}
+{"fn":"quoteGitPatchPath","args":["éhello"],"ok":"éhello"}
+{"fn":"quoteGitPatchPath","args":["straßetrailing."],"ok":"straßetrailing."}
+{"fn":"quoteGitPatchPath","args":[":{name} has {count} items"],"ok":":{name} has {count} items"}
+{"fn":"quoteGitPatchPath","args":["Hello World./x/**/*.json"],"ok":"Hello World./x/**/*.json"}
+{"fn":"quoteGitPatchPath","args":["ΣΊΣΥΦΟΣ{name} has {count} items"],"ok":"ΣΊΣΥΦΟΣ{name} has {count} items"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.json.leading"],"ok":"./x/**/*.json.leading"}
+{"fn":"quoteGitPatchPath","args":["abhello"],"ok":"abhello"}
+{"fn":"quoteGitPatchPath","args":["Hello World日本語のテキスト"],"ok":"Hello World日本語のテキスト"}
+{"fn":"quoteGitPatchPath","args":["helloİstanbul"],"ok":"helloİstanbul"}
+{"fn":"quoteGitPatchPath","args":[".leading:"],"ok":".leading:"}
+{"fn":"quoteGitPatchPath","args":[":tab\tseparated"],"ok":"\":tab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["aé"],"ok":"aé"}
+{"fn":"quoteGitPatchPath","args":["  padded  a.b.c"],"ok":"  padded  a.b.c"}
+{"fn":"quoteGitPatchPath","args":[".leadinga.b.c"],"ok":".leadinga.b.c"}
+{"fn":"quoteGitPatchPath","args":["hello worldΣΊΣΥΦΟΣ"],"ok":"hello worldΣΊΣΥΦΟΣ"}
+{"fn":"quoteGitPatchPath","args":["HELLOa"],"ok":"HELLOa"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsonns:key.path"],"ok":"./x/**/*.jsonns:key.path"}
+{"fn":"quoteGitPatchPath","args":["tab\tseparateda😀b😀c"],"ok":"\"tab\\tseparateda😀b😀c\""}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mixemoji 👍🏽 mix"],"ok":"emoji 👍🏽 mixemoji 👍🏽 mix"}
+{"fn":"quoteGitPatchPath","args":["{name} has {count} itemsΣΊΣΥΦΟΣ"],"ok":"{name} has {count} itemsΣΊΣΥΦΟΣ"}
+{"fn":"quoteGitPatchPath","args":["tab\tseparatedab"],"ok":"\"tab\\tseparatedab\""}
+{"fn":"quoteGitPatchPath","args":["İstanbul.leading"],"ok":"İstanbul.leading"}
+{"fn":"quoteGitPatchPath","args":["İstanbulab"],"ok":"İstanbulab"}
+{"fn":"quoteGitPatchPath","args":["日本語のテキストHELLO"],"ok":"日本語のテキストHELLO"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsonİstanbul"],"ok":"./x/**/*.jsonİstanbul"}
+{"fn":"quoteGitPatchPath","args":["ΣΊΣΥΦΟΣΣΊΣΥΦΟΣ"],"ok":"ΣΊΣΥΦΟΣΣΊΣΥΦΟΣ"}
+{"fn":"quoteGitPatchPath","args":["﻿bom😀"],"ok":"﻿bom😀"}
+{"fn":"quoteGitPatchPath","args":[".leading./x/**/*.json"],"ok":".leading./x/**/*.json"}
+{"fn":"quoteGitPatchPath","args":["tab\tseparateda.b.c"],"ok":"\"tab\\tseparateda.b.c\""}
+{"fn":"quoteGitPatchPath","args":["src/a/b.tssrc/a/b.ts"],"ok":"src/a/b.tssrc/a/b.ts"}
+{"fn":"quoteGitPatchPath","args":["﻿bomkey_name-1"],"ok":"﻿bomkey_name-1"}
+{"fn":"quoteGitPatchPath","args":[":key_name-1"],"ok":":key_name-1"}
+{"fn":"quoteGitPatchPath","args":["😀ab"],"ok":"😀ab"}
+{"fn":"quoteGitPatchPath","args":["abünïcödé"],"ok":"abünïcödé"}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mixa:b:c"],"ok":"emoji 👍🏽 mixa:b:c"}
+{"fn":"quoteGitPatchPath","args":["tab\tseparated{name} has {count} items"],"ok":"\"tab\\tseparated{name} has {count} items\""}
+{"fn":"quoteGitPatchPath","args":["key_name-1abc"],"ok":"key_name-1abc"}
+{"fn":"quoteGitPatchPath","args":["aba..b"],"ok":"aba..b"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsonabc"],"ok":"./x/**/*.jsonabc"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsonhello"],"ok":"./x/**/*.jsonhello"}
+{"fn":"quoteGitPatchPath","args":["helloHELLO"],"ok":"helloHELLO"}
+{"fn":"quoteGitPatchPath","args":["trailing.a😀b😀c"],"ok":"trailing.a😀b😀c"}
+{"fn":"quoteGitPatchPath","args":["a..b./x/**/*.json"],"ok":"a..b./x/**/*.json"}
+{"fn":"quoteGitPatchPath","args":["line1\nline2a😀b😀c"],"ok":"\"line1\\nline2a😀b😀c\""}
+{"fn":"quoteGitPatchPath","args":["a..bline1\nline2"],"ok":"\"a..bline1\\nline2\""}
+{"fn":"quoteGitPatchPath","args":["abcé"],"ok":"abcé"}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mixtab\tseparated"],"ok":"\"emoji 👍🏽 mixtab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["src/a/b.tsé"],"ok":"src/a/b.tsé"}
+{"fn":"quoteGitPatchPath","args":["  padded  {name} has {count} items"],"ok":"  padded  {name} has {count} items"}
+{"fn":"quoteGitPatchPath","args":["straßesrc/a/b.ts"],"ok":"straßesrc/a/b.ts"}
+{"fn":"quoteGitPatchPath","args":["ΣΊΣΥΦΟΣtrailing."],"ok":"ΣΊΣΥΦΟΣtrailing."}
+{"fn":"quoteGitPatchPath","args":["a😀b😀c.leading"],"ok":"a😀b😀c.leading"}
+{"fn":"quoteGitPatchPath","args":["a😀b😀cstraße"],"ok":"a😀b😀cstraße"}
+{"fn":"quoteGitPatchPath","args":["a  padded  "],"ok":"a  padded  "}
+{"fn":"quoteGitPatchPath","args":["hello worldhello"],"ok":"hello worldhello"}
+{"fn":"quoteGitPatchPath","args":["abcHello World"],"ok":"abcHello World"}
+{"fn":"quoteGitPatchPath","args":["  padded  emoji 👍🏽 mix"],"ok":"  padded  emoji 👍🏽 mix"}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mixa..b"],"ok":"emoji 👍🏽 mixa..b"}
+{"fn":"quoteGitPatchPath","args":["src/a/b.ts😀"],"ok":"src/a/b.ts😀"}
+{"fn":"quoteGitPatchPath","args":["abctab\tseparated"],"ok":"\"abctab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["ΣΊΣΥΦΟΣ😀"],"ok":"ΣΊΣΥΦΟΣ😀"}
+{"fn":"quoteGitPatchPath","args":["ünïcödétab\tseparated"],"ok":"\"ünïcödétab\\tseparated\""}
+{"fn":"quoteGitPatchPath","args":["emoji 👍🏽 mixkey_name-1"],"ok":"emoji 👍🏽 mixkey_name-1"}
+{"fn":"quoteGitPatchPath","args":["./x/**/*.jsonΣΊΣΥΦΟΣ"],"ok":"./x/**/*.jsonΣΊΣΥΦΟΣ"}
+{"fn":"quoteGitPatchPath","args":["aa😀b😀c"],"ok":"aa😀b😀c"}
+{"fn":"quoteGitPatchPath","args":["trailing.:"],"ok":"trailing.:"}
+{"fn":"quoteGitPatchPath","args":["a..bé"],"ok":"a..bé"}
+{"fn":"quoteGitPatchPath","args":["line1\nline2hello"],"ok":"\"line1\\nline2hello\""}
+{"fn":"quoteGitPatchPath","args":["aba:b:c"],"ok":"aba:b:c"}
+{"fn":"quoteGitPatchPath","args":["a..bİstanbul"],"ok":"a..bİstanbul"}
+{"fn":"quoteGitPatchPath","args":["héllo wörld"],"ok":"héllo wörld"}
+{"fn":"quoteGitPatchPath","args":["👍🏽 thumbs"],"ok":"👍🏽 thumbs"}
+{"fn":"quoteGitPatchPath","args":["日本語"],"ok":"日本語"}
+{"fn":"quoteGitPatchPath","args":["ılık ırmak"],"ok":"ılık ırmak"}
+{"fn":"quoteGitPatchPath","args":["👨‍👩‍👧 family"],"ok":"👨‍👩‍👧 family"}
+{"fn":"quoteGitPatchPath","args":["a b"],"ok":"a b"}
+{"fn":"quoteGitPatchPath","args":["a😀b"],"ok":"a😀b"}
+{"fn":"quoteGitPatchPath","args":["a²b x½ y①"],"ok":"a²b x½ y①"}
+{"fn":"quoteGitPatchPath","args":["aⅠb Ⅻ"],"ok":"aⅠb Ⅻ"}
+{"fn":"quoteGitPatchPath","args":["a𐐀b 𝐀bc"],"ok":"a𐐀b 𝐀bc"}
+{"fn":"quoteGitPatchPath","args":["कि ٣٤"],"ok":"कि ٣٤"}
+{"fn":"quoteGitPatchPath","args":["Iı İi"],"ok":"Iı İi"}
+{"fn":"quoteGitPatchPath","args":["K K k"],"ok":"K K k"}
+{"fn":"quoteGitPatchPath","args":["ſ s S"],"ok":"ſ s S"}
+{"fn":"quoteGitPatchPath","args":["x‍y 👨‍👩‍👧"],"ok":"x‍y 👨‍👩‍👧"}
+{"fn":"quoteGitPatchPath","args":["a b c　d"],"ok":"a b c　d"}
+{"fn":"quoteGitPatchPath","args":["١٢٣ ٤٥"],"ok":"١٢٣ ٤٥"}
+{"fn":"quoteGitPatchPath","args":["𝟘𝟙 ²³"],"ok":"𝟘𝟙 ²³"}
+{"fn":"quoteGitPatchPath","args":["snake_case foo-bar o'neil"],"ok":"snake_case foo-bar o'neil"}
+{"fn":"quoteGitPatchPath","args":["ǅungla Ǆ"],"ok":"ǅungla Ǆ"}
+{"fn":"quoteGitPatchPath","args":["one\r\ntwo threefour"],"ok":"\"one\\r\\ntwo threefour\""}
+{"fn":"quoteGitPatchPath","args":["café café"],"ok":"café café"}
+{"fn":"quoteGitPatchPath","args":["ΣΑΣ σας ς"],"ok":"ΣΑΣ σας ς"}
+{"fn":"unquoteGitPatchPath","args":["tab\tseparatedünïcödé"],"ok":"tab\tseparatedünïcödé"}
+{"fn":"unquoteGitPatchPath","args":["a"],"ok":"a"}
+{"fn":"unquoteGitPatchPath","args":["abc"],"ok":"abc"}
+{"fn":"unquoteGitPatchPath","args":["Hello World"],"ok":"Hello World"}
+{"fn":"unquoteGitPatchPath","args":["line1\nline2"],"ok":"line1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["abtab\tseparated"],"ok":"abtab\tseparated"}
+{"fn":"unquoteGitPatchPath","args":[":"],"ok":":"}
+{"fn":"unquoteGitPatchPath","args":["./x/**/*.json"],"ok":"./x/**/*.json"}
+{"fn":"unquoteGitPatchPath","args":["ns:key.path"],"ok":"ns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["key_name-1"],"ok":"key_name-1"}
+{"fn":"unquoteGitPatchPath","args":["trailing."],"ok":"trailing."}
+{"fn":"unquoteGitPatchPath","args":["a..b"],"ok":"a..b"}
+{"fn":"unquoteGitPatchPath","args":["  padded  a"],"ok":"  padded  a"}
+{"fn":"unquoteGitPatchPath","args":["  padded  "],"ok":"  padded  "}
+{"fn":"unquoteGitPatchPath","args":["😀"],"ok":"😀"}
+{"fn":"unquoteGitPatchPath","args":["tab\tseparated"],"ok":"tab\tseparated"}
+{"fn":"unquoteGitPatchPath","args":["line1\nline2line1\nline2"],"ok":"line1\nline2line1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["ab"],"ok":"ab"}
+{"fn":"unquoteGitPatchPath","args":["aba:b:c"],"ok":"aba:b:c"}
+{"fn":"unquoteGitPatchPath","args":[":HELLO"],"ok":":HELLO"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.ts"],"ok":"src/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["  padded    padded  "],"ok":"  padded    padded  "}
+{"fn":"unquoteGitPatchPath","args":["a:b:c"],"ok":"a:b:c"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキスト"],"ok":"日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["straße"],"ok":"straße"}
+{"fn":"unquoteGitPatchPath","args":["HELLO"],"ok":"HELLO"}
+{"fn":"unquoteGitPatchPath","args":["﻿bom"],"ok":"﻿bom"}
+{"fn":"unquoteGitPatchPath","args":["trailing.é"],"ok":"trailing.é"}
+{"fn":"unquoteGitPatchPath","args":["a😀b😀cemoji 👍🏽 mix"],"ok":"a😀b😀cemoji 👍🏽 mix"}
+{"fn":"unquoteGitPatchPath","args":[""],"ok":""}
+{"fn":"unquoteGitPatchPath","args":["İstanbulHELLO"],"ok":"İstanbulHELLO"}
+{"fn":"unquoteGitPatchPath","args":["HELLOΣΊΣΥΦΟΣ"],"ok":"HELLOΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":["a..b{name} has {count} items"],"ok":"a..b{name} has {count} items"}
+{"fn":"unquoteGitPatchPath","args":["hello worldtrailing."],"ok":"hello worldtrailing."}
+{"fn":"unquoteGitPatchPath","args":["ΣΊΣΥΦΟΣline1\nline2"],"ok":"ΣΊΣΥΦΟΣline1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["hello world"],"ok":"hello world"}
+{"fn":"unquoteGitPatchPath","args":["hello worlda.b.c"],"ok":"hello worlda.b.c"}
+{"fn":"unquoteGitPatchPath","args":["hello"],"ok":"hello"}
+{"fn":"unquoteGitPatchPath","args":["abcemoji 👍🏽 mix"],"ok":"abcemoji 👍🏽 mix"}
+{"fn":"unquoteGitPatchPath","args":[".leading"],"ok":".leading"}
+{"fn":"unquoteGitPatchPath","args":["a:b:cΣΊΣΥΦΟΣ"],"ok":"a:b:cΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tstab\tseparated"],"ok":"src/a/b.tstab\tseparated"}
+{"fn":"unquoteGitPatchPath","args":["a:b:cline1\nline2"],"ok":"a:b:cline1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["ΣΊΣΥΦΟΣ"],"ok":"ΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":[".leadinga..b"],"ok":".leadinga..b"}
+{"fn":"unquoteGitPatchPath","args":["é"],"ok":"é"}
+{"fn":"unquoteGitPatchPath","args":["a.b.c"],"ok":"a.b.c"}
+{"fn":"unquoteGitPatchPath","args":["{name} has {count} items"],"ok":"{name} has {count} items"}
+{"fn":"unquoteGitPatchPath","args":["İstanbul"],"ok":"İstanbul"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tskey_name-1"],"ok":"src/a/b.tskey_name-1"}
+{"fn":"unquoteGitPatchPath","args":["HELLOa.b.c"],"ok":"HELLOa.b.c"}
+{"fn":"unquoteGitPatchPath","args":[".leadinga😀b😀c"],"ok":".leadinga😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["ahello"],"ok":"ahello"}
+{"fn":"unquoteGitPatchPath","args":["a日本語のテキスト"],"ok":"a日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["😀ΣΊΣΥΦΟΣ"],"ok":"😀ΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキスト日本語のテキスト"],"ok":"日本語のテキスト日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["ünïcödé"],"ok":"ünïcödé"}
+{"fn":"unquoteGitPatchPath","args":["  padded  ΣΊΣΥΦΟΣ"],"ok":"  padded  ΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":[":line1\nline2"],"ok":":line1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["a:b:cİstanbul"],"ok":"a:b:cİstanbul"}
+{"fn":"unquoteGitPatchPath","args":["a😀b😀c"],"ok":"a😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["a:b:ctrailing."],"ok":"a:b:ctrailing."}
+{"fn":"unquoteGitPatchPath","args":["a..bns:key.path"],"ok":"a..bns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["ns:key.path.leading"],"ok":"ns:key.path.leading"}
+{"fn":"unquoteGitPatchPath","args":["a😀b😀csrc/a/b.ts"],"ok":"a😀b😀csrc/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["ab﻿bom"],"ok":"ab﻿bom"}
+{"fn":"unquoteGitPatchPath","args":["tab\tseparated.leading"],"ok":"tab\tseparated.leading"}
+{"fn":"unquoteGitPatchPath","args":["a:b:cab"],"ok":"a:b:cab"}
+{"fn":"unquoteGitPatchPath","args":["{name} has {count} itemshello world"],"ok":"{name} has {count} itemshello world"}
+{"fn":"unquoteGitPatchPath","args":["😀a"],"ok":"😀a"}
+{"fn":"unquoteGitPatchPath","args":["helloa😀b😀c"],"ok":"helloa😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["hello world  padded  "],"ok":"hello world  padded  "}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.ts:"],"ok":"src/a/b.ts:"}
+{"fn":"unquoteGitPatchPath","args":["İstanbul.leading"],"ok":"İstanbul.leading"}
+{"fn":"unquoteGitPatchPath","args":["{name} has {count} itemsünïcödé"],"ok":"{name} has {count} itemsünïcödé"}
+{"fn":"unquoteGitPatchPath","args":["  padded  abc"],"ok":"  padded  abc"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストns:key.path"],"ok":"日本語のテキストns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["line1\nline2İstanbul"],"ok":"line1\nline2İstanbul"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tsa😀b😀c"],"ok":"src/a/b.tsa😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["Hello Worldhello world"],"ok":"Hello Worldhello world"}
+{"fn":"unquoteGitPatchPath","args":["﻿bomsrc/a/b.ts"],"ok":"﻿bomsrc/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["abhello"],"ok":"abhello"}
+{"fn":"unquoteGitPatchPath","args":["key_name-1ab"],"ok":"key_name-1ab"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tsab"],"ok":"src/a/b.tsab"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mix"],"ok":"emoji 👍🏽 mix"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixabc"],"ok":"emoji 👍🏽 mixabc"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tsİstanbul"],"ok":"src/a/b.tsİstanbul"}
+{"fn":"unquoteGitPatchPath","args":["﻿bomtab\tseparated"],"ok":"﻿bomtab\tseparated"}
+{"fn":"unquoteGitPatchPath","args":["{name} has {count} itemssrc/a/b.ts"],"ok":"{name} has {count} itemssrc/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["a:"],"ok":"a:"}
+{"fn":"unquoteGitPatchPath","args":["ΣΊΣΥΦΟΣünïcödé"],"ok":"ΣΊΣΥΦΟΣünïcödé"}
+{"fn":"unquoteGitPatchPath","args":["hello worldΣΊΣΥΦΟΣ"],"ok":"hello worldΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":[".leadingünïcödé"],"ok":".leadingünïcödé"}
+{"fn":"unquoteGitPatchPath","args":["Hello Worldns:key.path"],"ok":"Hello Worldns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["ns:key.pathline1\nline2"],"ok":"ns:key.pathline1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixHello World"],"ok":"emoji 👍🏽 mixHello World"}
+{"fn":"unquoteGitPatchPath","args":["Hello World.leading"],"ok":"Hello World.leading"}
+{"fn":"unquoteGitPatchPath","args":["key_name-1.leading"],"ok":"key_name-1.leading"}
+{"fn":"unquoteGitPatchPath","args":["  padded  src/a/b.ts"],"ok":"  padded  src/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["﻿bomtrailing."],"ok":"﻿bomtrailing."}
+{"fn":"unquoteGitPatchPath","args":["﻿bomé"],"ok":"﻿bomé"}
+{"fn":"unquoteGitPatchPath","args":[".leadingemoji 👍🏽 mix"],"ok":".leadingemoji 👍🏽 mix"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tsa:b:c"],"ok":"src/a/b.tsa:b:c"}
+{"fn":"unquoteGitPatchPath","args":["Hello Worlda😀b😀c"],"ok":"Hello Worlda😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["Hello WorldHELLO"],"ok":"Hello WorldHELLO"}
+{"fn":"unquoteGitPatchPath","args":["aa.b.c"],"ok":"aa.b.c"}
+{"fn":"unquoteGitPatchPath","args":["a..bab"],"ok":"a..bab"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストİstanbul"],"ok":"日本語のテキストİstanbul"}
+{"fn":"unquoteGitPatchPath","args":["abc日本語のテキスト"],"ok":"abc日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["ünïcödéa..b"],"ok":"ünïcödéa..b"}
+{"fn":"unquoteGitPatchPath","args":["key_name-1é"],"ok":"key_name-1é"}
+{"fn":"unquoteGitPatchPath","args":["a:b:c日本語のテキスト"],"ok":"a:b:c日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["hello😀"],"ok":"hello😀"}
+{"fn":"unquoteGitPatchPath","args":["helloa:b:c"],"ok":"helloa:b:c"}
+{"fn":"unquoteGitPatchPath","args":["İstanbul  padded  "],"ok":"İstanbul  padded  "}
+{"fn":"unquoteGitPatchPath","args":["étrailing."],"ok":"étrailing."}
+{"fn":"unquoteGitPatchPath","args":["line1\nline2a..b"],"ok":"line1\nline2a..b"}
+{"fn":"unquoteGitPatchPath","args":["a.b.cHello World"],"ok":"a.b.cHello World"}
+{"fn":"unquoteGitPatchPath","args":[".leadingns:key.path"],"ok":".leadingns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["./x/**/*.jsona.b.c"],"ok":"./x/**/*.jsona.b.c"}
+{"fn":"unquoteGitPatchPath","args":["ünïcödékey_name-1"],"ok":"ünïcödékey_name-1"}
+{"fn":"unquoteGitPatchPath","args":["﻿bomkey_name-1"],"ok":"﻿bomkey_name-1"}
+{"fn":"unquoteGitPatchPath","args":["./x/**/*.jsonabc"],"ok":"./x/**/*.jsonabc"}
+{"fn":"unquoteGitPatchPath","args":["éabc"],"ok":"éabc"}
+{"fn":"unquoteGitPatchPath","args":["abckey_name-1"],"ok":"abckey_name-1"}
+{"fn":"unquoteGitPatchPath","args":["a﻿bom"],"ok":"a﻿bom"}
+{"fn":"unquoteGitPatchPath","args":["hello worldHello World"],"ok":"hello worldHello World"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストa..b"],"ok":"日本語のテキストa..b"}
+{"fn":"unquoteGitPatchPath","args":["ΣΊΣΥΦΟΣİstanbul"],"ok":"ΣΊΣΥΦΟΣİstanbul"}
+{"fn":"unquoteGitPatchPath","args":["İstanbul😀"],"ok":"İstanbul😀"}
+{"fn":"unquoteGitPatchPath","args":["ns:key.path日本語のテキスト"],"ok":"ns:key.path日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["ans:key.path"],"ok":"ans:key.path"}
+{"fn":"unquoteGitPatchPath","args":["ΣΊΣΥΦΟΣabc"],"ok":"ΣΊΣΥΦΟΣabc"}
+{"fn":"unquoteGitPatchPath","args":["::"],"ok":"::"}
+{"fn":"unquoteGitPatchPath","args":["key_name-1hello"],"ok":"key_name-1hello"}
+{"fn":"unquoteGitPatchPath","args":["./x/**/*.json  padded  "],"ok":"./x/**/*.json  padded  "}
+{"fn":"unquoteGitPatchPath","args":["﻿bomhello world"],"ok":"﻿bomhello world"}
+{"fn":"unquoteGitPatchPath","args":["hello:"],"ok":"hello:"}
+{"fn":"unquoteGitPatchPath","args":["straßea..b"],"ok":"straßea..b"}
+{"fn":"unquoteGitPatchPath","args":["src/a/b.tsa.b.c"],"ok":"src/a/b.tsa.b.c"}
+{"fn":"unquoteGitPatchPath","args":["ünïcödéns:key.path"],"ok":"ünïcödéns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["😀a..b"],"ok":"😀a..b"}
+{"fn":"unquoteGitPatchPath","args":["a.b.cline1\nline2"],"ok":"a.b.cline1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["ns:key.pathstraße"],"ok":"ns:key.pathstraße"}
+{"fn":"unquoteGitPatchPath","args":["ünïcödésrc/a/b.ts"],"ok":"ünïcödésrc/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mix😀"],"ok":"emoji 👍🏽 mix😀"}
+{"fn":"unquoteGitPatchPath","args":["😀HELLO"],"ok":"😀HELLO"}
+{"fn":"unquoteGitPatchPath","args":[".leadingstraße"],"ok":".leadingstraße"}
+{"fn":"unquoteGitPatchPath","args":["a.b.cns:key.path"],"ok":"a.b.cns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキスト.leading"],"ok":"日本語のテキスト.leading"}
+{"fn":"unquoteGitPatchPath","args":["asrc/a/b.ts"],"ok":"asrc/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["{name} has {count} itemsa.b.c"],"ok":"{name} has {count} itemsa.b.c"}
+{"fn":"unquoteGitPatchPath","args":["abns:key.path"],"ok":"abns:key.path"}
+{"fn":"unquoteGitPatchPath","args":["﻿bomİstanbul"],"ok":"﻿bomİstanbul"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストa😀b😀c"],"ok":"日本語のテキストa😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["abcstraße"],"ok":"abcstraße"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixa"],"ok":"emoji 👍🏽 mixa"}
+{"fn":"unquoteGitPatchPath","args":["ab.leading"],"ok":"ab.leading"}
+{"fn":"unquoteGitPatchPath","args":["straße.leading"],"ok":"straße.leading"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストstraße"],"ok":"日本語のテキストstraße"}
+{"fn":"unquoteGitPatchPath","args":["./x/**/*.jsonHELLO"],"ok":"./x/**/*.jsonHELLO"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mix﻿bom"],"ok":"emoji 👍🏽 mix﻿bom"}
+{"fn":"unquoteGitPatchPath","args":["Hello Worldline1\nline2"],"ok":"Hello Worldline1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["abca"],"ok":"abca"}
+{"fn":"unquoteGitPatchPath","args":["Hello Worlda.b.c"],"ok":"Hello Worlda.b.c"}
+{"fn":"unquoteGitPatchPath","args":["a:b:cünïcödé"],"ok":"a:b:cünïcödé"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixhello"],"ok":"emoji 👍🏽 mixhello"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixa.b.c"],"ok":"emoji 👍🏽 mixa.b.c"}
+{"fn":"unquoteGitPatchPath","args":[":a..b"],"ok":":a..b"}
+{"fn":"unquoteGitPatchPath","args":["ns:key.patha"],"ok":"ns:key.patha"}
+{"fn":"unquoteGitPatchPath","args":["tab\tseparatedHello World"],"ok":"tab\tseparatedHello World"}
+{"fn":"unquoteGitPatchPath","args":["  padded  HELLO"],"ok":"  padded  HELLO"}
+{"fn":"unquoteGitPatchPath","args":["é.leading"],"ok":"é.leading"}
+{"fn":"unquoteGitPatchPath","args":["{name} has {count} itemskey_name-1"],"ok":"{name} has {count} itemskey_name-1"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストHello World"],"ok":"日本語のテキストHello World"}
+{"fn":"unquoteGitPatchPath","args":["﻿bomHELLO"],"ok":"﻿bomHELLO"}
+{"fn":"unquoteGitPatchPath","args":["hello worlda😀b😀c"],"ok":"hello worlda😀b😀c"}
+{"fn":"unquoteGitPatchPath","args":["a.b.cabc"],"ok":"a.b.cabc"}
+{"fn":"unquoteGitPatchPath","args":["a:b:ctab\tseparated"],"ok":"a:b:ctab\tseparated"}
+{"fn":"unquoteGitPatchPath","args":[":hello"],"ok":":hello"}
+{"fn":"unquoteGitPatchPath","args":["helloa"],"ok":"helloa"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixkey_name-1"],"ok":"emoji 👍🏽 mixkey_name-1"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキストhello"],"ok":"日本語のテキストhello"}
+{"fn":"unquoteGitPatchPath","args":["hello world日本語のテキスト"],"ok":"hello world日本語のテキスト"}
+{"fn":"unquoteGitPatchPath","args":["line1\nline2ΣΊΣΥΦΟΣ"],"ok":"line1\nline2ΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":["😀.leading"],"ok":"😀.leading"}
+{"fn":"unquoteGitPatchPath","args":["a./x/**/*.json"],"ok":"a./x/**/*.json"}
+{"fn":"unquoteGitPatchPath","args":["key_name-1a"],"ok":"key_name-1a"}
+{"fn":"unquoteGitPatchPath","args":["emoji 👍🏽 mixline1\nline2"],"ok":"emoji 👍🏽 mixline1\nline2"}
+{"fn":"unquoteGitPatchPath","args":["日本語のテキスト./x/**/*.json"],"ok":"日本語のテキスト./x/**/*.json"}
+{"fn":"unquoteGitPatchPath","args":["hello worldstraße"],"ok":"hello worldstraße"}
+{"fn":"unquoteGitPatchPath","args":["éab"],"ok":"éab"}
+{"fn":"unquoteGitPatchPath","args":["İstanbula"],"ok":"İstanbula"}
+{"fn":"unquoteGitPatchPath","args":["trailing.hello"],"ok":"trailing.hello"}
+{"fn":"unquoteGitPatchPath","args":["ΣΊΣΥΦΟΣsrc/a/b.ts"],"ok":"ΣΊΣΥΦΟΣsrc/a/b.ts"}
+{"fn":"unquoteGitPatchPath","args":["ünïcödéhello world"],"ok":"ünïcödéhello world"}
+{"fn":"unquoteGitPatchPath","args":["a.b.c./x/**/*.json"],"ok":"a.b.c./x/**/*.json"}
+{"fn":"unquoteGitPatchPath","args":["Hello WorldΣΊΣΥΦΟΣ"],"ok":"Hello WorldΣΊΣΥΦΟΣ"}
+{"fn":"unquoteGitPatchPath","args":["éa.b.c"],"ok":"éa.b.c"}
+{"fn":"unquoteGitPatchPath","args":["a.b.c{name} has {count} items"],"ok":"a.b.c{name} has {count} items"}
+{"fn":"unquoteGitPatchPath","args":["héllo wörld"],"ok":"héllo wörld"}
+{"fn":"unquoteGitPatchPath","args":["👍🏽 thumbs"],"ok":"👍🏽 thumbs"}
+{"fn":"unquoteGitPatchPath","args":["日本語"],"ok":"日本語"}
+{"fn":"unquoteGitPatchPath","args":["ılık ırmak"],"ok":"ılık ırmak"}
+{"fn":"unquoteGitPatchPath","args":["👨‍👩‍👧 family"],"ok":"👨‍👩‍👧 family"}
+{"fn":"unquoteGitPatchPath","args":["a b"],"ok":"a b"}
+{"fn":"unquoteGitPatchPath","args":["a😀b"],"ok":"a😀b"}
+{"fn":"unquoteGitPatchPath","args":["a²b x½ y①"],"ok":"a²b x½ y①"}
+{"fn":"unquoteGitPatchPath","args":["aⅠb Ⅻ"],"ok":"aⅠb Ⅻ"}
+{"fn":"unquoteGitPatchPath","args":["a𐐀b 𝐀bc"],"ok":"a𐐀b 𝐀bc"}
+{"fn":"unquoteGitPatchPath","args":["कि ٣٤"],"ok":"कि ٣٤"}
+{"fn":"unquoteGitPatchPath","args":["Iı İi"],"ok":"Iı İi"}
+{"fn":"unquoteGitPatchPath","args":["K K k"],"ok":"K K k"}
+{"fn":"unquoteGitPatchPath","args":["ſ s S"],"ok":"ſ s S"}
+{"fn":"unquoteGitPatchPath","args":["x‍y 👨‍👩‍👧"],"ok":"x‍y 👨‍👩‍👧"}
+{"fn":"unquoteGitPatchPath","args":["a b c　d"],"ok":"a b c　d"}
+{"fn":"unquoteGitPatchPath","args":["١٢٣ ٤٥"],"ok":"١٢٣ ٤٥"}
+{"fn":"unquoteGitPatchPath","args":["𝟘𝟙 ²³"],"ok":"𝟘𝟙 ²³"}
+{"fn":"unquoteGitPatchPath","args":["snake_case foo-bar o'neil"],"ok":"snake_case foo-bar o'neil"}
+{"fn":"unquoteGitPatchPath","args":["ǅungla Ǆ"],"ok":"ǅungla Ǆ"}
+{"fn":"unquoteGitPatchPath","args":["one\r\ntwo threefour"],"ok":"one\r\ntwo threefour"}
+{"fn":"unquoteGitPatchPath","args":["café café"],"ok":"café café"}
+{"fn":"unquoteGitPatchPath","args":["ΣΑΣ σας ς"],"ok":"ΣΑΣ σας ς"}
+{"fn":"quoteGitPatchPath","args":["a/café/🚀.ts"],"ok":"a/café/🚀.ts"}
+{"fn":"quoteGitPatchPath","args":["a/space in path.txt"],"ok":"a/space in path.txt"}
+{"fn":"quoteGitPatchPath","args":["a/tab\tline\nquote\"back\\bell\u0007.txt"],"ok":"\"a/tab\\tline\\nquote\\\"back\\\\bell\\a.txt\""}
+{"fn":"quoteGitPatchPath","args":["a/control\u0000\u001f.txt"],"ok":"\"a/control\\000\\037\\177.txt\""}
+{"fn":"unquoteGitPatchPath","args":["\"caf\\303\\251/r\\303\\251sum\\303\\251.ts\""],"ok":"café/résumé.ts"}
+{"fn":"unquoteGitPatchPath","args":["\"\\360\\237\\232\\200.ts\""],"ok":"🚀.ts"}
+{"fn":"unquoteGitPatchPath","args":["\\357\\273\\277name.txt"],"ok":"﻿name.txt"}
+{"fn":"unquoteGitPatchPath","args":["quote\\\"back\\\\bell\\a.txt"],"ok":"quote\"back\\bell\u0007.txt"}
+{"fn":"unquoteGitPatchPath","args":["odd\\zname.txt"],"ok":"oddzname.txt"}
+{"fn":"unquoteGitPatchPath","args":["trailing\\"],"ok":"trailing\\"}
+{"fn":"unquoteGitPatchPath","args":["short\\12.txt"],"ok":"short12.txt"}
+{"fn":"unquoteGitPatchPath","args":["\\377\\355\\240\\200"],"ok":"����"}
+{"fn":"unquoteGitPatchPath","args":["\\777\\400"],"ok":"�\u0000"}
+{"fn":"unquoteGitPatchPath","args":["\\🚀.ts"],"ok":"🚀.ts"}

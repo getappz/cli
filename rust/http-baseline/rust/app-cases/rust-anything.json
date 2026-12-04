@@ -1,0 +1,26 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "t3-migration-baseline",
+  "run": [
+    "node",
+    "launch-original.mjs",
+    "{port}"
+  ],
+  "normalize": [
+    "uuids"
+  ],
+  "timeout_secs": 8,
+  "http": {
+    "ready_secs": 180
+  },
+  "recorded": [
+    "anonymous-session",
+    "anonymous-websocket-ticket",
+    "browser-api-preflight",
+    "environment-descriptor",
+    "mcp-preflight",
+    "missing-api-route",
+    "originless-preflight",
+    "unknown-route-preflight"
+  ]
+}

@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { on, once } from "node:events";
+import { createServer } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const reservation = createServer().listen(0, "127.0.0.1");
+await once(reservation, "listening");
+const { port } = reservation.address();
+reservation.close();
+await once(reservation, "close");
+
+const credential = randomBytes(32).toString("hex");
+const original = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
+const [command, ...args] =
+  process.argv.length > 2 ? process.argv.slice(2) : [process.execPath, original, String(port)];
+const child = spawn(command, args, {
+  env: {
+    ...process.env,
+    PORT: String(port),
+    T3CODE_MIGRATION_WS_TEST_TOKEN: credential,
+  },
+  stdio: "ignore",
+  windowsHide: true,
+});
+const exited = once(child, "exit");
+void exited.catch(() => {});
+const http = `http://127.0.0.1:${port}`;
+let socket;
+
+try {
+  const deadline = Date.now() + 180_000;
+  let ready = false;
+  while (!ready && Date.now() < deadline && child.exitCode === null) {
+    const response = await fetch(`${http}/.well-known/t3/environment`, {
+      signal: AbortSignal.timeout(1_000),
+    }).catch(() => undefined);
+    ready = response?.ok === true;
+    await response?.body?.cancel();
+    if (!ready) await sleep(100);
+  }
+  assert.ok(ready, "the test server must start");
+
+  for (const origin of ["http://127.0.0.1:1", "https://browser.example", undefined]) {
+    const preflight = await fetch(`${http}/api/auth/session`, {
+      method: "OPTIONS",
+      headers: origin ? { origin, "access-control-request-method": "GET" } : {},
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(
+      preflight.headers.get("access-control-allow-origin"),
+      origin === "https://browser.example" ? null : (origin ?? "*"),
+    );
+    assert.equal(preflight.headers.get("access-control-allow-credentials"), origin ? "true" : null);
+    assert.equal(preflight.headers.get("vary"), "Origin");
+  }
+
+  const session = await fetch(`${http}/api/auth/browser-session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ credential }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(session.status, 200);
+  const cookie = session.headers
+    .getSetCookie()
+    .find((value) => value.startsWith("t3_dev_session_"));
+  assert.ok(cookie);
+  await session.body?.cancel();
+
+  const response = await fetch(`${http}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { cookie: cookie.split(";", 1)[0] },
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(response.status, 200);
+  const { ticket } = await response.json();
+  const query = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: ticket });
+  socket = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}`);
+  await once(socket, "open", { signal: AbortSignal.timeout(5_000) });
+  const pong = once(socket, "message", { signal: AbortSignal.timeout(5_000) });
+  socket.send(JSON.stringify({ _tag: "Ping" }));
+  const [message] = await pong;
+  assert.deepEqual(JSON.parse(message.data), { _tag: "Pong" });
+
+  const messages = on(socket, "message", { signal: AbortSignal.timeout(15_000) });
+  socket.send(
+    JSON.stringify({ _tag: "Request", id: "1", tag: "server.getConfig", payload: {}, headers: [] }),
+  );
+  for await (const [event] of messages) {
+    const reply = JSON.parse(event.data);
+    if (reply._tag !== "Exit" || reply.requestId !== "1") continue;
+    assert.equal(reply.exit._tag, "Success");
+    assert.equal(typeof reply.exit.value, "object");
+    break;
+  }
+  console.log("Authenticated WebSocket ping/pong and server.getConfig passed");
+} finally {
+  socket?.close();
+  if (child.exitCode === null) child.kill();
+  await exited;
+}

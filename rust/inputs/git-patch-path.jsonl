@@ -1,0 +1,14 @@
+{"fn":"quoteGitPatchPath","args":["a/café/🚀.ts"]}
+{"fn":"quoteGitPatchPath","args":["a/space in path.txt"]}
+{"fn":"quoteGitPatchPath","args":["a/tab\tline\nquote\"back\\bell\u0007.txt"]}
+{"fn":"quoteGitPatchPath","args":["a/control\u0000\u001f\u007f.txt"]}
+{"fn":"unquoteGitPatchPath","args":["\"caf\\303\\251/r\\303\\251sum\\303\\251.ts\""]}
+{"fn":"unquoteGitPatchPath","args":["\"\\360\\237\\232\\200.ts\""]}
+{"fn":"unquoteGitPatchPath","args":["\\357\\273\\277name.txt"]}
+{"fn":"unquoteGitPatchPath","args":["quote\\\"back\\\\bell\\a.txt"]}
+{"fn":"unquoteGitPatchPath","args":["odd\\zname.txt"]}
+{"fn":"unquoteGitPatchPath","args":["trailing\\"]}
+{"fn":"unquoteGitPatchPath","args":["short\\12.txt"]}
+{"fn":"unquoteGitPatchPath","args":["\\377\\355\\240\\200"]}
+{"fn":"unquoteGitPatchPath","args":["\\777\\400"]}
+{"fn":"unquoteGitPatchPath","args":["\\🚀.ts"]}

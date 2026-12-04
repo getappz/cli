@@ -1,0 +1,64 @@
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const host = "127.0.0.1";
+const replayPort = Number(process.argv[2]);
+if (!Number.isInteger(replayPort) || replayPort < 1 || replayPort > 65535) {
+  throw new Error("Pass the Rust Anything replay port as the first argument.");
+}
+
+const stateRoot = new URL("../../.t3/migration-http-runs/", import.meta.url);
+mkdirSync(stateRoot, { recursive: true });
+process.env.T3CODE_HOME = mkdtempSync(fileURLToPath(new URL("run-", stateRoot)));
+process.env.T3CODE_ENVIRONMENT_LABEL = "Migration baseline";
+
+const reservation = createServer().listen(0, host);
+await once(reservation, "listening");
+const { port } = reservation.address();
+reservation.close();
+await once(reservation, "close");
+
+const args = ["serve", "--host", host, "--port", String(port), "--no-browser"];
+const testToken = process.env.T3CODE_MIGRATION_WS_TEST_TOKEN;
+if (testToken) {
+  process.env.T3CODE_DEV_AUTH_TOKEN = testToken;
+  args.push("--dev-url", "http://127.0.0.1:1");
+}
+process.argv.splice(2, process.argv.length, ...args);
+const { runCliCommand } = await import("../../apps/server/src/binMain.ts");
+await runCliCommand();
+
+// Rust Anything starts requests when TCP opens. T3 can answer 503 while it migrates SQLite.
+const deadline = Date.now() + 150_000;
+let ready = false;
+while (!ready && Date.now() < deadline) {
+  const response = await fetch(`http://${host}:${port}/.well-known/t3/environment`, {
+    signal: AbortSignal.timeout(1_000),
+  }).catch(() => undefined);
+  ready = response?.ok === true;
+  await response?.body?.cancel();
+  if (!ready) await sleep(100);
+}
+if (!ready) throw new Error("T3 Code did not finish starting within 150 seconds.");
+
+const proxy = createServer((client) => {
+  const backend = createConnection(port, host);
+  client.on("error", () => backend.destroy());
+  backend.on("error", () => client.destroy());
+  client.pipe(backend).pipe(client);
+});
+proxy.listen(replayPort, host);
+await once(proxy, "listening");
+
+// Windows can terminate the replay launcher before its child cleanup runs.
+const parentPid = process.ppid;
+setInterval(() => {
+  try {
+    process.kill(parentPid, 0);
+  } catch (error) {
+    if (error.code === "ESRCH") process.exit();
+  }
+}, 1_000).unref();

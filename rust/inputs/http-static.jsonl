@@ -1,0 +1,9 @@
+{"name":"static-script","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"accept-encoding":"br, gzip","origin":"https://browser.example"}}
+{"name":"static-stylesheet","method":"GET","path":"/assets/migration-style-12345678.css"}
+{"name":"static-image","method":"GET","path":"/assets/migration-image-12345678.svg"}
+{"name":"static-head","method":"HEAD","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"identity"}}
+{"name":"static-stream","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"identity"}}
+{"name":"static-compression","method":"GET","path":"/assets/migration-large-12345678.js","headers":{"accept-encoding":"gzip"}}
+{"name":"static-revalidation","method":"GET","path":"/assets/migration-small-12345678.js","headers":{"if-none-match":"*"}}
+{"name":"static-unlisted","method":"GET","path":"/assets/migration-unlisted-12345678.js"}
+{"name":"static-spa","method":"GET","path":"/"}

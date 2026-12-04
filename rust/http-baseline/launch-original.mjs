@@ -8,6 +8,11 @@ const host = "127.0.0.1";
 const testToken = process.env.T3CODE_MIGRATION_WS_TEST_TOKEN;
 const testDevUrl = "http://127.0.0.1:1";
 
+const printConfig = (value) =>
+  new Promise((resolve, reject) =>
+    process.stdout.write(JSON.stringify(value), (error) => (error ? reject(error) : resolve())),
+  );
+
 if (process.argv[2] === "--print-browser-origins") {
   const devUrl = testToken ? testDevUrl : process.env.VITE_DEV_SERVER_URL;
   const { browserDevOrigins, parseDevAllowedOrigins } =
@@ -19,9 +24,13 @@ if (process.argv[2] === "--print-browser-origins") {
           new URL(devUrl).origin,
           parseDevAllowedOrigins(process.env.T3CODE_DEV_ALLOWED_ORIGINS ?? ""),
         );
-  await new Promise((resolve, reject) =>
-    process.stdout.write(JSON.stringify(origins), (error) => (error ? reject(error) : resolve())),
-  );
+  await printConfig(origins);
+  process.exit(0);
+}
+
+if (process.argv[2] === "--print-static-build") {
+  const { describePackagedBuild } = await import("../../apps/server/src/assets/buildManifest.ts");
+  await printConfig(await describePackagedBuild());
   process.exit(0);
 }
 

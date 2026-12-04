@@ -1,6 +1,7 @@
 mod cors;
 mod original;
 mod session;
+mod static_assets;
 mod units;
 
 use std::net::SocketAddr;
@@ -14,6 +15,16 @@ async fn main() {
     let original = original::Original::start().await;
     let mut app = units::router().with_state(original.clone());
     let browser_origins = cors::browser_origins().await;
+    if browser_origins
+        .as_deref()
+        .is_some_and(|origins| origins.is_empty())
+        && let Some(assets) = static_assets::StaticAssets::load(original.clone()).await
+    {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            assets,
+            static_assets::handle_static_asset,
+        ));
+    }
     if let Some(anonymous_session) =
         session::AnonymousSession::load(original.clone(), browser_origins.clone()).await
     {

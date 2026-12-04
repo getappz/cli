@@ -55,10 +55,10 @@ pub fn report_fallbacks() {
     let _ = log();
 }
 
-pub async fn browser_origins() -> Option<Vec<String>> {
+pub async fn launcher_config<T: serde::de::DeserializeOwned>(flag: &str) -> Option<T> {
     let mut command = tokio::process::Command::new(NODE);
     command
-        .args([LAUNCH_ORIGINAL, "--print-browser-origins"])
+        .args([LAUNCH_ORIGINAL, flag])
         .current_dir(ROOT)
         .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(5), command.output())

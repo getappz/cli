@@ -14,7 +14,9 @@ pub async fn browser_origins() -> Option<Arc<[String]>> {
     if std::env::var_os("VITE_DEV_SERVER_URL").is_some()
         || std::env::var_os("T3CODE_MIGRATION_WS_TEST_TOKEN").is_some()
     {
-        return crate::original::browser_origins().await.map(Arc::from);
+        return crate::original::launcher_config::<Vec<String>>("--print-browser-origins")
+            .await
+            .map(Arc::from);
     }
     Some(Arc::from([]))
 }

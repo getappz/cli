@@ -50,9 +50,9 @@ import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.
 import {
   assetByteRange,
   downloadContentDisposition,
-  immutableManifestAssets,
   matchesStaticEtag,
 } from "./assets/assetByteRangeNative.ts";
+import { readImmutableBuildAssets } from "./assets/buildManifest.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
@@ -590,12 +590,7 @@ const loadImmutableBuildAssets = Effect.gen(function* () {
   const staticDir =
     config.staticDir ?? (config.devUrl ? yield* ServerConfig.resolveStaticDir() : undefined);
   if (!staticDir) return new Set<string>();
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  return yield* fileSystem.readFileString(path.join(staticDir, ".vite", "manifest.json")).pipe(
-    Effect.map((source) => new Set(immutableManifestAssets(source) ?? [])),
-    Effect.orElseSucceed(() => new Set<string>()),
-  );
+  return yield* readImmutableBuildAssets(staticDir);
 });
 
 const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string) {

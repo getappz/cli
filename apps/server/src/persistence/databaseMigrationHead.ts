@@ -1,16 +1,39 @@
 // @effect-diagnostics nodeBuiltinImport:off - read synchronously by the preflight subprocess and at startup.
+import { execFileSync } from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
+import * as Schema from "effect/Schema";
 
 import { migrationManifest } from "./Migrations.ts";
 
 export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
+
+const decodeRecorded = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.NullOr(Schema.Array(Schema.Struct({ id: Schema.Int, name: Schema.String }))),
+  ),
+);
 
 /** Migrations the database records, read-only. A missing or new database records none; one that
  * exists but cannot be read is null, since its history is unknown. */
 export function recordedMigrations(
   databasePath: string,
 ): ReadonlyArray<{ readonly id: number; readonly name: string }> | null {
+  const rustCli = process.env.T3CODE_RUST_CLI;
+  if (rustCli) {
+    try {
+      return decodeRecorded(
+        execFileSync(rustCli, ["__recorded-migrations", databasePath], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 5_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
+      );
+    } catch {
+      // Older binaries and nonstandard SQLite column types use the original reader.
+    }
+  }
   let db: NodeSqlite.DatabaseSync;
   try {
     db = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });

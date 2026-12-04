@@ -91,6 +91,9 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
     };
     let mut command = Command::new(resolve(program));
     command.args(rest.iter().map(|w| resolve(w))).args(args);
+    if let Ok(exe) = std::env::current_exe() {
+        command.env("T3CODE_RUST_CLI", exe);
+    }
     if args.first().is_some_and(|arg| arg == "serve") {
         if let Ok(exe) = std::env::current_exe() {
             command.env("T3CODE_RUST_IDENTITY_CLI", exe);

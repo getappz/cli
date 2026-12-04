@@ -1,5 +1,6 @@
 mod cli;
 mod environment_id;
+mod migrations;
 mod original;
 mod ssh_port;
 mod units;
@@ -10,6 +11,11 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let [command, file] = &argv[1..]
+        && command == "__recorded-migrations"
+    {
+        return migrations::print(std::path::Path::new(file));
+    }
     if let [command, file] = &argv[1..]
         && command == "__environment-id"
     {

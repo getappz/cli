@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile } from "node:fs/promises";
 import { request as sendRequest } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -132,6 +133,15 @@ try {
     const descriptor = await (await fetch(`${http}/.well-known/t3/environment`)).json();
     const persistedId = await readFile(join(baseDir, "userdata", "environment-id"), "utf8");
     assert.equal(descriptor.environmentId, persistedId.trim());
+    const db = new DatabaseSync(join(baseDir, "userdata", "statev2.sqlite"), { readOnly: true });
+    try {
+      const { head } = db
+        .prepare("SELECT MAX(migration_id) AS head FROM effect_sql_migrations")
+        .get();
+      assert.equal(descriptor.databaseMigration, head);
+    } finally {
+      db.close();
+    }
     assert.equal(runtime.port, port);
     assert.equal(runtime.origin, http);
     if (serveMode === "--default-host") {

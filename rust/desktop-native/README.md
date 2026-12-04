@@ -136,6 +136,20 @@ The native client supports local and remote workspaces, project creation, thread
 
 The full Electron workflow still has open areas. These include rich file previews, browser file transfers and Electron profile import, the remaining Settings and provider setup pages, SSH and WSL environments, worktrees, tool cards and rich timeline actions, split terminal groups, keyboard and IME parity, and signed installers, upgrades and rollback. Windows and Linux are the current target platforms. Native accessibility, keyboard behavior and packaging still need broader coverage before a production cutover. macOS is deferred.
 
+## Windows resource comparison on the migrated workspace
+
+On December 5, 2026, Windows 11 on a Ryzen 7 5800H (16 logical processors) ran the original Electron 44.10.1 build and the native release at 7508d580, one at a time. Each maximized window showed the same Replay conversation and README with Files open. Both clients received the same synthetic provider reply. The native process tree includes the Node bridge and the local T3 server.
+
+| Workload                    | Electron working set | Native working set | Electron CPU | Native CPU |
+| --------------------------- | -------------------: | -----------------: | -----------: | ---------: |
+| Initial idle, 30 seconds    |            1,273 MiB |            687 MiB |        6.23% |      0.56% |
+| Replay turn, 20 seconds     |            1,449 MiB |            872 MiB |        8.32% |      1.02% |
+| Idle after turn, 20 seconds |            1,439 MiB |            870 MiB |        6.22% |      0.03% |
+
+Working set is the median sum across observed processes and may count shared pages more than once. CPU is the percentage of the machine's total logical CPU capacity. In the initial idle sample, the Windows GPU counters reported median dedicated GPU memory of 59 MiB for Electron and 274 MiB for egui. One disconnected egui window on the same release used 261 MiB resident with no helper processes. Results are specific to these builds and this workload.
+
+For renderer comparisons, [NetPurr's manifest](https://github.com/tmtbe/netpurr/blob/master/Cargo.toml) selects eframe's Glow backend. This client uses wgpu. [Rerun's viewer profiling guide](https://rerun.io/docs/viewer/performance/diagnose-performance) describes subsystem allocation profiling. An equivalent Tauri comparison also needs the [WebView2 process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) and the same local T3 server.
+
 ## Windows prototype baseline measurements
 
 Measurements below describe the first prototype at `4b9acf9b`. One local sample per client, using the same compiled T3 server version in separate temporary homes. Both clients showed the showcase recording and produced 427404 in a real terminal. From the worktree root, run `node apps/desktop/scripts/ensure-electron-runtime.mjs` then `node rust/desktop-native/electron-benchmark.mjs` for the Electron workload.

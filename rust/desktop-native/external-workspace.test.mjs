@@ -17,6 +17,7 @@ import { checkpointFixture } from "./diff-smoke.mjs";
 import { verifyStop } from "./stop-smoke.mjs";
 import { verifySidebarSearch } from "./search-smoke.mjs";
 import { verifyTerminalLifecycle } from "./terminal-lifecycle.mjs";
+import { scratchFixtureSettings, verifyScratch } from "./scratch-smoke.mjs";
 import { startFixture } from "./fixture.mjs";
 import { providerFixtureSettings, verifyProviderSettings } from "./provider-settings-smoke.mjs";
 
@@ -34,6 +35,7 @@ const backend = fileURLToPath(new URL("./backend.mjs", import.meta.url));
 const serverEntry = existsSync(new URL("../../apps/server/dist/bin.mjs", import.meta.url))
   ? "apps/server/dist/bin.mjs"
   : "apps/server/src/bin.ts";
+const scratchOnly = process.argv.includes("--scratch-only");
 const settingsOnly = process.argv.includes("--settings-only");
 const terminalsOnly = process.argv.includes("--terminals-only");
 const filesOnly = process.argv.includes("--files-only");
@@ -41,14 +43,22 @@ const providersOnly = process.argv.includes("--providers-only");
 const stopOnly = process.argv.includes("--stop-only");
 const attachmentsOnly = process.argv.includes("--attachments-only");
 assert.ok(
-  [stopOnly, attachmentsOnly, filesOnly, settingsOnly, providersOnly, terminalsOnly].filter(Boolean)
-    .length <= 1,
+  [
+    scratchOnly,
+    stopOnly,
+    attachmentsOnly,
+    filesOnly,
+    settingsOnly,
+    providersOnly,
+    terminalsOnly,
+  ].filter(Boolean).length <= 1,
   "Choose one focused fixture",
 );
 const [bundleFlag, bundlePath, ...extraArgs] = process.argv
   .slice(2)
   .filter(
     (arg) =>
+      arg !== "--scratch-only" &&
       arg !== "--stop-only" &&
       arg !== "--attachments-only" &&
       arg !== "--files-only" &&
@@ -474,7 +484,7 @@ async function verifyQuestion(origin, token, projectId) {
   }
 }
 
-const fixture = providersOnly ? null : launchBridge(environment);
+const fixture = providersOnly || scratchOnly ? null : launchBridge(environment);
 let fixtureExit;
 async function runFixture() {
   const { mode, origin, home } = await fixture.next("ready");
@@ -736,7 +746,30 @@ async function runFixture() {
     assert.deepEqual(await unauthorized.stop(), [1, null]);
   }
 }
-if (providersOnly) {
+if (scratchOnly) {
+  const profile = await startFixture({ initialSettings: scratchFixtureSettings });
+  let reader;
+  let writer;
+  try {
+    const read = await issue(profile.home, "orchestration:read");
+    const token = await issue(profile.home, "orchestration:read", "orchestration:operate");
+    const launch = (credential) =>
+      launchBridge({
+        ...environment,
+        T3_NATIVE_SERVER_URL: profile.origin,
+        T3_NATIVE_SESSION_TOKEN: credential,
+      });
+    reader = launch(read);
+    writer = launch(token);
+    await verifyScratch({ reader, writer, origin: profile.origin, token });
+  } finally {
+    try {
+      await Promise.all([reader?.stop(), writer?.stop()]);
+    } finally {
+      profile.stop();
+    }
+  }
+} else if (providersOnly) {
   // The provider setup smoke uses a fresh profile with both default providers disabled.
   const profile = await startFixture({ initialSettings: providerFixtureSettings });
   try {
@@ -761,17 +794,19 @@ if (providersOnly) {
   assert.deepEqual(fixtureExit, [0, null]);
 }
 console.log(
-  terminalsOnly
-    ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
-    : providersOnly
-      ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
-      : settingsOnly
-        ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
-        : filesOnly
-          ? "PASS: file tree, text read/save, edit conflict and permission denial"
-          : stopOnly
-            ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
-            : attachmentsOnly
-              ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
-              : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
+  scratchOnly
+    ? "PASS: empty profile scratch project, scoped access, draft and first Replay send"
+    : terminalsOnly
+      ? "PASS: legacy terminal cleanup, independent tabs and reconnect after bridge exit"
+      : providersOnly
+        ? "PASS: disabled provider status, read-only denial, scoped configuration and stale-save protection"
+        : settingsOnly
+          ? "PASS: scoped server and project settings, inheritance, stale edits and read-only access"
+          : filesOnly
+            ? "PASS: file tree, text read/save, edit conflict and permission denial"
+            : stopOnly
+              ? "PASS: read-only denial, stale Stop rejection, operator Stop and settled run"
+              : attachmentsOnly
+                ? "PASS: read-only upload denial, failed upload retry, signed image read and attachment-only first send"
+                : "PASS: project browse and reopen, scoped search, first-send retry, approval and question responses, checkpoint diffs, archive and restore, read-only denial and terminal ownership.",
 );

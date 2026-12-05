@@ -22,6 +22,18 @@ impl Drop for Lease {
 }
 
 pub(super) fn acquire(selection: &Path) -> io::Result<Lease> {
+    acquire_for(selection, Duration::from_secs(30))
+}
+
+pub(super) fn try_acquire(selection: &Path) -> io::Result<Option<Lease>> {
+    match acquire_for(selection, Duration::ZERO) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn acquire_for(selection: &Path, wait: Duration) -> io::Result<Lease> {
     let parent = selection.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut directories = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -47,7 +59,7 @@ pub(super) fn acquire(selection: &Path) -> io::Result<Lease> {
         .create_new(true)
         .open(lease.directory.join(&lease.owner))?;
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + wait;
     loop {
         // Publish the populated directory atomically. Node uses the same directory and owner.
         match fs::rename(&lease.directory, &lock) {

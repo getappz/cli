@@ -27,6 +27,7 @@ mod serve;
 mod serve_port;
 mod service_cli;
 mod service_state;
+mod service_trial;
 mod service_version;
 mod session_authority;
 mod sqlite_checkpoint;

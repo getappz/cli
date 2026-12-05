@@ -9,7 +9,7 @@ pub(crate) struct Selection {
     pub pending: Option<PendingUpdate>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingUpdate {
     pub id: String,
     pub database: PathBuf,

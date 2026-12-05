@@ -1,5 +1,5 @@
 use super::{Options, Result, Status, VERSION, env_entries, hint, read};
-use crate::service_state::{Selection, guard_database, read_selection};
+use crate::service_state::{PendingUpdate, Selection, guard_database, read_selection};
 use crate::service_version::{compare, is_exact};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -15,7 +15,7 @@ mod space;
 mod selection_lock;
 #[path = "service_restore.rs"]
 mod restore;
-pub(crate) use restore::validate_trial_snapshot;
+pub(crate) use restore::{begin_trial, validate_trial_snapshot};
 
 const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
 const WINDOWS_LAUNCHER_PID: &str = "T3_BOOT_WINDOWS_LAUNCHER_PID";
@@ -767,6 +767,7 @@ fn service_command(
     cmd.args(["serve", "--no-browser", "--base-dir"])
         .arg(base)
         .envs(&vars)
+        .env_remove(crate::service_trial::ENV)
         .env("T3CODE_HOME", base);
     if let Some(unit) = unit {
         cmd.env("T3_BOOT_SERVICE_UNIT", unit);
@@ -915,9 +916,9 @@ async fn supervise(
             }
             let _ = restore::discard_terminal(base, started);
         }
-        let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
-        let database = pending.map(|pending| pending.database.as_path());
-        let needs_snapshot = match pending {
+        let pending = selection.as_ref().and_then(|state| state.pending.clone());
+        let database = pending.as_ref().map(|pending| pending.database.as_path());
+        let needs_snapshot = match pending.as_ref() {
             Some(pending) => restore::failure_reason(base, pending)?.is_none(),
             None => false,
         };
@@ -940,7 +941,8 @@ async fn supervise(
         if let Some(error) = child_failure {
             return Err(error);
         }
-        if let Some(pending) = pending {
+        let mut activated = None;
+        if let Some(pending) = pending.as_ref() {
             let failed = !needs_snapshot;
             if let Some(error) = serving_error {
                 return Err(format!(
@@ -971,12 +973,52 @@ async fn supervise(
                 continue;
             }
             selection = read_selection(base)?;
+            if !failed
+                && selection.as_ref().and_then(|state| state.pending.as_ref()) == Some(pending)
+                && crate::install_cli::pinned_service_candidate_exists(base, &pending.target_version)?
+            {
+                match activate_trial(base, pending, log, unit, stop.as_mut()).await? {
+                    TrialResult::Active(child) => {
+                        selection = read_selection(base)?;
+                        activated = Some(child);
+                    }
+                    TrialResult::Stopped => return Ok(ExitCode::SUCCESS),
+                    TrialResult::Retry => {
+                        drop(serving.take());
+                        selection = read_selection(base)?;
+                        continue;
+                    }
+                    TrialResult::HomeOwned => {
+                        drop(serving.take());
+                        log_state("Another T3 Code server owns this T3 home. Waiting to retry the staged update.");
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop => return Ok(ExitCode::SUCCESS),
+                            () = wait_for_free_home(&state_dir) => {}
+                        }
+                        selection = read_selection(base)?;
+                        continue;
+                    }
+                }
+            }
         }
-        // A trial may have migrated the database before recording its outcome.
-        guard_database(base)?;
-        let version = selection.as_ref().map(|state| state.version.as_str());
-        let mut command = service_command(base, version, log, unit)?;
-        let mut child = Tree::new(&mut command).map_err(|error| error.to_string())?;
+        let mut child = if let Some(child) = activated {
+            child
+        } else {
+            // A trial may have migrated the database before recording its outcome.
+            guard_database(base)?;
+            if let Some(selected) = selection.as_ref()
+                && selected.update_identity.as_ref().is_some_and(|(_, status)| status == "committed")
+                && !restore::confirm_committed_selection(base, selected)?
+            {
+                drop(serving.take());
+                selection = read_selection(base)?;
+                continue;
+            }
+            let version = selection.as_ref().map(|state| state.version.as_str());
+            let mut command = service_command(base, version, log, unit)?;
+            Tree::new(&mut command).map_err(|error| error.to_string())?
+        };
         let status = tokio::select! {
             biased;
             _operation = &mut restart => {
@@ -1012,6 +1054,163 @@ async fn supervise(
         log_state("The T3 home is free again. Starting the server.");
         selection = read_selection(base)?;
     }
+}
+
+enum TrialResult {
+    Active(crate::provider_run::Tree),
+    Stopped,
+    Retry,
+    HomeOwned,
+}
+
+async fn activate_trial(
+    base: &Path,
+    pending: &PendingUpdate,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+    mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Result<TrialResult> {
+    use crate::{provider_run::Tree, service_trial::{Context, ENV}};
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await.map_err(|error| error.to_string())?;
+    let context = Context {
+        port: listener.local_addr().map_err(|error| error.to_string())?.port(),
+        token: uuid::Uuid::new_v4().to_string(),
+        update_id: pending.id.clone(),
+    };
+    let env = serde_json::to_string(&context).map_err(|error| error.to_string())?;
+    let rollback = |status, reason: &str| {
+        let recovery = restore::rollback_trial(base, &base.join("userdata"), pending, status, reason)?;
+        Ok(match recovery {
+            restore::Recovery::Ready => TrialResult::Retry,
+            restore::Recovery::HomeOwned => TrialResult::HomeOwned,
+        })
+    };
+    let exited = |status: ExitStatus| {
+        if status.code() == Some(i32::from(crate::ownership::STATE_DIR_OWNED_EXIT_CODE)) {
+            restore::invalidate_contended_trial(base, pending)?;
+            return Ok(TrialResult::HomeOwned);
+        }
+        let code = status.code().map_or_else(|| "unknown".into(), |code| code.to_string());
+        rollback("rolled-back", &format!("candidate-exited:{code}"))
+    };
+    let mut child = match service_command(base, Some(&pending.target_version), log, unit)
+        .and_then(|mut command| Tree::new(command.env(ENV, &env)).map_err(|error| error.to_string()))
+    {
+        Ok(child) => child,
+        Err(_) => return rollback("failed", "candidate-start-failed"),
+    };
+    let prepared = wait_for_trial_ready(listener, context, &pending.target_version);
+    let result = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        status = child_exit(&mut child) => {
+            let status = status.map_err(|error| error.to_string())?;
+            drop(child);
+            return exited(status);
+        }
+        ready = tokio::time::timeout(Duration::from_secs(30 * 60), prepared) => ready,
+    };
+    let mut control = match result {
+        Ok(Ok(control)) => control,
+        Ok(Err(_)) => {
+            // The control stream can close before the process reports its exit status.
+            let status = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(TrialResult::Stopped),
+                result = tokio::time::timeout(Duration::from_secs(2), child_exit(&mut child)) => result,
+            };
+            drop(child);
+            if let Ok(Ok(status)) = status {
+                return exited(status);
+            }
+            return rollback("rolled-back", "invalid-prepared");
+        }
+        Err(_) => {
+            drop(child);
+            return rollback("rolled-back", "prepared-timeout");
+        }
+    };
+    let state_path = base.join("runtime/service-state.json");
+    let lease = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        lease = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(lease) = selection_lock::try_acquire(&state_path)? {
+                    break Ok::<_, std::io::Error>(lease);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }) => lease.map_err(|_| "Timed out waiting to commit the staged update".to_owned())?
+            .map_err(|error| error.to_string())?,
+    };
+    if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+        drop(lease);
+        drop(child);
+        return exited(status);
+    }
+    tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        () = std::future::ready(()) => {}
+    }
+    if !restore::commit_trial(base, pending, lease)? {
+        return Ok(TrialResult::Retry);
+    }
+    // Once the selection is durable, a lost reply restarts the committed version.
+    let sent = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        reply = tokio::time::timeout(Duration::from_secs(5), control.send("committed", json!({}))) =>
+            reply.is_ok_and(|result| result.is_ok()),
+    };
+    if let Ok(Some(selected)) = read_selection(base)
+        && let Err(error) = restore::discard_terminal(base, &selected)
+    {
+        eprintln!("[service-launcher] Could not discard the trial snapshot: {error}");
+    }
+    if sent {
+        Ok(TrialResult::Active(child))
+    } else {
+        Ok(TrialResult::Retry)
+    }
+}
+
+async fn wait_for_trial_ready(
+    listener: tokio::net::TcpListener,
+    context: crate::service_trial::Context,
+    version: &str,
+) -> Result<crate::service_trial::Control> {
+    let mut peers = tokio::task::JoinSet::new();
+    let mut control = loop {
+        tokio::select! {
+            biased;
+            result = peers.join_next(), if !peers.is_empty() => {
+                if let Some(Ok(Some(control))) = result {
+                    break control;
+                }
+            }
+            connection = listener.accept(), if peers.len() < 16 => {
+                let (stream, _) = connection.map_err(|error| error.to_string())?;
+                let mut control = crate::service_trial::Control::new(stream, context.clone());
+                peers.spawn(async move {
+                    let valid = tokio::time::timeout(Duration::from_secs(2), control.expect("hello"))
+                        .await.is_ok_and(|result| result.is_ok());
+                    valid.then_some(control)
+                });
+            }
+        }
+    };
+    drop(peers);
+    control.send("start", json!({})).await?;
+    let prepared = control.expect("prepared").await?;
+    if prepared["version"] != version
+        || !prepared["port"].as_u64().is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port))
+    {
+        return Err("The staged trial reported an unexpected version or port".into());
+    }
+    Ok(control)
 }
 
 async fn wait_for_windows_restart(base: &Path, request: &Path, enabled: bool) -> fs::File {

@@ -137,7 +137,16 @@ fn launch(f: &Fixture) -> Launcher {
 }
 
 fn await_launch(f: &Fixture, launcher: &mut Launcher, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    await_launch_within(f, launcher, Duration::from_secs(20), condition);
+}
+
+fn await_launch_within(
+    f: &Fixture,
+    launcher: &mut Launcher,
+    timeout: Duration,
+    condition: impl Fn() -> bool,
+) {
+    let deadline = Instant::now() + timeout;
     while !condition() {
         assert!(
             launcher.0.try_wait().unwrap().is_none(),
@@ -691,35 +700,104 @@ fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
 }
 
 #[test]
-fn launcher_keeps_a_native_candidate_pending() {
-    let f = Fixture::new();
-    let runtime = f.base.join("runtime");
-    let candidate = runtime.join("standalone/2.0.0");
-    fs::create_dir_all(&candidate).unwrap();
-    let (executable, magic): (&str, &[u8]) = if cfg!(windows) {
-        ("t3.exe", b"MZ")
-    } else if cfg!(target_os = "macos") {
-        ("t3", &[0xcf, 0xfa, 0xed, 0xfe])
-    } else {
-        ("t3", b"\x7fELF")
-    };
-    let mut image = magic.to_vec();
-    image.extend(b"T3CODE-STANDALONE-RUST/1/v2.0.0/END");
-    fs::write(candidate.join(executable), image).unwrap();
-    let selection = runtime.join("service-state.json");
-    let database = f.base.join("userdata/statev2.sqlite");
-    fs::create_dir_all(database.parent().unwrap()).unwrap();
-    fs::write(&database, "active database").unwrap();
-    let state = serde_json::json!({
-        "protocol": 4, "activeVersion": "1.0.0",
-        "update": { "id": "native-trial", "status": "pending", "fromVersion": "1.0.0",
-                    "targetVersion": "2.0.0", "dbPath": database },
-    });
-    fs::write(&selection, state.to_string()).unwrap();
-    let result = f.run(&["__service-launcher"]);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("A service update is pending"), "{stderr}");
-    assert_eq!(fs::read_to_string(selection).unwrap(), state.to_string());
+fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
+    let current = env!("CARGO_PKG_VERSION");
+    for fails in [false, true] {
+        let f = Fixture::new();
+        f.manager();
+        assert!(f.run(&["service", "install"]).status.success());
+        let runtime = f.base.join("runtime");
+        let selection = runtime.join("service-state.json");
+        let backup = runtime.join("db-backup/native-trial");
+        let database = f.base.join("userdata/statev2.sqlite");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch("PRAGMA user_version = 0").unwrap();
+        drop(db);
+        let (previous, target) = if fails { (current, "999.0.0") } else { ("0.0.1", current) };
+        if fails {
+            let candidate = runtime.join("standalone").join(target);
+            fs::create_dir_all(&candidate).unwrap();
+            let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+            let source = f.root.path().join("failed_trial.rs");
+            fs::write(
+                &source,
+                format!(r#"fn main() {{ eprintln!("T3CODE-STANDALONE-RUST/1/v{target}/END"); std::process::exit(17); }}"#),
+            ).unwrap();
+            assert!(Command::new("rustc")
+                .arg(&source)
+                .arg("-o")
+                .arg(candidate.join(executable))
+                .status().unwrap().success());
+            fs::create_dir_all(&backup).unwrap();
+            fs::copy(&database, backup.join("database")).unwrap();
+            fs::write(backup.join(".trial-started"), "").unwrap();
+            rusqlite::Connection::open(&database).unwrap()
+                .execute_batch("CREATE TABLE trial_only (value INTEGER)").unwrap();
+        }
+        let state = serde_json::json!({
+            "protocol": 4, "activeVersion": previous,
+            "update": { "id": "native-trial", "status": "pending", "fromVersion": previous,
+                        "targetVersion": target, "dbPath": database },
+        });
+        fs::write(&selection, state.to_string()).unwrap();
+
+        let mut launcher = launch(&f);
+        let record = f.base.join("userdata/server-runtime.json");
+        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+            record.is_file() && !backup.exists()
+        });
+        let selected: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+        assert_eq!(selected["activeVersion"], current);
+        if fails {
+            assert_eq!(selected["update"]["status"], "rolled-back");
+            assert_eq!(selected["update"]["reason"], "candidate-exited:17");
+            let db = rusqlite::Connection::open(&database).unwrap();
+            let trial_data: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'trial_only')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(!trial_data);
+        } else {
+            assert_eq!(selected["update"]["status"], "committed");
+        }
+    }
+}
+
+#[test]
+fn launcher_discards_a_stale_trial_snapshot_after_another_server_writes() {
+    for owner_still_running in [true, false] {
+        let f = Fixture::new();
+        f.manager();
+        assert!(f.run(&["service", "install"]).status.success());
+        let runtime = f.base.join("runtime");
+        let backup = runtime.join("db-backup/native-trial");
+        let selection = runtime.join("service-state.json");
+        let database = f.base.join("userdata/statev2.sqlite");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("database"), "obsolete snapshot").unwrap();
+        fs::write(&database, "data written by the actual owner").unwrap();
+        let _owner = owner_still_running.then(|| {
+            let owner = rusqlite::Connection::open(f.base.join("userdata/server-owner.sqlite")).unwrap();
+            owner.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            owner
+        });
+        let state = serde_json::json!({
+            "protocol": 4, "activeVersion": "0.0.1",
+            "update": { "id": "native-trial", "status": "pending", "fromVersion": "0.0.1",
+                        "targetVersion": env!("CARGO_PKG_VERSION"), "dbPath": database },
+        });
+        fs::write(&selection, state.to_string()).unwrap();
+
+        let mut launcher = launch(&f);
+        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || !backup.exists());
+        assert_eq!(fs::read_to_string(selection).unwrap(), state.to_string());
+        assert_eq!(
+            fs::read_to_string(database).unwrap(),
+            "data written by the actual owner"
+        );
+    }
 }
 
 #[test]

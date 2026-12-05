@@ -14,7 +14,7 @@ const UNAVAILABLE: &str = "T3 Code service\n  Status: unavailable on this machin
 type Result<T> = std::result::Result<T, String>;
 #[path = "service_manager.rs"]
 mod manager;
-pub(crate) use manager::validate_trial_snapshot;
+pub(crate) use manager::{begin_trial, validate_trial_snapshot};
 
 pub(crate) fn read(path: &Path) -> Result<Option<String>> {
     match fs::read(path) {

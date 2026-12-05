@@ -3,7 +3,7 @@ use crate::service_state::{PendingUpdate, Selection, read_selection};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
@@ -19,6 +19,9 @@ pub(super) enum Recovery {
     Ready,
     HomeOwned,
 }
+
+const TRIAL_STARTED: &str = ".trial-started";
+const RECOVERY_BLOCKED: &str = ".trial-recovery-blocked";
 
 fn portable_backup_id(id: &str) -> bool {
     !id.is_empty()
@@ -41,24 +44,64 @@ pub(super) fn discard_terminal(base: &Path, selection: &Selection) -> Result<()>
     }
 
     let state_path = base.join("runtime/service-state.json");
-    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
-    if read_selection(base)?.as_ref() == Some(selection)
-        && let Some(backup) = verified_backup_dir(&path).map_err(|error| error.to_string())?
-    {
-        let expected = fs::canonicalize(base)
-            .map_err(|error| error.to_string())?
-            .join("runtime/db-backup")
-            .join(id);
-        if backup != expected {
-            return Err("Database backup path is redirected".into());
-        }
-        match fs::remove_dir_all(&backup) {
-            Ok(()) => sync_parent(&backup)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{}: {error}", backup.display())),
-        }
+    let Some(_selection) =
+        selection_lock::try_acquire(&state_path).map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    if read_selection(base)?.as_ref() == Some(selection) {
+        sync_parent(&state_path)?;
+        discard_backup(base, id)?;
     }
     Ok(())
+}
+
+fn discard_backup(base: &Path, id: &str) -> Result<()> {
+    if !portable_backup_id(id) {
+        return Err("Invalid database backup directory name".into());
+    }
+    let path = base.join("runtime/db-backup").join(id);
+    let Some(backup) = verified_backup_dir(&path).map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let expected = fs::canonicalize(base)
+        .map_err(|error| error.to_string())?
+        .join("runtime/db-backup")
+        .join(id);
+    if backup != expected {
+        return Err("Database backup path is redirected".into());
+    }
+    let discarded = backup.with_file_name(format!(".{id}.discarded-{}", uuid::Uuid::new_v4()));
+    fs::rename(&backup, &discarded).map_err(|error| format!("{}: {error}", backup.display()))?;
+    sync_parent(&backup)?;
+    let _ = fs::remove_dir_all(&discarded);
+    Ok(())
+}
+
+pub(super) fn invalidate_contended_trial(base: &Path, pending: &PendingUpdate) -> Result<()> {
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?
+        .as_ref()
+        .and_then(|state| state.pending.as_ref())
+        == Some(pending)
+        && !pending.restore_pending(base)?
+        && discard_backup(base, &pending.id).is_err()
+    {
+        publish_outcome(&state_path, pending, "failed", Some("state-dir-owned"))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(super) fn confirm_committed_selection(base: &Path, selection: &Selection) -> Result<bool> {
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?.as_ref() != Some(selection) {
+        return Ok(false);
+    }
+    sync_parent(&state_path)?;
+    Ok(true)
 }
 
 pub(super) fn prepare_snapshot(
@@ -225,6 +268,14 @@ fn verified_backup_dir(path: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 pub(super) fn failure_reason(base: &Path, pending: &PendingUpdate) -> Result<Option<&'static str>> {
+    if pending
+        .backup_dir(base)
+        .join(RECOVERY_BLOCKED)
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Another server took ownership after the trial began. Recovery is blocked and the snapshot was preserved.".into());
+    }
     if pending.restore_pending(base)? {
         return Ok(Some("rollback-interrupted"));
     }
@@ -269,6 +320,25 @@ pub(super) fn pending_failure(
     state_dir: &Path,
     pending: &PendingUpdate,
 ) -> Result<Recovery> {
+    recover_failure(base, state_dir, pending, None)
+}
+
+pub(super) fn rollback_trial(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+    status: &str,
+    reason: &str,
+) -> Result<Recovery> {
+    recover_failure(base, state_dir, pending, Some((status, reason)))
+}
+
+fn recover_failure(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+    outcome: Option<(&str, &str)>,
+) -> Result<Recovery> {
     let state_path = base.join("runtime/service-state.json");
     let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
     if read_selection(base)?
@@ -278,29 +348,52 @@ pub(super) fn pending_failure(
     {
         return Ok(Recovery::Ready);
     }
-    let Some(reason) = failure_reason(base, pending)? else {
+    let detected = if outcome.is_none() {
+        failure_reason(base, pending)?
+    } else {
+        None
+    };
+    let Some((status, reason)) = outcome.or_else(|| detected.map(|reason| ("failed", reason)))
+    else {
         return Ok(Recovery::Ready);
     };
 
     let backup_path = pending.backup_dir(base);
     let restore = || -> io::Result<Recovery> {
         let Some(backup) = verified_backup_dir(&backup_path)? else {
-            if reason == "rollback-interrupted" {
+            if outcome.is_some() || reason == "rollback-interrupted" {
                 return Err(io::Error::other("Missing database backup directory"));
             }
             if failure_reason(base, pending).map_err(io::Error::other)? == Some(reason) {
-                publish_failure(&state_path, reason)?;
+                publish_outcome(&state_path, pending, status, Some(reason))?;
             }
             return Ok(Recovery::Ready);
         };
         regular_file(&backup.join("database"), true)?;
-
+        let marker = backup.join(".restore-pending");
         let Some(_owner) = try_own_home(state_dir)? else {
+            if outcome.is_some() {
+                if backup.join(TRIAL_STARTED).try_exists()? {
+                    write_install_file(&backup.join(RECOVERY_BLOCKED), b"")
+                        .map_err(io::Error::other)?;
+                    return Err(io::Error::other(
+                        "Another server took ownership after the trial began. The snapshot was preserved.",
+                    ));
+                }
+                // A takeover makes the snapshot stale. Never replay it over the other owner's work.
+                publish_outcome(&state_path, pending, "failed", Some("state-dir-owned"))?;
+            }
             return Ok(Recovery::HomeOwned);
         };
         let files = restore_files(base, state_dir, &backup, pending)?;
-        let marker = backup.join(".restore-pending");
-        if reason == "target-runtime-missing" {
+        if outcome.is_some() {
+            if !backup.join(TRIAL_STARTED).try_exists()? && !snapshot_matches_live(&files)? {
+                // The trial never opened this database, so leave the other writer's data alone.
+                publish_outcome(&state_path, pending, "failed", Some("state-dir-owned"))?;
+                return Ok(Recovery::Ready);
+            }
+            write_install_file(&marker, b"").map_err(io::Error::other)?;
+        } else if reason == "target-runtime-missing" {
             if failure_reason(base, pending).map_err(io::Error::other)? != Some(reason) {
                 return Ok(Recovery::Ready);
             }
@@ -329,7 +422,7 @@ pub(super) fn pending_failure(
             }
         }
 
-        publish_failure(&state_path, reason)?;
+        publish_outcome(&state_path, pending, status, Some(reason))?;
         let _ = fs::remove_dir_all(&backup);
         Ok(Recovery::Ready)
     };
@@ -343,12 +436,50 @@ pub(crate) fn validate_trial_snapshot(
     state_dir: &Path,
     pending: &PendingUpdate,
 ) -> Result<()> {
+    trial_snapshot_files(base, state_dir, pending).map(|_| ())
+}
+
+pub(crate) fn begin_trial(base: &Path, state_dir: &Path, pending: &PendingUpdate) -> Result<bool> {
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?
+        .as_ref()
+        .and_then(|state| state.pending.as_ref())
+        != Some(pending)
+    {
+        return Err("The staged trial no longer matches the pending service update".into());
+    }
+    let files = trial_snapshot_files(base, state_dir, pending)?;
+    let marker = pending.backup_dir(base).join(TRIAL_STARTED);
+    if regular_file(&marker, false)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        sync_parent(&marker)?;
+    } else {
+        if !snapshot_matches_live(&files).map_err(|error| error.to_string())? {
+            return Ok(false);
+        }
+        write_install_file(&marker, b"")?;
+    }
+    Ok(true)
+}
+
+fn trial_snapshot_files(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+) -> Result<Vec<RestoreFile>> {
     let backup_path = pending.backup_dir(base);
     let expected = fs::canonicalize(base)
         .map_err(|error| error.to_string())?
         .join("runtime/db-backup")
         .join(&pending.id);
     if pending.restore_pending(base)?
+        || backup_path
+            .join(RECOVERY_BLOCKED)
+            .try_exists()
+            .map_err(|error| error.to_string())?
         || verified_backup_dir(&backup_path)
             .map_err(|error| error.to_string())?
             .as_ref()
@@ -356,8 +487,37 @@ pub(crate) fn validate_trial_snapshot(
     {
         return Err("The staged trial does not have a usable database snapshot".into());
     }
-    restore_files(base, state_dir, &expected, pending).map_err(|error| error.to_string())?;
-    Ok(())
+    restore_files(base, state_dir, &expected, pending).map_err(|error| error.to_string())
+}
+
+fn snapshot_matches_live(files: &[RestoreFile]) -> io::Result<bool> {
+    // The SHM is transient. The database and WAL must agree before the first migration.
+    for file in files.iter().take(2) {
+        if file.source_id.is_some() != file.target_id.is_some() {
+            return Ok(false);
+        }
+        if file.source_id.is_none() {
+            continue;
+        }
+        let mut snapshot = fs::File::open(&file.source)?;
+        let mut live = fs::File::open(&file.target)?;
+        let mut remaining = snapshot.metadata()?.len();
+        if remaining != live.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut left = [0; 8192];
+        let mut right = [0; 8192];
+        while remaining > 0 {
+            let length = remaining.min(left.len() as u64) as usize;
+            snapshot.read_exact(&mut left[..length])?;
+            live.read_exact(&mut right[..length])?;
+            if left[..length] != right[..length] {
+                return Ok(false);
+            }
+            remaining -= length as u64;
+        }
+    }
+    Ok(true)
 }
 
 fn restore_files(
@@ -416,16 +576,44 @@ fn restore_files(
     Ok(files)
 }
 
-fn publish_failure(state_path: &Path, reason: &str) -> io::Result<()> {
+pub(super) fn commit_trial(
+    base: &Path,
+    pending: &PendingUpdate,
+    _selection: selection_lock::Lease,
+) -> Result<bool> {
+    let state_path = base.join("runtime/service-state.json");
+    if read_selection(base)?
+        .as_ref()
+        .and_then(|state| state.pending.as_ref())
+        != Some(pending)
+        || pending.restore_pending(base)?
+    {
+        return Ok(false);
+    }
+    publish_outcome(&state_path, pending, "committed", None).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+fn publish_outcome(
+    state_path: &Path,
+    pending: &PendingUpdate,
+    status: &str,
+    reason: Option<&str>,
+) -> io::Result<()> {
     let mut state: Value = serde_json::from_slice(&fs::read(state_path)?)?;
-    let update = &state["update"];
-    state["update"] = json!({
-        "id": update["id"],
-        "fromVersion": update["fromVersion"],
-        "targetVersion": update["targetVersion"],
-        "status": "failed",
-        "reason": reason,
+    let mut update = json!({
+        "id": pending.id,
+        "fromVersion": pending.from_version,
+        "targetVersion": pending.target_version,
+        "status": status,
     });
+    if let Some(reason) = reason {
+        update["reason"] = reason.into();
+    }
+    if status == "committed" {
+        state["activeVersion"] = pending.target_version.as_str().into();
+    }
+    state["update"] = update;
     write_install_file(state_path, &serde_json::to_vec_pretty(&state)?).map_err(io::Error::other)
 }
 

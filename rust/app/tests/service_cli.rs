@@ -61,6 +61,17 @@ writeln!(OpenOptions::new().create(true).append(true).open(env::var_os("T3_TEST_
 if a.contains("is-enabled"){println!("enabled");}
 if a.contains("is-active"){println!("active");}
 if a.contains("--property=Linger"){println!("yes");}
+if let Some(unit) = env::var_os("T3_TEST_UNIT") {
+    let mut lease = unit;
+    lease.push(".selection-lock");
+    let runtime = std::path::PathBuf::from(env::var_os("T3CODE_HOME").unwrap()).join("runtime");
+    assert!(!std::path::Path::new(&lease).exists());
+    assert!(!runtime.join("service-state.json.selection-lock").exists());
+    if env::var("T3_TEST_RESELECT_ON").is_ok_and(|step| a.contains(&step)) {
+        std::fs::write(runtime.join("service-state.json"), "{\"protocol\":4,\"activeVersion\":\"999.0.0\"}").unwrap();
+        std::fs::write(runtime.join(".restart-pending"), "999.0.0\n").unwrap();
+    }
+}
 if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}}
 "#).unwrap();
         let built = Command::new("rustc")
@@ -344,7 +355,7 @@ fn lifecycle_only_invokes_an_isolated_fake_manager_and_refuses_a_foreign_home() 
 }
 
 #[test]
-fn failed_registration_rolls_back_unit_state_and_access_settings() {
+fn failed_registration_leaves_the_selection_retryable() {
     let f = Fixture::new();
     f.manager();
     let fail = if cfg!(windows) {
@@ -354,16 +365,141 @@ fn failed_registration_rolls_back_unit_state_and_access_settings() {
     } else {
         "daemon-reload"
     };
-    // No LAN change is needed to exercise a failed registration.
     let out = f
         .cmd()
         .env("T3_TEST_FAIL", fail)
+        .env("T3_TEST_UNIT", f.unit())
         .args(["service", "install"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(!f.unit().exists());
-    assert!(!f.base.join("runtime/service-state.json").exists());
+    assert!(f.unit().is_file());
+    let runtime = f.base.join("runtime");
+    let selection: Value =
+        serde_json::from_slice(&fs::read(runtime.join("service-state.json")).unwrap()).unwrap();
+    assert_eq!(selection["activeVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        fs::read_to_string(runtime.join(".restart-pending")).unwrap().trim(),
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        fs::read_to_string(f.base.join("service.env")).unwrap(),
+        "T3CODE_LAN=false\n"
+    );
+
+    let retry = f.cmd()
+        .env("T3_TEST_UNIT", f.unit())
+        .args(["service", "install"])
+        .output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!runtime.join(".restart-pending").exists());
+}
+
+#[test]
+fn install_preserves_a_newer_selection_written_during_activation() {
+    let f = Fixture::new();
+    f.manager();
+    let activation = if cfg!(windows) {
+        "/Run"
+    } else if cfg!(target_os = "macos") {
+        "bootstrap"
+    } else {
+        "restart"
+    };
+    let output = f.cmd()
+        .env("T3_TEST_UNIT", f.unit())
+        .env("T3_TEST_RESELECT_ON", activation)
+        .args(["service", "install"])
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let runtime = f.base.join("runtime");
+    assert_eq!(
+        fs::read_to_string(runtime.join(".restart-pending")).unwrap(),
+        "999.0.0\n"
+    );
+    let selection: Value =
+        serde_json::from_slice(&fs::read(runtime.join("service-state.json")).unwrap()).unwrap();
+    assert_eq!(selection["activeVersion"], "999.0.0");
+}
+
+#[test]
+fn failed_first_up_preserves_the_explicit_lan_setting_for_retry() {
+    let f = Fixture::new();
+    f.manager();
+    let activation = if cfg!(windows) {
+        "/Run"
+    } else if cfg!(target_os = "macos") {
+        "bootstrap"
+    } else {
+        "restart"
+    };
+    let output = f
+        .cmd()
+        .env("T3_TEST_FAIL", activation)
+        .args(["up", "--lan"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(f.unit().is_file());
+    assert_eq!(
+        fs::read_to_string(f.base.join("service.env")).unwrap(),
+        "T3CODE_LAN=true\n"
+    );
+    assert!(f.run(&["service", "install"]).status.success());
+    assert_eq!(
+        fs::read_to_string(f.base.join("service.env")).unwrap(),
+        "T3CODE_LAN=true\n"
+    );
+}
+
+#[test]
+fn install_rechecks_selection_under_the_shared_state_and_unit_leases() {
+    let f = Fixture::new();
+    f.manager();
+    let runtime = f.base.join("runtime");
+    let unit = f.unit();
+    let unit_dir = unit.parent().unwrap();
+    let unit_name = unit.file_name().unwrap().to_string_lossy();
+    let state_lock = runtime.join("service-state.json.selection-lock");
+    let unit_lock = unit_dir.join(format!("{unit_name}.selection-lock"));
+    let own = |path: &Path| {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join(format!("{}.unknown.fixture", std::process::id())), "").unwrap();
+    };
+    let release = |path: &Path| {
+        fs::remove_file(path.join(format!("{}.unknown.fixture", std::process::id()))).unwrap();
+        if let Err(error) = fs::remove_dir(path) {
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::DirectoryNotEmpty
+                    | std::io::ErrorKind::PermissionDenied
+            ));
+        }
+    };
+    own(&state_lock);
+    own(&unit_lock);
+    let stderr = f.root.path().join("launcher-stderr");
+    let mut child = Launcher(f.cmd().args(["service", "install"])
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn().unwrap());
+    let waiting = |directory: &Path, prefix: &str| {
+        fs::read_dir(directory).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(prefix))
+    };
+    await_launch(&f, &mut child, || waiting(&runtime, "service-state.json.selection-lock."));
+    assert!(!unit.exists());
+    let state = runtime.join("service-state.json");
+    let pending = r#"{"protocol":4,"activeVersion":"0.1.0","update":{"status":"pending"}}"#;
+    fs::write(&state, pending).unwrap();
+    release(&state_lock);
+    await_launch(&f, &mut child, || waiting(unit_dir, &format!("{unit_name}.selection-lock.")));
+    assert!(!unit.exists());
+    release(&unit_lock);
+    assert_eq!(await_exit(&mut child).code(), Some(1));
+    assert!(fs::read_to_string(stderr).unwrap().contains("A service update is pending."));
+    assert_eq!(fs::read_to_string(state).unwrap(), pending);
+    assert!(!unit.exists());
 }
 
 #[test]

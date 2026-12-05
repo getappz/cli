@@ -279,13 +279,27 @@ fn an_installed_executable_can_uninstall_itself() {
 #[test]
 fn service_activation_rolls_back_a_failed_restart_and_can_defer_until_restart() {
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
     let f = Fixture::new();
     let tools = f.root.path().join("empty");
     fs::create_dir(&tools).unwrap();
     let fake = tools.join("systemctl");
     fs::write(
         &fake,
-        "#!/bin/sh\ncase \"$*\" in *restart*) [ \"$FAIL_RESTART\" != yes ];; *) exit 0;; esac\n",
+        r#"#!/bin/sh
+case "$*" in
+*restart*)
+    state="$T3CODE_HOME/runtime/service-state.json"
+    if [ -d "$state.selection-lock" ]; then : > "$T3CODE_HOME/manager-held-lease"; fi
+    if [ -n "$EXTERNAL_SELECTION" ]; then printf '%s' "$EXTERNAL_SELECTION" > "$state"; fi
+    if [ "$REPLACE_IDENTICAL_SELECTION" = yes ]; then
+        /bin/cp "$state" "$state.replacement" && /bin/mv "$state.replacement" "$state" || exit 2
+    fi
+    [ "$FAIL_RESTART" != yes ] ;;
+*) exit 0 ;;
+esac
+"#,
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
@@ -323,14 +337,73 @@ fn service_activation_rolls_back_a_failed_restart_and_can_defer_until_restart() 
     assert!(!o.status.success());
     assert_eq!(selected(), installed);
     assert_eq!(fs::read_link(f.bin.join(LINK)).unwrap(), f.image(VERSION));
-    success(
-        f.cmd()
-            .args(["update", v])
-            .env("T3CODE_RELEASE_BASE_URL", url)
-            .env("FAIL_RESTART", "yes")
-            .output()
-            .unwrap(),
-    );
+    assert!(!f.home.join("manager-held-lease").exists());
+
+    let identical = f.cmd()
+        .args(["update", v, "--yes"])
+        .env("T3CODE_RELEASE_BASE_URL", &url)
+        .env("FAIL_RESTART", "yes")
+        .env("REPLACE_IDENTICAL_SELECTION", "yes")
+        .output().unwrap();
+    assert!(!identical.status.success());
+    assert_eq!(selected(), serde_json::json!({"protocol": 4, "activeVersion": v}));
+    fs::write(&state, installed.to_string()).unwrap();
+
+    let external = serde_json::json!({"protocol": 4, "activeVersion": "0.0.2"});
+    let o = f.cmd()
+        .args(["update", v, "--yes"])
+        .env("T3CODE_RELEASE_BASE_URL", &url)
+        .env("FAIL_RESTART", "yes")
+        .env("EXTERNAL_SELECTION", external.to_string())
+        .output().unwrap();
+    assert!(!o.status.success());
+    assert_eq!(selected(), external);
+    assert!(!f.home.join("manager-held-lease").exists());
+
+    let runtime = state.parent().unwrap();
+    let lock = runtime.join("service-state.json.selection-lock");
+    fs::create_dir(&lock).unwrap();
+    let proc_stat = fs::read_to_string("/proc/stat").unwrap();
+    let boot = proc_stat.lines().find_map(|line| line.strip_prefix("btime ")).unwrap();
+    let owner = lock.join(format!(
+        "{}.{boot}.00000000-0000-4000-8000-000000000000",
+        std::process::id(),
+    ));
+    fs::write(&owner, "").unwrap();
+    let mut update = f.cmd().args(["update", v])
+        .env("T3CODE_RELEASE_BASE_URL", url)
+        .env("FAIL_RESTART", "yes")
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let waited = loop {
+        if fs::read_dir(runtime).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("service-state.json.selection-lock.")
+        }) {
+            break true;
+        }
+        if update.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let unchanged = selected() == external;
+    let owns_lease = owner.is_file();
+    if owns_lease {
+        fs::remove_file(owner).unwrap();
+        if let Err(error) = fs::remove_dir(lock) {
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty,
+            ), "could not release the fixture lease: {error}");
+        }
+    }
+    if !waited || !owns_lease {
+        let _ = update.kill();
+    }
+    let output = update.wait_with_output().unwrap();
+    assert!(waited && unchanged && owns_lease, "activation did not wait for the current lease: {output:?}");
+    success(output);
     assert_eq!(selected(), serde_json::json!({"protocol": 4, "activeVersion": v}));
     let out = f.run(&["__service-launcher", "--base-dir", f.home.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));

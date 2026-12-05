@@ -10,15 +10,21 @@ use std::time::Duration;
 
 #[path = "service_space.rs"]
 mod space;
+#[path = "service_selection_lock.rs"]
+mod selection_lock;
 
-pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn prepare_write(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().ok_or("Missing service directory")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     file.write_all(bytes)
         .and_then(|_| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
-    file.persist(path)
+    Ok(file)
+}
+
+pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    prepare_write(path, bytes)?.persist(path)
         .map_err(|e| format!("{}: {}", path.display(), e.error))?;
     Ok(())
 }
@@ -241,101 +247,122 @@ fn command(action: &str, unit: &Path) -> Result<()> {
     }
 }
 
-fn install(s: &Status, unit: &Path, opts: &Options) -> Result<bool> {
-    let state_path = s.base.join("runtime/service-state.json");
-    let old_state = read(&state_path)?;
-    let state = old_state
-        .as_deref()
-        .and_then(|t| serde_json::from_str::<Value>(t).ok());
-    if state
-        .as_ref()
-        .and_then(|s| s.pointer("/update/status"))
-        .is_some_and(|v| v == "pending")
-    {
-        return Err("A service update is pending.".into());
-    }
-    let numbers = |v: &str| {
-        v.split('.')
-            .take(3)
-            .map(|n| n.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    if !opts.downgrade
-        && let Some(v) = s.version.as_deref()
-        && numbers(v) > numbers(VERSION)
-    {
+fn validate_owner(s: &Status, unit: &Path) -> Result<()> {
+    if let Some(other) = s.other() {
         return Err(format!(
-            "Refusing to replace t3@{v} with older t3@{VERSION}. Run the command again with --allow-downgrade to continue."
+            "The T3 Code service serves {}. Pass its --base-dir to manage it.",
+            other.display()
         ));
     }
+    if s.installed() && s.owner.is_none() {
+        return Err(format!(
+            "The service's T3 home could not be determined. Check {}.",
+            unit.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_install_file(path: &Path, contents: &[u8]) -> Result<()> {
+    write(path, contents)?;
+    // NTFS journals the rename. POSIX needs an explicit directory sync.
+    #[cfg(unix)]
+    if let Some(directory) = path.parent()
+        && let Err(error) = fs::File::open(directory).and_then(|file| file.sync_all())
+        && error.raw_os_error() != Some(libc::EPERM)
+    {
+        return Err(format!("{}: {error}", directory.display()));
+    }
+    Ok(())
+}
+
+fn check_install_version(s: &Status, opts: &Options) -> Result<()> {
+    use crate::service_version::{compare, is_exact};
+
+    if !opts.downgrade
+        && let Some(version) = s.version.as_deref().filter(|version| is_exact(version))
+        && compare(VERSION, version).is_lt()
+    {
+        return Err(format!(
+            "Refusing to replace t3@{version} with older t3@{VERSION}. Run the command again with --allow-downgrade to continue."
+        ));
+    }
+    Ok(())
+}
+
+fn install(s: &Status, unit: &Path, opts: &Options) -> Result<bool> {
+    check_install_version(s, opts)?;
     #[cfg(target_os = "linux")]
     systemd_ready()?;
     let binary = crate::install_cli::pin_service_binary(&s.base)?;
-    let rendered = definition(s, &binary)?;
-    let same = s.definition.as_deref() == Some(&rendered)
-        && s.version.as_deref() == Some(VERSION)
-        && binary.is_file();
-    if same && running(unit) {
-        return Ok(false);
-    }
-    fs::create_dir_all(s.log().parent().unwrap()).map_err(|e| e.to_string())?;
-    let backup = fs::read(unit).ok();
-    write(unit, &encode(&rendered))?;
-    let service_env = s.base.join("service.env");
-    let new_local_only = !s.installed()
-        && !s.variables.contains_key("T3CODE_HOST")
-        && !s.variables.contains_key("T3CODE_LAN");
-    let mut prior_env = None;
-    let mut wrote_env = false;
-    let mut activation_attempted = false;
-    let result = write(
-        &state_path,
-        serde_json::to_string_pretty(&json!({"protocol":4,"activeVersion":VERSION}))
-            .unwrap()
-            .as_bytes(),
-    )
-    .and_then(|_| {
-        if new_local_only {
-            prior_env = read(&service_env)?;
-            let mut settings = prior_env.clone().unwrap_or_default();
+    let was_running = s.installed() && running(unit);
+    let state_path = s.base.join("runtime/service-state.json");
+    let restart_pending = s.base.join("runtime/.restart-pending");
+    let previously_installed = {
+        let _state = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+        let _unit = selection_lock::acquire(unit).map_err(|error| error.to_string())?;
+        let refreshed = Status::load(opts.base.as_deref())?;
+        validate_owner(&refreshed, unit)?;
+        if read(&state_path)?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|state| {
+                state
+                    .pointer("/update/status")
+                    .is_some_and(|status| status == "pending")
+            })
+        {
+            return Err("A service update is pending.".into());
+        }
+        check_install_version(&refreshed, opts)?;
+        let rendered = definition(&refreshed, &binary)?;
+        if was_running
+            && refreshed.definition.as_deref() == Some(&rendered)
+            && refreshed.version.as_deref() == Some(VERSION)
+            && !restart_pending.try_exists().map_err(|error| error.to_string())?
+        {
+            return Ok(false);
+        }
+        fs::create_dir_all(refreshed.log().parent().unwrap()).map_err(|error| error.to_string())?;
+        if !refreshed.installed()
+            && !refreshed.variables.contains_key("T3CODE_HOST")
+            && !refreshed.variables.contains_key("T3CODE_LAN")
+        {
+            let service_env = refreshed.base.join("service.env");
+            let mut settings = read(&service_env)?.unwrap_or_default();
             if !settings.is_empty() && !settings.ends_with('\n') {
                 settings.push('\n');
             }
             settings.push_str("T3CODE_LAN=false\n");
             write(&service_env, settings.as_bytes())?;
-            wrote_env = true;
         }
-        activation_attempted = true;
-        command("install", unit)
-    });
-    if let Err(e) = result {
-        if activation_attempted {
-            let _ = command("uninstall", unit);
+        write(&restart_pending, format!("{VERSION}\n").as_bytes())?;
+        let selected = serde_json::to_string_pretty(&json!({"protocol": 4, "activeVersion": VERSION}))
+            .map_err(|error| error.to_string())?;
+        write_install_file(&state_path, format!("{selected}\n").as_bytes())?;
+        write_install_file(unit, &encode(&rendered))?;
+        refreshed.installed()
+    };
+
+    // The manager may wait for a launcher that itself needs the selection lease.
+    if let Err(error) = command("install", unit) {
+        if previously_installed {
+            let _ = command("restart", unit);
         }
-        if let Some(old) = backup {
-            write(unit, &old)?;
-            if activation_attempted {
-                let _ = command("install", unit);
-            }
-        } else {
-            fs::remove_file(unit).map_err(|e| e.to_string())?;
-            if activation_attempted {
-                let _ = command("reload", unit);
-            }
+        return Err(error);
+    }
+
+    let _state = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    let state = read(&state_path)?.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if state.is_some_and(|state| {
+        matches!(state["protocol"].as_f64(), Some(3.0 | 4.0))
+            && state["activeVersion"] == VERSION
+            && state.get("update").is_none()
+    }) {
+        match fs::remove_file(&restart_pending) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
         }
-        if let Some(old) = old_state {
-            write(&state_path, old.as_bytes())?;
-        } else if state_path.exists() {
-            fs::remove_file(state_path).map_err(|e| e.to_string())?;
-        }
-        if wrote_env {
-            if let Some(old) = prior_env {
-                write(&service_env, old.as_bytes())?;
-            } else if service_env.exists() {
-                fs::remove_file(service_env).map_err(|e| e.to_string())?;
-            }
-        }
-        return Err(e);
     }
     Ok(true)
 }
@@ -391,18 +418,7 @@ pub(super) fn change_version(
     lock.try_lock()
         .map_err(|_| "Another service operation is in progress.")?;
     let refreshed = Status::load(opts.base.as_deref())?;
-    if let Some(other) = refreshed.other() {
-        return Err(format!(
-            "The T3 Code service serves {}. Pass its --base-dir to manage it.",
-            other.display()
-        ));
-    }
-    if refreshed.installed() && refreshed.owner.is_none() {
-        return Err(format!(
-            "The service's T3 home could not be determined. Check {}.",
-            unit.display()
-        ));
-    }
+    validate_owner(&refreshed, unit)?;
     match action {
         "activate-native" => {
             if !is_native_service(&refreshed)? {
@@ -411,24 +427,35 @@ pub(super) fn change_version(
             let v = target_version.ok_or("Missing target version")?;
             crate::install_cli::pinned_service_binary(&s.base, v)?;
             let path = s.base.join("runtime/service-state.json");
-            let old = fs::read(&path).map_err(|e| e.to_string())?;
-            let state: Value = serde_json::from_slice(&old).map_err(|e| e.to_string())?;
-            if state
-                .pointer("/update/status")
-                .is_some_and(|v| v == "pending")
-            {
-                return Err("A service update is pending.".into());
-            }
-            let state = json!({"protocol": 4, "activeVersion": v});
-            write(
-                &path,
-                &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
-            )?;
+            let selected = serde_json::to_vec_pretty(&json!({"protocol": 4, "activeVersion": v}))
+                .map_err(|e| e.to_string())?;
+            let (old, published) = {
+                let _selection = selection_lock::acquire(&path).map_err(|e| e.to_string())?;
+                let old = fs::read(&path).map_err(|e| e.to_string())?;
+                let state: Value = serde_json::from_slice(&old).map_err(|e| e.to_string())?;
+                if state.pointer("/update/status").is_some_and(|status| status == "pending") {
+                    return Err("A service update is pending.".into());
+                }
+                let prepared = prepare_write(&path, &selected)?;
+                let published = selection_lock::PublishedSelection::publish(prepared, &path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                (old, published)
+            };
             if opts.yes
                 && let Err(err) = command("restart", unit)
             {
-                write(&path, &old)?;
-                let _ = command("restart", unit);
+                let restored = {
+                    let _selection = selection_lock::acquire(&path).map_err(|e| e.to_string())?;
+                    if published.unchanged(&path, &selected).map_err(|error| error.to_string())? {
+                        write(&path, &old)?;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    let _ = command("restart", unit);
+                }
                 return Err(err);
             }
         }

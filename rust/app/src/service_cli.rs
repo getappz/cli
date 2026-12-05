@@ -534,10 +534,13 @@ fn up(s: &Status, o: &Options) -> Result<()> {
         Ok(())
     };
     if let Err(e) = service_result {
-        if let Some(before) = before {
-            manager::write(&s.base.join("service.env"), before.as_bytes())?;
-        } else if s.base.join("service.env").exists() {
-            fs::remove_file(s.base.join("service.env")).map_err(|err| err.to_string())?;
+        // Only a previously installed service can still be using the old setting.
+        if s.installed() {
+            if let Some(before) = before {
+                manager::write(&s.base.join("service.env"), before.as_bytes())?;
+            } else if s.base.join("service.env").exists() {
+                fs::remove_file(s.base.join("service.env")).map_err(|err| err.to_string())?;
+            }
         }
         return Err(e);
     }

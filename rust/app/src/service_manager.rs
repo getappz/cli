@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[path = "service_space.rs"]
+mod space;
+
 pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or("Missing service directory")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -531,16 +534,27 @@ pub(super) fn launch(args: &[OsString]) -> Result<ExitCode> {
     runtime.block_on(supervise(&base, log.as_deref(), unit))
 }
 
-fn service_command(base: &Path, log: Option<&fs::File>, unit: Option<&OsString>) -> Result<Command> {
-    let active = read(&base.join("runtime/service-state.json"))?;
-    let binary = if let Some(text) = active {
-        let state: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        crate::install_cli::pinned_service_binary(
-            base,
-            state["activeVersion"]
-                .as_str()
-                .ok_or("Missing active service version")?,
-        )?
+fn selected_version(base: &Path) -> Result<Option<String>> {
+    let Some(text) = read(&base.join("runtime/service-state.json"))? else {
+        return Ok(None);
+    };
+    let state: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(Some(
+        state["activeVersion"]
+            .as_str()
+            .ok_or("Missing active service version")?
+            .to_owned(),
+    ))
+}
+
+fn service_command(
+    base: &Path,
+    version: Option<&str>,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+) -> Result<Command> {
+    let binary = if let Some(version) = version {
+        crate::install_cli::pinned_service_binary(base, version)?
     } else {
         std::env::current_exe().map_err(|e| e.to_string())?
     };
@@ -597,6 +611,10 @@ async fn supervise(
     let state_dir = base.join("userdata");
     let stop = launcher_shutdown();
     tokio::pin!(stop);
+    // A low-disk retry keeps its version even if an update selects a later restart.
+    let mut version = selected_version(base)?;
+    let mut serving = None;
+    let mut child_failure = None;
     loop {
         tokio::select! {
             biased;
@@ -605,11 +623,30 @@ async fn supervise(
         }
         // Match the upstream advisory lock. A transient probe or an unwritable lock
         // must not prevent the server from trying to acquire its actual state lock.
-        let serving = fs::create_dir_all(base.join("runtime"))
-            .ok()
-            .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
-        let mut child = Tree::new(&mut service_command(base, log.as_ref(), unit)?)
-            .map_err(|error| error.to_string())?;
+        if child_failure.is_none() {
+            serving = fs::create_dir_all(base.join("runtime"))
+                .ok()
+                .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
+        }
+        if let Some(available) = space::blocker(base) {
+            drop(serving.take());
+            log_state(&format!(
+                "T3 Code needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
+                space::MINIMUM,
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(ExitCode::SUCCESS),
+                () = space::wait_for_space(base) => {}
+            }
+            child_failure = None;
+            continue;
+        }
+        if let Some(error) = child_failure {
+            return Err(error);
+        }
+        let mut command = service_command(base, version.as_deref(), log.as_ref(), unit)?;
+        let mut child = Tree::new(&mut command).map_err(|error| error.to_string())?;
         let status = tokio::select! {
             biased;
             _ = &mut stop => {
@@ -623,13 +660,14 @@ async fn supervise(
             status = child_exit(&mut child) => status.map_err(|error| error.to_string())?,
         };
         drop(child);
-        drop(serving);
         if status.code() != Some(i32::from(ownership::STATE_DIR_OWNED_EXIT_CODE)) {
             let code = status
                 .code()
                 .map_or_else(|| "unknown".into(), |code| code.to_string());
-            return Err(format!("Active child exited unexpectedly ({code})."));
+            child_failure = Some(format!("Active child exited unexpectedly ({code})."));
+            continue;
         }
+        drop(serving.take());
         log_state("Another T3 Code server owns this T3 home. This service starts again once it stops.");
         tokio::select! {
             biased;
@@ -637,6 +675,7 @@ async fn supervise(
             () = wait_for_free_home(&state_dir) => {}
         }
         log_state("The T3 home is free again. Starting the server.");
+        version = selected_version(base)?;
     }
 }
 

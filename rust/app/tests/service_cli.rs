@@ -125,7 +125,11 @@ fn await_launch(f: &Fixture, launcher: &mut Launcher, condition: impl Fn() -> bo
             "launcher exited: {}",
             fs::read_to_string(f.root.path().join("launcher-stderr")).unwrap()
         );
-        assert!(Instant::now() < deadline, "launcher timed out");
+        assert!(
+            Instant::now() < deadline,
+            "launcher timed out: {}",
+            fs::read_to_string(f.root.path().join("launcher-stderr")).unwrap()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }

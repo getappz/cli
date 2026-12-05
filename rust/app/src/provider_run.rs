@@ -38,6 +38,9 @@ pub(crate) struct Completed {
     pub session_id: String,
     pub text: String,
 }
+/// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
+pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
+    The next message starts a new session without the earlier conversation.";
 
 fn binary(name: &Path) -> Result<PathBuf, String> {
     let candidate = if name.is_absolute() {
@@ -292,6 +295,13 @@ impl Transcript {
             (Provider::Codex, "turn.completed") => self.complete = true,
             (Provider::Codex, "turn.failed") => return Err("Codex reported a failed turn".into()),
             (Provider::Claude, "result") => {
+                if row["errors"].as_array().is_some_and(|errors| {
+                    errors.iter().filter_map(Value::as_str)
+                        .any(|e| e.starts_with("No conversation found with session ID:"))
+                }) && row["subtype"] != "success"
+                {
+                    return Err(CONVERSATION_LOST.into());
+                }
                 if row["is_error"] == true || row["subtype"] != "success" {
                     return Err("Claude reported a failed turn".into());
                 }

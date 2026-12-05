@@ -74,6 +74,11 @@ fn main() {
         println!("malformed");
         return;
     }
+    // Claude Code 2.1.337's answer to a --resume whose session is gone.
+    if prompt == "fixture lost session" && args.iter().any(|a| a == "--resume") {
+        println!(r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: {SESSION}"],"session_id":"{SESSION}"}}"#);
+        std::process::exit(1);
+    }
     if prompt == "fixture held" {
         fs::write("held-started", "started").unwrap();
         thread::sleep(Duration::from_secs(10));

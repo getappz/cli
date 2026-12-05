@@ -69,6 +69,9 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
     let [target, raw] = positionals.as_slice() else {
         return Err(format!("Invalid arguments for thread {action}"));
     };
+    if action == "start" && target.trim().is_empty() {
+        return Err(BLANK_PROJECT.into());
+    }
     let message = if *raw == "-" {
         io::read_to_string(io::stdin()).map_err(|e| e.to_string())?
     } else {
@@ -256,11 +259,21 @@ fn after(client: &mut Client, id: &str, run: &str) -> Result<(Vec<Value>, bool),
     if later.is_empty() {
         return Ok((later, false));
     }
-    let (_, items) = timeline(client, id, "messages")?;
-    let sent = items
-        .iter()
-        .any(|v| v["type"] == "user_message" && later.iter().any(|r| r["runId"] == v["runId"]));
-    Ok((later, sent))
+    let sent =
+        |v: &Value| v["type"] == "user_message" && later.iter().any(|r| r["runId"] == v["runId"]);
+    // Runs take sent messages in order, so a later run's message comes after any
+    // message this run or an earlier one took.
+    let taken = |v: &Value| {
+        v["type"] == "user_message"
+            && all.iter().any(|r| {
+                r["runId"] == v["runId"] && r["ordinal"].as_i64().is_some_and(|n| n <= ordinal)
+            })
+    };
+    let (_, items) = newest(client, id, "messages", 1, 100, |page| {
+        (!page.iter().any(|v| sent(v) || taken(v))).then_some(100)
+    })?;
+    let found = items.iter().any(sent);
+    Ok((later, found))
 }
 fn finish(
     client: &mut Client,
@@ -353,18 +366,13 @@ fn finish(
     let mut error = Value::Null;
     if status != "waiting" {
         let completed = status == "completed";
-        let (_, items) = timeline(client, id, if completed { "messages" } else { "activity" })?;
         let kind = if completed {
             "assistant_message"
         } else {
             "error"
         };
-        if let Some(item) = items
-            .iter()
-            .rev()
-            .find(|v| v["type"] == kind && v["runId"] == final_run)
-        {
-            let value = full_text(client, id, item)?.into();
+        if let Some(item) = run_item(client, id, &final_run.into(), kind)? {
+            let value = full_text(client, id, &item)?.into();
             if completed {
                 reply = value
             } else {

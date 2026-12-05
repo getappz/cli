@@ -1,0 +1,228 @@
+use super::{REDIRECT, access, enabled, field, random};
+use crate::serve::auth::Authority;
+use axum::{
+    Json,
+    body::to_bytes,
+    extract::Request,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use url::Url;
+struct Decision {
+    client: String,
+    origin: String,
+    name: String,
+    level: String,
+    challenge: String,
+    expires: Instant,
+    revocations: i64,
+}
+static CODES: LazyLock<Mutex<HashMap<String, Decision>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+fn invalid() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(
+            json!({"error":"invalid_request","error_description":"Invalid peer sign-in request."}),
+        ),
+    )
+        .into_response()
+}
+pub(crate) async fn handle(a: Arc<Authority>, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let form = matches!(path.as_str(), "/oauth/mcp/token" | "/oauth/mcp/revoke");
+    if !form && !matches!(path.as_str(), "/oauth/mcp/register" | "/oauth/mcp/decision") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let media = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next());
+    if media
+        != Some(if form {
+            "application/x-www-form-urlencoded"
+        } else {
+            "application/json"
+        })
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let Ok(bytes) = to_bytes(request.into_body(), 32 * 1024).await else {
+        return invalid();
+    };
+    let input = if form {
+        let mut v = json!({});
+        for (k, s) in url::form_urlencoded::parse(&bytes) {
+            if v.get(k.as_ref()).is_some() {
+                return invalid();
+            }
+            v[k.as_ref()] = json!(s)
+        }
+        v
+    } else {
+        let Ok(v) = serde_json::from_slice(&bytes) else {
+            return invalid();
+        };
+        v
+    };
+    let result =
+        tokio::task::spawn_blocking(move || process(&a, &path, &input).map_err(|_| ())).await;
+    match result {
+        Ok(Ok((status, Some(v)))) => {
+            (status, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+        }
+        Ok(Ok((status, None))) => status.into_response(),
+        _ => invalid(),
+    }
+}
+fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCode, Option<Value>)> {
+    if path == "/oauth/mcp/revoke" {
+        a.revoke_peer(field(input, "token")?)?;
+        return Ok((StatusCode::OK, None));
+    }
+    if !enabled(a.dir()) {
+        return Err("Peer links disabled.".into());
+    }
+    let mut conn = Connection::open_with_flags(
+        a.dir().join("statev2.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    match path {
+        "/oauth/mcp/register" => {
+            let name = field(input, "client_name")?;
+            if name.encode_utf16().count() > 200
+                || input["software_id"] != "t3code-peer-link"
+                || input["redirect_uris"] != json!([REDIRECT])
+            {
+                return Err("Invalid registration.".into());
+            }
+            Ok((
+                StatusCode::CREATED,
+                Some(
+                    json!({"client_id":a.peer_registration(name),"client_name":name,"redirect_uris":[REDIRECT],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
+                ),
+            ))
+        }
+        "/oauth/mcp/decision" => {
+            let auth = &input["authorization"];
+            let decision = &input["decision"];
+            let client = field(auth, "client_id")?;
+            let name = a.peer_client_name(client)?;
+            let level = field(decision, "access")?;
+            let grants = access(level).ok_or("Invalid access level.")?;
+            let challenge = field(auth, "code_challenge")?;
+            let state = field(auth, "state")?;
+            if decision["_tag"] != "pairing-code"
+                || auth["response_type"] != "code"
+                || auth["redirect_uri"] != REDIRECT
+                || auth["resource"] != format!("{}/mcp", a.origin)
+                || auth["code_challenge_method"] != "S256"
+                || challenge.len() != 43
+                || B64.decode(challenge)?.len() != 32
+                || state.len() > 2048
+            {
+                return Err("Invalid authorization.".into());
+            }
+            let pairing = field(decision, "code")?
+                .trim()
+                .replace([' ', '-'], "")
+                .to_uppercase();
+            if pairing.len() != 12
+                || !pairing
+                    .bytes()
+                    .all(|b| b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b))
+            {
+                return Err("Invalid pairing code.".into());
+            }
+            let mut pending = CODES.lock().map_err(|_| "Peer sign-in unavailable.")?;
+            let now = Instant::now();
+            pending.retain(|_, v| v.expires > now);
+            if pending.len() >= 1024 {
+                return Err("Too many pending approvals.".into());
+            }
+            let code = random(32)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let revocations = revocations(&tx)?;
+            let changed=tx.execute("UPDATE auth_pairing_links SET consumed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE credential=?1 AND method='one-time-token' AND revoked_at IS NULL AND consumed_at IS NULL AND julianday(expires_at)>julianday('now') AND (subject='one-time-token' OR subject=?2) AND proof_key_thumbprint IS NULL AND requires_connect_approval=0 AND NOT EXISTS(SELECT 1 FROM json_each(?3) needed WHERE needed.value NOT IN (SELECT value FROM json_each(auth_pairing_links.scopes)))",params![pairing,format!("mcp-approval:peer-link:{level}"),serde_json::to_string(&grants)?])?;
+            if changed != 1 {
+                return Err("Peer code refused.".into());
+            }
+            tx.commit()?;
+            pending.insert(
+                code.clone(),
+                Decision {
+                    client: client.into(),
+                    origin: a.origin.clone(),
+                    name,
+                    level: level.into(),
+                    challenge: challenge.into(),
+                    revocations,
+                    expires: now + Duration::from_secs(60),
+                },
+            );
+            let mut redirect = Url::parse(REDIRECT)?;
+            redirect
+                .query_pairs_mut()
+                .append_pair("state", state)
+                .append_pair("code", &code);
+            Ok((
+                StatusCode::OK,
+                Some(json!({"redirectTo":redirect.as_str()})),
+            ))
+        }
+        "/oauth/mcp/token" => {
+            let verifier = field(input, "code_verifier")?;
+            if input["grant_type"] != "authorization_code"
+                || input["redirect_uri"] != REDIRECT
+                || input["resource"] != format!("{}/mcp", a.origin)
+                || !(43..=128).contains(&verifier.len())
+                || !verifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            {
+                return Err("Invalid grant.".into());
+            }
+            let d = CODES
+                .lock()
+                .map_err(|_| "Peer sign-in unavailable.")?
+                .remove(field(input, "code")?)
+                .ok_or("Invalid grant.")?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if d.expires <= Instant::now()
+                || d.client != field(input, "client_id")?
+                || d.origin != a.origin
+                || d.challenge != B64.encode(Sha256::digest(verifier.as_bytes()))
+                || revocations(&tx)? != d.revocations
+            {
+                return Err("Invalid grant.".into());
+            }
+            let token = a.peer_token(
+                &tx,
+                &d.name,
+                &d.level,
+                &access(&d.level).ok_or("Invalid access.")?,
+            )?;
+            tx.commit()?;
+            Ok((StatusCode::OK, Some(token)))
+        }
+        _ => Err("Unsupported OAuth request.".into()),
+    }
+}
+fn revocations(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT count(*) FROM auth_sessions WHERE revoked_at IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )
+}

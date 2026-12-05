@@ -1,0 +1,791 @@
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Request, State},
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{Arc, OnceLock},
+    time::{Duration, SystemTime},
+};
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+use uuid::Uuid;
+pub(crate) mod attachments;
+pub(crate) mod auth;
+mod development;
+mod models;
+mod rpc_config;
+mod shell;
+mod socket;
+mod thread_detail;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const OPERATE_SCOPE: &str = "orchestration:operate";
+const READ_SCOPE: &str = "orchestration:read";
+
+struct Config {
+    state_dir: PathBuf,
+    host: String,
+    port: Option<u16>,
+    browser: bool,
+    dev_url: Option<url::Url>,
+}
+
+fn config(args: &[OsString], root: bool) -> Result<Config> {
+    let mut host = env::var("T3CODE_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let mut port = env::var("T3CODE_PORT")
+        .ok()
+        .map(|value| parse_port(&value))
+        .transpose()?;
+    let mut base = env::var_os("T3CODE_HOME");
+    let mut dev_url = env::var("VITE_DEV_SERVER_URL")
+        .ok()
+        .map(|value| url::Url::parse(&value))
+        .transpose()?;
+    let mut no_browser = env::var("T3CODE_NO_BROWSER")
+        .ok()
+        .map(|value| boolean_literal(&value).ok_or("Invalid T3CODE_NO_BROWSER"))
+        .transpose()?
+        .unwrap_or_default();
+    let mut args = args.iter().peekable();
+    let mut cwd = None;
+    let mut positional_only = false;
+    while let Some(raw) = args.next() {
+        if !positional_only && raw == "--" {
+            positional_only = true;
+            continue;
+        }
+        if positional_only || !raw.to_string_lossy().starts_with('-') || raw == "-" {
+            if cwd.replace(PathBuf::from(raw)).is_some() {
+                return Err("Expected at most one workspace directory".into());
+            }
+            continue;
+        }
+        let raw = raw.to_str().ok_or("Invalid server argument")?;
+        let (name, inline) = raw
+            .split_once('=')
+            .map_or((raw, None), |(k, v)| (k, Some(v)));
+        let mut value = || {
+            inline
+                .map(OsString::from)
+                .or_else(|| args.next().cloned())
+                .ok_or_else(|| format!("Missing value for {name}"))
+        };
+        match name {
+            "--host" => host = value()?.into_string().map_err(|_| "Invalid host")?,
+            "--port" => port = Some(parse_port(value()?.to_str().ok_or("Invalid port")?)?),
+            "--base-dir" => base = Some(value()?),
+            "--dev-url" => dev_url = Some(url::Url::parse(value()?.to_str().ok_or("Invalid dev URL")?)?),
+            "--no-browser" | "--no-no-browser" => {
+                let following = args.peek().and_then(|arg| arg.to_str()).and_then(boolean_literal);
+                no_browser = match (name, inline, following) {
+                    ("--no-no-browser", None, None) => false,
+                    ("--no-no-browser", _, _) => return Err("Negated --no-no-browser does not accept a value".into()),
+                    (_, Some(literal), _) => boolean_literal(literal).ok_or("Invalid --no-browser value")?,
+                    (_, None, Some(literal)) => {
+                        args.next();
+                        literal
+                    }
+                    _ => true,
+                };
+            }
+            "--mode" if value()? == "web" => {}
+            _ => return Err(format!("Standalone serve does not support {raw}").into()),
+        }
+    }
+    let explicit_base = base.as_ref().is_some_and(|path| !path.to_string_lossy().trim().is_empty());
+    let base = match base {
+        Some(base) if !base.to_string_lossy().trim().is_empty() => match base.to_str() {
+            Some(base) => crate::policy_cli::expand(base.trim()),
+            None => PathBuf::from(base),
+        },
+        _ => PathBuf::from(
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok_or("Missing home directory")?,
+        )
+        .join(".t3"),
+    };
+    let base = std::path::absolute(base)?;
+    if let Some(cwd) = cwd {
+        let cwd = cwd.to_str().map(normalize_cwd).unwrap_or(cwd);
+        if !cwd.as_os_str().is_empty() {
+            fs::create_dir_all(&cwd)?;
+            env::set_current_dir(&cwd).map_err(|e| format!("Opening {}: {e}", cwd.display()))?;
+        }
+    }
+    Ok(Config {
+        state_dir: base.join(if dev_url.is_some() && !explicit_base { "dev" } else { "userdata" }),
+        host,
+        port,
+        browser: root && !no_browser,
+        dev_url,
+    })
+}
+
+fn boolean_literal(value: &str) -> Option<bool> {
+    match value {
+        "true" | "yes" | "on" | "1" | "y" => Some(true),
+        "false" | "no" | "off" | "0" | "n" => Some(false),
+        _ => None,
+    }
+}
+
+fn normalize_cwd(cwd: &str) -> PathBuf {
+    let cwd = cwd.trim_end();
+    let trimmed = cwd.trim_start();
+    let resolved = crate::policy_cli::expand(trimmed);
+    if trimmed == cwd
+        || matches!(trimmed, "." | "..")
+        || resolved.has_root()
+        || matches!(resolved.components().next(), Some(std::path::Component::Prefix(_)))
+    {
+        resolved
+    } else {
+        PathBuf::from(cwd)
+    }
+}
+
+fn parse_port(text: &str) -> Result<u16> {
+    if !text.bytes().all(|b| b.is_ascii_digit() || b"+-.Ee".contains(&b))
+        || text.split_once('.').is_some_and(|(_, tail)| !tail.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return Err("Invalid port".into());
+    }
+    let number = text.parse::<f64>()?;
+    if number.fract() != 0.0 || !(1.0..=f64::from(u16::MAX)).contains(&number) {
+        return Err("Port must be an integer between 1 and 65535".into());
+    }
+    Ok(number as u16)
+}
+
+struct Ready {
+    descriptor: Value,
+    session: Value,
+    rpc_config: Arc<Value>,
+    client: Option<PathBuf>,
+    development: Option<Arc<development::Development>>,
+    authority: Option<Arc<auth::Authority>>,
+}
+type Shared = Arc<OnceLock<Ready>>;
+
+fn rejection(request: &Request) -> Response {
+    let presented = request.headers().contains_key(header::AUTHORIZATION)
+        || request.headers().contains_key(header::COOKIE)
+        || request.uri().query().is_some_and(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "wsTicket")
+        });
+    let reason = if presented {
+        "invalid_credential"
+    } else {
+        "missing_credential"
+    };
+    let trace = Uuid::new_v4().simple().to_string();
+    let mut response = (StatusCode::UNAUTHORIZED, Json(json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":reason,"traceId":trace}))).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
+
+async fn handle(State(state): State<Shared>, request: Request) -> Response {
+    let Some(ready) = state.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "T3 Code is starting",
+        )
+            .into_response();
+    };
+    let path = request.uri().path();
+    let read = request.method() == Method::GET || request.method() == Method::HEAD;
+    if read && path == "/.well-known/t3/environment" {
+        return Json(&ready.descriptor).into_response();
+    }
+    if let Some(authority) = &ready.authority {
+        let allowed = authority.origin.strip_prefix("http://");
+        let headers = request.headers();
+        let local = headers.get(header::HOST).and_then(|v| v.to_str().ok()) == allowed
+            && headers
+                .get(header::ORIGIN)
+                .is_none_or(|v| v == authority.origin.as_str())
+            && !headers.contains_key("dpop");
+        if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
+            return attachments::receive(authority.clone(), request).await;
+        }
+        if local && read && path.starts_with(attachments::VIEW_PREFIX) {
+            return attachments::view(authority.clone(), request).await;
+        }
+        if local && path.starts_with("/oauth/mcp/") && request.method() == Method::POST {
+            return crate::environment_cli::oauth::handle(authority.clone(), request).await;
+        }
+        if local && path == "/mcp" {
+            let Some(token) = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned)
+            else {
+                return rejection(&request);
+            };
+            let a = authority.clone();
+            let Ok(Some(mut principal)) =
+                tokio::task::spawn_blocking(move || a.mcp_principal(&token).ok()).await
+            else {
+                return rejection(&request);
+            };
+            if let Some(header) = headers.get("t3-mode-limit") {
+                let modes = [
+                    "approval-required",
+                    "auto-accept-edits",
+                    "auto",
+                    "full-access",
+                ];
+                let Some((mode, interaction)) =
+                    header.to_str().ok().and_then(|s| s.trim().split_once('/'))
+                else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let Some(rank) = modes.iter().position(|m| *m == mode) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                if !matches!(interaction, "default" | "plan") {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                if modes
+                    .iter()
+                    .position(|m| *m == principal.runtime_mode_ceiling)
+                    .is_some_and(|old| rank < old)
+                {
+                    principal.runtime_mode_ceiling = mode.into();
+                }
+                if interaction == "plan" || mode != "full-access" {
+                    principal.scopes.retain(|s| s == "orchestration:read");
+                }
+            }
+            return crate::mcp_server::handle(authority.dir(), principal, request).await;
+        }
+        if local
+            && request.method() == Method::POST
+            && (path == "/api/projects/mutate" || crate::auth_cli::access_path(path))
+        {
+            let path = path.to_owned();
+            let deny = rejection(&request);
+            let Some(token) = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_owned)
+            else {
+                return deny;
+            };
+            if !headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/json"))
+            {
+                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+            }
+            let path = path.to_owned();
+            let Ok(bytes) = axum::body::to_bytes(request.into_body(), 256 * 1024).await else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if payload.get("scripts").is_some() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let a = authority.clone();
+            return match tokio::task::spawn_blocking(move || {
+                if path == "/api/projects/mutate" {
+                    a.mutate_project(&token, &payload)
+                } else {
+                    a.manage_access(&token, &path, &payload)
+                }
+            })
+            .await
+            {
+                Ok(Ok(project)) => Json(project).into_response(),
+                Ok(Err(StatusCode::UNAUTHORIZED)) => deny,
+                Ok(Err(status)) => status.into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        }
+        let shell_snapshot = request.method() == Method::GET && path == "/api/orchestration/shell";
+        let thread_snapshot = (request.method() == Method::GET)
+            .then(|| thread_detail::http_route(path)).flatten();
+        if local && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some()) {
+            let authorization = headers.get(header::AUTHORIZATION);
+            let token = headers
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    v.split(';')
+                        .filter_map(|c| c.trim().split_once('='))
+                        .find(|(k, _)| *k == authority.cookie)
+                })
+                .map(|(_, v)| v.to_owned());
+            if authorization.is_none()
+                && request.method() == Method::POST
+                && path == "/api/auth/browser-session"
+            {
+                let deny = rejection(&request);
+                if !headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.split(';').next() == Some("application/json"))
+                {
+                    return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                }
+                let agent = headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let Ok(body) = axum::body::to_bytes(request.into_body(), 16 * 1024).await else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let Ok(input) = serde_json::from_slice::<Value>(&body) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let Some(code) = input["credential"].as_str() else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let code = code.to_owned();
+                let authority = authority.clone();
+                let cookie = authority.cookie.clone();
+                let Ok(Some((json, token))) = tokio::task::spawn_blocking(move || {
+                    authority
+                        .redeem(&code, token.as_deref(), agent.as_deref())
+                        .ok()
+                })
+                .await
+                else {
+                    return deny;
+                };
+                return (
+                    [
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                        (
+                            header::SET_COOKIE,
+                            format!(
+                                "{cookie}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000"
+                            ),
+                        ),
+                    ],
+                    Json(json),
+                )
+                    .into_response();
+            }
+            let bearer = authorization.is_some();
+            let token = if let Some(header) = authorization {
+                header
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::to_owned)
+            } else {
+                token
+            };
+            if shell_snapshot || thread_snapshot.is_some() {
+                let deny = rejection(&request);
+                let Some(token) = token else { return deny };
+                let query = request.uri().query().unwrap_or_default().to_owned();
+                let a = authority.clone();
+                let reply = tokio::task::spawn_blocking(move || {
+                    let session = if bearer { a.bearer(&token) } else { a.session(&token) }
+                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+                    let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
+                    if !a.has_scope(sid, "orchestration:read") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    let snapshot = match thread_snapshot {
+                        Some((id, view)) => thread_detail::http_snapshot(a.dir(), &id, view, &query),
+                        None => shell::snapshot(a.dir(), false).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+                    };
+                    if !a.has_scope(sid, "orchestration:read") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    snapshot
+                }).await;
+                return match reply {
+                    Ok(Ok(snapshot)) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
+                    Ok(Err(StatusCode::UNAUTHORIZED)) => deny,
+                    Ok(Err(StatusCode::BAD_REQUEST)) => (StatusCode::BAD_REQUEST, [(header::CACHE_CONTROL, "no-store")], Json(json!({
+                        "_tag":"EnvironmentRequestInvalidError","code":"invalid_request",
+                        "reason":"invalid_history_cursor","traceId":Uuid::new_v4().simple().to_string()
+                    }))).into_response(),
+                    Ok(Err(StatusCode::NOT_FOUND)) => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], Json(json!({
+                        "_tag":"EnvironmentResourceNotFoundError","code":"not_found",
+                        "reason":"thread_not_found","traceId":Uuid::new_v4().simple().to_string()
+                    }))).into_response(),
+                    Ok(Err(code)) => code.into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
+            if let Some(token) = token
+                && ((read && path == "/api/auth/session")
+                    || (request.method() == Method::POST
+                        && matches!(
+                            path,
+                            "/api/auth/websocket-ticket"
+                                | "/api/auth/websocket-ticket/rpc"
+                                | "/api/auth/websocket-ticket/media"
+                        )))
+            {
+                let a = authority.clone();
+                if let Ok(Some(mut session)) = tokio::task::spawn_blocking(move || {
+                    if bearer {
+                        a.bearer(&token).ok()
+                    } else {
+                        a.session(&token).ok()
+                    }
+                })
+                .await
+                {
+                    if read {
+                        session["auth"] = ready.session["auth"].clone();
+                    } else if let Ok(ticket) =
+                        authority.ticket(&session, path.strip_prefix("/api/auth/websocket-ticket/"))
+                    {
+                        session = ticket;
+                    } else {
+                        return rejection(&request);
+                    }
+                    return ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
+                }
+            }
+        }
+    }
+    if read && path == "/api/auth/session" {
+        return ([(header::CACHE_CONTROL, "no-store")], Json(&ready.session)).into_response();
+    }
+    if path == "/ws" {
+        let compatible = request
+            .uri()
+            .query()
+            .and_then(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .find(|(k, _)| k == "orchestrationProtocol")
+            })
+            .is_some_and(|(_, v)| v == "2");
+        if !compatible {
+            return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
+        }
+        if let Some(authority) = &ready.authority {
+            return socket::upgrade(authority.clone(), ready.rpc_config.clone(), request).await;
+        }
+    }
+    if ["/api", "/ws", "/oauth", "/mcp"].iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) {
+        return rejection(&request);
+    }
+    if !read {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let late_assets = if let Some(development) = &ready.development {
+        if let Some(response) = development.redirect(&request) {
+            return response;
+        }
+        ready.client.is_none().then(assets).flatten()
+    } else {
+        None
+    };
+    let Some(root) = ready.client.as_ref().or(late_assets.as_ref()) else {
+        if ready.development.is_some() {
+            return development::waiting_for_build();
+        }
+        return (StatusCode::NOT_FOUND, "T3 Code web client is not installed").into_response();
+    };
+    let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let parts: Vec<_> = decoded.split('/').filter(|part| !part.is_empty()).collect();
+    let association = matches!(
+        parts.as_slice(),
+        [
+            ".well-known",
+            "apple-app-site-association.json" | "assetlinks.json"
+        ]
+    );
+    if parts
+        .iter()
+        .any(|part| (part.starts_with('.') && !association) || part.contains(['\\', ':', '\0']))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut file = root.to_owned();
+    for part in &parts {
+        file.push(part);
+    }
+    if parts.is_empty() {
+        file.push("index.html");
+    }
+    let file = match tokio::fs::canonicalize(&file).await {
+        Ok(file)
+            if file.starts_with(root)
+                && tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) =>
+        {
+            file
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && !parts.last().is_some_and(|s| s.contains('.')) =>
+        {
+            match tokio::fs::canonicalize(root.join("index.html")).await {
+                Ok(index) if index.starts_with(root) => index,
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match ServeFile::new(file).oneshot(request).await {
+        Ok(res) => res.map(Body::new),
+        Err(never) => match never {},
+    }
+}
+
+fn assets() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    [
+        exe.parent()?.join("client"),
+        exe.parent()?.join("dist/client"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/server/dist/client"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"),
+    ]
+    .into_iter()
+    .find_map(|p| {
+        p.join("index.html")
+            .is_file()
+            .then(|| fs::canonicalize(p).ok())
+            .flatten()
+    })
+}
+
+pub(crate) fn bootstrap(dir: &Path) -> Result<(String, i64)> {
+    let db = dir.join("statev2.sqlite");
+    let legacy = dir.join("state.sqlite");
+    if !db.try_exists()? && legacy.try_exists()? {
+        let temporary = tempfile::tempdir_in(dir)?;
+        let snapshot = temporary.path().join("snapshot.sqlite");
+        if crate::migrations::snapshot(&legacy, &snapshot) != ExitCode::SUCCESS {
+            return Err("Legacy database snapshot failed".into());
+        }
+        fs::rename(snapshot, &db)?;
+    }
+    let head = crate::migrations::startup::standalone(&db)?;
+    Ok((
+        crate::environment_id::load(&dir.join("environment-id"))?,
+        head,
+    ))
+}
+
+pub(crate) fn ownership(dir: &Path) -> Result<Connection> {
+    fs::create_dir_all(dir)?;
+    match crate::ownership::acquire(
+        &dir.join("server-owner.sqlite"),
+        Duration::from_millis(250),
+    ) {
+        Ok(db) => Ok(db),
+        Err(error) if crate::ownership::busy(&error) => Err(StateDirOwned(dir.to_path_buf()).into()),
+        Err(error) => Err(format!(
+            "Could not acquire server ownership for {}: {error}",
+            dir.display()
+        )
+        .into()),
+    }
+}
+
+#[derive(Debug)]
+struct StateDirOwned(PathBuf);
+
+impl std::fmt::Display for StateDirOwned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "A T3 Code server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.", self.0.display())
+    }
+}
+
+impl std::error::Error for StateDirOwned {}
+
+struct Published(PathBuf);
+impl Drop for Published {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! { _=term.recv()=>{}, _=tokio::signal::ctrl_c()=>{} }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run(config: Config) -> Result<()> {
+    let dir = config.state_dir;
+    let _ownership = ownership(&dir)?;
+    if crate::ownership::legacy_server_running(&dir) {
+        return Err(StateDirOwned(dir).into());
+    }
+    let host = config.host.trim_start_matches('[').trim_end_matches(']');
+    let requested = config.port.unwrap_or(3773);
+    let listener = match tokio::net::TcpListener::bind((host, requested)).await {
+        Err(e) if config.port.is_none() && e.kind() == io::ErrorKind::AddrInUse => {
+            tokio::net::TcpListener::bind((host, 0)).await?
+        }
+        result => result?,
+    };
+    let address = listener.local_addr()?;
+    let origin = if address.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", address.port())
+    } else {
+        format!("http://{address}")
+    };
+    let shared = Shared::default();
+    let development = config.dev_url.map(development::Development::new).map(Arc::new);
+    let app = Router::new().fallback(handle).with_state(shared.clone());
+    let app = if let Some(development) = &development {
+        app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
+    } else {
+        app
+    };
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown())
+            .await
+    });
+    let data = dir.clone();
+    let (id, head) =
+        tokio::task::spawn_blocking(move || bootstrap(&data).map_err(|e| e.to_string())).await??;
+    let remote = !address.ip().is_loopback();
+    let identity = if remote {
+        id.as_str()
+    } else {
+        dir.to_str().ok_or("Invalid state directory")?
+    };
+    let hash = format!("{:x}", Sha256::digest(identity.as_bytes()));
+    let cookie = if remote {
+        format!("t3_session_{}", &hash[..12])
+    } else {
+        format!("t3_session_{}_{}", address.port(), &hash[..12])
+    };
+    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"T3 Code".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":false,"linkFence":true,"mcpModeLimitHeader":true}});
+    let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
+    let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
+    if local_pairing {
+        descriptor["capabilities"]["attachmentUploads"] = true.into();
+        descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
+    }
+    let _provider_workers = if local_pairing {
+        Some(crate::provider_jobs::start(&dir)?)
+    } else {
+        None
+    };
+    let authority = if local_pairing {
+        Some(Arc::new(auth::Authority::new(
+            &dir,
+            cookie,
+            origin.clone(),
+        )?))
+    } else {
+        None
+    };
+    let state = dir.join("server-runtime.json");
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    let start = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    serde_json::to_writer(
+        tmp.as_file_mut(),
+        &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
+    )?;
+    tmp.as_file_mut().flush()?;
+    shared
+        .set(Ready {
+            rpc_config: Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?),
+            descriptor,
+            session,
+            client: assets(),
+            development,
+            authority,
+        })
+        .map_err(|_| "Server ready twice")?;
+    tmp.persist(&state)?;
+    let _published = Published(state);
+    println!("T3 Code listening at {origin}");
+    if config.browser {
+        let target = if local_pairing {
+            auth::startup_url(&dir, &origin)?
+        } else {
+            origin.clone()
+        };
+        open_browser(&target);
+    }
+    server.await??;
+    Ok(())
+}
+
+fn open_browser(origin: &str) {
+    #[cfg(windows)]
+    let result = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", origin])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(origin).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(origin).spawn();
+    if let Err(error) = result {
+        eprintln!("Could not open the browser: {error}");
+    }
+}
+
+pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
+    if args.first().is_some_and(|arg| arg == "pair") {
+        return Some(match auth::pair(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("t3 pair: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    if args.first().is_none_or(|arg| arg != "serve") {
+        return None;
+    }
+    Some(start(&args[1..], false))
+}
+
+pub fn start(args: &[OsString], root: bool) -> ExitCode {
+    let result =
+        config(args, root).and_then(|config| tokio::runtime::Runtime::new()?.block_on(run(config)));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("t3 serve: {error}");
+            if error.is::<StateDirOwned>() {
+                ExitCode::from(crate::ownership::STATE_DIR_OWNED_EXIT_CODE)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

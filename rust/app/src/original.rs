@@ -89,17 +89,45 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
     let Some((program, rest)) = RUN.split_first() else {
         return ExitCode::from(127);
     };
-    let mut command = Command::new(resolve(program));
-    command.args(rest.iter().map(|w| resolve(w))).args(args);
+    // The installed runtime sits next to the packaged backend, outside the source checkout.
+    let packaged = std::env::current_exe()
+        .ok()
+        .filter(|exe| {
+            args.first().is_some_and(|arg| arg == "serve")
+                && exe.file_stem().is_some_and(|name| name == "t3-native")
+        })
+        .map(|exe| exe.with_file_name(format!("t3{}", std::env::consts::EXE_SUFFIX)));
+    let mut command = match &packaged {
+        Some(path) => Command::new(path),
+        None => {
+            let mut command = Command::new(resolve(program));
+            command.args(rest.iter().map(|w| resolve(w)));
+            command
+        }
+    };
+    command.args(args);
     if let Ok(exe) = std::env::current_exe() {
-        command.env("T3CODE_RUST_CLI", exe);
+        command.env("T3CODE_RUST_CLI", &exe);
+        command.env("T3CODE_RUST_SCHEMA_WORKER", &exe);
+        command.env("T3CODE_RUST_MIGRATOR", &exe);
+        command.env("T3CODE_RUST_SQLITE_WORKER", &exe);
+        command.env("T3CODE_RUST_PROCESS_PROXY", &exe);
+        #[cfg(target_os = "linux")]
+        command.env("T3CODE_RUST_CLAUDE_WATCHDOG", &exe);
+        command.env("T3CODE_RUST_OWNERSHIP", &exe);
+        command.env("T3CODE_RUST_V1_SNAPSHOT_CLI", exe);
     }
     if args.first().is_some_and(|arg| arg == "serve") {
         if let Ok(exe) = std::env::current_exe() {
+            command.env("T3CODE_RUST_SERVE_PORT_CLI", &exe);
+            command.env("T3CODE_RUST_PROVIDER_DISCOVERY_CLI", &exe);
             command.env("T3CODE_RUST_IDENTITY_CLI", exe);
         }
-        let frontend = std::env::var_os(HTTP_FRONTEND)
-            .or_else(|| std::env::current_exe().ok().map(PathBuf::into_os_string));
+        let frontend = std::env::var_os(HTTP_FRONTEND).or_else(|| {
+            let executable = std::env::current_exe().ok()?;
+            command.env("T3CODE_RUST_HTTP_CONFIG_V2_CLI", &executable);
+            Some(executable.into_os_string())
+        });
         if let Some(frontend) = frontend {
             command
                 .env(HTTP_FRONTEND, frontend)
@@ -107,6 +135,14 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
         }
     }
     for (variable, relative_path) in [
+        (
+            "T3CODE_RUST_SESSION_AUTH",
+            "rust/websocket-ticket-rs/websocket_ticket_rs.node",
+        ),
+        (
+            "T3CODE_RUST_WEBSOCKET_TICKET",
+            "rust/websocket-ticket-rs/websocket_ticket_rs.node",
+        ),
         (
             "T3CODE_RUST_GIT_PATCH_PATH",
             "rust/gitpatchpath-rs/gitpatchpath_rs.node",
@@ -120,7 +156,8 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
             "rust/asset-byte-range-rs/asset_byte_range_rs.node",
         ),
     ] {
-        if std::env::var_os(variable).is_none()
+        if packaged.is_none()
+            && std::env::var_os(variable).is_none()
             && let Ok(path) = Path::new(ROOT).join(relative_path).canonicalize()
         {
             command.env(variable, path);
@@ -156,7 +193,10 @@ fn run_with(args: &[OsString], input: Option<&[u8]>) -> ExitCode {
         Err(e) => {
             eprintln!(
                 "front door: cannot run the original `{}`: {e}",
-                RUN.join(" ")
+                packaged
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| RUN.join(" "))
             );
             ExitCode::from(127)
         }

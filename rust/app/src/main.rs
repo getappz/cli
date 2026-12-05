@@ -1,24 +1,147 @@
+#[cfg(target_os = "linux")]
+mod claude_watch;
 mod cli;
+mod auth_cli;
+mod browser_cli;
+mod codex_install;
+mod desktop_app;
+mod doctor_cli;
+mod environment_cli;
 mod environment_id;
+mod feedback_cli;
+mod install_cli;
+mod mcp_client;
+mod mcp_server;
 mod migrations;
-mod original;
+mod orchestration_replay;
+mod ownership;
+mod peer_names;
+mod policy_cli;
 mod preflight;
+mod project_cli;
+mod provider_run;
+mod provider_jobs;
+#[cfg(target_os = "linux")]
+mod process_proxy;
+mod serve;
+mod serve_port;
+mod service_cli;
+mod session_authority;
+mod sqlite_checkpoint;
+mod sqlite_worker;
 mod ssh_port;
-mod units;
+mod theme_cli;
+mod thread_cli;
+mod trace_cli;
+mod triage_cli;
+mod workflow_cli;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let [command, path, extension] = &argv[1..]
+        && command == "__document-text"
+    {
+        return serve::attachments::extract_document_text(path.as_ref(), extension);
+    }
+    if let Some(code) = mcp_client::dispatch(&argv[1..]) {
+        return code;
+    }
+    #[cfg(target_os = "linux")]
+    if let [command, cwd, program, args @ ..] = &argv[1..]
+        && command == "__claude-watch-exec"
+    {
+        return claude_watch::run(cwd, program, args);
+    }
+    if let Some(log) = std::env::var_os("RUST_ANYTHING_FALLBACK_LOG") {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log);
+    }
+    if let [command, file] = &argv[1..] {
+        if command == "__hold-ownership" || command == "__probe-ownership" {
+            return ownership::run(std::path::Path::new(file), command == "__probe-ownership");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(&argv[1..], [command] if command == "__process-launcher") {
+        return match process_proxy::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Process launcher: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let [command, file, role, timeout @ ..] = &argv[1..]
+        && command == "__sqlite-worker"
+    {
+        let timeout = match timeout {
+            [] => 5000,
+            [value] => match value.to_str().and_then(|value| value.parse::<u32>().ok()) {
+                Some(value) => value,
+                None => return ExitCode::FAILURE,
+            },
+            _ => return ExitCode::FAILURE,
+        };
+        return sqlite_worker::run(std::path::Path::new(file), role, timeout);
+    }
+    if let [command, executable, real] = &argv[1..]
+        && command == "__codex-local-install"
+    {
+        print!(
+            "{}",
+            codex_install::inspect(executable.as_ref(), real.as_ref())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(code) = serve_port::dispatch(&argv[1..]) {
+        return code;
+    }
+    if let [command, file] = &argv[1..]
+        && command == "__peer-link-names"
+    {
+        return peer_names::print(std::path::Path::new(file));
+    }
     if let Some(code) = preflight::dispatch(&argv[1..]) {
         return code;
+    }
+    if let [command, source, destination] = &argv[1..]
+        && command == "__snapshot-v1-database"
+    {
+        return migrations::snapshot(
+            std::path::Path::new(source),
+            std::path::Path::new(destination),
+        );
     }
     if let [command, file] = &argv[1..]
         && command == "__recorded-migrations"
     {
         return migrations::print(std::path::Path::new(file));
+    }
+    if let [command, file, id] = &argv[1..]
+        && command == "__apply-schema-migration"
+    {
+        return migrations::apply(std::path::Path::new(file), id);
+    }
+    if let [command, file, through, mode] = &argv[1..]
+        && command == "__migrate-database"
+    {
+        return migrations::startup::dispatch(std::path::Path::new(file), through, mode);
+    }
+    if let [command, file] = &argv[1..]
+        && command == "__schema-migration-worker"
+    {
+        return match migrations::worker(std::path::Path::new(file)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Schema migration worker: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if let [command, file] = &argv[1..]
         && command == "__environment-id"
@@ -34,35 +157,115 @@ fn main() -> ExitCode {
             }
         };
     }
-    if matches!(&argv[1..], [mode] if mode == "--attach") {
-        return match t3_http::run_attached() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("t3 HTTP frontend: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     if let Some(code) = ssh_port::dispatch(&argv[1..]) {
+        return code;
+    }
+    if let Some(help) = cli::help(&argv[1..]) {
+        print!("{help}");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(script) = cli::completions(&argv[1..]) {
+        print!("{script}");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(code) = cli::invalid_serve_flag(&argv[1..]) {
         return code;
     }
     if is_version_request(&argv[1..]) {
         println!("t3 v{}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if let Ok(matches) = cli::command().try_get_matches_from(&argv) {
-        let (command, sub) = matches.subcommand().unwrap_or((cli::ROOT, &matches));
-        if let Some(code) = units::dispatch(command, sub) {
-            return code;
-        }
+    if let Some(result) = install_cli::dispatch(&argv[1..]) {
+        return result;
     }
-    original::run(&argv[1..])
+    if let Some(result) = service_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = feedback_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = browser_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = doctor_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = environment_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = auth_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = desktop_app::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = project_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = policy_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = theme_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = thread_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = workflow_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = triage_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = trace_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = serve::dispatch(&argv[1..]) {
+        return result;
+    }
+    match argv.get(1).and_then(|a| a.to_str()) {
+        None => return serve::start(&[], true),
+        Some("start") => return serve::start(&argv[2..], true),
+        Some(word) if word.starts_with('-') && word != "--attach" => {
+            return serve::start(&argv[1..], true);
+        }
+        Some(word) if !cli::known_command(word) => {
+            if word == "."
+                || word == ".."
+                || word == "~"
+                || word.contains(['/', '\\'])
+                || std::path::Path::new(word).is_dir()
+            {
+                return serve::start(&argv[1..], true);
+            }
+            let word = serde_json::to_string(word).unwrap();
+            eprintln!(
+                "\nERROR\n  Unknown command {word}. Use \"t3 --help\" for commands or an explicit path such as \"t3 ./my-project\" for a new directory."
+            );
+            return ExitCode::FAILURE;
+        }
+        _ => (),
+    }
+    eprintln!("This invocation is not implemented in the standalone Rust t3 CLI.");
+    ExitCode::FAILURE
 }
 
 fn is_version_request(args: &[OsString]) -> bool {
     let flag = match args {
         [flag] => flag,
-        [command, flag] if command == "serve" => flag,
+        [path @ .., flag]
+            if !path.is_empty()
+                && path.iter().all(|a| a.to_str().is_some())
+                && cli::known_command(
+                    &path
+                        .iter()
+                        .map(|a| a.to_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ) =>
+        {
+            flag
+        }
         _ => return false,
     };
     matches!(flag.to_str(), Some("--version" | "-v" | "--version=true"))

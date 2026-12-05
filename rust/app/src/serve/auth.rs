@@ -1,0 +1,647 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use rusqlite::{OpenFlags, params};
+use std::io::Read;
+use std::net::{SocketAddr, TcpStream};
+
+pub(crate) const SCOPES: &[&str] = &[
+    "orchestration:read",
+    "orchestration:operate",
+    "settings:write",
+    "providers:manage",
+    "environment:maintain",
+    "preview:operate",
+    "diagnostics:read",
+    "terminal:read",
+    "terminal:operate",
+    "source-control:write",
+    "filesystem:read",
+    "filesystem:write",
+    "relay:read",
+    "access:read",
+    "access:write",
+    "relay:write",
+];
+const COOKIE: &str = "browser-session-cookie";
+const CODE: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub(super) fn millis() -> i64 {
+    DateTime::<Utc>::from(SystemTime::now()).timestamp_millis()
+}
+fn iso(ms: i64) -> Result<String> {
+    Ok(DateTime::from_timestamp_millis(ms)
+        .ok_or("Invalid timestamp")?
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+fn db(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_secs(3))?;
+    Ok(db)
+}
+pub(crate) fn valid_scope(s: &str) -> bool {
+    SCOPES.contains(&s) || s == "relay:configure"
+}
+fn legacy(scopes: &[String]) -> Vec<&String> {
+    scopes
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "orchestration:read"
+                    | "orchestration:operate"
+                    | "terminal:operate"
+                    | "access:read"
+                    | "access:write"
+                    | "relay:read"
+                    | "relay:write"
+            )
+        })
+        .collect()
+}
+
+pub(super) fn pair(args: &[OsString]) -> Result<()> {
+    let mut base = env::var_os("T3CODE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::policy_cli::home().join(".t3"));
+    let mut scopes = Vec::<String>::new();
+    let mut label = String::from("t3 pair");
+    let mut ttl = 300_000;
+    let mut args = args.iter();
+    while let Some(option) = args.next() {
+        let raw = option.to_str().ok_or("Invalid pairing option")?;
+        let (flag, inline) = raw
+            .split_once('=')
+            .map_or((raw, None), |(k, v)| (k, Some(v)));
+        let val = inline
+            .or_else(|| args.next()?.to_str())
+            .ok_or("Missing pairing option value")?;
+        match flag {
+            "--base-dir" => base = val.into(),
+            "--scope" if valid_scope(val) => {
+                if !scopes.iter().any(|s| s == val) {
+                    scopes.push(val.to_owned());
+                }
+            }
+            "--label" => label = val.into(),
+            "--ttl" => {
+                let n = val
+                    .find(|c: char| !c.is_ascii_digit())
+                    .ok_or("TTL requires a unit")?;
+                let unit = match val[n..].trim() {
+                    "ms" | "milliseconds" => 1,
+                    "s" | "seconds" => 1000,
+                    "m" | "minutes" => 60_000,
+                    "h" | "hours" => 3_600_000,
+                    "d" | "days" => 86_400_000,
+                    _ => return Err("Invalid TTL unit".into()),
+                };
+                ttl = val[..n]
+                    .parse::<i64>()?
+                    .checked_mul(unit)
+                    .filter(|&n| n > 0)
+                    .ok_or("Invalid TTL")?;
+            }
+            _ => return Err(format!("Unsupported pairing option: {flag}").into()),
+        }
+    }
+    if crate::policy_cli::installed_policy()?.is_some() {
+        return Err("Pairing under managed policy is unavailable".into());
+    }
+    let dir = base.join("userdata");
+    let origin = local_origin(&dir)?;
+    if scopes.is_empty() {
+        scopes.extend(SCOPES.iter().map(|s| s.to_string()));
+    }
+    let (code, exp) = issue_code(&dir, &scopes, "one-time-token", Some(&label), ttl)?;
+    let pairing_url = format!("{origin}/pair#token={code}");
+    let app_link = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("pairingUrl", &pairing_url)
+        .finish();
+    let qr = qrcodegen::QrCode::encode_text(&pairing_url, qrcodegen::QrCodeEcc::Medium)?;
+    for y in (-2..qr.size() + 2).step_by(2) {
+        let row: String = (-2..qr.size() + 2)
+            .map(|x| match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            })
+            .collect();
+        println!("{row}");
+    }
+    println!(
+        "\nPairing URL: {pairing_url}\nApp link: t3code://pair?{app_link}\nToken: {code}\nExpires: {exp}"
+    );
+    Ok(())
+}
+
+pub(crate) fn issue_code(
+    dir: &Path,
+    scopes: &[String],
+    subject: &str,
+    label: Option<&str>,
+    ttl: i64,
+) -> Result<(String, String)> {
+    let mut random = [0; 12];
+    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    let code: String = random
+        .iter()
+        .map(|b| char::from(CODE[(b & 31) as usize]))
+        .collect();
+    let now = millis();
+    let exp = iso(now.checked_add(ttl).ok_or("Invalid TTL")?)?;
+    db(&dir.join("statev2.sqlite"))?.execute("INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,label,requires_connect_approval,created_at,expires_at) VALUES (?1,?2,'one-time-token',?3,?7,?4,0,?5,?6)",params![Uuid::new_v4().to_string(),code,serde_json::to_string(&scopes)?,label,iso(now)?,exp,subject])?;
+    Ok((code, exp))
+}
+pub(super) fn startup_url(dir: &Path, origin: &str) -> Result<String> {
+    let scopes = SCOPES
+        .iter()
+        .copied()
+        .chain(["relay:configure"])
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let (code, _) = issue_code(dir, &scopes, "administrative-bootstrap", None, 300_000)?;
+    Ok(format!("{origin}/pair#token={code}"))
+}
+fn local_origin(dir: &Path) -> Result<String> {
+    let owner = Connection::open_with_flags(
+        dir.join("server-owner.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    owner.busy_timeout(Duration::ZERO)?;
+    match owner.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {}
+        _ => return Err("No active standalone server owns this environment".into()),
+    }
+    let state: Value = serde_json::from_slice(&fs::read(dir.join("server-runtime.json"))?)?;
+    let origin = state["origin"].as_str().ok_or("Missing server address")?;
+    let target = origin
+        .strip_prefix("http://")
+        .ok_or("Expected local HTTP server")?;
+    let addr: SocketAddr = if let Some(port) = target.strip_prefix("localhost:") {
+        SocketAddr::from(([127, 0, 0, 1], port.parse()?))
+    } else {
+        target.parse()?
+    };
+    if !addr.ip().is_loopback()
+        || state.get("nativeLocalPairing").is_some_and(|v| v != true)
+        || !state["host"].as_str().is_some_and(|h| {
+            h == "localhost"
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    {
+        return Err("Standalone pairing requires a loopback server".into());
+    }
+    let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    write!(
+        socket,
+        "GET /.well-known/t3/environment HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    socket.take(65536).read_to_string(&mut response)?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("Missing environment descriptor")?;
+    let descriptor: Value = serde_json::from_str(body)?;
+    if !headers.starts_with("HTTP/1.1 200 ")
+        || descriptor["orchestrationProtocolVersion"] != 2
+        || descriptor["environmentId"].as_str()
+            != Some(fs::read_to_string(dir.join("environment-id"))?.trim())
+    {
+        return Err("Running server does not match this environment".into());
+    }
+    Ok(origin.to_owned())
+}
+
+pub(crate) struct CliSession {
+    pub origin: String,
+    pub token: String,
+    id: String,
+    database: PathBuf,
+}
+impl Drop for CliSession {
+    fn drop(&mut self) {
+        if let Ok(db) = db(&self.database) {
+            let _=db.execute("UPDATE auth_sessions SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE session_id=?1 AND subject IN ('cli','mcp-client') AND revoked_at IS NULL",[&self.id]);
+        }
+    }
+}
+pub(crate) fn cli_session(dir: &Path, scopes: &[&str]) -> Result<CliSession> {
+    local_session(dir, scopes, false, "t3 cli")
+}
+pub(crate) fn mcp_session(dir: &Path, label: &str) -> Result<CliSession> {
+    local_session(
+        dir,
+        &[
+            "orchestration:read",
+            "orchestration:operate",
+            "settings:write",
+            "source-control:write",
+        ],
+        true,
+        label,
+    )
+}
+fn local_session(dir: &Path, scopes: &[&str], mcp: bool, label: &str) -> Result<CliSession> {
+    if !scopes.iter().all(|s| valid_scope(s)) || crate::policy_cli::installed_policy()?.is_some() {
+        return Err("Invalid local CLI authorization".into());
+    }
+    let origin = local_origin(dir)?;
+    let auth = Authority::new(dir, String::new(), origin.clone())?;
+    let id = Uuid::new_v4().to_string();
+    let now = millis();
+    let (subject, device, ttl) = if mcp {
+        ("mcp-client", "bot", 30 * 86400_000_i64)
+    } else {
+        ("cli", "unknown", 120_000)
+    };
+    let exp = now + ttl;
+    db(&auth.path)?.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at) VALUES (?1,?2,?3,'bearer-access-token',?4,?5,?6,?7)",params![id,subject,serde_json::to_string(scopes)?,label,device,iso(now)?,iso(exp)?])?;
+    let mut claims = json!({"v":1,"kind":"session","sid":id,"sub":subject,"scopes":scopes,"method":"bearer-access-token","iat":now,"exp":exp});
+    if mcp {
+        claims["rtc"] = "full-access".into();
+    }
+    let token = auth.sign(&claims);
+    Ok(CliSession {
+        origin,
+        token,
+        id,
+        database: auth.path,
+    })
+}
+
+pub(crate) struct Authority {
+    path: PathBuf,
+    key: [u8; 32],
+    pub cookie: String,
+    pub origin: String,
+}
+pub(crate) struct McpPrincipal {
+    pub peer_link: bool,
+    pub session_id: String,
+    pub scopes: Vec<String>,
+    pub runtime_mode_ceiling: String,
+}
+impl Authority {
+    pub fn new(dir: &Path, cookie: String, origin: String) -> Result<Self> {
+        let secrets = dir.join("secrets");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&secrets)?;
+        let key_path = secrets.join("server-signing-key.bin");
+        if !key_path.try_exists()? {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+            let mut f = tempfile::NamedTempFile::new_in(&secrets)?;
+            f.write_all(&key)?;
+            f.as_file().sync_all()?;
+            if let Err(e) = f.persist_noclobber(&key_path)
+                && e.error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(Self {
+            path: dir.join("statev2.sqlite"),
+            key: fs::read(key_path)?
+                .try_into()
+                .map_err(|_| "Invalid server signing key")?,
+            cookie,
+            origin,
+        })
+    }
+    pub(crate) fn peer_registration(&self, name: &str) -> String {
+        self.sign(&json!({"kind":"peer-client","name":name,"origin":self.origin}))
+    }
+    pub(crate) fn peer_client_name(&self, id: &str) -> Result<String> {
+        let (payload, sig) = id.split_once('.').ok_or("Invalid OAuth client")?;
+        if payload.len() > 8192 {
+            return Err("Invalid OAuth client".into());
+        }
+        let mut h = self.mac();
+        h.update(payload.as_bytes());
+        h.verify_slice(&B64.decode(sig)?)?;
+        let v: Value = serde_json::from_slice(&B64.decode(payload)?)?;
+        if v["kind"] != "peer-client" || v["origin"] != self.origin {
+            return Err("Unknown OAuth client".into());
+        }
+        Ok(v["name"].as_str().ok_or("Invalid client name")?.to_string())
+    }
+    pub(crate) fn peer_token(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        name: &str,
+        level: &str,
+        scopes: &[&str],
+    ) -> Result<Value> {
+        let sid = Uuid::new_v4().to_string();
+        let now = millis();
+        let ttl = 30 * 86_400_000;
+        let exp = now + ttl;
+        let mut claims = json!({"v":1,"kind":"session","sid":sid,"sub":"mcp-client","scopes":scopes,"method":"bearer-access-token","iat":now,"exp":exp,"plk":1});
+        if level != "read-only" {
+            claims["rtc"] = json!(level)
+        }
+        tx.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at) VALUES(?1,'mcp-client',?2,'bearer-access-token',?3,'bot',?4,?5)",params![sid,serde_json::to_string(scopes)?,name,iso(now)?,iso(exp)?])?;
+        Ok(
+            json!({"access_token":self.sign(&claims),"token_type":"Bearer","expires_in":ttl/1000,"scope":scopes.join(" ")}),
+        )
+    }
+    pub(crate) fn revoke_peer(&self, token: &str) -> Result<()> {
+        if let Ok(v) = self.verify_claims(token, "session", true) {
+            if v["plk"] == 1 && v["sub"] == "mcp-client" {
+                db(&self.path)?.execute("UPDATE auth_sessions SET revoked_at=? WHERE session_id=? AND subject='mcp-client' AND revoked_at IS NULL",params![iso(millis())?,v["sid"].as_str()])?;
+            }
+        }
+        Ok(())
+    }
+    fn mac(&self) -> Hmac<Sha256> {
+        Hmac::new_from_slice(&self.key).expect("valid HMAC key")
+    }
+    pub(crate) fn issue_public(
+        dir: &Path,
+        subject: &str,
+        label: Option<&str>,
+        scopes: &[String],
+        ttl: i64,
+    ) -> Result<Value> {
+        let a = Self::new(dir, String::new(), String::new())?;
+        let id = Uuid::new_v4().to_string();
+        let now = millis();
+        let exp = now.checked_add(ttl).ok_or("Invalid TTL")?;
+        let expires = iso(exp)?;
+        let token=a.sign(&json!({"v":1,"kind":"session","sid":id,"sub":subject,"scopes":scopes,"method":"bearer-access-token","iat":now,"exp":exp}));
+        db(&a.path)?.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at) VALUES (?1,?2,?3,'bearer-access-token',?4,'bot',?5,?6)",params![id,subject,serde_json::to_string(scopes)?,label,iso(now)?,expires])?;
+        let mut client = json!({"deviceType":"bot"});
+        if let Some(label) = label {
+            client["label"] = json!(label)
+        }
+        Ok(
+            json!({"sessionId":id,"token":token,"method":"bearer-access-token","scopes":scopes,"subject":subject,"client":client,"expiresAt":expires}),
+        )
+    }
+    pub(super) fn manage_access(
+        &self,
+        token: &str,
+        path: &str,
+        payload: &Value,
+    ) -> std::result::Result<Value, StatusCode> {
+        let mut conn = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let scopes = self
+            .bearer_grants(&tx, token)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if !scopes.iter().any(|s| s == "access:write") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let result =
+            crate::auth_cli::change(&tx, path, payload).map_err(|_| StatusCode::BAD_REQUEST)?;
+        tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(result)
+    }
+    pub(super) fn sign(&self, claims: &Value) -> String {
+        let payload = B64.encode(claims.to_string());
+        let mut mac = self.mac();
+        mac.update(payload.as_bytes());
+        format!("{payload}.{}", B64.encode(mac.finalize().into_bytes()))
+    }
+    pub(super) fn verify(&self, token: &str, kind: &str) -> Result<Value> {
+        self.verify_claims(token, kind, false)
+    }
+    fn verify_claims(&self, token: &str, kind: &str, mcp: bool) -> Result<Value> {
+        let (payload, sig) = token.split_once('.').ok_or("Invalid token")?;
+        let mut mac = self.mac();
+        mac.update(payload.as_bytes());
+        mac.verify_slice(&B64.decode(sig)?)
+            .map_err(|_| "Invalid signature")?;
+        let v: Value = serde_json::from_slice(&B64.decode(payload)?)?;
+        let now = millis();
+        let iat = v["iat"].as_i64().ok_or("Missing issue time")?;
+        if v["v"] != 1
+            || v["kind"] != kind
+            || v["sid"].as_str().is_none()
+            || iat > now
+            || v["exp"].as_i64().is_none_or(|t| t <= now || t <= iat)
+            || (!mcp && v.get("rtc").is_some())
+            || ["jkt", "rnw"].iter().any(|k| v.get(k).is_some())
+            || v.get("plk").is_some_and(|p| !mcp || p.as_u64() != Some(1))
+        {
+            return Err("Invalid or unsupported credential".into());
+        }
+        Ok(v)
+    }
+    pub fn mcp_principal(&self, token: &str) -> Result<McpPrincipal> {
+        let v = self.verify_claims(token, "session", true)?;
+        let peer = v["plk"] == 1;
+        let ceiling = v["rtc"].as_str().unwrap_or("read-only");
+        let expected = crate::environment_cli::access(ceiling).ok_or("Invalid MCP access level")?;
+        if v["sub"] != "mcp-client"
+            || v["method"] != "bearer-access-token"
+            || (!peer && ceiling != "full-access")
+            || v["scopes"] != json!(expected)
+            || peer && !crate::environment_cli::enabled(self.dir())
+        {
+            return Err("Unsupported MCP credential".into());
+        }
+        let sid = v["sid"].as_str().unwrap();
+        let (scopes,expires):(String,String)=db(&self.path)?.query_row("SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND subject='mcp-client' AND method='bearer-access-token' AND proof_key_thumbprint IS NULL AND revoked_at IS NULL",[sid],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let scopes: Vec<String> = serde_json::from_str(&scopes)?;
+        if DateTime::parse_from_rfc3339(&expires)?.timestamp_millis() <= millis()
+            || scopes != expected
+        {
+            return Err("Invalid MCP grant".into());
+        }
+        Ok(McpPrincipal {
+            peer_link: peer,
+            session_id: sid.to_owned(),
+            scopes,
+            runtime_mode_ceiling: ceiling.into(),
+        })
+    }
+    pub fn dir(&self) -> &Path {
+        self.path.parent().expect("database parent")
+    }
+    pub fn redeem(
+        &self,
+        code: &str,
+        previous: Option<&str>,
+        agent: Option<&str>,
+    ) -> Result<(Value, String)> {
+        let code = code.trim().replace([' ', '-'], "").to_ascii_uppercase();
+        if code.len() != 12 || !code.as_bytes().iter().all(|b| CODE.contains(b)) {
+            return Err("Invalid credential".into());
+        }
+        let prior = previous
+            .and_then(|t| self.session(t).ok())
+            .and_then(|v| v["sessionId"].as_str().map(str::to_owned));
+        let mut conn = db(&self.path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = millis();
+        let start = iso(now)?;
+        let (allowed,subject,label):(String,String,Option<String>)=tx.query_row(
+            "UPDATE auth_pairing_links SET consumed_at=?1 WHERE credential=?2 AND method='one-time-token'
+             AND subject IN ('one-time-token','administrative-bootstrap') AND proof_key_thumbprint IS NULL AND requires_connect_approval=0
+             AND julianday(expires_at)>julianday(?1) AND revoked_at IS NULL AND consumed_at IS NULL RETURNING scopes,subject,label",
+             params![start,code],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let scopes: Vec<String> = serde_json::from_str(&allowed)?;
+        if !scopes.iter().all(|s| valid_scope(s)) {
+            return Err("Unsupported scope".into());
+        }
+        let sid = Uuid::new_v4().to_string();
+        let exp = now + 30 * 86400_000;
+        let expires = iso(exp)?;
+        if let Some(prior) = prior {
+            tx.execute(
+                "UPDATE auth_sessions SET revoked_at=?1 WHERE session_id=?2 AND revoked_at IS NULL",
+                params![start, prior],
+            )?;
+        }
+        tx.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_user_agent,client_device_type,issued_at,expires_at)
+            VALUES (?1,?2,?3,?4,?5,?6,'unknown',?7,?8)",params![sid,subject,allowed,COOKIE,label,agent,start,expires])?;
+        let token=self.sign(&json!({"v":1,"kind":"session","sid":sid,"sub":subject,"scopes":scopes,"method":COOKIE,"iat":now,"exp":exp}));
+        tx.commit()?;
+        Ok((
+            json!({"authenticated":true,"permissions":scopes,"scopes":legacy(&scopes),"expiresAt":expires,"sessionMethod":COOKIE}),
+            token,
+        ))
+    }
+    fn active(&self, sid: &str, subject: Option<&str>) -> Result<Value> {
+        let (scopes,expires):(String,String)=db(&self.path)?.query_row("SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND subject IN ('one-time-token','administrative-bootstrap') AND (?3 IS NULL OR subject=?3) AND method=?2 AND proof_key_thumbprint IS NULL AND revoked_at IS NULL",params![sid,COOKIE,subject],|r| Ok((r.get(0)?,r.get(1)?)))?;
+        let scopes: Vec<String> = serde_json::from_str(&scopes)?;
+        if DateTime::parse_from_rfc3339(&expires)?.timestamp_millis() <= millis()
+            || !scopes.iter().all(|s| valid_scope(s))
+        {
+            return Err("Invalid session".into());
+        }
+        Ok(
+            json!({"authenticated":true,"permissions":scopes,"scopes":legacy(&scopes),"sessionId":sid,"expiresAt":expires,"sessionMethod":COOKIE}),
+        )
+    }
+    fn active_bearer(&self, sid: &str, subject: Option<&str>) -> Result<Value> {
+        let (raw,exp):(String,String)=db(&self.path)?.query_row("SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND method='bearer-access-token' AND proof_key_thumbprint IS NULL AND revoked_at IS NULL AND (?2 IS NULL OR subject=?2) AND expires_at>?3",params![sid,subject,iso(millis())?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let scopes: Vec<String> = serde_json::from_str(&raw)?;
+        if !scopes.iter().all(|s| valid_scope(s)) {
+            return Err("Invalid bearer scopes".into());
+        }
+        Ok(
+            json!({"authenticated":true,"permissions":scopes,"scopes":legacy(&scopes),"sessionId":sid,"expiresAt":exp,"sessionMethod":"bearer-access-token"}),
+        )
+    }
+    pub fn bearer(&self, token: &str) -> Result<Value> {
+        let v = self.verify(token, "session")?;
+        if v["method"] != "bearer-access-token" {
+            return Err("Invalid bearer method".into());
+        }
+        let grant = self.active_bearer(
+            v["sid"].as_str().ok_or("Invalid session id")?,
+            Some(v["sub"].as_str().ok_or("Invalid subject")?),
+        )?;
+        if grant["permissions"] != v["scopes"] {
+            return Err("Session grant mismatch".into());
+        }
+        Ok(grant)
+    }
+    pub fn session(&self, token: &str) -> Result<Value> {
+        let v = self.verify(token, "session")?;
+        let session = self.active(
+            v["sid"].as_str().unwrap(),
+            Some(v["sub"].as_str().ok_or("Invalid browser subject")?),
+        )?;
+        if v["method"] != COOKIE || v["scopes"] != session["permissions"] {
+            return Err("Session grant mismatch".into());
+        }
+        Ok(session)
+    }
+    fn bearer_grants(&self, conn: &Connection, token: &str) -> Result<Vec<String>> {
+        let v = self.verify(token, "session")?;
+        if v["method"] != "bearer-access-token" {
+            return Err("Invalid CLI session".into());
+        }
+        let id = v["sid"].as_str().unwrap();
+        let (scopes,expires):(String,String)=conn.query_row("SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND subject=?2 AND method='bearer-access-token' AND proof_key_thumbprint IS NULL AND revoked_at IS NULL",params![id,v["sub"].as_str().ok_or("Missing subject")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let scopes: Vec<String> = serde_json::from_str(&scopes)?;
+        if DateTime::parse_from_rfc3339(&expires)?.timestamp_millis() <= millis()
+            || !scopes.iter().all(|s| valid_scope(s))
+            || v["scopes"] != json!(scopes)
+        {
+            return Err("Invalid CLI grant".into());
+        }
+        Ok(scopes)
+    }
+    pub fn mutate_project(
+        &self,
+        token: &str,
+        payload: &Value,
+    ) -> std::result::Result<Value, StatusCode> {
+        let mut db = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let grants = self
+            .bearer_grants(&tx, token)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if !grants.iter().any(|s| s == "orchestration:operate") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let project =
+            crate::project_cli::apply(&tx, payload).map_err(|_| StatusCode::BAD_REQUEST)?;
+        tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(project)
+    }
+    pub fn ticket(&self, session: &Value, audience: Option<&str>) -> Result<Value> {
+        let now = millis();
+        let exp = now + 300_000;
+        let mut claims =
+            json!({"v":1,"kind":"websocket","sid":session["sessionId"],"iat":now,"exp":exp});
+        if let Some(aud) = audience {
+            claims["aud"] = aud.into();
+        }
+        Ok(json!({"ticket":self.sign(&claims),"expiresAt":iso(exp)?}))
+    }
+    pub fn rpc_session(&self, token: &str) -> Result<String> {
+        let v = self.verify(token, "websocket")?;
+        if v.get("aud").is_some_and(|aud| aud != "rpc") {
+            return Err("Invalid audience".into());
+        }
+        let id = v["sid"].as_str().unwrap();
+        self.active(id, None)
+            .or_else(|_| self.active_bearer(id, None))?;
+        Ok(id.into())
+    }
+    pub fn still_active(&self, id: &str) -> bool {
+        self.active(id, None)
+            .or_else(|_| self.active_bearer(id, None))
+            .is_ok()
+    }
+    pub fn has_scope(&self, id: &str, scope: &str) -> bool {
+        self.active(id, None)
+            .or_else(|_| self.active_bearer(id, None))
+            .ok()
+            .is_some_and(|v| {
+                v["permissions"]
+                    .as_array()
+                    .is_some_and(|grants| grants.iter().any(|g| g == scope))
+            })
+    }
+    pub fn peer_names(&self, id: &str) -> Result<Value> {
+        let mut conn = db(&self.path)?;
+        let tx = conn.transaction()?;
+        let result = crate::peer_names::rpc(&tx, id)?;
+        if result["outcome"] != "ok" {
+            return Err("Access denied".into());
+        }
+        Ok(result["result"].clone())
+    }
+}

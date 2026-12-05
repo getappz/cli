@@ -1,0 +1,510 @@
+use crate::{policy_cli, serve, serve::auth::McpPrincipal};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, SystemTime},
+};
+use tempfile::NamedTempFile;
+use url::Url;
+pub(crate) mod oauth;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const REDIRECT: &str = "http://127.0.0.1/t3code-peer-link";
+const OFF: &str = "Linked environments is off on this machine. Turn it on in Settings → Labs.";
+pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
+    if !p.peer_link {
+        return true;
+    }
+    p.scopes.iter().any(|s| s == "orchestration:read")
+        && matches!(
+            tool,
+            "t3_project_list" | "t3_thread_list" | "t3_thread_read" | "t3_thread_wait"
+        )
+        && args.get("environmentId").is_none()
+        && args.get("environment").is_none()
+}
+pub(super) fn enabled(dir: &Path) -> bool {
+    let Ok(policy) = policy_cli::installed_policy() else {
+        return false;
+    };
+    let setting=policy.as_ref().and_then(|(_,p)|p.pointer("/settings/linkedEnvironmentsEnabled"));
+    let managed=setting.and_then(|v|v["value"].as_bool());
+    if setting.is_some_and(|v|v["locked"]==true){return managed.unwrap_or(false)}
+    fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|s| crate::theme_cli::parse_settings(&s))
+        .and_then(|v|v["linkedEnvironmentsEnabled"].as_bool()).or(managed).unwrap_or(false)
+}
+fn random(n: usize) -> Result<String> {
+    let mut bytes = vec![0; n];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(B64.encode(bytes))
+}
+fn current_ms() -> i64 {
+    DateTime::<Utc>::from(SystemTime::now()).timestamp_millis()
+}
+fn iso(ms: i64) -> Result<String> {
+    Ok(DateTime::from_timestamp_millis(ms)
+        .ok_or("Invalid peer expiry.")?
+        .to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("Missing peer {k}.").into())
+}
+fn origin(s: &str) -> Result<String> {
+    let u = Url::parse(s).map_err(|_| "That address is not an http or https address.")?;
+    let h = u
+        .host_str()
+        .ok_or("Missing peer host.")?
+        .trim_matches(['[', ']']);
+    let local = h == "localhost"
+        || h.ends_with(".localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let tail = h.ends_with(".ts.net")
+        || h.parse::<std::net::Ipv4Addr>().is_ok_and(|v| {
+            let o = v.octets();
+            o[0] == 100 && (64..128).contains(&o[1])
+        })
+        || h.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v| v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
+    if u.scheme() != "https" && !(u.scheme() == "http" && (local || tail)) {
+        return Err("Peer credentials require HTTPS, loopback or a Tailscale address.".into());
+    }
+    Ok(u.origin().ascii_serialization())
+}
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(6))
+        .build()
+}
+fn response(response: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
+    let r = response.map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("The peer refused the request (HTTP {code})."),
+        _ => "The peer stopped answering.".to_owned(),
+    })?;
+    if !(200..300).contains(&r.status()) {
+        return Err("Peer redirects are refused.".into());
+    }
+    Ok(serde_json::from_reader(r.into_reader().take(1024 * 1024))?)
+}
+fn probe(addr: &str) -> Result<Value> {
+    let addr = origin(addr)?;
+    let v = response(
+        agent()
+            .get(&format!("{addr}/.well-known/t3/environment"))
+            .call(),
+    )?;
+    field(&v, "environmentId")?;
+    field(&v, "label")?;
+    Ok(v)
+}
+fn post(addr: &str, endpoint: &str, value: &Value) -> Result<Value> {
+    response(
+        agent()
+            .post(&format!("{addr}{endpoint}"))
+            .set("Content-Type", "application/json")
+            .send_bytes(&serde_json::to_vec(value)?),
+    )
+}
+pub(crate) fn access(s: &str) -> Option<Vec<&'static str>> {
+    let mut scopes = vec!["orchestration:read"];
+    match s {
+        "read-only" => {}
+        "approval-required" | "auto-accept-edits" | "auto" => scopes.push("orchestration:operate"),
+        "full-access" => scopes.extend([
+            "orchestration:operate",
+            "settings:write",
+            "source-control:write",
+        ]),
+        _ => return None,
+    }
+    Some(scopes)
+}
+fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String, i64)> {
+    let reg = post(
+        addr,
+        "/oauth/mcp/register",
+        &json!({"client_name":format!("T3 Code · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"}),
+    )?;
+    let cid = field(&reg, "client_id")?;
+    let verifier = random(32)?;
+    let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+    let state = random(16)?;
+    let resource = format!("{addr}/mcp");
+    let decision = post(
+        addr,
+        "/oauth/mcp/decision",
+        &json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":REDIRECT,"code_challenge":challenge,"code_challenge_method":"S256","state":state,"resource":resource},"decision":{"_tag":"pairing-code","access":level,"code":approval}}),
+    )?;
+    let redirect = Url::parse(field(&decision, "redirectTo")?)?;
+    let mut target = redirect.clone();
+    target.set_query(None);
+    if target.as_str() != REDIRECT {
+        return Err("The peer's callback address did not match.".into());
+    }
+    let query = |k: &str| {
+        let mut values = redirect
+            .query_pairs()
+            .filter(|(key, _)| key == k)
+            .map(|(_, v)| v.into_owned());
+        let first = values.next()?;
+        values.next().is_none().then_some(first)
+    };
+    if query("state").as_deref() != Some(&state) {
+        return Err("The peer's sign-in state did not match.".into());
+    }
+    let code = query("code").ok_or("The peer did not approve the pairing code.")?;
+    let token = response(
+        agent()
+            .post(&format!("{addr}/oauth/mcp/token"))
+            .send_form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT),
+                ("client_id", cid),
+                ("code_verifier", &verifier),
+                ("resource", &resource),
+            ]),
+    )?;
+    if token["token_type"] != "Bearer" {
+        return Err("Unsupported peer token.".into());
+    }
+    Ok((
+        field(&token, "access_token")?.to_string(),
+        token["expires_in"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .and_then(|n| n.checked_mul(1000))
+            .and_then(|ttl| current_ms().checked_add(ttl))
+            .ok_or("Invalid peer token expiry.")?,
+    ))
+}
+fn secret_file(dir: &Path, name: &str) -> Result<PathBuf> {
+    if name
+        .strip_prefix("peer-link-")
+        .is_none_or(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("Invalid peer credential filename.".into());
+    }
+    Ok(dir.join("secrets").join(format!("{name}.bin")))
+}
+fn label() -> String {
+    ["T3CODE_ENVIRONMENT_LABEL", "COMPUTERNAME", "HOSTNAME"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "T3 Code".into())
+}
+fn link(
+    db: &mut Connection,
+    dir: &Path,
+    addresses: &[String],
+    approval: &str,
+    level: &str,
+    keep: bool,
+) -> Result<(String, String, bool, String)> {
+    if !enabled(dir) {
+        return Err(OFF.into());
+    }
+    let mut urls = Vec::new();
+    for raw in addresses {
+        let a = origin(raw)?;
+        if !urls.contains(&a) {
+            urls.push(a)
+        }
+    }
+    let primary = urls.first().ok_or("Missing peer address.")?;
+    let peer = probe(primary)?;
+    let id = field(&peer, "environmentId")?;
+    let name = field(&peer, "label")?;
+    if id == crate::environment_id::load(&dir.join("environment-id"))? {
+        return Err("That address is this environment.".into());
+    }
+    let now = iso(current_ms())?;
+    let current:Option<(String,String)>=db.query_row("SELECT urls_json,label FROM peer_environment_links WHERE environment_id=? AND fenced=1 AND expires_at>?",params![id,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((raw, old)) = current {
+        if keep {
+            return Ok((id.into(), old, true, String::new()));
+        }
+        let urls: Vec<String> = serde_json::from_str(&raw)?;
+        if !urls.contains(primary) {
+            return Err(
+                "Environment already linked at another address. Forget that link first.".into(),
+            );
+        }
+    }
+    if peer["capabilities"]["linkFence"] != true
+        || peer["capabilities"]["mcpModeLimitHeader"] != true
+    {
+        return Err(format!(
+            "{name} cannot keep a linked agent's limits. Update it, then link again."
+        )
+        .into());
+    }
+    let (token, exp) = login(primary, &label(), approval, level)?;
+    let exp = iso(exp)?;
+    let secret = format!("peer-link-{}", uuid::Uuid::new_v4().simple());
+    let path = secret_file(dir, &secret)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut f = NamedTempFile::new_in(path.parent().unwrap())?;
+    f.write_all(token.as_bytes())?;
+    f.as_file().sync_all()?;
+    f.persist_noclobber(&path)?;
+    let save = || -> Result<Option<String>> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old = tx
+            .query_row(
+                "SELECT secret_name FROM peer_environment_links WHERE environment_id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute("INSERT INTO peer_environment_links(environment_id,secret_name,label,urls_json,access,linked_at,expires_at,last_reached_at,last_error,fenced) VALUES(?1,?2,?3,?4,?5,?6,?7,?6,NULL,1) ON CONFLICT(environment_id) DO UPDATE SET secret_name=excluded.secret_name,label=excluded.label,urls_json=excluded.urls_json,access=excluded.access,linked_at=excluded.linked_at,expires_at=excluded.expires_at,last_reached_at=excluded.last_reached_at,last_error=NULL,fenced=1",params![id,secret,name,serde_json::to_string(&urls)?,level,now,exp])?;
+        tx.commit()?;
+        Ok(old)
+    };
+    let mut save = save;
+    match save() {
+        Ok(Some(old)) => {
+            if let Ok(old) = secret_file(dir, &old) {
+                let _ = fs::remove_file(old);
+            }
+        }
+        Ok(None) => (),
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+    }
+    Ok((id.into(), name.into(), false, exp))
+}
+fn list(db: &Connection, json_mode: bool) -> Result<String> {
+    let mut output = Vec::new();
+    let mut lines = Vec::new();
+    let mut stmt=db.prepare("SELECT environment_id,label,urls_json,access,linked_at,CASE fenced WHEN 1 THEN expires_at ELSE linked_at END,last_reached_at,last_error FROM peer_environment_links ORDER BY label,environment_id")?;
+    let now = iso(current_ms())?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let mut name: String = r.get(1)?;
+        let urls: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?)?;
+        let level: String = r.get(3)?;
+        let exp: String = r.get(5)?;
+        let err: Option<String> = r.get(7)?;
+        let mut status = "expired";
+        if exp > now {
+            status = "unreachable";
+            for url in &urls {
+                if let Ok(peer) = probe(url) {
+                    if peer["environmentId"] == id {
+                        status = "reachable";
+                        let new = field(&peer, "label")?;
+                        if new != name {
+                            db.execute(
+                                "UPDATE peer_environment_links SET label=? WHERE environment_id=?",
+                                params![new, id],
+                            )?;
+                            name = new.into()
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        lines.push(format!(
+            "{name} ({id})\n  {status}, access {level}, expires {exp}\n  {}{}",
+            urls.join(", "),
+            err.as_deref()
+                .map(|s| format!("\n  last error: {s}"))
+                .unwrap_or_default()
+        ));
+        output.push(json!({"environmentId":id,"label":name,"urls":urls,"access":level,"linkedAt":r.get::<_,String>(4)?,"expiresAt":exp,"lastReachedAt":r.get::<_,Option<String>>(6)?,"lastError":err,"status":status}));
+    }
+    Ok(if json_mode {
+        serde_json::to_string(&output)?
+    } else if lines.is_empty() {
+        "No linked environments.".into()
+    } else {
+        lines.join("\n\n")
+    })
+}
+fn unlink(db: &mut Connection, dir: &Path, id: &str) -> Result<String> {
+    let row:Option<(String,String)>=db.query_row("DELETE FROM peer_environment_links WHERE environment_id=? RETURNING secret_name,urls_json",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((name, raw)) = row else {
+        return Ok(format!("No linked environment {id}."));
+    };
+    let path = secret_file(dir, &name)?;
+    let token = fs::read_to_string(&path).ok();
+    if path.try_exists()? {
+        fs::remove_file(path)?
+    }
+    if let Some(token) = token {
+        for url in serde_json::from_str::<Vec<String>>(&raw)? {
+            let Ok(a) = origin(&url) else { continue };
+            if !probe(&a).is_ok_and(|v| v["environmentId"] == id) {
+                continue;
+            }
+            let response = agent()
+                .post(&format!("{a}/oauth/mcp/revoke"))
+                .send_form(&[("token", token.as_str())]);
+            if response.is_ok_and(|r| r.status() == 200) {
+                return Ok(format!("Forgot {id} and ended its session there."));
+            }
+        }
+    }
+    Ok(format!(
+        "Forgot {id}. It did not answer, so revoke it in that environment's Sharing & access to end its session there."
+    ))
+}
+pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
+    if args.first()? != "environment" {
+        return None;
+    }
+    let run = || -> Result<String> {
+        let raw: Vec<_> = args[1..]
+            .iter()
+            .map(|s| s.to_str().ok_or("Invalid argument encoding."))
+            .collect::<std::result::Result<_, _>>()?;
+        let Some((cmd, rest)) = raw.split_first() else {
+            return Err("Expected environment command.".into());
+        };
+        let mut args = rest.iter().copied();
+        let (mut base, mut dev, mut from, mut approval, mut positional) =
+            (None, false, None, None, None);
+        let mut alt = Vec::new();
+        let mut level = "approval-required";
+        let mut json_mode = false;
+        while let Some(arg) = args.next() {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(a, b)| (a, Some(b)));
+            let mut val = || inline.or_else(|| args.next()).ok_or("Missing flag value.");
+            match flag {
+                "--base-dir" => base = Some(val()?),
+                "--dev-url" => {
+                    Url::parse(val()?)?;
+                    dev = true
+                }
+                "--json" if *cmd == "list" => json_mode = true,
+                "--from" if *cmd == "link" => from = Some(val()?),
+                "--url" if *cmd == "link" => alt.push(val()?.to_owned()),
+                "--pairing-code" if *cmd == "link" => approval = Some(val()?),
+                "--access" if *cmd == "link" => {
+                    level = val()?;
+                    access(level).ok_or("Unknown link access.")?;
+                }
+                _ if !arg.starts_with('-') && positional.is_none() => positional = Some(arg),
+                _ => return Err("Invalid environment command argument.".into()),
+            }
+        }
+        let mut dir = policy_cli::state_directory(base);
+        if dev {
+            dir.set_file_name("dev");
+        }
+        let _owner = serve::ownership(&dir);
+        if _owner.is_ok() {
+            serve::bootstrap(&dir)?;
+        }
+        let mut db = Connection::open_with_flags(
+            dir.join("statev2.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        match *cmd {
+            "list" if positional.is_none() => list(&db, json_mode),
+            "unlink" => unlink(
+                &mut db,
+                &dir,
+                positional.ok_or("Expected an environment id.")?,
+            ),
+            "link" if from.is_some() => {
+                if positional.is_some() || approval.is_some() || !alt.is_empty() {
+                    return Err(
+                        "--from takes its addresses and pairing codes from the file.".into(),
+                    );
+                }
+                let source = from.unwrap();
+                let mut text = String::new();
+                if source == "-" {
+                    std::io::stdin().read_to_string(&mut text)?;
+                } else {
+                    text = fs::read_to_string(policy_cli::expand(source))?;
+                }
+                let mut counts = (0, 0);
+                for (i, line) in text.lines().enumerate() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    counts.1 += 1;
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    let [addr, code] = fields.as_slice() else {
+                        println!("line {}: failed: expected `<url> <pairing-code>`", i + 1);
+                        continue;
+                    };
+                    let display = origin(addr).unwrap_or_else(|_| format!("line {}", i + 1));
+                    match link(&mut db, &dir, &[addr.to_string()], code, level, true) {
+                        Ok((id, name, kept, _)) => {
+                            counts.0 += 1;
+                            if kept {
+                                println!(
+                                    "{display}: already linked as {name} ({id}), left as it is"
+                                )
+                            } else {
+                                println!("{display}: linked {name} ({id}) with {level} access")
+                            }
+                        }
+                        Err(e) => println!("{display}: failed: {e}"),
+                    }
+                }
+                if counts.1 == 0 {
+                    return Err("Nothing to link: expected lines of `<url> <pairing-code>`.".into());
+                }
+                println!("\n{} of {} linked.", counts.0, counts.1);
+                if counts.0 < counts.1 {
+                    return Err(format!(
+                        "{} of {} environments were not linked.",
+                        counts.1 - counts.0,
+                        counts.1
+                    )
+                    .into());
+                }
+                Ok(String::new())
+            }
+            "link" => {
+                let (a, c) = positional
+                    .zip(approval)
+                    .ok_or("Give an address and --pairing-code, or --from <file>.")?;
+                alt.insert(0, a.into());
+                let (id, name, _, exp) = link(&mut db, &dir, &alt, c, level, false)?;
+                Ok(format!(
+                    "Linked {name} ({id}) with {level} access, until {exp}."
+                ))
+            }
+            _ => Err("Unknown environment command.".into()),
+        }
+    };
+    Some(match run() {
+        Ok(s) => {
+            if !s.is_empty() {
+                println!("{s}\n")
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    })
+}

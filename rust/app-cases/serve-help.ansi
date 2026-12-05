@@ -1,0 +1,28 @@
+[1mDESCRIPTION[0m
+  Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`.
+
+[1mUSAGE[0m
+  [36mt3 serve [flags] [<cwd>][0m
+
+[1mARGUMENTS[0m
+  [32mcwd[0m [2mstring[0m    Working directory for provider sessions (defaults to the current directory).[2m (optional)[0m
+
+[1mFLAGS[0m
+  [32m--mode[0m [2mchoice[0m                              Runtime mode. `desktop` keeps loopback defaults unless overridden. (choices: web, desktop)
+  [32m--port[0m [2minteger[0m                             Port for the HTTP/WebSocket server.
+  [32m--host[0m [2mstring[0m                              Host/interface to bind (for example 127.0.0.1, 0.0.0.0, or a Tailnet IP).
+  [32m--base-dir[0m [2mstring[0m                          Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
+  [32m--dev-url[0m [2mstring[0m                           Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).
+  [32m--no-browser[0m                               Disable automatic browser opening.
+  [32m--bootstrap-fd[0m [2minteger[0m                     Read one-time bootstrap secrets from the given file descriptor.
+  [32m--log-websocket-events[0m, [32m--log-ws-events[0m    Emit server-side logs for outbound WebSocket push traffic (equivalent to T3CODE_LOG_WS_EVENTS).
+  [32m--tailscale-serve[0m                          Configure Tailscale Serve to expose this backend over HTTPS on the Tailnet.
+  [32m--tailscale-serve-port[0m [2minteger[0m             HTTPS port for Tailscale Serve when --tailscale-serve is enabled.
+  [32m--lan[0m                                      Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).
+
+[1mGLOBAL FLAGS[0m
+  [32m--help[0m, [32m-h[0m                                                          Show help information
+  [32m--version[0m, [32m-v[0m                                                       Show version information
+  [32m--wizard[0m                                                            Start wizard mode for a command
+  [32m--completions[0m [2m<bash|zsh|fish|powershell|sh|pwsh>[0m                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)
+  [32m--log-level[0m [2m<all|trace|debug|info|warn|warning|error|fatal|none>[0m    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)

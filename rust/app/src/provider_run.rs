@@ -1,0 +1,497 @@
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
+mod claude_input;
+pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+mod unix;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Provider {
+    Codex,
+    Claude,
+}
+pub(crate) struct Turn {
+    pub provider: Provider,
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub runtime_mode: String,
+    pub prompt: String,
+    pub resume: Option<String>,
+    pub images: Vec<PathBuf>,
+}
+pub(crate) enum Event {
+    Started(String),
+    AssistantText(String),
+}
+pub(crate) struct Completed {
+    pub session_id: String,
+    pub text: String,
+}
+
+fn binary(name: &Path) -> Result<PathBuf, String> {
+    let candidate = if name.is_absolute() {
+        name.to_owned()
+    } else {
+        if name.components().count() != 1 {
+            return Err("Provider executable must be absolute or a command name".into());
+        }
+        let mut name = name.to_owned();
+        if cfg!(windows) && name.extension().is_none() {
+            name.set_extension("exe");
+        }
+        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute())
+            .map(|dir| dir.join(&name))
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "Provider executable {} was not found on PATH",
+                    name.display()
+                )
+            })?
+    };
+    let path = fs::canonicalize(&candidate)
+        .map_err(|e| format!("Provider executable {}: {e}", candidate.display()))?;
+    let mut first = [0; 4];
+    fs::File::open(&path)
+        .and_then(|mut f| f.read_exact(&mut first))
+        .map_err(|e| e.to_string())?;
+    if !matches!(
+        &first,
+        b"\x7fELF"
+            | b"\xfe\xed\xfa\xcf"
+            | b"\xcf\xfa\xed\xfe"
+            | b"\xca\xfe\xba\xbe"
+            | b"\xca\xfe\xba\xbf"
+            | b"\xbe\xba\xfe\xca"
+            | b"\xbf\xba\xfe\xca"
+    ) && &first[..2] != b"MZ"
+    {
+        return Err("Provider executable must be a native binary".into());
+    }
+    Ok(path)
+}
+
+impl Turn {
+    fn command(&self) -> Result<(Command, Option<tempfile::TempDir>), String> {
+        if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
+            return Err("Invalid provider prompt".into());
+        }
+        if let Some(id) = &self.resume
+            && uuid::Uuid::parse_str(id).is_err()
+        {
+            return Err("Invalid native session id".into());
+        }
+        let cwd = fs::canonicalize(&self.cwd).map_err(|e| format!("Provider workspace: {e}"))?;
+        if !cwd.is_dir() {
+            return Err("Provider workspace must be a directory".into());
+        }
+        let mut cmd = Command::new(binary(&self.executable)?);
+        cmd.current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(model) = &self.model
+            && (model.trim().is_empty()
+                || model.starts_with('-')
+                || model.chars().any(char::is_control))
+        {
+            return Err("Invalid provider model".into());
+        }
+        let mut image_dir = None;
+        match self.provider {
+            Provider::Codex => {
+                let sandbox = match self.runtime_mode.as_str() {
+                    "approval-required" => "read-only",
+                    "auto-accept-edits" | "auto" => "workspace-write",
+                    "full-access" => "danger-full-access",
+                    _ => return Err("Unknown runtime mode".into()),
+                };
+                cmd.args([
+                    "exec",
+                    "--sandbox",
+                    sandbox,
+                    "-c",
+                    "approval_policy=\"never\"",
+                ]);
+                if let Some(id) = &self.resume {
+                    cmd.args(["resume", id]);
+                }
+                cmd.args(["--json", "--skip-git-repo-check"]);
+                if let Some(model) = &self.model {
+                    cmd.args(["--model", model]);
+                }
+                // An explicit empty prompt keeps image-only turns out of the CLI's required stdin path.
+                cmd.arg(if self.prompt.trim().is_empty() { "" } else { "-" });
+                for (index, image) in self.images.iter().enumerate() {
+                    if !image.to_string_lossy().contains(',') {
+                        cmd.arg("--image").arg(image);
+                        continue;
+                    }
+                    // Codex treats commas as separators within --image values.
+                    if image_dir.is_none() {
+                        let dir = tempfile::tempdir().map_err(|err| format!("Image staging: {err}"))?;
+                        if dir.path().to_string_lossy().contains(',') {
+                            return Err("Codex images require a temporary directory without commas".into());
+                        }
+                        image_dir = Some(dir);
+                    }
+                    let ext = image.extension().ok_or("Missing image extension")?;
+                    let alias = image_dir.as_ref().unwrap().path().join(index.to_string()).with_extension(ext);
+                    fs::copy(image, &alias).map_err(|err| format!("Image staging: {err}"))?;
+                    cmd.arg("--image").arg(alias);
+                }
+            }
+            Provider::Claude => {
+                let mode = match self.runtime_mode.as_str() {
+                    "approval-required" => "manual",
+                    "auto-accept-edits" => "acceptEdits",
+                    "auto" => "auto",
+                    "full-access" => "bypassPermissions",
+                    _ => return Err("Unknown runtime mode".into()),
+                };
+                cmd.args([
+                    "--print",
+                    "--verbose",
+                    "--output-format",
+                    "stream-json",
+                    "--input-format",
+                    if self.images.is_empty() { "text" } else { "stream-json" },
+                    "--permission-mode",
+                    mode,
+                ]);
+                if let Some(id) = &self.resume {
+                    cmd.args(["--resume", id]);
+                }
+                if let Some(model) = &self.model {
+                    cmd.args(["--model", model]);
+                }
+            }
+        }
+        Ok((cmd, image_dir))
+    }
+}
+
+pub(crate) struct Tree {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(unix)]
+    control:Option<std::os::unix::net::UnixStream>,
+}
+impl Tree {
+    pub(crate) fn new(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn(cmd, None)
+    }
+
+    pub(crate) fn with_memory_limit(cmd: &mut Command, memory_limit: usize) -> io::Result<Self> {
+        Self::spawn(cmd, Some(memory_limit))
+    }
+
+    fn spawn(cmd: &mut Command, memory_limit: Option<usize>) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let (child, job) = windows::spawn(cmd, memory_limit)?;
+            Ok(Self {
+                child,
+                job: Some(job),
+            })
+        }
+        #[cfg(unix)]
+        {
+            // The converter applies its own Linux limit before parsing.
+            let _ = memory_limit;
+            let(child,control)=unix::spawn(cmd)?;
+            Ok(Self{child,control:Some(control)})
+        }
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn terminate(&self) {
+        // The unreaped child keeps this PID reserved until try_wait returns its exit status.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+    }
+}
+impl Drop for Tree {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.job.take());
+        #[cfg(unix)]
+        drop(self.control.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+const MAX_LINE: usize = 1024 * 1024;
+struct Transcript {
+    session: Option<String>,
+    messages: Vec<String>,
+    final_text: Option<String>,
+    complete: bool,
+}
+impl Transcript {
+    fn record(
+        &mut self,
+        provider: Provider,
+        row: Value,
+        emit: &mut impl FnMut(&Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let kind = row["type"]
+            .as_str()
+            .ok_or("Provider returned an invalid event")?;
+        let id = match (provider, kind) {
+            (Provider::Codex, "thread.started") => Some(&row["thread_id"]),
+            (Provider::Claude, "system") if row["subtype"] == "init" => Some(&row["session_id"]),
+            _ => None,
+        };
+        if let Some(id) = id {
+            let id = id
+                .as_str()
+                .filter(|v| uuid::Uuid::parse_str(v).is_ok())
+                .ok_or("Invalid native session id")?;
+            if self.session.as_ref().is_some_and(|expected| expected != id) {
+                return Err("Provider returned a different session".into());
+            }
+            self.session = Some(id.into());
+            emit(&Event::Started(id.into()))?;
+        }
+        let text = match (provider, kind) {
+            (Provider::Codex, "item.completed") if row["item"]["type"] == "agent_message" => {
+                row["item"]["text"].as_str().map(str::to_owned)
+            }
+            (Provider::Claude, "assistant") => row["message"]["content"].as_array().map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item["type"] == "text")
+                    .filter_map(|item| item["text"].as_str())
+                    .collect::<String>()
+            }),
+            _ => None,
+        };
+        if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+            emit(&Event::AssistantText(text.clone()))?;
+            self.messages.push(text);
+        }
+        match (provider, kind) {
+            (Provider::Codex, "turn.completed") => self.complete = true,
+            (Provider::Codex, "turn.failed") => return Err("Codex reported a failed turn".into()),
+            (Provider::Claude, "result") => {
+                if row["is_error"] == true || row["subtype"] != "success" {
+                    return Err("Claude reported a failed turn".into());
+                }
+                if let Some(text) = row["result"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.final_text = Some(text.into());
+                    if self.messages.is_empty() {
+                        emit(&Event::AssistantText(text.into()))?;
+                    }
+                }
+                self.complete = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+pub(crate) fn run(
+    turn: &Turn,
+    mut active: impl FnMut() -> bool,
+    mut emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    if !active() {
+        return Err("Provider turn canceled".into());
+    }
+    let (mut cmd, _image_dir) = turn.command()?;
+    let input = if turn.provider == Provider::Claude && !turn.images.is_empty() {
+        claude_input::encode(&turn.prompt, &turn.images)?
+    } else {
+        turn.prompt.as_bytes().to_vec()
+    };
+    if !active() {
+        return Err("Provider turn canceled".into());
+    }
+    let mut tree = Tree::new(&mut cmd).map_err(|e| format!("Could not start provider: {e}"))?;
+    let mut stdin = tree.child.stdin.take().unwrap();
+    let stdout = tree.child.stdout.take().unwrap();
+    let mut stderr = tree.child.stderr.take().unwrap();
+    thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    thread::spawn(move || {
+        let _ = io::copy(&mut stderr, &mut io::sink());
+    });
+    let (tx, rx) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            match (&mut reader)
+                .take((MAX_LINE + 1) as u64)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(0) => break,
+                Ok(_) if line.len() <= MAX_LINE => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = tx.send(Err("Invalid or oversized provider event"));
+                    break;
+                }
+            }
+        }
+    });
+    let mut total = 0;
+    let mut state = Transcript {
+        session: turn.resume.clone(),
+        messages: vec![],
+        final_text: None,
+        complete: false,
+    };
+    let end = Instant::now() + Duration::from_secs(60 * 60);
+    let mut closed = false;
+    loop {
+        if !active() {
+            return Err("Provider turn canceled".into());
+        }
+        if Instant::now() >= end {
+            return Err("Provider turn timed out".into());
+        }
+        if closed {
+            if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
+                if !status.success() {
+                    return Err(format!("Provider exited with {status}"));
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(line)) => {
+                total += line.len();
+                if total > MAX_OUTPUT {
+                    return Err("Provider output limit exceeded".into());
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let row =
+                    serde_json::from_slice(&line).map_err(|_| "Invalid provider JSON output")?;
+                state.record(turn.provider, row, &mut emit)?;
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(RecvTimeoutError::Disconnected) => closed = true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    if !state.complete {
+        return Err("Provider exited before completing the turn".into());
+    }
+    let text = state
+        .final_text
+        .unwrap_or_else(|| state.messages.join("\n\n"));
+    Ok(Completed {
+        session_id: state.session.ok_or("Missing native session id")?,
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn real_process_start_resume_errors_and_process_tree_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(if cfg!(windows) {
+            "provider.exe"
+        } else {
+            "provider"
+        });
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
+        let status = Command::new("rustc")
+            .args(["--edition", "2024"])
+            .arg(fixture)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(dir.path().join("workspace"), "test").unwrap();
+        let mut turn = Turn {
+            provider: Provider::Codex,
+            executable: exe,
+            cwd: dir.path().to_owned(),
+            model: Some("fixture-model".into()),
+            runtime_mode: "approval-required".into(),
+            prompt: "fixture first".into(),
+            resume: None,
+            images: Vec::new(),
+        };
+        for (provider, expected) in [
+            (Provider::Codex, "Codex response"),
+            (Provider::Claude, "Claude response"),
+        ] {
+            turn.provider = provider;
+            turn.resume = None;
+            for prompt in ["fixture first", "fixture continuation"] {
+                turn.prompt = prompt.into();
+                let mut events = Vec::new();
+                let result = run(
+                    &turn,
+                    || true,
+                    |e| {
+                        match e {
+                            Event::Started(id) => events.push(id.clone()),
+                            Event::AssistantText(text) => events.push(text.clone()),
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(result.text, expected);
+                assert_eq!(events, [result.session_id.clone(), expected.into()]);
+                turn.resume = Some(result.session_id);
+            }
+        }
+        turn.provider = Provider::Codex;
+        turn.resume = None;
+        for (prompt, error) in [
+            ("fixture unfinished", "before completing"),
+            ("fixture malformed", "Invalid provider JSON"),
+        ] {
+            turn.prompt = prompt.into();
+            assert!(
+                run(&turn, || true, |_| Ok(()))
+                    .err()
+                    .unwrap()
+                    .contains(error)
+            );
+        }
+        turn.prompt = "fixture cancellation".into();
+        assert!(
+            run(&turn, || !dir.path().join("started").exists(), |_| Ok(()))
+                .err()
+                .unwrap()
+                .contains("canceled")
+        );
+        thread::sleep(Duration::from_millis(2300));
+        assert!(!dir.path().join("orphan").exists());
+    }
+}

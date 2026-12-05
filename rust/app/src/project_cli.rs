@@ -1,0 +1,566 @@
+use crate::policy_cli::{expand, state_directory};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
+    process::ExitCode,
+    time::SystemTime,
+};
+use uuid::Uuid;
+
+mod deletion;
+mod folders;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum Mutation {
+    Add {
+        root: PathBuf,
+        title: Option<String>,
+        track: Vec<PathBuf>,
+    },
+    Rename {
+        identifier: String,
+        path: PathBuf,
+        title: String,
+    },
+    Remove {
+        identifier: String,
+        path: PathBuf,
+        force: bool,
+    },
+}
+
+fn normalized(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => (),
+            c => out.push(c.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+fn target_path(value: &str) -> Result<PathBuf> {
+    let path = normalized(&expand(value))?;
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        normalized(&expand(value.trim()))
+    }
+}
+fn title(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err("Project title cannot be empty.".into())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
+    let args: Vec<_> = args
+        .iter()
+        .map(|s| s.to_str().ok_or("Invalid command encoding."))
+        .collect::<std::result::Result<_, _>>()?;
+    let Some((&command, rest)) = args.split_first() else {
+        return Err("Expected project command.".into());
+    };
+    let mut args = rest.iter().copied();
+    let mut base = None;
+    let mut name = None;
+    let mut track = Vec::new();
+    let mut positional = Vec::new();
+    let mut force = false;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            positional.extend(args);
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(a, b)| (a, Some(b)));
+        match flag {
+            "--title" | "--base-dir" | "--track" => {
+                let v = inline
+                    .or_else(|| args.next())
+                    .ok_or_else(|| format!("Missing value for {flag}"))?;
+                match flag {
+                    "--base-dir" => base = Some(v.to_string()),
+                    "--title" if command == "add" => name = Some(title(v)?),
+                    "--track" if command == "add" => {
+                        if v.trim().is_empty() {
+                            return Err("--track folder path cannot be empty.".into());
+                        }
+                        let p = normalized(&expand(v))?;
+                        if !track.contains(&p) {
+                            track.push(p)
+                        }
+                    }
+                    _ => return Err(format!("Unknown option {flag}").into()),
+                }
+            }
+            "--force" if command == "remove" && inline.is_none() => force = true,
+            _ if arg.starts_with('-') => return Err(format!("Unknown option {arg}").into()),
+            _ => positional.push(arg),
+        }
+    }
+    let mutation = match (command, positional.as_slice()) {
+        ("add", [raw]) => {
+            if raw.trim().is_empty() {
+                return Err("Project path cannot be empty.".into());
+            }
+            let root = target_path(raw)?;
+            if !root.is_dir() {
+                return Err(
+                    format!("Workspace root is not a directory: {}", root.display()).into(),
+                );
+            }
+            Mutation::Add {
+                root,
+                title: name,
+                track,
+            }
+        }
+        ("rename" | "remove", [id, ..]) if id.trim().is_empty() => {
+            return Err("Project identifier cannot be empty.".into());
+        }
+        ("rename", [id, t]) => Mutation::Rename {
+            identifier: id.trim().into(),
+            path: target_path(id)?,
+            title: title(t)?,
+        },
+        ("remove", [id]) => Mutation::Remove {
+            identifier: id.trim().into(),
+            path: target_path(id)?,
+            force,
+        },
+        _ => return Err(format!("Invalid arguments for project {command}.").into()),
+    };
+    Ok((base, mutation))
+}
+struct Row {
+    id: String,
+    title: String,
+    archived: bool,
+    folders: Vec<Value>,
+}
+fn row(tx: &Connection, id: Option<&str>, root: &Path) -> Result<Option<Row>> {
+    let record=tx.query_row("SELECT project_id,title,archived_at IS NOT NULL,tracked_folders_json FROM projection_projects WHERE deleted_at IS NULL AND (project_id=?1 OR workspace_root=?2) ORDER BY project_id IS ?1 DESC LIMIT 1",params![id,root.to_str().ok_or("Invalid project path")?],|r|{
+        let raw:String=r.get(3)?;
+        Ok((r.get(0)?,r.get(1)?,r.get(2)?,raw))
+    }).optional()?;
+    match record {
+        Some((id, title, archived, raw)) => Ok(Some(Row {
+            id,
+            title,
+            archived,
+            folders: serde_json::from_str(&raw)?,
+        })),
+        None => Ok(None),
+    }
+}
+struct Planned {
+    request: Option<Value>,
+    message: String,
+}
+fn plan(db: &Connection, m: &Mutation) -> Result<Planned> {
+    let mut request = json!({"commandId":Uuid::new_v4().to_string()});
+    let mut message;
+    match m {
+        Mutation::Add { root, title, track } => {
+            let found = row(db, None, root)?;
+            if found.as_ref().is_some_and(|r| !r.archived) {
+                return Err(
+                    format!("An active project already exists for '{}'.", root.display()).into(),
+                );
+            }
+            let mut named: Vec<_> = track
+                .iter()
+                .map(|p| folders::entry(p, None, false))
+                .collect();
+            if let Some(r) = found {
+                let mut kept: Vec<_> = r
+                    .folders
+                    .into_iter()
+                    .filter(|v| v["discovered"] != true)
+                    .collect();
+                named.retain(|v| !kept.iter().any(|x| x["path"] == v["path"]));
+                let n = named.len();
+                kept.extend(named);
+                folders::limit(kept.len())?;
+                request["type"] = json!("project.update");
+                request["projectId"] = json!(r.id);
+                request["archived"] = json!(false);
+                if let Some(name) = title {
+                    request["title"] = json!(name)
+                }
+                if n > 0 {
+                    request["trackedFolders"] = json!(kept)
+                }
+                message = format!(
+                    "Unarchived project {} ({}) at {}.",
+                    r.id,
+                    title.as_ref().unwrap_or(&r.title),
+                    root.display()
+                );
+                if n > 0 {
+                    message.push_str(&format!(
+                        " It now also covers {n} more folder{}.",
+                        if n == 1 { "" } else { "s" }
+                    ))
+                }
+            } else {
+                folders::limit(named.len())?;
+                let f = folders::merge(root, named);
+                let id = Uuid::new_v4().to_string();
+                let name = title
+                    .as_deref()
+                    .or_else(|| {
+                        root.file_name()?
+                            .to_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("project");
+                request["type"] = json!("project.create");
+                request["projectId"] = json!(id);
+                request["title"] = json!(name);
+                request["workspaceRoot"] = json!(root);
+                if !f.is_empty() {
+                    request["trackedFolders"] = json!(f)
+                }
+                message = format!("Added project {id} ({name}) at {}.", root.display());
+                if !f.is_empty() {
+                    message.push_str(&format!(
+                        " It also covers {} other folder{}.",
+                        f.len(),
+                        if f.len() == 1 { "" } else { "s" }
+                    ))
+                }
+            }
+        }
+        Mutation::Rename {
+            identifier, path, ..
+        }
+        | Mutation::Remove {
+            identifier, path, ..
+        } => {
+            let r = row(db, Some(identifier), path)?
+                .ok_or_else(|| format!("No active project found for '{identifier}'."))?;
+            request["projectId"] = json!(r.id);
+            if let Mutation::Rename { title, .. } = m {
+                if &r.title == title {
+                    return Ok(Planned {
+                        request: None,
+                        message: format!("Project {} is already named {title}.", r.id),
+                    });
+                }
+                request["type"] = json!("project.update");
+                request["title"] = json!(title);
+                message = format!("Renamed project {} to {title}.", r.id);
+            } else {
+                request["type"] = json!("project.delete");
+                if let Mutation::Remove { force: true, .. } = m {
+                    request["force"] = json!(true)
+                }
+                message = format!("Removed project {} ({}).", r.id, r.title);
+            }
+        }
+    }
+    Ok(Planned {
+        request: Some(request),
+        message,
+    })
+}
+fn str_field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+        .ok_or_else(|| format!("Expected nonempty {key}.").into())
+}
+pub(crate) fn list_page(db: &Connection, cursor: usize, limit: usize) -> Result<Value> {
+    let mut stmt=db.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL ORDER BY created_at ASC,project_id ASC LIMIT ?1 OFFSET ?2")?;
+    let ids = stmt
+        .query_map(
+            params![
+                i64::try_from(limit)?.saturating_add(1),
+                i64::try_from(cursor)?
+            ],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = (ids.len() > limit).then(|| cursor.saturating_add(limit));
+    let projects = ids
+        .iter()
+        .take(limit)
+        .map(|id| snapshot(db, id))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({"projects":projects,"nextCursor":next}))
+}
+const PROJECT_SNAPSHOT: &str = "SELECT json_object('id',project_id,'title',title,'workspaceRoot',workspace_root,'defaultModelSelection',json(default_model_selection_json),'faviconPath',favicon_path,'projectIcon',json(project_icon_json),'defaultThreadEnvMode',default_thread_env_mode,'autoPull',json(CASE auto_pull WHEN 1 THEN 'true' ELSE 'false' END),'scripts',json(scripts_json),'trackedFolders',json(tracked_folders_json),'pinnedAt',pinned_at,'archivedAt',archived_at,'createdAt',created_at,'updatedAt',updated_at,'deletedAt',deleted_at,'repositoryIdentity',NULL) FROM projection_projects";
+
+pub(crate) fn shell_projects(db: &Connection) -> Result<Vec<Value>> {
+    let sql = format!("{PROJECT_SNAPSHOT} WHERE deleted_at IS NULL ORDER BY created_at, project_id");
+    let mut query = db.prepare(&sql)?;
+    let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
+fn snapshot(db: &Connection, id: &str) -> Result<Value> {
+    let sql = format!("{PROJECT_SNAPSHOT} WHERE project_id=?");
+    Ok(serde_json::from_str(
+        &db.query_row(&sql, [id], |r| r.get::<_, String>(0))?,
+    )?)
+}
+fn validate_folders(root: &Path, raw: &Value, kept: &[Value]) -> Result<Vec<Value>> {
+    let entries = raw.as_array().ok_or("Expected a tracked folder list.")?;
+    folders::limit(entries.len())?;
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in entries {
+        if e["discovered"] == true {
+            continue;
+        }
+        let p = Path::new(str_field(e, "path")?);
+        let name = str_field(e, "name")?;
+        if !p.is_absolute() || name.encode_utf16().count() > 128 {
+            return Err("Invalid tracked folder.".into());
+        }
+        let p = normalized(p)?;
+        let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if real_root == real || root == p {
+            return Err(
+                "The project's own folder is always part of it; track other folders.".into(),
+            );
+        }
+        if real_root.starts_with(&real) || root.starts_with(&p) {
+            return Err(format!(
+                "Tracked folder '{}' contains the project's own folder.",
+                p.display()
+            )
+            .into());
+        }
+        if !seen.insert(real) {
+            return Err(format!("Tracked folder '{}' is listed twice.", p.display()).into());
+        }
+        if !p.is_dir() && !kept.iter().any(|v| v["path"] == e["path"]) {
+            return Err(format!("'{}' is not a folder on this machine.", p.display()).into());
+        }
+        out.push(folders::entry(&p, Some(name), false));
+    }
+    Ok(folders::merge(root, out))
+}
+pub(crate) fn apply(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
+    let id = str_field(req, "projectId")?;
+    let cmd = str_field(req, "commandId")?;
+    let kind = str_field(req, "type")?;
+    let (command, kind_event, keys) = match kind {
+        "project.create" => (
+            "project.create",
+            "project.created",
+            &["title", "workspaceRoot", "trackedFolders"][..],
+        ),
+        "project.update" => (
+            "project.meta.update",
+            "project.meta-updated",
+            &["title", "archived", "trackedFolders"][..],
+        ),
+        "project.delete" => ("project.delete", "project.deleted", &["force"][..]),
+        _ => return Err("Invalid project mutation type.".into()),
+    };
+    if req.as_object().unwrap().keys().any(|k| {
+        !["projectId", "commandId", "type"].contains(&k.as_str()) && !keys.contains(&k.as_str())
+    }) {
+        return Err("Unsupported project mutation field.".into());
+    }
+    let receipt=tx.query_row("SELECT aggregate_id,command_type,status FROM orchestration_command_receipts WHERE command_id=?",[cmd],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    if let Some((owner, cmd_type, status)) = receipt {
+        if owner == id && cmd_type == command && status == "accepted" {
+            return snapshot(tx, id);
+        }
+        return Err("Command id is already in use.".into());
+    }
+    let now = DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut payload = json!({"projectId":id});
+    if kind == "project.create" {
+        let raw = str_field(req, "workspaceRoot")?;
+        let root = normalized(Path::new(raw))?;
+        let name = str_field(req, "title")?;
+        if !root.is_dir() {
+            return Err(format!("Workspace root is not a directory: {}", root.display()).into());
+        }
+        if row(tx, None, &root)?.is_some() {
+            return Err(
+                format!("An active project already exists for '{}'.", root.display()).into(),
+            );
+        }
+        let folders =
+            validate_folders(&root, req.get("trackedFolders").unwrap_or(&json!([])), &[])?;
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json) VALUES(?1,?2,?3,'[]',?4,?4,?5)",params![id,name,root.to_str(),now,serde_json::to_string(&folders)?])?;
+        payload = json!({"projectId":id,"title":name,"workspaceRoot":root,"defaultModelSelection":null,"faviconPath":null,"projectIcon":null,"scripts":[]});
+        if !folders.is_empty() {
+            payload["trackedFolders"] = json!(folders)
+        }
+        payload["createdAt"] = json!(now);
+        payload["updatedAt"] = json!(now);
+    } else {
+        let project =
+            snapshot(tx, id).map_err(|_| format!("No active project found for '{id}'."))?;
+        if !project["deletedAt"].is_null() {
+            return Err(format!("No active project found for '{id}'.").into());
+        }
+        if kind == "project.update" {
+            let name = req
+                .get("title")
+                .map(|_| str_field(req, "title"))
+                .transpose()?;
+            if let Some(t) = name {
+                payload["title"] = json!(t)
+            }
+            let mut tracked = None;
+            if let Some(f) = req.get("trackedFolders") {
+                let vals = validate_folders(
+                    Path::new(str_field(&project, "workspaceRoot")?),
+                    f,
+                    project["trackedFolders"]
+                        .as_array()
+                        .ok_or("Invalid stored tracked folders.")?,
+                )?;
+                tracked = Some(serde_json::to_string(&vals)?);
+                payload["trackedFolders"] = json!(vals)
+            }
+            let archive = req
+                .get("archived")
+                .map(|x| x.as_bool().ok_or("Invalid archived option."))
+                .transpose()?;
+            let stamp = match archive {
+                Some(true) => Some(project["archivedAt"].as_str().unwrap_or(&now)),
+                _ => None,
+            };
+            if archive.is_some() {
+                payload["archivedAt"] = json!(stamp)
+            }
+            tx.execute("UPDATE projection_projects SET archived_at=CASE WHEN ?1 THEN ?2 ELSE archived_at END,title=COALESCE(?3,title),has_custom_title=CASE WHEN ?3 IS NULL THEN has_custom_title ELSE 1 END,tracked_folders_json=COALESCE(?4,tracked_folders_json),updated_at=?5 WHERE project_id=?6",params![archive.is_some(),stamp,name,tracked,now,id])?;
+            payload["updatedAt"] = json!(now)
+        } else {
+            deletion::children(
+                tx,
+                id,
+                cmd,
+                &now,
+                req.get("force")
+                    .map(|v| v.as_bool().ok_or("Invalid force option."))
+                    .transpose()?
+                    .unwrap_or(false),
+            )?;
+            tx.execute(
+                "UPDATE projection_projects SET deleted_at=?1,updated_at=?1 WHERE project_id=?2",
+                params![now, id],
+            )?;
+            payload["deletedAt"] = json!(now)
+        }
+    }
+    let event = format!("event:command:{cmd}:{}", Uuid::new_v4());
+    tx.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,command_id,correlation_id,actor_kind,payload_json,metadata_json,application_event_version) SELECT ?1,'project',?2,COALESCE(MAX(stream_version)+1,0),?3,?4,?5,?5,'client',?6,'{}',2 FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=?2",params![event,id,kind_event,now,cmd,payload.to_string()])?;
+    tx.execute("INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,command_type) VALUES (?1,'project',?2,?3,?4,'accepted',?5)",params![cmd,id,now,tx.last_insert_rowid(),command])?;
+    snapshot(tx, id)
+}
+pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result<Value, String> {
+    let run = || -> Result<Value> {
+        let mut db = Connection::open_with_flags(
+            dir.join("statev2.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = apply(&tx, request)?;
+        tx.commit()?;
+        Ok(result)
+    };
+    run().map_err(|e| e.to_string())
+}
+pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
+    if args.first()? != "project" {
+        return None;
+    }
+    let run = || -> Result<String> {
+        let (base, m) = decode(&args[1..])?;
+        let dir = state_directory(base.as_deref());
+        let owner = crate::serve::ownership(&dir);
+        let live = if owner.is_ok() {
+            crate::serve::bootstrap(&dir).map_err(|e| e.to_string())?;
+            None
+        } else {
+            Some(
+                crate::serve::auth::cli_session(
+                    &dir,
+                    &["orchestration:operate", "orchestration:read"],
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
+        let db = Connection::open_with_flags(
+            dir.join("statev2.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let planned = plan(&db, &m)?;
+        if let Some(request) = planned.request {
+            if let Some(s) = live {
+                post(&s.origin, &s.token, &request)?
+            } else {
+                mutate_request(&dir, &request)?;
+            }
+        }
+        Ok(planned.message)
+    };
+    Some(match run() {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    })
+}
+fn post(origin: &str, token: &str, req: &Value) -> Result<()> {
+    let mut url = url::Url::parse(origin)?;
+    if url.scheme() != "http"
+        || !url
+            .host_str()
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+    {
+        return Err("Invalid local server address.".into());
+    }
+    url.set_path("/api/projects/mutate");
+    let client = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(15))
+        .build();
+    match client
+        .post(url.as_str())
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_bytes(&serde_json::to_vec(req)?)
+    {
+        Ok(response) if response.status() == 200 => Ok(()),
+        Err(ureq::Error::Status(code, response)) => Err(format!(
+            "Local server rejected project mutation ({code}): {}",
+            response.into_string()?
+        )
+        .into()),
+        _ => Err("Could not submit the local project mutation.".into()),
+    }
+}

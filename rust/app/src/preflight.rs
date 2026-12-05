@@ -1,11 +1,11 @@
-use std::{collections::BTreeMap, ffi::OsString, path::Path, process::ExitCode};
+use std::{ffi::OsString, path::Path, process::ExitCode};
 
 use clap::{Arg, Command, value_parser};
 use serde::Serialize;
 
 use crate::migrations::{self, History, Migration};
 
-const MANIFEST: &[(i64, &str)] = include!(concat!(env!("OUT_DIR"), "/migration_manifest.rs"));
+const MANIFEST: &[(i64, &str)] = include!("../data/schema/migration_manifest.rs");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Serialize)]
@@ -23,37 +23,11 @@ enum Outcome {
 }
 
 fn incompatible(history: &[Migration]) -> Vec<String> {
-    let later = history.iter().filter(|m| m.id >= 53);
-    if let Some(preview) = later
-        .clone()
-        .find(|m| matches!(m.id, 53 | 54) && m.name == "OrchestrationV2")
-    {
-        let valid = later.clone().all(|m| {
-            std::ptr::eq(m, preview)
-                || (preview.id == 54
-                    && matches!(
-                        (m.id, m.name.as_str()),
-                        (53, "PullRequestFilesViewed") | (55, "RemoveRedundantProjectionIndexes")
-                    ))
-        });
-        // Startup reconciles a valid preview to the canonical 53–55 (or 53–56) sequence.
-        return if valid {
-            Vec::new()
-        } else {
-            vec!["an unexpected V2 preview history".into()]
-        };
+    match migrations::startup::preview(history) {
+        Ok(Some(_)) => Vec::new(),
+        Err(()) => vec!["an unexpected V2 preview history".into()],
+        Ok(None) => migrations::startup::conflicts(history, i64::MAX),
     }
-    let names: BTreeMap<_, _> = later.map(|m| (m.id, m.name.as_str())).collect();
-    let latest = names.last_key_value().map_or(0, |(&id, _)| id);
-    MANIFEST
-        .iter()
-        .filter(|(id, _)| (55..=latest).contains(id))
-        .filter_map(|(id, name)| {
-            let actual = names.get(id).copied();
-            (actual != Some(*name))
-                .then(|| format!("{id}_{name} (recorded: {})", actual.unwrap_or("nothing")))
-        })
-        .collect()
 }
 
 fn blocked(reason: String) -> Outcome {

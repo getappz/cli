@@ -1,0 +1,837 @@
+use serde_json::Value;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn request(port: u16, path: &str, method: &str) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut bytes = vec![];
+    stream.read_to_end(&mut bytes).unwrap();
+    let sep = bytes.windows(4).position(|s| s == b"\r\n\r\n").unwrap();
+    let code = std::str::from_utf8(&bytes[..sep])
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (code, bytes[sep + 4..].to_vec())
+}
+
+#[test]
+fn starts_standalone_with_packaged_assets_and_no_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let isolated = temp.path();
+    let executable = isolated.join(if cfg!(windows) { "t3.exe" } else { "t3" });
+    fs::copy(env!("CARGO_BIN_EXE_t3"), &executable).unwrap();
+    let public = isolated.join("client");
+    fs::create_dir_all(public.join("assets")).unwrap();
+    fs::write(public.join("index.html"), "<html>standalone</html>").unwrap();
+    fs::write(public.join("assets/application.js"), "fixture-js").unwrap();
+    let base = isolated.join("home");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let launch = |exe: &Path| {
+        let mut cmd = Command::new(exe);
+        cmd.args(["serve", "--port", &port.to_string(), "--base-dir"])
+            .arg(&base)
+            .args(["--host", "127.0.0.1", "--no-browser"])
+            .env("PATH", "")
+            .env("T3CODE_HOME", &base)
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .env("T3CODE_ENVIRONMENT_LABEL", "Rust fixture")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        cmd
+    };
+    let mut server = Server(launch(&executable).spawn().unwrap());
+    let state = base.join("userdata");
+    let runtime = state.join("server-runtime.json");
+    let end = Instant::now() + Duration::from_secs(20);
+    while !runtime.exists() {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "server exited before readiness"
+        );
+        assert!(Instant::now() < end, "server failed to publish readiness");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let published: Value = serde_json::from_slice(&fs::read(&runtime).unwrap()).unwrap();
+    assert_eq!(published["pid"], server.0.id());
+    assert_eq!(published["port"], port);
+    assert!(
+        !launch(&executable)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code, body) = request(port, "/.well-known/t3/environment", "GET");
+    assert_eq!(code, 200);
+    let descriptor: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(descriptor["label"], "Rust fixture");
+    assert_eq!(
+        descriptor["environmentId"],
+        fs::read_to_string(state.join("environment-id"))
+            .unwrap()
+            .trim()
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        state.join("statev2.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let head: i64 = db
+        .query_row(
+            "SELECT max(migration_id) FROM effect_sql_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(descriptor["databaseMigration"], head);
+    assert!(head >= 127);
+    assert_eq!(
+        request(port, "/", "GET"),
+        (200, b"<html>standalone</html>".to_vec())
+    );
+    assert_eq!(
+        request(port, "/assets/application.js", "GET"),
+        (200, b"fixture-js".to_vec())
+    );
+    assert_eq!(
+        request(port, "/assets/application.js", "HEAD"),
+        (200, vec![])
+    );
+    assert_eq!(
+        request(port, "/%2e%2e/userdata/statev2.sqlite", "GET").0,
+        404
+    );
+    let session: Value =
+        serde_json::from_slice(&request(port, "/api/auth/session", "GET").1).unwrap();
+    assert_eq!(session["authenticated"], false);
+    for (method, path) in [
+        ("POST", "/api/auth/websocket-ticket/rpc"),
+        ("GET", "/ws?orchestrationProtocol=2"),
+        ("POST", "/oauth/token"),
+        ("GET", "/mcp"),
+    ] {
+        assert_eq!(request(port, path, method).0, 401, "{path}");
+    }
+    assert_eq!(request(port, "/ws", "GET").0, 426);
+    let workflow = || {
+        Command::new(&executable)
+            .args(["workflow", "store", "list", "--json", "--base-dir"])
+            .arg(&base)
+            .env("PATH", "")
+            .env("T3CODE_HOME", &base)
+            .output()
+            .unwrap()
+    };
+    let disabled = workflow();
+    assert!(!disabled.status.success());
+    assert!(
+        String::from_utf8_lossy(&disabled.stderr).contains("Workflows are off on this server"),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    fs::write(state.join("settings.json"), r#"{"workflowsEnabled":true}"#).unwrap();
+    let empty = workflow();
+    assert!(
+        empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert_eq!(empty.stdout, b"[]\n");
+    let writer = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+    writer.execute_batch("INSERT INTO workflow_runs
+        (run_id, workflow, idempotency_key, version, engine_tag, title, status, tags_json,
+         subject_key, started_at, updated_at, ended_at)
+        VALUES ('run-1', 'review', 'key-1', 1, 'review-v1', 'Review', 'completed', '[\"release\"]', 'item-1', '2026-12-04', '2026-12-04', '2026-12-04'),
+               ('run-2', 'review', 'key-2', 1, 'review-v1', 'Skip', 'skipped', '[]', NULL, '2026-12-05', '2026-12-05', '2026-12-05');
+        INSERT INTO workflow_steps (run_id, name, kind, status, attempts, result_json, started_at, ended_at)
+        VALUES ('run-1', 'inspect', 'step', 'completed', 2, 'true', '2026-12-04', '2026-12-04'),
+               ('run-1', 'pool', 'queue', 'running', 1, NULL, '2026-12-04', NULL);
+        UPDATE workflow_steps SET thread_id = 'thread-1', environment_id = 'env-1' WHERE run_id = 'run-1' AND name = 'inspect';
+        INSERT INTO workflow_run_references (run_id, kind, key, address_json, title, steps_json, origin, noted_at)
+        VALUES ('run-1', 'issue', 'issue-1', '{}', 'Issue', '[]', 'step', '2026-12-04'),
+               ('run-1', 'issue', '[\"github\",\"\",\"owner/repo\",\"7\"]', '{}', 'Issue identity', '[]', 'step', '2026-12-04'),
+               ('run-2', 'pullRequest', '[\"github.com\",\"owner/repo\",8]', '{}', 'Pull request', '[]', 'step', '2026-12-05'),
+               ('run-2', 'pullRequest', '[\"dev.azure.com\",\"org/project/_git/r%c3%a9po\",9]', '{}', 'Azure pull request', '[]', 'step', '2026-12-05'),
+               ('run-2', 'pullRequest', '[\"forge.example:8443\",\"owner/repo\",10]', '{}', 'Forgejo pull request', '[]', 'step', '2026-12-05');
+        INSERT INTO workflow_waits (run_id, name, workflow, token, schema_json, request_json, opened_at, signalled_at)
+        VALUES ('run-1', 'review', 'review', 'token-1', '{}', '{\"kind\":\"review\"}', '2026-12-04', NULL),
+               ('run-1', 'answered', 'review', 'token-2', '{}', '{\"kind\":\"review\"}', '2026-12-04', '2026-12-05'),
+               ('run-1', 'wait', 'review', 'token-3', '{}', NULL, '2026-12-04', NULL);").unwrap();
+    drop(writer);
+    let list_runs = |filters: &[&str]| {
+        let result = Command::new(&executable)
+            .args(["workflow", "list", "--json", "--base-dir"])
+            .arg(&base)
+            .args(filters)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let default_runs = list_runs(&[]);
+    assert_eq!(default_runs.as_array().unwrap().len(), 1);
+    assert_eq!(default_runs[0]["runId"], "run-1");
+    assert_eq!(default_runs[0]["tags"], serde_json::json!(["release"]));
+    assert_eq!(list_runs(&["--status", "skipped"])[0]["runId"], "run-2");
+    assert_eq!(
+        list_runs(&["--tag", "release", "--subject", "item-1"]),
+        default_runs
+    );
+    assert_eq!(list_runs(&["--subject", "issue-1"]), default_runs);
+    assert_eq!(list_runs(&["--subject", "other"]), serde_json::json!([]));
+    let questions = |kind| {
+        let result = Command::new(&executable)
+            .args(["workflow", "questions", "--json", "--base-dir"])
+            .arg(&base)
+            .args(["--kind", kind])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(questions("review"), serde_json::json!([{
+        "runId":"run-1", "name":"review", "kind":"review", "request":{"kind":"review"},
+        "askedAt":"2026-12-04", "thread":{"threadId":"thread-1","environmentId":"env-1"}
+    }]));
+    assert_eq!(questions("unknown"), serde_json::json!([]));
+    let show_run = |run: &str| {
+        Command::new(&executable)
+            .args(["workflow", "show", run, "--json", "--base-dir"])
+            .arg(&base)
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let shown = show_run("run-1");
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["run"], default_runs[0]);
+    assert_eq!(shown["steps"][0]["name"], "inspect");
+    assert_eq!(shown["steps"][0]["attempts"], 2);
+    assert_eq!(shown["steps"][0]["result"], true);
+    assert_eq!(shown["steps"][1]["ahead"], 0);
+    let missing = show_run("missing");
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("Workflow run missing was not found.")
+    );
+    let unrevoked: i64 = db
+        .query_row(
+            "SELECT count(*) FROM auth_sessions WHERE subject='mcp-client' AND revoked_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unrevoked, 0);
+    paired_workflow(&executable, &base, port);
+}
+
+fn auth_request(
+    port: u16,
+    path: &str,
+    method: &str,
+    headers: &str,
+    body: &str,
+) -> (u16, String, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(stream,"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",body.len()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+    (
+        headers
+            .split_ascii_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap(),
+        headers.to_string(),
+        serde_json::from_str(body).unwrap_or(Value::Null),
+    )
+}
+fn paired_workflow(executable: &Path, base: &Path, port: u16) {
+    use tungstenite::{Message, connect};
+    let output = Command::new(executable)
+        .args([
+            "pair",
+            "--scope",
+            "orchestration:read",
+            "--scope",
+            "settings:write",
+            "--base-dir",
+        ])
+        .arg(base)
+        .env("PATH", "")
+        .env("HOME", base)
+        .env("USERPROFILE", base)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = String::from_utf8(output.stdout).unwrap();
+    let code = output
+        .lines()
+        .find_map(|l| l.strip_prefix("Token: "))
+        .unwrap();
+    let body = serde_json::json!({"credential":code}).to_string();
+    let exchange =
+        |headers| auth_request(port, "/api/auth/browser-session", "POST", headers, &body);
+    assert_eq!(exchange("Origin: http://elsewhere.invalid\r\n").0, 401);
+    let (status, headers, state) = exchange("");
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(exchange("").0, 401);
+    let cookie = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let header = format!("Cookie: {cookie}\r\n");
+    let (_, _, session) = auth_request(port, "/api/auth/session", "GET", &header, "");
+    assert_eq!(
+        session["permissions"],
+        serde_json::json!(["orchestration:read", "settings:write"])
+    );
+    let ticket = |aud: &str| {
+        let (status, _, body) = auth_request(
+            port,
+            &format!("/api/auth/websocket-ticket/{aud}"),
+            "POST",
+            &header,
+            "",
+        );
+        assert_eq!(status, 200);
+        body["ticket"].as_str().unwrap().to_string()
+    };
+    let url = |ticket: &str| {
+        format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={ticket}")
+    };
+    assert!(connect(url(&ticket("media"))).is_err());
+    let token = ticket("rpc");
+    assert!(connect(url(&format!("{token}x"))).is_err());
+    let (mut ws, _) = connect(url(&token)).unwrap();
+    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+    }
+    let config_request = |id, tag| {
+        Message::Text(serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":{},"headers":[]}).to_string().into())
+    };
+    let settings_path = base.join("userdata").join("settings.json");
+    fs::write(&settings_path, r#"{"workflowsEnabled":true,"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
+    ws.send(config_request("98", "subscribeServerConfig")).unwrap();
+    let snapshot: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(snapshot["_tag"], "Chunk");
+    assert_eq!(snapshot["requestId"], "98");
+    assert_eq!(snapshot["values"][0]["type"], "snapshot");
+    assert_eq!(snapshot["values"][0]["version"], 1);
+    let config = &snapshot["values"][0]["config"];
+    assert_eq!(config["environment"]["label"], "Rust fixture");
+    assert_eq!(config["auth"]["sessionCookieName"], cookie.split_once('=').unwrap().0);
+    assert_eq!(config["settings"]["workflowsEnabled"], true);
+    assert!(!snapshot.to_string().contains("fixture-secret"));
+    ws.send(config_request("99", "server.probe")).unwrap();
+    let probe: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(probe["requestId"], "99");
+    chrono::DateTime::parse_from_rfc3339(probe["exit"]["value"]["serverTime"].as_str().unwrap()).unwrap();
+    ws.send(config_request("100", "server.getConfig")).unwrap();
+    let unary: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(unary["exit"]["value"]["environment"], config["environment"]);
+    assert!(!unary.to_string().contains("fixture-secret"));
+    fs::write(&settings_path, r#"{"workflowsEnabled":false}"#).unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"98"}"#.into())).unwrap();
+    let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(update["requestId"], "98");
+    assert_eq!(update["values"][0]["config"]["settings"]["workflowsEnabled"], false);
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"98"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    fs::write(settings_path, r#"{"workflowsEnabled":true}"#).unwrap();
+    let shell_db = rusqlite::Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
+    let at = "2026-12-05T01:02:03.000Z";
+    shell_db.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('project-shell','Shell project',?1,'[]',?2,?2)", rusqlite::params![base.to_str().unwrap(), at]).unwrap();
+    let thread = serde_json::json!({"createdBy":"user","creationSource":"web","modelSelection":{"instanceId":"codex","model":"gpt-test"},"lineage":{"rootThreadId":"shell-thread","parentThreadId":null,"relationshipToParent":null}});
+    shell_db.execute("INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,payload_json) VALUES ('shell-thread','project-shell','Shell thread','codex','codex','full-access','default',?1,?1,?2)", rusqlite::params![at, thread.to_string()]).unwrap();
+    shell_db.execute("INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,archived_at,payload_json) VALUES ('archive-thread','project-shell','Archived','codex','codex','full-access','default',?1,?1,?1,json_set(?2,'$.lineage.rootThreadId','archive-thread'))", rusqlite::params![at, thread.to_string()]).unwrap();
+    shell_db.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('shell-test-1','thread','shell-thread',0,'thread.created',?1,'user','{}','{}',2)", [at]).unwrap();
+    let (status, headers, shell) = auth_request(port, "/api/orchestration/shell", "GET", &header, "");
+    assert_eq!(status, 200);
+    assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert_eq!(shell["projects"][0]["id"], "project-shell");
+    assert_eq!(shell["threads"][0]["id"], "shell-thread");
+    assert_eq!(shell["threads"][0]["status"], "idle");
+    assert_eq!(shell["threads"][0]["latestVisibleMessage"], Value::Null);
+    assert_eq!(shell["threads"][0]["itemCount"], 0);
+    assert_eq!(shell["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(auth_request(port, "/api/orchestration/shell", "GET", "", "").0, 401);
+    ws.send(config_request("102", "orchestration.getArchivedShellSnapshot")).unwrap();
+    let archive: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    let archive = &archive["exit"]["value"];
+    assert_eq!(archive["threads"][0]["id"], "archive-thread");
+    assert_eq!(archive["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(archive["snapshotSequence"], shell["snapshotSequence"]);
+
+    ws.send(Message::Text(r#"{"_tag":"Request","id":"101","tag":"orchestration.subscribeShell","payload":{"requestCompletionMarker":true},"headers":[]}"#.into())).unwrap();
+    let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(frame["requestId"], "101");
+    assert_eq!(frame["values"][0], serde_json::json!({"kind":"snapshot","snapshot":shell}));
+    assert_eq!(frame["values"][1]["kind"], "synchronized");
+    shell_db.execute_batch("BEGIN; UPDATE orchestration_v2_projection_threads SET title='Renamed' WHERE thread_id='shell-thread';
+        INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json) VALUES ('shell-run','shell-thread',1,'codex','codex','running','2026-12-05T01:02:04.000Z','{\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-test\"},\"userMessageId\":\"message-1\",\"startedAt\":\"2026-12-05T01:02:04.000Z\"}');
+        INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('shell-test-2','thread','shell-thread',1,'thread.updated','2026-12-05T01:02:04.000Z','user','{}','{}',2); COMMIT;").unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"101"}"#.into())).unwrap();
+    let updated: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["title"], "Renamed");
+    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["activeRunId"], "shell-run");
+    assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["status"], "running");
+    assert!(updated["values"][0]["snapshot"]["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"101"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    let message = serde_json::json!({"id":"message-1","threadId":"shell-thread","runId":"shell-run","nodeId":null,"role":"user","text":"Saved question","attachments":[],"streaming":false,"createdBy":"user","creationSource":"web","createdAt":at,"updatedAt":at});
+    let item = serde_json::json!({"id":"item-1","threadId":"shell-thread","runId":"shell-run","nodeId":null,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":1,"type":"user_message","status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"messageId":"message-1","text":"Saved question","inputIntent":"turn_start","attachments":[],"createdBy":"user","creationSource":"web"});
+    shell_db.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json) VALUES ('message-1','shell-thread','shell-run','user',0,?1,?1,?2)", rusqlite::params![at, message.to_string()]).unwrap();
+    shell_db.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) VALUES ('item-1','shell-thread','shell-run',1,'user_message','completed',?1,?2)", rusqlite::params![at, item.to_string()]).unwrap();
+    let thread_request = |id, tag, thread_id| Message::Text(serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":{"threadId":thread_id,"requestCompletionMarker":true},"headers":[]}).to_string().into());
+    ws.send(thread_request("103", "orchestration.getThreadProjection", "shell-thread")).unwrap();
+    let unary: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    let projection = &unary["exit"]["value"];
+    assert_eq!(projection["thread"]["id"], "shell-thread");
+    assert_eq!(projection["runs"][0]["status"], "running");
+    assert_eq!(projection["messages"][0]["text"], "Saved question");
+    assert_eq!(projection["visibleTurnItems"][0], serde_json::json!({"position":0,"visibility":"local","sourceThreadId":"shell-thread","sourceItemId":"item-1","item":item}));
+    for (path, bounded) in [("/api/orchestration/threads/shell-thread", false), ("/api/orchestration/threads/shell-thread/bounded", true)] {
+        let (status, _, snapshot) = auth_request(port, path, "GET", &header, "");
+        assert_eq!(status, 200, "{snapshot}");
+        assert_eq!(snapshot["projection"], *projection);
+        if bounded {
+            assert_eq!(snapshot["latestLocalTurnOrdinal"], 1);
+            assert_eq!(snapshot["hasMoreHistory"], false);
+        }
+    }
+    let (status, _, missing) = auth_request(port, "/api/orchestration/threads/missing-thread/bounded", "GET", &header, "");
+    assert_eq!(status, 404);
+    assert_eq!(missing["reason"], "thread_not_found");
+    ws.send(thread_request("104", "orchestration.subscribeThread", "shell-thread")).unwrap();
+    let stream: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(stream["values"][0]["projection"], *projection);
+    assert_eq!(stream["values"][1]["kind"], "synchronized");
+    shell_db.execute_batch("BEGIN; UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='shell-run';
+        INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('shell-test-3','thread','shell-thread',2,'run.updated','2026-12-05T01:02:05.000Z','server','{}','{}',2); COMMIT;").unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"104"}"#.into())).unwrap();
+    let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(update["values"][0]["projection"]["runs"][0]["status"], "completed");
+    assert!(update["values"][0]["snapshotSequence"].as_u64() > stream["values"][0]["snapshotSequence"].as_u64());
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"104"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    ws.send(thread_request("105", "orchestration.subscribeThread", "missing-thread")).unwrap();
+    let missing: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(missing["exit"]["cause"][0]["error"]["_tag"], "OrchestrationV2GetThreadProjectionError");
+    shell_db.execute_batch(
+        "WITH RECURSIVE ord(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM ord WHERE n<152)
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'item-'||n,thread_id,run_id,n,type,status,updated_at,
+           json_set(payload_json,'$.id','item-'||n,'$.ordinal',n,'$.messageId','message-'||n)
+         FROM orchestration_v2_projection_turn_items, ord WHERE turn_item_id='item-1';
+         WITH RECURSIVE ord(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM ord WHERE n<152)
+         INSERT INTO orchestration_v2_projection_messages
+           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+         SELECT 'message-'||n,thread_id,run_id,role,streaming,created_at,updated_at,
+           json_set(payload_json,'$.id','message-'||n)
+         FROM orchestration_v2_projection_messages, ord WHERE message_id='message-1';"
+    ).unwrap();
+    let path = "/api/orchestration/threads/shell-thread";
+    let (status, _, bounded) = auth_request(port, &format!("{path}/bounded"), "GET", &header, "");
+    assert_eq!(status, 200);
+    assert_eq!(bounded["latestLocalTurnOrdinal"], 152);
+    assert_eq!(bounded["projection"]["turnItems"].as_array().unwrap().len(), 75);
+    assert_eq!(bounded["projection"]["messages"].as_array().unwrap().len(), 76);
+    assert_eq!(bounded["projection"]["visibleTurnItems"][0]["sourceItemId"], "item-78");
+    let mut cursor = bounded["historyCursor"].as_str().unwrap().to_owned();
+    let initial_cursor = cursor.clone();
+    let wrong_thread = format!("/api/orchestration/threads/archive-thread/history?cursor={cursor}");
+    assert_eq!(auth_request(port, &wrong_thread, "GET", &header, "").0, 400);
+    let invalid = format!("{path}/history?cursor=bad");
+    assert_eq!(auth_request(port, &invalid, "GET", "", "").0, 401);
+    let (status, _, error) = auth_request(port, &invalid, "GET", &header, "");
+    assert_eq!(status, 400);
+    assert_eq!(error["reason"], "invalid_history_cursor");
+    for (first, last) in [(3, 77), (1, 2)] {
+        let history = format!("{path}/history?cursor={cursor}&compactIds=1&deferWork=1");
+        let (status, _, page) = auth_request(port, &history, "GET", &header, "");
+        assert_eq!(status, 200);
+        assert_eq!(page["snapshotSequence"], bounded["snapshotSequence"]);
+        assert_eq!(page["hasMoreHistory"], first > 1);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), last - first + 1);
+        for (position, item) in items.iter().enumerate() {
+            assert_eq!(item["position"], position);
+            assert_eq!(item["sourceItemId"], format!("item-{}", first + position));
+        }
+        if first > 1 {
+            cursor = page["nextCursor"].as_str().unwrap().to_owned();
+        } else {
+            assert!(page["nextCursor"].is_null());
+        }
+    }
+    shell_db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'item-0',thread_id,run_id,0,type,status,updated_at,'broken json'
+         FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-1';
+         INSERT INTO orchestration_v2_projection_messages
+           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+         SELECT 'message-0',thread_id,run_id,role,streaming,created_at,updated_at,'broken json'
+         FROM orchestration_v2_projection_messages WHERE message_id='message-1';"
+    ).unwrap();
+    let (status, _, snapshot) = auth_request(port, &format!("{path}/bounded"), "GET", &header, "");
+    assert_eq!(status, 200);
+    assert_eq!(snapshot, bounded);
+    ws.send(Message::Text(r#"{"_tag":"Request","id":"106","tag":"orchestration.subscribeThread","payload":{"threadId":"shell-thread","acceptBoundedSnapshot":true,"requestCompletionMarker":true},"headers":[]}"#.into())).unwrap();
+    let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    let mut expected = bounded;
+    expected["kind"] = "snapshot".into();
+    assert_eq!(frame["values"][0], expected);
+    assert_eq!(frame["values"][1]["kind"], "synchronized");
+    shell_db.execute_batch(
+        "DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-0';
+         DELETE FROM orchestration_v2_projection_messages WHERE message_id='message-0';"
+    ).unwrap();
+    ws.send(thread_request("107", "orchestration.subscribeThread", "shell-thread")).unwrap();
+    let full: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(full["requestId"], "107");
+    assert_eq!(full["values"][0]["projection"]["turnItems"].as_array().unwrap().len(), 152);
+    assert!(full["values"][0].get("historyCursor").is_none());
+    for request_id in ["107", "106"] {
+        ws.send(Message::Text(serde_json::json!({"_tag":"Interrupt","requestId":request_id}).to_string().into())).unwrap();
+        let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ended["requestId"], request_id);
+        assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    }
+    let resume = |id, after_sequence| {
+        Message::Text(serde_json::json!({
+            "_tag":"Request","id":id,"tag":"orchestration.subscribeThread","headers":[],
+            "payload":{"threadId":"shell-thread","afterSequence":after_sequence,
+                "acceptBoundedSnapshot":true,"requestCompletionMarker":true}
+        }).to_string().into())
+    };
+    let current_sequence = expected["snapshotSequence"].as_u64().unwrap();
+    ws.send(resume("108", current_sequence)).unwrap();
+    let resumed: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(resumed["requestId"], "108");
+    assert_eq!(resumed["values"].as_array().unwrap().len(), 1);
+    assert_eq!(resumed["values"][0]["kind"], "synchronized");
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"108"}"#.into())).unwrap();
+    shell_db.execute_batch(
+        "BEGIN;
+         UPDATE orchestration_v2_projection_threads SET title='Renamed again' WHERE thread_id='shell-thread';
+         INSERT INTO orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         VALUES ('shell-test-4','thread','shell-thread',3,'thread.updated','2026-12-05T01:02:05.000Z','user','{}','{}',2);
+         COMMIT;"
+    ).unwrap();
+    let updated: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(updated["requestId"], "108");
+    assert_eq!(updated["values"].as_array().unwrap().len(), 1);
+    assert_eq!(updated["values"][0]["projection"]["thread"]["title"], "Renamed again");
+    let latest_sequence = updated["values"][0]["snapshotSequence"].as_u64().unwrap();
+    assert!(latest_sequence > current_sequence);
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"108"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    for (id, cursor) in [("109", current_sequence), ("110", latest_sequence + 1)] {
+        ws.send(resume(id, cursor)).unwrap();
+        let refreshed: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(refreshed["requestId"], id);
+        assert_eq!(refreshed["values"][0], updated["values"][0]);
+        assert_eq!(refreshed["values"][1]["kind"], "synchronized");
+        ws.send(Message::Text(serde_json::json!({"_tag":"Interrupt","requestId":id}).to_string().into())).unwrap();
+        let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    }
+    ws.send(resume("111", latest_sequence)).unwrap();
+    let ready: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ready["values"][0]["kind"], "synchronized");
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"111"}"#.into())).unwrap();
+    let tx = shell_db.unchecked_transaction().unwrap();
+    for (version, id, text) in [(4, "message-151", "First edit"), (5, "message-152", "Second edit")] {
+        tx.execute(
+            "UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.text',?2)
+             WHERE message_id=?1",
+            rusqlite::params![id, text],
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO orchestration_events
+             (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+             SELECT 'shell-test-'||(?2+1),'thread',thread_id,?2,'message.updated',?3,'user',payload_json,'{\"runId\":\"shell-run\"}',2
+             FROM orchestration_v2_projection_messages WHERE message_id=?1",
+            rusqlite::params![id, version, at],
+        ).unwrap();
+    }
+    tx.commit().unwrap();
+    let live: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(live["requestId"], "111");
+    let events = live["values"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for (index, text) in ["First edit", "Second edit"].into_iter().enumerate() {
+        assert_eq!(events[index]["kind"], "event");
+        assert_eq!(events[index]["sequence"], latest_sequence + index as u64 + 1);
+        assert_eq!(events[index]["event"]["type"], "message.updated");
+        assert_eq!(events[index]["event"]["threadId"], "shell-thread");
+        assert_eq!(events[index]["event"]["runId"], "shell-run");
+        assert_eq!(events[index]["event"]["payload"]["text"], text);
+    }
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"111"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    ws.send(resume("112", latest_sequence)).unwrap();
+    let replay: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(replay["requestId"], "112");
+    assert_eq!(replay["values"].as_array().unwrap().len(), 3);
+    assert_eq!(replay["values"][0], events[0]);
+    assert_eq!(replay["values"][1], events[1]);
+    assert_eq!(replay["values"][2]["kind"], "synchronized");
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"112"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    shell_db.execute(
+        "INSERT INTO orchestration_v2_projection_metadata
+         (projection_name,schema_version,last_sequence,updated_at)
+         VALUES ('event-log-pruned-through',1,?1,?2)",
+        rusqlite::params![latest_sequence as i64 + 1, at],
+    ).unwrap();
+    ws.send(resume("113", latest_sequence)).unwrap();
+    let pruned: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(pruned["requestId"], "113");
+    assert_eq!(pruned["values"].as_array().unwrap().len(), 2);
+    assert_eq!(pruned["values"][0]["kind"], "snapshot");
+    assert_eq!(pruned["values"][0]["snapshotSequence"], latest_sequence + 2);
+    assert_eq!(pruned["values"][1]["kind"], "synchronized");
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"113"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    shell_db.execute("DELETE FROM orchestration_v2_projection_metadata WHERE projection_name='event-log-pruned-through'", []).unwrap();
+    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-78'", []).unwrap();
+    shell_db.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items
+         (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'item-153',thread_id,run_id,153,type,status,updated_at,'broken json'
+         FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-152'",
+        [],
+    ).unwrap();
+    let (status, _, page) = auth_request(port, &format!("{path}/history?cursor={initial_cursor}"), "GET", &header, "");
+    assert_eq!(status, 200);
+    assert_eq!(page["items"][74]["sourceItemId"], "item-77");
+    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-153'", []).unwrap();
+    ws.send(Message::Text(serde_json::json!({"_tag":"Request","id":"91","tag":"peerLinks.names","payload":{},"headers":[]}).to_string().into())).unwrap();
+    let result: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({"_tag":"Exit","requestId":"91","exit":{"_tag":"Success","value":{"links":[]}}})
+    );
+    let workflow_request = |run_id| {
+        Message::Text(serde_json::json!({"_tag":"Request","id":"93","tag":"workflows.get","payload":{"runId":run_id},"headers":[]}).to_string().into())
+    };
+    ws.send(workflow_request("run-1")).unwrap();
+    let run: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(run["exit"]["value"]["run"]["runId"], "run-1");
+    assert_eq!(run["exit"]["value"]["references"][0]["key"], "issue-1");
+    ws.send(workflow_request("missing")).unwrap();
+    let missing: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(missing["exit"]["cause"][0]["error"], serde_json::json!({
+        "_tag":"WorkflowRequestError", "message":"Workflow run missing was not found."
+    }));
+    for (payload, expected_runs, expected_questions) in [
+        (serde_json::json!({"subject":"item-1"}), vec!["run-1"], 1),
+        (serde_json::json!({"subject":"different-url","issue":{"projectId":"project-1","tracker":"github","scope":"Owner/Repo","key":"7"}}), vec!["run-1"], 1),
+        (serde_json::json!({"subject":"item-1","issue":{"projectId":"project-1","tracker":"github","scope":"Owner/Repo","key":"7"}}), vec!["run-1"], 1),
+        (serde_json::json!({"subject":"item-1","pullRequest":{"projectId":"project-1","host":"GitHub.com","repository":"Owner/Repo","number":8}}), vec!["run-2","run-1"], 1),
+        (serde_json::json!({"subject":"different-url","pullRequest":{"projectId":"project-1","host":"ssh.dev.azure.com","repository":"v3/Org/Project/R%C3%89po","number":9}}), vec!["run-2"], 0),
+        (serde_json::json!({"subject":"https://forge.example:8443/owner/repo/pulls/10","pullRequest":{"projectId":"project-1","host":"forge.example","repository":"Owner/Repo","number":10}}), vec!["run-2"], 0),
+        (serde_json::json!({"subject":"unrelated"}), vec![], 0),
+    ] {
+        ws.send(Message::Text(serde_json::json!({"_tag":"Request","id":"97","tag":"workflows.about","payload":payload,"headers":[]}).to_string().into())).unwrap();
+        let reply: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        let value = &reply["exit"]["value"];
+        let runs = value["runs"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let ids: Vec<_> = runs.iter().map(|run| run["runId"].as_str().unwrap()).collect();
+        assert_eq!(ids, expected_runs);
+        assert_eq!(value["questions"].as_array().unwrap().len(), expected_questions);
+    }
+    let db = rusqlite::Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
+    let rpc = |body: Value| Message::Text(body.to_string().into());
+    let request = |id, tag| rpc(serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":{"changes":true},"headers":[]}));
+    let ack = |id| rpc(serde_json::json!({"_tag":"Ack","requestId":id}));
+    let interrupt = |id| rpc(serde_json::json!({"_tag":"Interrupt","requestId":id}));
+    ws.send(request("94", "workflows.subscribe")).unwrap();
+    let initial: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(initial["_tag"], "Chunk");
+    assert_eq!(initial["requestId"], "94");
+    assert_eq!(initial["values"][0]["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["values"][0]["questions"][0]["name"], "review");
+    ws.send(request("95", "workflows.counts")).unwrap();
+    let counts: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(counts["requestId"], "95");
+    assert_eq!(counts["values"][0], serde_json::json!({"needsYou":1,"active":0,"total":2}));
+    db.execute_batch("UPDATE workflow_runs SET title = 'Reviewed' WHERE run_id = 'run-1';
+        UPDATE workflow_waits SET signalled_at = '2026-12-05' WHERE name = 'review';").unwrap();
+    ws.send(rpc(serde_json::json!({"_tag":"Request","id":"96","tag":"workflows.subscribe","payload":{},"headers":[]}))).unwrap();
+    let whole: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(whole["requestId"], "96", "unacknowledged streams must not send updates");
+    assert_eq!(whole["values"][0]["questions"], serde_json::json!([]));
+    ws.send(ack("94")).unwrap();
+    let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(update["requestId"], "94");
+    assert_eq!(update["values"][0]["_tag"], "changed");
+    assert_eq!(update["values"][0]["runs"][0]["title"], "Reviewed");
+    assert_eq!(update["values"][0]["closed"], serde_json::json!([{"runId":"run-1","name":"review"}]));
+    ws.send(ack("95")).unwrap();
+    let counts: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(counts["requestId"], "95");
+    assert_eq!(counts["values"][0]["needsYou"], 0);
+    ws.send(interrupt("95")).unwrap();
+    let stopped: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(stopped["requestId"], "95");
+    assert_eq!(stopped["exit"]["cause"][0]["_tag"], "Interrupt");
+    db.execute("UPDATE workflow_steps SET detail='step updated' WHERE run_id='run-1'", []).unwrap();
+    ws.send(ack("96")).unwrap();
+    let whole: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(whole["requestId"], "96");
+    assert_eq!(whole["values"][0]["runs"].as_array().unwrap().len(), 2);
+    assert!(whole["values"][0].get("_tag").is_none());
+    ws.send(interrupt("96")).unwrap();
+    let stopped: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(stopped["requestId"], "96");
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = provider.local_addr().unwrap();
+    let model_request=serde_json::json!({"_tag":"Request","id":"92","tag":"server.listTextGeneratorModels","headers":[],"payload":{"id":"fixture","config":{"kind":"openaiCompatible","baseUrl":format!("http://{addr}/v1"),"apiKey":"fixture-key"}}}).to_string();
+    ws.send(Message::Text(model_request.clone().into()))
+        .unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let end = Instant::now() + Duration::from_secs(4);
+    let mut incoming = loop {
+        if let Ok((socket, _)) = provider.accept() {
+            break socket;
+        }
+        assert!(Instant::now() < end, "model provider was not contacted");
+        thread::sleep(Duration::from_millis(15));
+    };
+    incoming.set_nonblocking(false).unwrap();
+    incoming
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut raw = vec![];
+    let mut byte = [0];
+    while !raw.ends_with(b"\r\n\r\n") {
+        incoming.read_exact(&mut byte).unwrap();
+        raw.push(byte[0]);
+    }
+    let wire = String::from_utf8(raw).unwrap();
+    assert!(wire.starts_with("GET /v1/models "));
+    assert!(
+        wire.to_lowercase()
+            .contains("authorization: bearer fixture-key")
+    );
+    ws.send(Message::Text(r#"{"_tag":"Ping"}"#.into())).unwrap();
+    assert_eq!(ws.read().unwrap().to_text().unwrap(), r#"{"_tag":"Pong"}"#);
+    let body = r#"{"data":[{"id":"z"},{"id":"a","name":"Model A"}]}"#;
+    write!(
+        incoming,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let result: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(result["requestId"], "92");
+    assert_eq!(
+        result["exit"]["value"]["models"],
+        serde_json::json!([{"id":"a","name":"Model A"},{"id":"z","name":"z"}])
+    );
+    db.execute(
+        "UPDATE auth_sessions SET scopes='[\"orchestration:read\"]' WHERE session_id=?1",
+        [session["sessionId"].as_str().unwrap()],
+    )
+    .unwrap();
+    ws.send(Message::Text(model_request.into())).unwrap();
+    let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(denied["exit"]["_tag"], "Failure");
+    assert!(provider.accept().is_err());
+    db.execute(
+        "UPDATE auth_sessions SET scopes='[\"settings:write\"]' WHERE session_id=?1",
+        [session["sessionId"].as_str().unwrap()],
+    )
+    .unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["requestId"], "94");
+    assert_eq!(ended["exit"]["cause"][0]["error"]["requiredPermission"], "orchestration:read");
+    assert_eq!(auth_request(port, "/api/orchestration/shell", "GET", &header, "").0, 401);
+    ws.send(rpc(serde_json::json!({"_tag":"Request","id":"97","tag":"workflows.about","payload":{"subject":"item-1"},"headers":[]}))).unwrap();
+    let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(denied["exit"]["cause"][0]["error"]["requiredPermission"], "orchestration:read");
+    ws.send(workflow_request("run-1")).unwrap();
+    let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(denied["exit"]["cause"][0]["error"]["requiredPermission"], "orchestration:read");
+    db.execute(
+        "UPDATE auth_sessions SET revoked_at=issued_at WHERE session_id=?1",
+        [session["sessionId"].as_str().unwrap()],
+    )
+    .unwrap();
+    assert!(matches!(ws.read().unwrap(), Message::Close(_)));
+    assert!(connect(url(&token)).is_err());
+    assert_eq!(
+        auth_request(port, "/api/auth/websocket-ticket/rpc", "POST", &header, "").0,
+        401
+    );
+}

@@ -1,0 +1,682 @@
+use crate::serve::auth::McpPrincipal;
+use axum::{
+    Json,
+    body::to_bytes,
+    extract::Request,
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::{Value, json};
+use std::{fs, path::Path, sync::Arc, time::Duration};
+mod threads;
+
+const TOOLS: &[(&str, &str)] = &[
+    ("t3_project_list", "List projects. Pages can shift."),
+    ("t3_thread_list", "List threads in a project."),
+    ("t3_thread_read", "Read a thread and its timeline."),
+    ("t3_thread_wait", "Wait for a thread or a specific run."),
+    ("t3_thread_launch","Start a thread in a project."),
+    ("t3_thread_send","Send a message to a thread."),
+    ("t3_workflow", "Read and change durable workflows."),
+];
+fn tool_schema(name: &str) -> Value {
+    let integer = json!({"type":"integer"});
+    let string = json!({"type":"string"});
+    let mut props = json!({});
+    let mut required = vec![];
+    match name {
+        "t3_workflow" => {
+            for k in [
+                "action",
+                "key",
+                "workflow",
+                "runId",
+                "idempotencyKey",
+                "wait",
+                "channel",
+                "kind",
+                "reason",
+                "status",
+                "tag",
+                "subject",
+                "signalId",
+            ] {
+                props[k] = string.clone()
+            }
+            props["value"] = json!({});
+            props["input"] = json!({});
+            required.push("action");
+        }
+        "t3_thread_read" => {
+            for k in ["threadId", "view", "itemId"] {
+                props[k] = string.clone()
+            }
+            for k in [
+                "textOffset",
+                "afterPosition",
+                "beforePosition",
+                "maxCharsPerItem",
+                "runLimit",
+                "limit",
+            ] {
+                props[k] = integer.clone()
+            }
+            required.push("threadId");
+        }
+        "t3_thread_launch"|"t3_thread_send"=>{
+            let key=if name=="t3_thread_launch"{"projectId"}else{"threadId"};
+            props[key]=string.clone();props["message"]=string.clone();
+            props["clientRequestId"]=string.clone();props["outputSchema"]=json!({"type":"object"});
+            if name=="t3_thread_launch"{props["title"]=string.clone();props["modelSelection"]=json!({"type":"object"});props["workspaceStrategy"]=json!({"type":"object"});props["generateTitle"]=json!({"type":"boolean"});}
+            else{props["mode"]=string.clone();}
+            required.extend([key,"message"]);
+        }
+        "t3_thread_wait" => {
+            props["threadId"] = string.clone();
+            props["runId"] = string;
+            props["timeoutMs"] = integer;
+            for k in ["untilOutput", "untilDelegatedWorkSettled"] {
+                props[k] = json!({"type":"boolean"})
+            }
+            required.push("threadId");
+        }
+        _ => {
+            props["limit"] = integer.clone();
+            props["cursor"] = integer;
+            if name == "t3_thread_list" {
+                props["projectId"] = string.clone();
+                props["titleContains"] = string.clone();
+                props["statuses"] = json!({"type":"array","items":string});
+                for k in ["snoozed", "settled", "allProjects", "includeSubagents"] {
+                    props[k] = json!({"type":"boolean"})
+                }
+            }
+        }
+    }
+    json!({"type":"object","properties":props,"required":required})
+}
+
+pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let media = request
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next();
+    if media != Some("application/json") {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let Ok(bytes) = to_bytes(request.into_body(), 4 * 1024 * 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
+        return rpc_error(Value::Null, -32700, "Parse error");
+    };
+    let id = msg["id"].clone();
+    if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
+        return rpc_error(id, -32600, "Invalid Request");
+    }
+    let method = msg["method"].as_str().unwrap();
+    if msg.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let params = &msg["params"];
+    let result = match method {
+        "initialize" => {
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "tools/list" => {
+            json!({"tools":TOOLS.iter().filter(|(name,_)|crate::environment_cli::allowed_tool(&principal,name,&json!({}))).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
+        }
+        "tools/call" => {
+            let tool = params["name"].as_str().unwrap_or("").to_owned();
+            if !TOOLS.iter().any(|(name, _)| *name == tool) {
+                return rpc_error(
+                    id,
+                    -32602,
+                    &format!("Tool '{}' not found", params["name"].as_str().unwrap_or("")),
+                );
+            }
+            let args = params["arguments"].clone();
+            let dir = dir.to_owned();
+            let result = tokio::task::spawn_blocking(move || {
+                if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
+                    return Err("Access denied.".into());
+                }
+                if !principal.scopes.iter().any(|s| s == "orchestration:read") {
+                    return Err("Access denied.".into());
+                }
+                if args.get("environmentId").is_some_and(|v| !v.is_null()) {
+                    return Err("Linked environment routing is unavailable.".into());
+                }
+                if tool == "t3_workflow" {
+                    return workflow(&dir, &principal, &args);
+                }
+                if matches!(tool.as_str(),"t3_thread_launch"|"t3_thread_send"){
+                    if !principal.scopes.iter().any(|s|s=="orchestration:operate"){return Err("Access denied.".into())}
+                    return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
+                }
+                if tool == "t3_thread_wait" {
+                    return threads::wait(&dir, &principal, &args).map_err(|e| e.to_string());
+                }
+                if tool != "t3_project_list" {
+                    return threads::read(&dir, &tool, &args).map_err(|e| e.to_string());
+                }
+                let number = |key: &str, default: usize| -> Result<usize, String> {
+                    match args.get(key) {
+                        None => Ok(default),
+                        Some(v) => v
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| format!("Invalid {key}")),
+                    }
+                };
+                let limit = number("limit", 20)?.clamp(1, 100);
+                let cursor = number("cursor", 0)?;
+                let db = Connection::open_with_flags(
+                    dir.join("statev2.sqlite"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(|e| e.to_string())?;
+                let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+                crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())
+            })
+            .await;
+            match result {
+                Ok(Ok(data)) => {
+                    json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
+                }
+                Ok(Err(e)) => {
+                    json!({"isError":true,"content":[{"type":"text","text":json!({"code":"invalid_request","message":e}).to_string()}]})
+                }
+                Err(_) => return rpc_error(id, -32603, "Internal error"),
+            }
+        }
+        _ => return rpc_error(id, -32601, "Method not found"),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+fn rpc_error(id: Value, code: i32, message: &str) -> Response {
+    Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
+}
+
+pub(crate) const WORKFLOWS_OFF: &str = "Workflows are off on this server. Turn them on in its Settings → Labs → Workflows, or without a desktop, set \"workflowsEnabled\": true in userdata/settings.json in its T3 home (~/.t3 by default).";
+fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, String> {
+    let action = args["action"].as_str().ok_or("Missing workflow action")?;
+    let read = matches!(action, "store" | "read" | "list" | "questions");
+    if !user.scopes.iter().any(|s| s == "orchestration:read")
+        || (!read
+            && (user.runtime_mode_ceiling != "full-access"
+                || !user.scopes.iter().any(|s| s == "orchestration:operate")))
+    {
+        return Err("Access denied.".into());
+    }
+    if action == "read" {
+        let id = args["runId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or("This action needs `runId`.")?;
+        return workflow_run_detail(dir, id);
+    }
+    let flags = if read {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let db = workflow_db(dir, flags)?;
+    if action == "list" {
+        return list_workflow_runs(&db, args);
+    }
+    if action == "questions" {
+        let kind = args.get("kind").map(|value| {
+            value.as_str().filter(|s| !s.trim().is_empty()).ok_or("Invalid workflow question kind")
+        }).transpose()?;
+        return workflow_questions(&db, kind, None);
+    }
+    let kept: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM workflow_runs)", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    if !kept {
+        let definitions = dir.parent().unwrap_or(dir).join("workflows");
+        let has_files = match fs::read_dir(definitions) {
+            Ok(entries) => entries.filter_map(Result::ok).any(|e| {
+                e.file_name().to_str().is_some_and(|s| {
+                    !s.starts_with('.')
+                        && matches!(s.rsplit('.').next(), Some("ts" | "mts" | "js" | "mjs"))
+                })
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !has_files {
+            return match action {
+            "store"=>Ok(json!({"entries":[]})), "hooks"=>Ok(json!({"hooks":[]})),
+            _=>Err("This server defines no workflows yet. Add a file to the workflows folder of its T3 home.".into())
+        };
+        }
+        return Err("The standalone workflow engine cannot yet load workflow definitions.".into());
+    }
+    if !matches!(action, "store" | "store_set" | "store_delete") {
+        return Err(format!(
+            "The standalone workflow engine does not yet support {action} for existing runs."
+        ));
+    }
+    let key = match args.get("key") {
+        None if action == "store" => "",
+        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => return Err("This action needs a non-blank store key.".into()),
+    };
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if action == "store_set" {
+        let value = args
+            .get("value")
+            .ok_or("This action needs `value`.")?
+            .to_string();
+        tx.execute("INSERT INTO workflow_store(key,value_json,updated_at) VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",params![key,value]).map_err(|e|e.to_string())?;
+    } else if action == "store_delete" {
+        tx.execute("DELETE FROM workflow_store WHERE key=?1", [key])
+            .map_err(|e| e.to_string())?;
+    }
+    let entries = {
+        let mut query=tx.prepare("SELECT key,value_json FROM workflow_store WHERE key>=?1 AND instr(key,?1)=1 ORDER BY key").map_err(|e|e.to_string())?;
+        let rows = query
+            .query_map([key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (key, raw) = row.map_err(|e| e.to_string())?;
+            let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            entries.push(json!({"key":key,"value":value}));
+        }
+        entries
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(json!({"entries":entries}))
+}
+
+fn workflows_enabled(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|s| crate::theme_cli::parse_settings(&s))
+        .is_some_and(|settings| settings["workflowsEnabled"] == true)
+}
+
+fn workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> {
+    if !workflows_enabled(dir) {
+        return Err(WORKFLOWS_OFF.into());
+    }
+    open_workflow_db(dir, flags)
+}
+
+fn open_workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(dir.join("statev2.sqlite"), flags)
+        .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
+#[derive(Default)]
+pub(crate) struct WorkflowFeed {
+    db: Option<Connection>,
+    runs: Option<(i64, Arc<Value>)>,
+    counts: Option<(i64, Arc<Value>)>,
+}
+
+impl WorkflowFeed {
+    pub(crate) fn read(
+        &mut self,
+        dir: &Path,
+        runs: bool,
+        counts: bool,
+    ) -> Result<[Option<Arc<Value>>; 2], String> {
+        const DISABLED: i64 = -1;
+        let enabled = workflows_enabled(dir);
+        let (db, version) = if enabled {
+            if self.db.is_none() {
+                self.db = Some(open_workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?);
+            }
+            let db = self.db.as_ref().unwrap().unchecked_transaction().map_err(|e| e.to_string())?;
+            // shortcut: unrelated commits can refresh the list until workflows publish change events.
+            let version = db
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            (Some(db), version)
+        } else {
+            self.db = None;
+            // A reopened connection can reuse a previous data_version number.
+            self.runs = self.runs.take().filter(|(version, _)| *version == DISABLED);
+            self.counts = self.counts.take().filter(|(version, _)| *version == DISABLED);
+            (None, DISABLED)
+        };
+        if runs && self.runs.as_ref().is_none_or(|(seen, _)| *seen != version) {
+            let value = match &db {
+                Some(db) => json!({"workflows":[],"runs":list_workflow_runs(db, &json!({}))?["runs"],
+                                    "questions":workflow_questions(db, None, None)?["questions"]}),
+                None => json!({"workflows":[],"runs":[],"questions":[]}),
+            };
+            self.runs = Some((version, Arc::new(value)));
+        }
+        if counts && self.counts.as_ref().is_none_or(|(seen, _)| *seen != version) {
+            let (needs_you, active, total) = match &db {
+                Some(db) => db.query_row(
+                    "SELECT
+                        (SELECT count(*) FROM workflow_waits WHERE request_json IS NOT NULL AND signalled_at IS NULL)
+                          + (SELECT count(*) FROM workflow_runs WHERE status = 'paused'),
+                        (SELECT count(*) FROM workflow_runs WHERE ended_at IS NULL),
+                        (SELECT count(*) FROM workflow_runs)",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                ).map_err(|e| e.to_string())?,
+                None => (0, 0, 0),
+            };
+            let value = json!({"needsYou":needs_you,"active":active,"total":total});
+            let value = match self.counts.take() {
+                Some((_, previous)) if *previous == value => previous,
+                _ => Arc::new(value),
+            };
+            self.counts = Some((version, value));
+        }
+        if let Some(db) = db {
+            db.commit().map_err(|e| e.to_string())?;
+        }
+        Ok([
+            self.runs.as_ref().map(|(_, value)| value.clone()),
+            self.counts.as_ref().map(|(_, value)| value.clone()),
+        ])
+    }
+}
+
+fn workflow_questions(db: &Connection, kind: Option<&str>, run_ids: Option<&str>) -> Result<Value, String> {
+    let mut query = db.prepare(
+        "WITH questions AS (
+            SELECT w.*, CASE WHEN json_type(w.request_json, '$.kind') = 'text'
+                              THEN json_extract(w.request_json, '$.kind') END AS kind
+            FROM workflow_waits w
+            WHERE w.request_json IS NOT NULL AND w.signalled_at IS NULL
+              AND (?2 IS NULL OR w.run_id IN (SELECT value FROM json_each(?2)))
+        )
+        SELECT json_patch(json_object(
+            'runId', w.run_id, 'name', w.name, 'request', json(w.request_json), 'askedAt', w.opened_at,
+            'thread', CASE WHEN s.thread_id IS NOT NULL
+                           THEN json_object('threadId', s.thread_id, 'environmentId', s.environment_id) END
+        ), CASE WHEN w.kind IS NULL THEN '{}' ELSE json_object('kind', w.kind) END)
+        FROM questions w
+        LEFT JOIN workflow_steps s ON s.rowid = (
+            SELECT rowid FROM workflow_steps WHERE run_id = w.run_id AND thread_id IS NOT NULL
+            ORDER BY started_at DESC, rowid DESC LIMIT 1
+        )
+        WHERE ?1 IS NULL OR w.kind = ?1
+        ORDER BY w.opened_at"
+    ).map_err(|e| e.to_string())?;
+    let rows = query.query_map(params![kind, run_ids], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let questions: Vec<Value> = rows.map(|r| {
+        serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }).collect::<Result<_, _>>()?;
+    Ok(json!({"questions": questions}))
+}
+
+fn list_workflow_runs(db: &Connection, args: &Value) -> Result<Value, String> {
+    let filter = |key| match args.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(Some)
+            .ok_or_else(|| format!("Invalid workflow {key}")),
+    };
+    let status = filter("status")?;
+    if status.is_some_and(|s| {
+        !matches!(s, "running" | "waiting" | "paused" | "completed" | "stopped" | "skipped" | "cancelled")
+    }) {
+        return Err("Invalid workflow status".into());
+    }
+    let tag = filter("tag")?;
+    let subject = filter("subject")?;
+    query_workflow_runs(db, status, tag, subject, None)
+}
+
+fn query_workflow_runs(
+    db: &Connection,
+    status: Option<&str>,
+    tag: Option<&str>,
+    subject: Option<&str>,
+    identity: Option<(&str, &str)>,
+) -> Result<Value, String> {
+    let (kind, key) = identity.unzip();
+    let mut query = db.prepare(
+        "WITH filtered AS NOT MATERIALIZED (
+            SELECT r.rowid AS ordinal, run_id, workflow, version, title, status, detail,
+                result_json, pauses, parent_run_id, parent_wait, started_at, updated_at,
+                ended_at, tags_json, subject_json,
+                status = 'skipped' AND parent_run_id IS NULL AS skipped
+            FROM workflow_runs r
+            WHERE (?1 IS NULL OR status = ?1)
+              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM json_each(r.tags_json) WHERE value = ?2))
+              AND ((?3 IS NULL AND ?4 IS NULL) OR subject_url = ?3 OR subject_key = ?3
+                OR (subject_kind = ?4 AND subject_key = ?5) OR EXISTS (
+                  SELECT 1 FROM workflow_run_references ref WHERE ref.run_id = r.run_id
+                    AND ref.kind IN ('issue', 'pullRequest')
+                    AND (ref.url = ?3 OR ref.key = ?3 OR (ref.kind = ?4 AND ref.key = ?5))
+              ))
+        )
+        SELECT * FROM (SELECT * FROM filtered WHERE ?1 IS NOT NULL OR NOT skipped
+                       ORDER BY started_at DESC, ordinal DESC LIMIT 500)
+        UNION
+        SELECT * FROM (SELECT * FROM filtered WHERE ?1 IS NULL AND skipped
+                       ORDER BY started_at DESC, ordinal DESC LIMIT 500)
+        UNION
+        SELECT * FROM filtered WHERE ?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL AND ?4 IS NULL AND (
+            status = 'paused' OR run_id IN (SELECT run_id FROM workflow_waits
+                                           WHERE request_json IS NOT NULL AND signalled_at IS NULL)
+        )
+        ORDER BY started_at DESC, ordinal DESC"
+    ).map_err(|e| e.to_string())?;
+    let mut rows = query
+        .query(params![status, tag, subject, kind, key])
+        .map_err(|e| e.to_string())?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        runs.push(workflow_summary(row)?);
+    }
+    Ok(json!({"runs": runs}))
+}
+
+pub(crate) const INVALID_WORKFLOW_SUBJECT: &str = "Invalid workflow subject.";
+
+pub(crate) fn workflows_about(dir: &Path, input: &Value) -> Result<Value, String> {
+    let subject = input["subject"].as_str().ok_or(INVALID_WORKFLOW_SUBJECT)?;
+    let issue = input.get("issue").map(issue_key).transpose()?;
+    let pull_request = input.get("pullRequest")
+        .map(|reference| pull_request_key(reference, subject))
+        .transpose()?;
+    let identity = issue.as_deref().map(|key| ("issue", key))
+        .or_else(|| pull_request.as_deref().map(|key| ("pullRequest", key)));
+    let db = workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut matches = query_workflow_runs(&tx, None, None, Some(subject), identity)?;
+    let run_ids: Vec<_> = matches["runs"].as_array().unwrap().iter().map(|r| &r["runId"]).collect();
+    let mut questions = workflow_questions(&tx, None, Some(&json!(run_ids).to_string()))?;
+    matches["questions"] = questions["questions"].take();
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(matches)
+}
+
+fn reference_field<'a>(reference: &'a Value, field: &str) -> Result<&'a str, &'static str> {
+    reference[field].as_str().filter(|value| !value.is_empty() && value.trim() == *value)
+        .ok_or(INVALID_WORKFLOW_SUBJECT)
+}
+
+fn reference_host(reference: &Value) -> Result<&str, &'static str> {
+    if reference.get("host").is_some() { reference_field(reference, "host") } else { Ok("") }
+}
+
+fn issue_key(issue: &Value) -> Result<String, &'static str> {
+    reference_field(issue, "projectId")?;
+    let tracker = reference_field(issue, "tracker")?;
+    if tracker.len() > 64 || !tracker.as_bytes()[0].is_ascii_lowercase()
+        || !tracker.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        return Err(INVALID_WORKFLOW_SUBJECT);
+    }
+    Ok(json!([tracker, reference_host(issue)?, reference_field(issue, "scope")?.to_lowercase(),
+        reference_field(issue, "key")?]).to_string())
+}
+
+fn pull_request_key(pull_request: &Value, subject: &str) -> Result<String, &'static str> {
+    reference_field(pull_request, "projectId")?;
+    let host = reference_host(pull_request)?.to_lowercase();
+    let number = pull_request["number"].as_u64().filter(|n| (1..(1 << 53)).contains(n))
+        .ok_or(INVALID_WORKFLOW_SUBJECT)?;
+    let repository = canonical_repository_path(reference_field(pull_request, "repository")?);
+    let authority = url::Url::parse(subject).ok().and_then(|url| {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let (path, id) = url.path().strip_prefix('/')?.rsplit_once('/')?;
+        let (repo, route) = path.rsplit_once('/')?;
+        let hostname = url.host_str()?;
+        let forgejo = route == "pulls" && !matches!(hostname, "git.cafe" | "staging.git.cafe");
+        let azure = route == "pullrequest" && repo.contains("/_git/") && url.port().is_some();
+        if !(forgejo || azure) || !repo.contains('/') || id.parse::<u64>().ok() != Some(number)
+            || canonical_repository_path(repo) != repository
+        {
+            return None;
+        }
+        Some(url[url::Position::BeforeHost..url::Position::AfterPort].to_ascii_lowercase())
+    });
+    let host = authority.as_deref().unwrap_or(&host);
+    let canonical = crate::migrations::canonical_repository_key(&format!("{host}/{repository}"));
+    let (host, repository) = canonical.split_once('/').unwrap();
+    let (host, repository) = match host {
+        "altssh.gitlab.com" => ("gitlab.com", repository),
+        "ssh.bitbucket.org" | "altssh.bitbucket.org" if repository.split('/').count() == 2 => {
+            ("bitbucket.org", repository)
+        }
+        "source.tanstack.com" => (host, repository.strip_prefix("%40").unwrap_or(repository)),
+        _ => (host, repository),
+    };
+    Ok(json!([host, repository, number]).to_string())
+}
+
+fn canonical_repository_path(repository: &str) -> String {
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+    const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.')
+        .remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
+    repository.split('/').map(|segment| {
+        let bytes = segment.as_bytes();
+        if bytes.iter().enumerate().any(|(i, &byte)| byte == b'%' &&
+            !bytes.get(i + 1..i + 3).is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit)))
+        {
+            return segment.to_lowercase();
+        }
+        match percent_decode_str(segment).decode_utf8() {
+            Ok(path) => utf8_percent_encode(&path.to_lowercase(), ESCAPED).to_string().to_ascii_lowercase(),
+            Err(_) => segment.to_lowercase(),
+        }
+    }).collect::<Vec<_>>().join("/")
+}
+
+fn workflow_summary(row: &rusqlite::Row<'_>) -> Result<Value, String> {
+    let text = |field| row.get::<_, Option<String>>(field).map_err(|e| e.to_string());
+    let number = |field| row.get::<_, i64>(field).map_err(|e| e.to_string());
+    let decode = |field| -> Result<Value, String> {
+        text(field)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map(|value| value.unwrap_or(Value::Null))
+            .map_err(|e| e.to_string())
+    };
+    let ended_at = text("ended_at")?;
+    // shortcut: unfinished runs are retired until this server can load workflow definitions.
+    let mut run = json!({
+        "runId": text("run_id")?, "workflow": text("workflow")?, "version": number("version")?,
+        "title": text("title")?, "status": text("status")?, "detail": text("detail")?,
+        "result": decode("result_json")?, "pauses": number("pauses")?,
+        "retired": ended_at.is_none(), "resumesAt": null,
+        "parentRunId": text("parent_run_id")?, "parentStep": text("parent_wait")?,
+        "startedAt": text("started_at")?, "updatedAt": text("updated_at")?, "endedAt": ended_at,
+    });
+    let tags = decode("tags_json")?;
+    if tags != json!([]) {
+        run["tags"] = tags;
+    }
+    let subject = decode("subject_json")?;
+    if !subject.is_null() {
+        run["subject"] = subject;
+    }
+    Ok(run)
+}
+
+pub(crate) fn workflow_run_detail(dir: &Path, id: &str) -> Result<Value, String> {
+    let db = workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let run = {
+        let mut query = tx.prepare(
+            "SELECT run_id, workflow, version, title, status, detail, result_json, pauses,
+                    parent_run_id, parent_wait, started_at, updated_at, ended_at, tags_json,
+                    subject_json FROM workflow_runs WHERE run_id = ?1"
+        ).map_err(|e| e.to_string())?;
+        let mut rows = query.query([id]).map_err(|e| e.to_string())?;
+        let row = rows.next().map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Workflow run {id} was not found."))?;
+        workflow_summary(row)?
+    };
+    let query_json = |sql| -> Result<Vec<Value>, String> {
+        let mut query = tx.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = query.query_map([id], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| {
+            serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        }).collect()
+    };
+    let steps = query_json(
+        "WITH steps AS (
+            SELECT s.*,
+                   back.seq IS NOT NULL AS is_returning,
+                   CASE WHEN s.kind = 'queue' AND (s.status = 'running' OR back.seq IS NOT NULL)
+                   THEN (
+                       SELECT count(*) FROM workflow_pool_places me
+                       JOIN workflow_pool_places other ON other.pool = me.pool
+                       AND ((other.state = 'returning' AND (me.state = 'queued'
+                           OR (me.state = 'returning' AND other.run_id != me.run_id
+                               AND (SELECT min(seq) FROM workflow_pool_places
+                                    WHERE run_id = other.run_id AND state = 'returning')
+                                 < (SELECT min(seq) FROM workflow_pool_places
+                                    WHERE run_id = me.run_id AND state = 'returning'))))
+                           OR (other.state = 'queued' AND me.state = 'queued' AND other.seq < me.seq))
+                       JOIN workflow_runs r ON r.run_id = other.run_id AND r.status != 'paused'
+                       WHERE me.run_id = s.run_id AND me.name = s.name
+                   ) END AS ahead
+            FROM workflow_steps s
+            LEFT JOIN workflow_pool_places back ON s.kind = 'queue' AND back.run_id = s.run_id
+                AND back.name = s.name AND back.state = 'returning'
+            WHERE s.run_id = ?1 ORDER BY s.started_at, s.rowid
+        )
+        SELECT json_patch(json_object(
+            'name', name, 'kind', kind, 'status', CASE WHEN is_returning THEN 'running' ELSE status END,
+            'attempts', attempts, 'detail', detail, 'threadId', thread_id,
+            'environmentId', environment_id, 'result', json(result_json), 'said', said,
+            'startedAt', started_at, 'endedAt', CASE WHEN NOT is_returning THEN ended_at END
+        ), CASE WHEN ahead IS NULL THEN '{}' ELSE json_object('ahead', ahead) END) FROM steps"
+    )?;
+    let references = query_json(
+        "SELECT json_object('kind', kind, 'key', key, 'address', json(address_json),
+                            'title', title, 'url', url, 'state', state,
+                            'steps', json(steps_json), 'origin', origin)
+         FROM workflow_run_references WHERE run_id = ?1 ORDER BY rowid"
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(json!({"run": run, "steps": steps, "references": references}))
+}

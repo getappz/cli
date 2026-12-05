@@ -1,0 +1,304 @@
+use super::*;
+use axum::body::HttpBody;
+use std::{
+    future::poll_fn,
+    io::Read,
+    pin::Pin,
+    sync::atomic::{AtomicI64, Ordering},
+};
+use tokio::io::AsyncWriteExt;
+mod claims;
+pub(crate) use claims::{ClaimedAttachments, provider_inputs};
+pub(super) mod inline;
+mod document_text;
+pub(crate) use document_text::run as extract_document_text;
+mod view;
+pub(super) use view::{VIEW_PREFIX, issue_view, view};
+
+pub(super) const UPLOAD_PREFIX: &str = "/api/attachments/upload/";
+const KIND: &str = "attachment-upload";
+pub(crate) const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const IMAGE_TYPES: [(&str, &str); 4] = [
+    ("image/gif", "gif"),
+    ("image/jpeg", "jpg"),
+    ("image/png", "png"),
+    ("image/webp", "webp"),
+];
+const PART_PREFIX: &str = "native-upload-";
+
+fn extension(mime: &str) -> Option<&'static str> {
+    IMAGE_TYPES
+        .into_iter()
+        .find_map(|(kind, ext)| (kind == mime).then_some(ext))
+}
+
+pub(crate) fn image_mime(ext: &str) -> Option<&'static str> {
+    IMAGE_TYPES
+        .into_iter()
+        .find_map(|(mime, suffix)| (suffix == ext).then_some(mime))
+}
+
+fn canonical_uuid(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|parsed| parsed.hyphenated().to_string() == value)
+}
+
+fn valid_file_extension(ext: &str) -> bool {
+    (1..=10).contains(&ext.len())
+        && ext != "part"
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+fn attachment_id(id: &str) -> Option<(&str, Option<&str>)> {
+    fn segment(id: &str) -> Option<&str> {
+        let (segment, uuid) = id.split_at_checked(id.len().checked_sub(37)?)?;
+        (!segment.is_empty()
+            && segment.len() <= 80
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            && uuid.strip_prefix('-').is_some_and(canonical_uuid))
+        .then_some(segment)
+    }
+    if let Some(segment) = segment(id) {
+        return Some((segment, None));
+    }
+    let (id, ext) = id.rsplit_once('-')?;
+    valid_file_extension(ext).then_some((segment(id)?, Some(ext)))
+}
+
+fn attachment_name(name: &str, file: bool, mime: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name.encode_utf16().count() > 255 {
+        return None;
+    }
+    if file
+        && mime.eq_ignore_ascii_case("image/svg+xml")
+        && !name.to_ascii_lowercase().ends_with(".svg")
+    {
+        let name = format!("{name}.svg");
+        return (name.encode_utf16().count() <= 255).then_some(name);
+    }
+    Some(name.into())
+}
+
+fn file_extension(name: &str) -> String {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| valid_file_extension(ext))
+        .unwrap_or_else(|| "bin".into())
+}
+
+pub(super) fn issue(authority: &auth::Authority, session: &str, input: &Value) -> Option<Value> {
+    let file = match input.get("type") {
+        None => false,
+        Some(kind) if kind == "image" => false,
+        Some(kind) if kind == "file" => true,
+        _ => return None,
+    };
+    let mime = input["mimeType"].as_str()?.trim();
+    let name = attachment_name(input["name"].as_str()?, file, mime)?;
+    let size = input["sizeBytes"].as_u64()?;
+    let (ext, limit) = if file {
+        if mime.is_empty() || mime.encode_utf16().count() > 100 {
+            return None;
+        }
+        (file_extension(&name), MAX_FILE_BYTES)
+    } else {
+        (extension(mime)?.into(), MAX_IMAGE_BYTES)
+    };
+    if !(1..=limit).contains(&size) {
+        return None;
+    }
+    let now = auth::millis();
+    sweep(&authority.dir().join("attachments"), now);
+    let exp = now + 10 * 60_000;
+    let mut id = format!("pending-{}", Uuid::new_v4());
+    if file {
+        id.push('-');
+        id.push_str(&ext);
+    }
+    let token = authority.sign(&json!({"v":1,"kind":KIND,"sid":session,"iat":now,"exp":exp,
+        "id":id,"ext":ext,"size":size}));
+    Some(json!({"attachmentId":id,"relativeUrl":format!("{UPLOAD_PREFIX}{token}"),"expiresAt":exp}))
+}
+
+fn sweep(dir: &Path, now: i64) {
+    static NEXT_SWEEP: AtomicI64 = AtomicI64::new(0);
+    if NEXT_SWEEP
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            (now >= next).then_some(now + 15 * 60_000)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((id, ext)) = name.to_str().and_then(|name| name.rsplit_once('.')) else {
+            continue;
+        };
+        let pending = match attachment_id(id) {
+            Some(("pending", Some(suffix))) => ext == suffix,
+            Some(("pending", None)) => image_mime(ext).is_some(),
+            _ => false,
+        };
+        let max_age = if pending {
+            Duration::from_secs(86_400)
+        } else if ext == "part" && id.starts_with(PART_PREFIX) {
+            Duration::from_secs(3_600)
+        } else {
+            continue;
+        };
+        if entry
+            .metadata()
+            .and_then(|info| info.modified())
+            .and_then(|time| time.elapsed().map_err(io::Error::other))
+            .is_ok_and(|age| age > max_age)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub(super) fn delete(authority: &auth::Authority, input: &Value) {
+    let Some(id) = input["attachmentId"].as_str().map(str::trim) else {
+        return;
+    };
+    let Some(("pending", suffix)) = attachment_id(id) else {
+        return;
+    };
+    let dir = authority.dir().join("attachments");
+    if let Some(ext) = suffix {
+        let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
+        let _ = fs::remove_file(dir.join(format!("{id}.{ext}.txt")));
+        return;
+    }
+    for (_, ext) in IMAGE_TYPES {
+        let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
+    }
+}
+
+pub(super) async fn receive(authority: Arc<auth::Authority>, request: Request) -> Response {
+    let status = match receive_status(authority, request).await {
+        Ok(status) | Err(status) => status,
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
+async fn receive_status(
+    authority: Arc<auth::Authority>,
+    request: Request,
+) -> std::result::Result<StatusCode, StatusCode> {
+    use StatusCode as Status;
+
+    let token = request
+        .uri()
+        .path()
+        .strip_prefix(UPLOAD_PREFIX)
+        .filter(|token| token.len() <= 4096)
+        .ok_or(Status::NOT_FOUND)?;
+    let claims = authority
+        .verify(token, KIND)
+        .map_err(|_| Status::NOT_FOUND)?;
+    let session = claims["sid"].as_str().ok_or(Status::NOT_FOUND)?.to_owned();
+    let id = claims["id"].as_str().ok_or(Status::NOT_FOUND)?;
+    let Some(("pending", suffix)) = attachment_id(id) else {
+        return Err(Status::NOT_FOUND);
+    };
+    let ext = claims["ext"].as_str().ok_or(Status::NOT_FOUND)?;
+    let limit = match suffix {
+        Some(suffix) if suffix == ext => MAX_FILE_BYTES,
+        None if image_mime(ext).is_some() => MAX_IMAGE_BYTES,
+        _ => return Err(Status::NOT_FOUND),
+    };
+    let size = claims["size"]
+        .as_u64()
+        .filter(|size| (1..=limit).contains(size))
+        .ok_or(Status::NOT_FOUND)?;
+    let exp = claims["exp"].as_i64().ok_or(Status::NOT_FOUND)?;
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .is_some_and(|value| value.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(size))
+    {
+        return Err(Status::BAD_REQUEST);
+    }
+    let dir = authority.dir().join("attachments");
+    let target = dir.join(format!("{id}.{ext}"));
+    let a = authority.clone();
+    let sid = session.clone();
+    let (file, part) = tokio::task::spawn_blocking(move || {
+        if !a.has_scope(&sid, OPERATE_SCOPE) {
+            return Err(Status::NOT_FOUND);
+        }
+        fs::create_dir_all(&dir).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        tempfile::Builder::new()
+            .prefix(PART_PREFIX)
+            .suffix(".part")
+            .tempfile_in(dir)
+            .map(tempfile::NamedTempFile::into_parts)
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)
+    })
+    .await
+    .map_err(|_| Status::INTERNAL_SERVER_ERROR)??;
+
+    let mut file = tokio::fs::File::from_std(file);
+    let mut body = request.into_body();
+    let mut digest = Sha256::new();
+    let mut received = 0;
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        if let Ok(bytes) = frame.map_err(|_| Status::BAD_REQUEST)?.into_data() {
+            received += bytes.len() as u64;
+            if received > size {
+                return Err(Status::BAD_REQUEST);
+            }
+            digest.update(&bytes);
+            file.write_all(&bytes)
+                .await
+                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+    if received != size {
+        return Err(Status::BAD_REQUEST);
+    }
+    file.flush()
+        .await
+        .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+    drop(file);
+
+    tokio::task::spawn_blocking(move || {
+        if exp <= auth::millis() || !authority.has_scope(&session, OPERATE_SCOPE) {
+            return Err(Status::NOT_FOUND);
+        }
+        match part.persist_noclobber(&target) {
+            Ok(()) => Ok(Status::NO_CONTENT),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                let existing = fs::symlink_metadata(&target).map_err(|_| Status::CONFLICT)?;
+                if !existing.is_file() || existing.len() != size {
+                    return Err(Status::CONFLICT);
+                }
+                let mut file = fs::File::open(&target)
+                    .map_err(|_| Status::CONFLICT)?
+                    .take(size + 1);
+                let mut hash = Sha256::new();
+                io::copy(&mut file, &mut hash).map_err(|_| Status::CONFLICT)?;
+                if hash.finalize() == digest.finalize() {
+                    Ok(Status::NO_CONTENT)
+                } else {
+                    Err(Status::CONFLICT)
+                }
+            }
+            Err(_) => Err(Status::INTERNAL_SERVER_ERROR),
+        }
+    })
+    .await
+    .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+}

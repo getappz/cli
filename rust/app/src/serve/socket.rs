@@ -1,0 +1,403 @@
+use super::*;
+use axum::extract::{
+    FromRequestParts, WebSocketUpgrade,
+    ws::{Message, WebSocket},
+};
+mod subscriptions;
+
+pub(super) async fn upgrade(
+    authority: Arc<auth::Authority>,
+    config: Arc<Value>,
+    request: Request,
+) -> Response {
+    let deny = rejection(&request);
+    let headers = request.headers();
+    if request.method() != Method::GET
+        || headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            != authority.origin.strip_prefix("http://")
+        || headers
+            .get(header::ORIGIN)
+            .is_some_and(|v| v != authority.origin.as_str())
+        || headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key("dpop")
+    {
+        return deny;
+    }
+    let mut values =
+        url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+            .filter(|(k, _)| k == "wsTicket");
+    let Some((_, ticket)) = values.next() else {
+        return deny;
+    };
+    if values.next().is_some() {
+        return deny;
+    }
+    let ticket = ticket.into_owned();
+    let a = authority.clone();
+    let Ok(Some(sid)) = tokio::task::spawn_blocking(move || a.rpc_session(&ticket).ok()).await
+    else {
+        return deny;
+    };
+    let (mut parts, _) = request.into_parts();
+    let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // The Node server inherits ws's 100 MiB message limit for inline image uploads.
+    const MAX_PAYLOAD: usize = 100 * 1024 * 1024;
+    ws.max_message_size(MAX_PAYLOAD)
+        .max_frame_size(MAX_PAYLOAD)
+        .on_upgrade(move |socket| process(authority, config, sid, socket))
+}
+
+fn exit(id: &str, result: Option<Value>) -> Value {
+    let exit = match result {
+        Some(v) => json!({"_tag":"Success","value":v}),
+        None => {
+            json!({"_tag":"Failure","cause":[{"_tag":"Die","defect":"RPC unavailable or unauthorized"}]})
+        }
+    };
+    json!({"_tag":"Exit","requestId":id,"exit":exit})
+}
+
+fn failure(id: &str, error: Value) -> Value {
+    json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]}})
+}
+
+fn read_denied(id: &str) -> Value {
+    scope_denied(id, READ_SCOPE)
+}
+
+fn scope_denied(id: &str, scope: &str) -> Value {
+    failure(id, json!({
+        "_tag":"EnvironmentAuthorizationError",
+        "message":format!("The authenticated token is missing required scope: {scope}."),
+        "requiredScope":scope, "requiredPermission":scope
+    }))
+}
+
+fn missing_thread(id: &str, thread_id: &str) -> Value {
+    failure(id, json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread_id,
+        "message":format!("Failed to load orchestration V2 thread {thread_id}")}))
+}
+
+fn thread_id(input: &Value) -> Option<&str> {
+    input["payload"]["threadId"].as_str().filter(|id| !id.is_empty() && *id == id.trim())
+}
+
+fn launch_thread(authority: &auth::Authority, session: &str, id: &str, payload: &Value) -> Value {
+    for scope in [OPERATE_SCOPE, READ_SCOPE] {
+        if !authority.has_scope(session, scope) {
+            return scope_denied(id, scope);
+        }
+    }
+    let (Some(command_id), Some(project_id)) =
+        (payload["commandId"].as_str(), payload["projectId"].as_str())
+    else {
+        return exit(id, None);
+    };
+    let launched = crate::provider_jobs::launch_browser(authority.dir(), payload, || {
+        authority.has_scope(session, OPERATE_SCOPE) && authority.has_scope(session, READ_SCOPE)
+    });
+    let result = launched.and_then(|launched| {
+        let thread_id = launched["threadId"].as_str().ok_or("Missing launched thread")?;
+        let mut snapshot = thread_detail::snapshot(authority.dir(), thread_id, false)?
+            .ok_or("Missing launched thread projection")?;
+        Ok(json!({"threadId":thread_id,"projection":snapshot["projection"].take(),
+            "resumed":false,"sequence":launched["sequence"]}))
+    });
+    if !authority.has_scope(session, READ_SCOPE) {
+        return read_denied(id);
+    }
+    match result {
+        Ok(result) => exit(id, Some(result)),
+        Err(error) => failure(id, json!({"_tag":"OrchestrationV2ThreadLaunchError",
+            "commandId":command_id,"projectId":project_id,"message":error.to_string()})),
+    }
+}
+
+fn dispatch_command(authority: &auth::Authority, session: &str, id: &str, payload: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let (Some(command_id), Some(command_type)) =
+        (payload["commandId"].as_str(), payload["type"].as_str())
+    else {
+        return exit(id, None);
+    };
+    let dispatched = crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, || {
+        authority.has_scope(session, OPERATE_SCOPE)
+    });
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    match dispatched {
+        Ok(value) => exit(id, Some(json!({"sequence":value["sequence"]}))),
+        Err(error) => failure(id, json!({"_tag":"OrchestrationV2DispatchCommandError",
+            "commandId":command_id,"commandType":command_type,"message":error.to_string()})),
+    }
+}
+
+fn workflow_read(authority: &auth::Authority, sid: &str, id: &str, input: &Value) -> Value {
+    if !authority.has_scope(sid, READ_SCOPE) {
+        return read_denied(id);
+    }
+    let payload = &input["payload"];
+    let run = payload["runId"].as_str();
+    let result = if input["tag"] == "workflows.about" {
+        crate::mcp_server::workflows_about(authority.dir(), payload)
+    } else if let Some(run) = run {
+        crate::mcp_server::workflow_run_detail(authority.dir(), run)
+    } else {
+        return exit(id, None);
+    };
+    if !authority.has_scope(sid, READ_SCOPE) {
+        return read_denied(id);
+    }
+    match result {
+        Ok(value) => exit(id, Some(value)),
+        Err(message) => {
+            let message = if run.is_some_and(|run| message == format!("Workflow run {run} was not found."))
+                || message == crate::mcp_server::WORKFLOWS_OFF
+                || message == crate::mcp_server::INVALID_WORKFLOW_SUBJECT
+            {
+                message
+            } else {
+                "Unable to read workflows.".into()
+            };
+            failure(id, json!({"_tag":"WorkflowRequestError","message":message}))
+        }
+    }
+}
+struct Pending {
+    id: String,
+    canceled: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<Option<Value>>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.canceled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+static MODEL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: String, mut socket: WebSocket) {
+    let mut pending: Option<Pending> = None;
+    let mut streams = subscriptions::Subscriptions::default();
+    let mut timer = tokio::time::interval(Duration::from_millis(500));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let message = tokio::select! {
+            _=timer.tick()=> {
+                let a=authority.clone();let id=sid.clone();
+                if !tokio::task::spawn_blocking(move||a.still_active(&id)).await.unwrap_or(false){break}
+                if !streams.update(&authority, &config, &sid, &mut socket).await {break}
+                continue;
+            }
+            outcome=async{(&mut pending.as_mut().unwrap().task).await}, if pending.is_some()=>{
+                let active=pending.take().unwrap();
+                if !active.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                    let reply=exit(&active.id,outcome.ok().flatten());
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
+                }
+                continue;
+            }
+            message=socket.recv()=>message
+        };
+        let body = match message {
+            Some(Ok(Message::Text(s))) => s.to_string(),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => break,
+        };
+        let Ok(input) = serde_json::from_str::<Value>(&body) else {
+            break;
+        };
+        let output = match input["_tag"].as_str() {
+            Some("Ping") => json!({"_tag":"Pong"}),
+            Some("Interrupt") => {
+                if let Some(reply) = input["requestId"].as_str().and_then(|id| streams.interrupt(id)) {
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                }
+                if let Some(p) = &pending
+                    && input["requestId"] == p.id
+                {
+                    p.canceled.store(true, std::sync::atomic::Ordering::Release);
+                }
+                continue;
+            }
+            Some("Ack") => {
+                if let Some(id) = input["requestId"].as_str() {
+                    streams.ack(id);
+                }
+                continue;
+            }
+            Some("Request") => {
+                let Some(id) = input["id"].as_str() else {
+                    break;
+                };
+                if streams.contains(id) || pending.as_ref().is_some_and(|p| p.id == id) {
+                    break;
+                }
+                if input["tag"] == "server.listTextGeneratorModels"
+                    && pending.is_none()
+                    && let Ok(permit) = MODEL_REQUESTS.try_acquire()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let payload = input["payload"].clone();
+                    let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let stop = canceled.clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let permitted = || {
+                            !stop.load(std::sync::atomic::Ordering::Acquire)
+                                && a.has_scope(&session, "settings:write")
+                        };
+                        let value = super::models::list(a.dir(), payload, permitted).ok()?;
+                        permitted().then_some(value)
+                    });
+                    pending = Some(Pending {
+                        id: id.into(),
+                        canceled,
+                        task,
+                    });
+                    continue;
+                }
+                if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "orchestration.subscribeShell" | "orchestration.subscribeThread")) {
+                    if streams.start(id, &input) {
+                        continue;
+                    }
+                    exit(id, None)
+                } else if matches!(input["tag"].as_str(), Some("orchestration.launchThread" | "orchestration.dispatchCommand")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let launch = input["tag"] == "orchestration.launchThread";
+                    tokio::task::spawn_blocking(move || {
+                        if launch {
+                            launch_thread(&a, &session, &request_id, &payload)
+                        } else {
+                            dispatch_command(&a, &session, &request_id, &payload)
+                        }
+                    })
+                        .await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "assets.persistChatAttachments" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match attachments::inline::persist(a.dir(), &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(message) => failure(&request_id, json!({"_tag":"PersistChatAttachmentsError","message":message})),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if matches!(input["tag"].as_str(), Some("attachments.createUploadUrl" | "attachments.delete")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let create = input["tag"] == "attachments.createUploadUrl";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        let value = if create {
+                            attachments::issue(&a, &session, &payload)
+                        } else {
+                            attachments::delete(&a, &payload);
+                            Some(Value::Null)
+                        };
+                        exit(&request_id, value)
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "assets.createUrl" && input["payload"]["resource"]["_tag"] == "attachment" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let resource = input["payload"]["resource"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        match attachments::issue_view(&a, &session, &resource) {
+                            Some(asset) => exit(&request_id, Some(asset)),
+                            None => failure(&request_id, json!({"_tag":"AssetAttachmentNotFoundError","resource":resource})),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getThreadProjection" {
+                    if let Some(thread_id) = thread_id(&input) {
+                        let a = authority.clone();
+                        let session = sid.clone();
+                        let (request_id, thread_id) = (id.to_owned(), thread_id.to_owned());
+                        tokio::task::spawn_blocking(move || {
+                            if !a.has_scope(&session, READ_SCOPE) {
+                                return read_denied(&request_id);
+                            }
+                            let snapshot = thread_detail::snapshot(a.dir(), &thread_id, false);
+                            if !a.has_scope(&session, READ_SCOPE) {
+                                return read_denied(&request_id);
+                            }
+                            match snapshot {
+                                Ok(Some(mut snapshot)) => exit(&request_id, Some(snapshot["projection"].take())),
+                                _ => missing_thread(&request_id, &thread_id),
+                            }
+                        }).await.unwrap_or_else(|_| exit(id, None))
+                    } else {
+                        exit(id, None)
+                    }
+                } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let base = config.clone();
+                    let tag = input["tag"].as_str().unwrap().to_owned();
+                    let result = tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) { return Ok(None); }
+                        let value = match tag.as_str() {
+                            "server.probe" => json!({"serverTime":rpc_config::server_time()}),
+                            "orchestration.getArchivedShellSnapshot" => shell::snapshot(a.dir(), true).map_err(|_| ())?,
+                            _ => rpc_config::snapshot(&base, rpc_config::settings(a.dir())),
+                        };
+                        Ok(a.has_scope(&session, READ_SCOPE).then_some(value))
+                    }).await;
+                    match result {
+                        Ok(Ok(Some(value))) => exit(id, Some(value)),
+                        Ok(Ok(None)) => read_denied(id),
+                        Ok(Err(())) => failure(id, json!({"_tag":"OrchestrationV2GetShellSnapshotError",
+                            "message":"Failed to load archived thread snapshot"})),
+                        Err(_) => exit(id, None),
+                    }
+                } else if matches!(input["tag"].as_str(), Some("workflows.get" | "workflows.about")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let request = input.clone();
+                    tokio::task::spawn_blocking(move || workflow_read(&a, &session, &request_id, &request))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "peerLinks.names" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let sid = sid.clone();
+                    let result = tokio::task::spawn_blocking(move || a.peer_names(&sid).ok())
+                        .await
+                        .ok()
+                        .flatten();
+                    exit(id, result)
+                } else {
+                    exit(id, None)
+                }
+            }
+            _ => break,
+        };
+        if socket
+            .send(Message::Text(output.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = socket.send(Message::Close(None)).await;
+}

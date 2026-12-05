@@ -1,0 +1,167 @@
+use super::*;
+
+pub(super) fn event(
+    tx: &Transaction,
+    thread: &str,
+    run: Option<&str>,
+    kind: &str,
+    payload: &Value,
+    at: &str,
+) -> Result<()> {
+    let mut meta = json!({"applicationEventVersion":2});
+    if let Some(id) = run {
+        meta["runId"] = id.into();
+    }
+    tx.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+        SELECT ?1,'thread',?2,coalesce(max(stream_version)+1,0),?3,?4,'server',?5,?6,2 FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=?2",params![id(),thread,kind,at,payload.to_string(),meta.to_string()])?;
+    tx.execute("UPDATE orchestration_v2_projection_threads SET updated_at=?1,payload_json=json_set(payload_json,'$.updatedAt',?1) WHERE thread_id=?2",params![at,thread])?;
+    Ok(())
+}
+pub(super) fn create_thread(
+    tx: &Transaction,
+    tid: &str,
+    project: &str,
+    title: &str,
+    selection: &Value,
+    driver: &str,
+    mode: &str,
+    source:&str,
+    at: &str,
+) -> Result<()> {
+    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":null,"worktreePath":null,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    tx.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,'default',?7,?7,?8)",params![tid,project,title,driver,selection["instanceId"].as_str(),mode,at,thread.to_string()])?;
+    event(tx, tid, None, "thread.created", &thread, at)
+}
+
+pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
+    let updated: Option<(String, String)> = tx
+        .query_row(
+            "UPDATE orchestration_v2_projection_threads AS thread
+             SET updated_at=?2,payload_json=json_set(thread.payload_json,'$.modelSelection.model',
+                 json_extract(job.selection,'$.model'),'$.updatedAt',?2)
+             FROM native_provider_jobs AS job
+             WHERE job.run_id=?1 AND thread.thread_id=job.thread_id
+               AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+               AND json_extract(thread.payload_json,'$.modelSelection.model') IS NOT json_extract(job.selection,'$.model')
+             RETURNING thread_id,payload_json",
+            params![rid, at],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((tid, payload)) = updated {
+        event(
+            tx, &tid, None, "thread.model-selection-updated", &serde_json::from_str(&payload)?, at,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn create_run(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    msg: &str,
+    selection: &Value,
+    driver: &str,
+    status: &str,
+    at: &str,
+) -> Result<()> {
+    let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_runs WHERE thread_id=?1",[tid],|r|r.get(0))?;
+    let root = format!("node:{rid}");
+    let run = json!({"id":rid,"threadId":tid,"ordinal":ordinal,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"providerThreadId":null,"userMessageId":msg,"rootNodeId":root,"activeAttemptId":null,"status":status,"requestedAt":at,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null});
+    tx.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![rid,tid,ordinal,driver,selection["instanceId"].as_str(),status,at,run.to_string()])?;
+    event(tx, tid, Some(rid), "run.created", &run, at)?;
+    node(tx, tid, rid, "pending", None, None, at)
+}
+fn node(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    status: &str,
+    started: Option<&str>,
+    ended: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    let root = format!("node:{rid}");
+    let payload = json!({"id":root,"threadId":tid,"runId":rid,"parentNodeId":null,"rootNodeId":root,"kind":"root_turn","status":status,"countsForRun":true,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":ended});
+    tx.execute("INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
+        VALUES (?1,?2,?3,?1,'root_turn',?4,?5,?6,?7) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,started_at=excluded.started_at,completed_at=excluded.completed_at,payload_json=excluded.payload_json",params![root,tid,rid,status,started,ended,payload.to_string()])?;
+    event(tx, tid, Some(rid), "node.updated", &payload, at)
+}
+pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Result<()> {
+    let (tid, mut ordinal, raw): (String, i64, String) = tx.query_row(
+        "SELECT thread_id,ordinal,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [rid],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut payload: Value = serde_json::from_str(&raw)?;
+    payload["status"] = status.into();
+    if status == "running" {
+        // A run started out of order already owns its transcript position.
+        ordinal = tx.query_row(
+            "SELECT CASE WHEN max(ordinal>?2 AND json_type(payload_json,'$.startedAt') IS 'text')
+                         THEN max(ordinal)+1 ELSE ?2 END
+             FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND ordinal>=?2",
+            params![tid, ordinal], |row| row.get(0),
+        )?;
+        payload["ordinal"] = ordinal.into();
+        payload["startedAt"] = at.into();
+    } else if status != "preparing" {
+        payload["completedAt"] = at.into();
+    }
+    if status == "cancelled" || payload.get("queuePosition").is_some() {
+        payload["queuePosition"] = Value::Null;
+    }
+    let end = payload["completedAt"].as_str();
+    tx.execute("UPDATE orchestration_v2_projection_runs SET status=?1,completed_at=?2,payload_json=?3,ordinal=?4 WHERE run_id=?5",params![status,end,payload.to_string(),ordinal,rid])?;
+    event(tx, &tid, Some(rid), "run.updated", &payload, at)?;
+    if status == "preparing" {
+        return Ok(());
+    }
+    node(
+        tx,
+        &tid,
+        rid,
+        status,
+        payload["startedAt"].as_str(),
+        end,
+        at,
+    )
+}
+pub(super) fn message(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    mid: &str,
+    role: &str,
+    source:&str,
+    text: &str,
+    attachments: &[Value],
+    at: &str,
+) -> Result<()> {
+    let root = format!("node:{rid}");
+    let item = format!("item:{mid}");
+    let user = role == "user";
+    let created_by = if user { "user" } else { "agent" };
+
+    let message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":false,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
+    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7,?8)",params![mid,tid,rid,root,role,at,message.to_string(),text])?;
+    event(tx, tid, Some(rid), "message.updated", &message, at)?;
+    let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",[tid],|r|r.get(0))?;
+    let kind = if user {
+        "user_message"
+    } else {
+        "assistant_message"
+    };
+    let mut v = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":root,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"type":kind,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"messageId":mid,"text":text});
+    if user {
+        v["inputIntent"] = "turn_start".into();
+        v["attachments"] = json!(attachments);
+        v["createdBy"] = created_by.into();
+        v["creationSource"] = source.into();
+    } else {
+        v["streaming"] = false.into();
+    }
+    tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,'completed',?7,?8)",params![item,tid,rid,root,ordinal,kind,at,v.to_string()])?;
+    event(tx, tid, Some(rid), "turn-item.updated", &v, at)
+}

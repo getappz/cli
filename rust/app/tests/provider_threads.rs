@@ -1,0 +1,673 @@
+use rusqlite::{Connection,params};
+use serde_json::{Value,json};
+use std::{fs,io::Write,net::TcpListener,path::Path,process::{Child,Command,Stdio},thread,time::{Duration,Instant}};
+struct Server(Child);
+impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+fn cli(home:&Path,bin:&Path)->Command{
+    let mut cmd=Command::new(env!("CARGO_BIN_EXE_t3"));
+    cmd.env("T3CODE_HOME",home).env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
+    cmd
+}
+fn command(home:&Path,bin:&Path,args:&[&str])->String{
+    let mut child=cli(home,bin).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let end=Instant::now()+Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none(){if Instant::now()>=end{let _=child.kill();panic!("command timed out: {args:?}")}thread::sleep(Duration::from_millis(30));}
+    let out=child.wait_with_output().unwrap();assert!(out.status.success(),"{args:?}: {}",String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+fn server(home:&Path,bin:&Path)->Server{
+    let port=TcpListener::bind(("127.0.0.1",0)).unwrap().local_addr().unwrap().port();
+    let mut server=Server(cli(home,bin).args(["serve","--host","127.0.0.1","--port",&port.to_string(),"--no-browser"]).stdout(Stdio::null()).spawn().unwrap());
+    let end=Instant::now()+Duration::from_secs(30);
+    loop{
+        if let Ok(bytes)=fs::read(home.join("userdata/server-runtime.json")) && serde_json::from_slice::<Value>(&bytes).unwrap()["pid"]==server.0.id(){return server}
+        assert!(Instant::now()<end && server.0.try_wait().unwrap().is_none());thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn text_pdf() -> Vec<u8> {
+    let stream = "BT /F1 14 Tf 72 720 Td (T3 document sidecar fixture) Tj ET\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets {
+        writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+    }
+    writeln!(pdf, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").unwrap();
+    pdf
+}
+#[test]
+fn cli_persists_native_provider_turns_and_recovers_queue(){
+    let temp=tempfile::tempdir().unwrap();let state=temp.path().join("t3,home");let home=state.as_path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    fs::copy(&exe,bin.join(if cfg!(windows){"claude.exe"}else{"claude"})).unwrap();
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let first_server=server(home,&bin);
+    browser_turns(home, &bin, &db);
+    for (instance,expected) in [("codex","Codex response"),("claudeAgent","Claude response")]{
+        let raw=command(home,&bin,&["thread","start",path,"fixture first","--provider",instance,"--model","fixture-model","--json"]);
+        let start:Value=serde_json::from_str(&raw).unwrap();let tid=start["threadId"].as_str().unwrap();let rid=start["runId"].as_str().unwrap();
+        wait(&db,rid,"completed");
+        let result=command(home,&bin,&["thread","send",tid,"fixture continuation","--wait","--json"]);
+        assert!(result.contains(expected),"{result}");
+        let rows:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant' AND json_extract(payload_json,'$.text')=?2",params![tid,expected],|r|r.get(0)).unwrap();
+        assert_eq!(rows,2);
+        let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);
+    }
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture cancellation","--json"])).unwrap();
+    let tid=start["threadId"].as_str().unwrap();let rid=start["runId"].as_str().unwrap();wait(&db,rid,"running");
+    let queued:Value=serde_json::from_str(&command(home,&bin,&["thread","send",tid,"fixture first","--json"])).unwrap();
+    assert_eq!(queued["delivery"],"queued");
+    drop(first_server);
+    let _replacement=server(home,&bin);
+    wait(&db,rid,"interrupted");wait(&db,queued["runId"].as_str().unwrap(),"completed");
+}
+
+fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use tungstenite::{Message, connect, stream::MaybeTlsStream};
+
+    let runtime: Value = serde_json::from_slice(
+        &fs::read(home.join("userdata/server-runtime.json")).unwrap(),
+    ).unwrap();
+    let port = runtime["port"].as_u64().unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let project: String = db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+    let payload = json!({"commandId":"browser-launch","threadId":"browser-thread","projectId":project,
+        "creationSource":"web","title":"Browser thread","generateTitle":true,
+        "modelSelection":{"instanceId":"codex","model":"fixture-model"},
+        "workspaceStrategy":{"type":"root"},"runtimeMode":"approval-required","interactionMode":"default",
+        "initialMessage":{"messageId":"browser-message","text":"fixture first","attachments":[]}});
+    let follow_up = json!({"type":"message.dispatch","commandId":"browser-follow-up",
+        "threadId":"browser-thread","messageId":"browser-follow-up-message","createdBy":"user",
+        "creationSource":"web","text":"fixture continuation","attachments":[],
+        "modelSelection":{"instanceId":"codex","model":"fixture-model","options":[]},
+        "deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}});
+    for operate in [false, true] {
+        let mut args = vec!["pair", "--scope", "orchestration:read"];
+        if operate {
+            args.extend(["--scope", "orchestration:operate"]);
+        }
+        let pairing = command(home, bin, &args);
+        let credential = pairing.lines().find_map(|line| line.strip_prefix("Token: ")).unwrap();
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let redeemed = agent.post(&format!("{origin}/api/auth/browser-session"))
+            .set("Content-Type", "application/json").send_string(&json!({"credential":credential}).to_string()).unwrap();
+        let cookie = redeemed.header("Set-Cookie").unwrap().split(';').next().unwrap();
+        let authenticated_socket = || {
+            let ticket = agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc"))
+                .set("Cookie", cookie).call().unwrap().into_string().unwrap();
+            let ticket: Value = serde_json::from_str(&ticket).unwrap();
+            let url = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}",
+                ticket["ticket"].as_str().unwrap());
+            let (mut ws, _) = connect(url).unwrap();
+            if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+                stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+            }
+            ws
+        };
+        let request = |ws: &mut tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>, id: &str, tag: &str, input: &Value| {
+            ws.send(Message::Text(json!({"_tag":"Request","id":id,"tag":tag,
+                "payload":input,"headers":[]}).to_string().into())).unwrap();
+            let response: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            response["exit"].clone()
+        };
+        let mut ws = authenticated_socket();
+        let mut rpc = |id, tag, input: &Value| request(&mut ws, id, tag, input);
+        let config = rpc("config", "server.getConfig", &json!({}));
+        let capabilities = &config["value"]["environment"]["capabilities"];
+        assert_eq!(capabilities["attachmentUploads"], true);
+        assert_eq!(capabilities["fileAttachments"]["maxUploadBytes"], 50 * 1024 * 1024);
+        let upload = rpc("upload", "attachments.createUploadUrl", &json!({
+            "type":"image","name":"test.png","mimeType":"image/png","sizeBytes":3,
+        }));
+        if operate {
+            assert_eq!(upload["_tag"], "Success", "{}", upload["cause"]);
+            let id = upload["value"]["attachmentId"].as_str().unwrap();
+            let url = format!("{origin}{}", upload["value"]["relativeUrl"].as_str().unwrap());
+            let post = |url: &str, bytes: &[u8]| match agent.post(url).send_bytes(bytes) {
+                Ok(response) => response.status(),
+                Err(ureq::Error::Status(status, _)) => status,
+                Err(error) => panic!("upload failed: {error}"),
+            };
+            assert_eq!(post(&format!("{url}x"), b"abc"), 404);
+            assert_eq!(post(&url, b"ab"), 400);
+            assert!(matches!(agent.post(&url).send(std::io::Cursor::new(b"abcd")),
+                Err(ureq::Error::Status(400, _))));
+            assert_eq!(post(&url, b"abc"), 204);
+            assert_eq!(post(&url, b"abc"), 204);
+            assert_eq!(post(&url, b"xyz"), 409);
+            let path = home.join("userdata/attachments").join(format!("{id}.png"));
+            assert_eq!(fs::read(&path).unwrap(), b"abc");
+            let removed = rpc("delete", "attachments.delete", &json!({"attachmentId":id}));
+            assert_eq!(removed["_tag"], "Success", "{}", removed["cause"]);
+            assert!(!path.exists());
+        } else {
+            assert_eq!(upload["cause"][0]["error"]["requiredScope"], "orchestration:operate");
+        }
+        let mut payload = payload.clone();
+        let mut browser_follow_up = follow_up.clone();
+        let image = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA1cAAAAASUVORK5CYII=").unwrap();
+        let mut pending_image = Value::Null;
+        if operate {
+            let minted = rpc("image", "attachments.createUploadUrl", &json!({
+                "name":"pixel.png","mimeType":"image/png","sizeBytes":image.len(),
+            }));
+            let url = format!("{origin}{}", minted["value"]["relativeUrl"].as_str().unwrap());
+            assert_eq!(agent.post(&url).send_bytes(&image).unwrap().status(), 204);
+            pending_image = minted["value"]["attachmentId"].clone();
+            let attachment = json!({"type":"image","id":pending_image,"name":"pixel.png",
+                "mimeType":"image/png","sizeBytes":image.len()});
+            payload["initialMessage"]["text"] = "fixture image launch".into();
+            payload["initialMessage"]["attachments"] = json!([attachment]);
+            browser_follow_up["text"] = "".into();
+            browser_follow_up["attachments"] = json!([attachment]);
+        }
+        let launched = rpc("1", "orchestration.launchThread", &payload);
+        if !operate {
+            assert_eq!(launched["cause"][0]["error"]["requiredScope"], "orchestration:operate");
+            let denied = rpc("2", "orchestration.dispatchCommand", &follow_up);
+            assert_eq!(denied["cause"][0]["error"]["requiredScope"], "orchestration:operate");
+            let rows: i64 = db.query_row("SELECT count(*) FROM native_provider_threads WHERE thread_id='browser-thread'", [], |row| row.get(0)).unwrap();
+            assert_eq!(rows, 0);
+            continue;
+        }
+        assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
+        let result = &launched["value"];
+        assert_eq!(result["threadId"], "browser-thread");
+        assert_eq!(result["projection"]["thread"]["creationSource"], "web");
+        assert_eq!(result["projection"]["messages"][0]["id"], "browser-message");
+        let attachment = result["projection"]["messages"][0]["attachments"][0]["id"].as_str().unwrap();
+        assert!(attachment.starts_with("browser-thread-"));
+        let claimed = home.join("userdata/attachments").join(format!("{attachment}.png"));
+        let run_id = result["projection"]["runs"][0]["id"].as_str().unwrap();
+        let retry = rpc("2", "orchestration.launchThread", &payload);
+        assert_eq!(retry["value"]["sequence"], result["sequence"]);
+        assert_eq!(retry["value"]["projection"]["runs"].as_array().unwrap().len(), 1);
+        let mut changed = payload.clone();
+        changed["initialMessage"]["text"] = "different prompt".into();
+        let conflict = rpc("3", "orchestration.launchThread", &changed);
+        assert_eq!(conflict["cause"][0]["error"]["_tag"], "OrchestrationV2ThreadLaunchError");
+        wait(db, run_id, "completed");
+        let response: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+             WHERE thread_id='browser-thread' AND role='assistant'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(response, "Codex response");
+        let sent = rpc("4", "orchestration.dispatchCommand", &browser_follow_up);
+        assert_eq!(sent["_tag"], "Success", "{}", sent["cause"]);
+        assert!(sent["value"]["sequence"].as_i64().unwrap() > result["sequence"].as_i64().unwrap());
+        assert_eq!(sent["value"], rpc("5", "orchestration.dispatchCommand", &browser_follow_up)["value"]);
+        let run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages
+             WHERE message_id='browser-follow-up-message' AND json_extract(payload_json,'$.creationSource')='web'",
+            [], |row| row.get(0),
+        ).unwrap();
+        wait(db, &run, "completed");
+        let replies: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_messages
+             WHERE thread_id='browser-thread' AND role='assistant' AND json_extract(payload_json,'$.text')='Codex response'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(replies, 2);
+        let mut conflicting_message = browser_follow_up.clone();
+        conflicting_message["commandId"] = "browser-image-conflict".into();
+        let conflict = rpc("message-conflict", "orchestration.dispatchCommand", &conflicting_message);
+        assert_eq!(conflict["_tag"], "Failure");
+
+        let mut claude_launch = payload.clone();
+        claude_launch["commandId"] = "claude-image-launch".into();
+        claude_launch["threadId"] = "browser-claude".into();
+        claude_launch["modelSelection"]["instanceId"] = "claudeAgent".into();
+        claude_launch["initialMessage"]["messageId"] = "claude-image-message".into();
+        claude_launch["initialMessage"]["text"] = "fixture Claude image launch".into();
+        let mut oversized = claude_launch.clone();
+        oversized["initialMessage"]["attachments"] = json!((1..=3).map(|index| json!({
+            "type":"image","id":format!("pending-01234567-89ab-4def-8123-456789abcde{index}"),
+            "name":"large.png","mimeType":"image/png","sizeBytes":8 * 1024 * 1024,
+        })).collect::<Vec<_>>());
+        let rejected = rpc("claude-oversized", "orchestration.launchThread", &oversized);
+        assert_eq!(rejected["cause"][0]["error"]["message"], "Claude image input exceeds 28 MiB after encoding");
+        let launch = rpc("claude-launch", "orchestration.launchThread", &claude_launch);
+        assert_eq!(launch["_tag"], "Success", "{}", launch["cause"]);
+        wait(db, launch["value"]["projection"]["runs"][0]["id"].as_str().unwrap(), "completed");
+        let mut claude_send = browser_follow_up.clone();
+        claude_send["commandId"] = "claude-image-send".into();
+        claude_send["threadId"] = "browser-claude".into();
+        claude_send["messageId"] = "claude-image-follow-up".into();
+        claude_send["modelSelection"]["instanceId"] = "claudeAgent".into();
+        let sent_to_claude = rpc("claude-send", "orchestration.dispatchCommand", &claude_send);
+        assert_eq!(sent_to_claude["_tag"], "Success", "{}", sent_to_claude["cause"]);
+        let claude_run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='claude-image-follow-up'",
+            [], |row| row.get(0),
+        ).unwrap();
+        wait(db, &claude_run, "completed");
+        let claude_replies: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_messages
+             WHERE thread_id='browser-claude' AND role='assistant' AND json_extract(payload_json,'$.text')='Claude response'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(claude_replies, 2);
+
+        let document = b"fixture document contents\n";
+        let file = rpc("file-upload", "attachments.createUploadUrl", &json!({
+            "type":"file","name":"notes.TXT","mimeType":"text/plain","sizeBytes":document.len(),
+        }));
+        assert_eq!(file["_tag"], "Success", "{}", file["cause"]);
+        let file_id = file["value"]["attachmentId"].as_str().unwrap();
+        assert!(file_id.ends_with("-txt"));
+        let upload_url = format!("{origin}{}", file["value"]["relativeUrl"].as_str().unwrap());
+        assert_eq!(agent.post(&upload_url).send_bytes(document).unwrap().status(), 204);
+        let attachment_payload = json!([{"type":"file","id":file_id,"name":"notes.TXT",
+            "mimeType":"text/plain","sizeBytes":document.len()}]);
+        let mut file_launch = payload.clone();
+        file_launch["commandId"] = "file-launch".into();
+        file_launch.as_object_mut().unwrap().remove("threadId");
+        file_launch["initialMessage"] = json!({"messageId":"file-launch-message","text":"","attachments":attachment_payload});
+        let mut second_socket = authenticated_socket();
+        let writer = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+        writer.busy_timeout(Duration::from_secs(3)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let pending_file = home.join("userdata/attachments").join(format!("{file_id}.txt"));
+        let (file_turn, duplicate) = thread::scope(|scope| {
+            let staged = scope.spawn(move || {
+                let dir = home.join("userdata/attachments");
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    let copied = fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|entry| {
+                        entry.path().extension().is_some_and(|ext| ext == "part")
+                            && fs::read(entry.path()).is_ok_and(|bytes| bytes == document)
+                    }).count();
+                    if copied >= 2 { break; }
+                    assert!(Instant::now() < deadline, "attachment copies waited for the SQLite writer");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                fs::remove_file(pending_file).unwrap();
+                writer.execute_batch("COMMIT").unwrap();
+            });
+            let duplicate = scope.spawn(|| request(&mut second_socket, "file-launch-duplicate", "orchestration.launchThread", &file_launch));
+            let result = rpc("file-launch", "orchestration.launchThread", &file_launch);
+            staged.join().unwrap();
+            (result, duplicate.join().unwrap())
+        });
+        assert_eq!(file_turn["_tag"], "Success", "{}", file_turn["cause"]);
+        assert_eq!(duplicate["_tag"], "Success", "{}", duplicate["cause"]);
+        assert_eq!(duplicate["value"]["sequence"], file_turn["value"]["sequence"]);
+        assert_eq!(duplicate["value"]["projection"]["runs"].as_array().unwrap().len(), 1);
+        assert!(!fs::read_dir(home.join("userdata/attachments")).unwrap().filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "part")));
+        let projection = &file_turn["value"]["projection"];
+        let stored_file = &projection["messages"][0]["attachments"][0];
+        assert_eq!(stored_file["type"], "file");
+        assert!(stored_file["id"].as_str().unwrap().ends_with("-txt"));
+        wait(db, projection["runs"][0]["id"].as_str().unwrap(), "completed");
+        assert_eq!(agent.post(&upload_url).send_bytes(document).unwrap().status(), 204);
+        let mut file_follow_up = claude_send.clone();
+        file_follow_up["commandId"] = "file-follow-up".into();
+        file_follow_up["messageId"] = "file-follow-up-message".into();
+        file_follow_up["attachments"] = attachment_payload;
+        let follow_up_result = rpc("file-follow-up", "orchestration.dispatchCommand", &file_follow_up);
+        assert_eq!(follow_up_result["_tag"], "Success", "{}", follow_up_result["cause"]);
+        let file_run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='file-follow-up-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        wait(db, &file_run, "completed");
+        assert_eq!(rpc("remove-file-draft", "attachments.delete", &json!({"attachmentId":file_id}))["_tag"], "Success");
+        assert!(!home.join("userdata/attachments").join(format!("{file_id}.txt")).exists());
+        assert_eq!(follow_up_result["value"], rpc("file-retry", "orchestration.dispatchCommand", &file_follow_up)["value"]);
+        let preview = rpc("preview-file", "assets.createUrl", &json!({"resource":{
+            "_tag":"attachment","attachmentId":stored_file["id"],"disposition":"inline",
+            "fileName":"spoofed.html","mimeType":"text/html",
+        }}));
+        assert_eq!(preview["_tag"], "Success", "{}", preview["cause"]);
+        let text_preview_url = format!("{origin}{}", preview["value"]["relativeUrl"].as_str().unwrap());
+        let preview = agent.get(&text_preview_url).call().unwrap();
+        assert_eq!(preview.header("Content-Type"), Some("text/plain; charset=utf-8"));
+        assert!(preview.header("Content-Disposition").unwrap().starts_with("inline"));
+        assert_eq!(preview.into_string().unwrap().as_bytes(), document);
+        let download = rpc("download-file", "assets.createUrl", &json!({"resource":{
+            "_tag":"attachment","attachmentId":stored_file["id"],"disposition":"attachment","fileName":"notes.TXT",
+        }}));
+        let url = format!("{origin}{}", download["value"]["relativeUrl"].as_str().unwrap());
+        let download = agent.get(&url).call().unwrap();
+        assert_eq!(download.header("Content-Type"), Some("application/octet-stream"));
+        assert!(download.header("Content-Disposition").unwrap().starts_with("attachment"));
+        assert_eq!(download.into_string().unwrap().as_bytes(), document);
+
+        for (key, name, mime, text, bytes) in [
+            ("pdf", "notes.pdf", "application/pdf", "fixture document extraction", text_pdf()),
+            ("docx", "notes.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "fixture document extraction", include_bytes!("fixtures/document-text.docx").to_vec()),
+            ("notebook", "notes.ipynb", "application/x-ipynb+json", "fixture document extraction",
+                json!({"nbformat":4,"nbformat_minor":5,"cells":[
+                    {"cell_type":"markdown","source":["T3 document ","sidecar fixture\n"]},
+                    {"cell_type":"code","source":"print(42)","outputs":[
+                        {"output_type":"stream","name":"stdout","text":["4","2\n"]},
+                        {"output_type":"display_data","data":{"image/png":"binary-image-marker","text/plain":"image preview"}},
+                        {"output_type":"error","ename":"ValueError","evalue":"bad input","traceback":["traceback frame"]}
+                    ]}
+                ]}).to_string().into_bytes()),
+            ("corrupt", "notes.pdf", "application/pdf", "fixture damaged document",
+                b"%PDF-1.4\nnot a complete document".to_vec()),
+        ] {
+            let file = rpc("document-upload", "attachments.createUploadUrl", &json!({
+                "type":"file","name":name,"mimeType":mime,"sizeBytes":bytes.len(),
+            }));
+            let id = file["value"]["attachmentId"].as_str().unwrap();
+            let url = format!("{origin}{}", file["value"]["relativeUrl"].as_str().unwrap());
+            assert_eq!(agent.post(&url).send_bytes(&bytes).unwrap().status(), 204);
+            let mut send = if key == "docx" { claude_send.clone() } else { follow_up.clone() };
+            send["commandId"] = format!("document-{key}").into();
+            let message = format!("document-message-{key}");
+            send["messageId"] = message.clone().into();
+            send["text"] = text.into();
+            send["attachments"] = json!([{"type":"file","id":id,"name":name,
+                "mimeType":mime,"sizeBytes":bytes.len()}]);
+            let sent = rpc("document-send", "orchestration.dispatchCommand", &send);
+            assert_eq!(sent["_tag"], "Success", "{}", sent["cause"]);
+            let run: String = db.query_row(
+                "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?1",
+                [&message], |row| row.get(0),
+            ).unwrap();
+            wait(db, &run, "completed");
+            let removed = rpc("document-delete-pending", "attachments.delete", &json!({"attachmentId":id}));
+            assert_eq!(removed["_tag"], "Success");
+        }
+
+        for (name, bytes, mime, expected_disposition) in [
+            ("sample.pdf", b"%PDF-1.7\n".as_slice(), "application/pdf", "inline"),
+            ("sample.mp4", b"fixture video".as_slice(), "video/mp4", "inline"),
+            ("sample.wav", b"fixture audio".as_slice(), "audio/wav", "inline"),
+            ("sample.html", b"<script>void 0</script>".as_slice(), "application/octet-stream", "attachment"),
+            ("sample.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(), "application/octet-stream", "attachment"),
+        ] {
+            let upload = rpc("preview-upload", "attachments.createUploadUrl", &json!({
+                "type":"file","name":name,"mimeType":"application/octet-stream","sizeBytes":bytes.len(),
+            }));
+            let attachment_id = upload["value"]["attachmentId"].as_str().unwrap();
+            let url = format!("{origin}{}", upload["value"]["relativeUrl"].as_str().unwrap());
+            assert_eq!(agent.post(&url).send_bytes(bytes).unwrap().status(), 204);
+            let preview = rpc("preview-kind", "assets.createUrl", &json!({"resource":{
+                "_tag":"attachment","attachmentId":attachment_id,"disposition":"inline","mimeType":"text/html",
+            }}));
+            let url = format!("{origin}{}", preview["value"]["relativeUrl"].as_str().unwrap());
+            let head = agent.head(&url).call().unwrap();
+            assert_eq!(head.header("Content-Type"), Some(mime), "{name}");
+            assert!(head.header("Content-Disposition").unwrap().starts_with(expected_disposition));
+            assert_eq!(head.header("X-Content-Type-Options"), Some("nosniff"));
+            let partial = agent.get(&url).set("Range", "bytes=0-3").call().unwrap();
+            assert_eq!(partial.status(), 206, "{name}");
+            assert_eq!(partial.header("Content-Range").unwrap(), format!("bytes 0-3/{}", bytes.len()));
+            assert_eq!(partial.into_string().unwrap().as_bytes(), &bytes[..4]);
+            assert_eq!(rpc("remove-preview", "attachments.delete", &json!({"attachmentId":attachment_id}))["_tag"], "Success");
+        }
+
+        fs::write(home.join("userdata/attachments").join(format!("{}.png", pending_image.as_str().unwrap())), b"changed staged file").unwrap();
+        assert_eq!(rpc("remove-source", "attachments.delete", &json!({"attachmentId":pending_image}))["_tag"], "Success");
+        assert_eq!(fs::read(claimed).unwrap(), image);
+        assert_eq!(sent["value"], rpc("after-source-retry", "orchestration.dispatchCommand", &browser_follow_up)["value"]);
+        let asset = rpc("asset", "assets.createUrl", &json!({"resource":{
+            "_tag":"attachment","attachmentId":attachment,"disposition":"inline","fileName":"my pixel.png",
+        }}));
+        assert_eq!(asset["_tag"], "Success", "{}", asset["cause"]);
+        let asset_url = format!("{origin}{}", asset["value"]["relativeUrl"].as_str().unwrap());
+        let response = agent.get(&asset_url).call().unwrap();
+        assert_eq!(response.header("Content-Type"), Some("image/png"));
+        assert_eq!(response.header("X-Content-Type-Options"), Some("nosniff"));
+        assert!(response.header("Content-Disposition").unwrap().starts_with("inline"));
+        let mut displayed = Vec::new();
+        std::io::Read::read_to_end(&mut response.into_reader(), &mut displayed).unwrap();
+        assert_eq!(displayed, image);
+        let missing = rpc("asset-missing", "assets.createUrl", &json!({"resource":{
+            "_tag":"attachment","attachmentId":pending_image,
+        }}));
+        assert_eq!(missing["cause"][0]["error"]["_tag"], "AssetAttachmentNotFoundError");
+        let finalized = fs::read_dir(home.join("userdata/attachments")).unwrap()
+            .filter_map(Result::ok).filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("browser-thread-") && name.ends_with(".png")
+            }).count();
+        assert_eq!(finalized, 2);
+
+        let mut held = follow_up.clone();
+        held["commandId"] = "browser-hold".into();
+        held["messageId"] = "browser-held-message".into();
+        held["text"] = "fixture held".into();
+        assert_eq!(rpc("6", "orchestration.dispatchCommand", &held)["_tag"], "Success");
+        let held_run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-held-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        wait(db, &held_run, "running");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !home.join("project/held-started").is_file() {
+            assert!(Instant::now() < deadline, "fixture provider did not start");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut queued = follow_up.clone();
+        queued["commandId"] = "browser-queue".into();
+        queued["messageId"] = "browser-queued-message".into();
+        queued["text"] = "fixture switched model".into();
+        queued["modelSelection"]["model"] = " fixture-next-model ".into();
+        queued["dispatchMode"] = json!({"type":"queue_after_active"});
+        let queued_response = rpc("7", "orchestration.dispatchCommand", &queued);
+        assert_eq!(queued_response["_tag"], "Success", "{}", queued_response["cause"]);
+        let selected_model = || db.query_row::<String, _, _>(
+            "SELECT json_extract(payload_json,'$.modelSelection.model')
+             FROM orchestration_v2_projection_threads WHERE thread_id='browser-thread'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(selected_model(), "fixture-model");
+        let queued_run: String = db.query_row(
+            "SELECT m.run_id FROM orchestration_v2_projection_messages m
+             JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id
+             WHERE m.message_id='browser-queued-message' AND r.status='queued'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let mut inherited = queued.clone();
+        inherited["commandId"] = "browser-inherited-model".into();
+        inherited["messageId"] = "browser-inherited-model-message".into();
+        inherited.as_object_mut().unwrap().remove("modelSelection");
+        let result = rpc("8", "orchestration.dispatchCommand", &inherited);
+        assert_eq!(result["_tag"], "Success", "{}", result["cause"]);
+        let inherited_run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-inherited-model-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let mut discarded = queued.clone();
+        discarded["commandId"] = "browser-queue-discard".into();
+        discarded["messageId"] = "browser-discarded-message".into();
+        discarded["text"] = "fixture discarded message".into();
+        assert_eq!(rpc("queue-discarded", "orchestration.dispatchCommand", &discarded)["_tag"], "Success");
+        let discarded_run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-discarded-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let cancel = json!({"type":"queued-run.cancel","commandId":"browser-cancel-queued",
+            "threadId":"browser-thread","runId":discarded_run});
+        for (key, value) in [("threadId", "browser-claude"), ("runId", held_run.as_str())] {
+            let mut invalid = cancel.clone();
+            invalid[key] = value.into();
+            assert_eq!(rpc("invalid-cancel", "orchestration.dispatchCommand", &invalid)["_tag"], "Failure");
+        }
+        let cancelled = rpc("cancel-queued", "orchestration.dispatchCommand", &cancel);
+        assert_eq!(cancelled["_tag"], "Success", "{}", cancelled["cause"]);
+        wait(db, &discarded_run, "cancelled");
+        let mut third = inherited.clone();
+        third["commandId"] = "browser-third-queued".into();
+        third["messageId"] = "browser-third-message".into();
+        assert_eq!(rpc("queue-third", "orchestration.dispatchCommand", &third)["_tag"], "Success");
+        let third_run: String = db.query_row(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-third-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let reorder = json!({"type":"queued-run.reorder","commandId":"browser-reorder",
+            "threadId":"browser-thread","runId":third_run,"beforeRunId":queued_run});
+        let mut invalid = reorder.clone();
+        invalid["beforeRunId"] = held_run.clone().into();
+        assert_eq!(rpc("invalid-reorder", "orchestration.dispatchCommand", &invalid)["_tag"], "Failure");
+        let reordered = rpc("reorder", "orchestration.dispatchCommand", &reorder);
+        assert_eq!(reordered["_tag"], "Success", "{}", reordered["cause"]);
+        let position = |run: &str| db.query_row::<i64, _, _>(
+            "SELECT json_extract(payload_json,'$.queuePosition') FROM orchestration_v2_projection_runs WHERE run_id=?1",
+            [run], |row| row.get(0),
+        ).unwrap();
+        assert_eq!((position(&third_run), position(&queued_run), position(&inherited_run)), (1, 2, 3));
+        let mut move_to_end = reorder.clone();
+        move_to_end["commandId"] = "browser-reorder-end".into();
+        move_to_end["runId"] = queued_run.clone().into();
+        move_to_end["beforeRunId"] = Value::Null;
+        assert_eq!(rpc("reorder-end", "orchestration.dispatchCommand", &move_to_end)["_tag"], "Success");
+        assert_eq!((position(&third_run), position(&inherited_run), position(&queued_run)), (1, 2, 3));
+        assert_eq!(reordered["value"], rpc("reorder-retry", "orchestration.dispatchCommand", &reorder)["value"]);
+        let send_now = json!({"type":"queued-run.start","commandId":"browser-send-now",
+            "threadId":"browser-thread","runId":inherited_run});
+        assert_eq!(rpc("send-now-while-active", "orchestration.dispatchCommand", &send_now)["_tag"], "Failure");
+        let stop = json!({"type":"run.interrupt","commandId":"browser-stop",
+            "threadId":"browser-thread","runId":held_run,"holdQueue":true});
+        let mut wrong_thread = stop.clone();
+        wrong_thread["threadId"] = "browser-claude".into();
+        assert_eq!(rpc("wrong-thread-stop", "orchestration.dispatchCommand", &wrong_thread)["_tag"], "Failure");
+        let stopped = rpc("stop", "orchestration.dispatchCommand", &stop);
+        assert_eq!(stopped["_tag"], "Success", "{}", stopped["cause"]);
+        wait(db, &held_run, "interrupted");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let state: String = db.query_row("SELECT state FROM native_provider_jobs WHERE run_id=?1",
+                [&held_run], |row| row.get(0)).unwrap();
+            if state == "interrupted" { break; }
+            assert!(Instant::now() < deadline, "provider worker stayed {state}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        for run in [&queued_run, &inherited_run, &third_run] {
+            let state: (String, bool) = db.query_row(
+                "SELECT status,json_extract(payload_json,'$.queueHeld') FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                [run], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(state, ("queued".into(), true));
+        }
+        let edited_file = b"queued edit attachment";
+        let edit_upload = rpc("queued-edit-upload", "attachments.createUploadUrl", &json!({
+            "type":"file","name":"edit.txt","mimeType":"text/plain","sizeBytes":edited_file.len(),
+        }));
+        let pending = edit_upload["value"]["attachmentId"].as_str().unwrap();
+        let url = format!("{origin}{}", edit_upload["value"]["relativeUrl"].as_str().unwrap());
+        assert_eq!(agent.post(&url).send_bytes(edited_file).unwrap().status(), 204);
+        let edit = json!({"type":"queued-run.edit","commandId":"browser-edit-queued",
+            "threadId":"browser-thread","runId":third_run,"text":"fixture edit draft",
+            "attachments":[{"type":"file","id":pending,"name":"edit.txt","mimeType":"text/plain","sizeBytes":edited_file.len()}],
+            "modelSelection":{"instanceId":"codex","model":"fixture-edited-model","options":[]},
+            "context":{"version":1,"records":[]}});
+        let mut invalid = edit.clone();
+        invalid["runId"] = held_run.clone().into();
+        assert_eq!(rpc("edit-started", "orchestration.dispatchCommand", &invalid)["_tag"], "Failure");
+        let edited = rpc("edit", "orchestration.dispatchCommand", &edit);
+        assert_eq!(edited["_tag"], "Success", "{}", edited["cause"]);
+        let attachments: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.attachments') FROM orchestration_v2_projection_messages WHERE message_id='browser-third-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let mut attachments: Value = serde_json::from_str(&attachments).unwrap();
+        assert_ne!(attachments[0]["id"], pending);
+        let mut inline_bytes = image.to_vec();
+        inline_bytes.resize(800 * 1024, 0);
+        let inline = json!({"threadId":"browser-thread","messageId":"browser-third-message",
+            "attachments":[{"type":"image","name":"inline.png","mimeType":"image/png",
+                "sizeBytes":inline_bytes.len(),"dataUrl":format!("data:image/png;base64,{}", STANDARD.encode(&inline_bytes))}]});
+        let persisted = rpc("persist-inline", "assets.persistChatAttachments", &inline);
+        assert_eq!(persisted["_tag"], "Success", "{}", persisted["cause"]);
+        assert_eq!(persisted["value"], rpc("retry-inline", "assets.persistChatAttachments", &inline)["value"]);
+        let inline_attachment = &persisted["value"]["attachments"][0];
+        assert_eq!(inline_attachment["name"], "inline.png");
+        assert_eq!(inline_attachment["id"], "browser-thread-31bdf4cf-a793-0e6a-cdbf-64f2cd1ca2ab");
+        attachments.as_array_mut().unwrap().push(inline_attachment.clone());
+        let final_edit = json!({"type":"queued-run.edit","commandId":"browser-edit-final",
+            "threadId":"browser-thread","runId":third_run,"text":"fixture edited message","attachments":attachments});
+        assert_eq!(rpc("edit-keep-file", "orchestration.dispatchCommand", &final_edit)["_tag"], "Success");
+        assert_eq!(rpc("edit-remove-pending", "attachments.delete", &json!({"attachmentId":pending}))["_tag"], "Success");
+        assert_eq!(edited["value"], rpc("retry-edit", "orchestration.dispatchCommand", &edit)["value"]);
+        let revised: (String, String) = db.query_row(
+            "SELECT message.search_text,json_extract(item.payload_json,'$.text')
+             FROM orchestration_v2_projection_messages message JOIN orchestration_v2_projection_turn_items item USING(run_id)
+             WHERE message.message_id='browser-third-message' AND item.type='user_message'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(revised, ("fixture edited message".into(), "fixture edited message".into()));
+        let mut wrong_thread = send_now.clone();
+        wrong_thread["threadId"] = "browser-claude".into();
+        assert_eq!(rpc("send-now-wrong-thread", "orchestration.dispatchCommand", &wrong_thread)["_tag"], "Failure");
+        let started = rpc("send-now", "orchestration.dispatchCommand", &send_now);
+        assert_eq!(started["_tag"], "Success", "{}", started["cause"]);
+        assert_eq!(stopped["value"], rpc("retry-stop", "orchestration.dispatchCommand", &stop)["value"]);
+        wait(db, &queued_run, "completed");
+        wait(db, &inherited_run, "completed");
+        wait(db, &third_run, "completed");
+        assert_eq!(started["value"], rpc("retry-send-now", "orchestration.dispatchCommand", &send_now)["value"]);
+        let order = |run: &str| db.query_row::<(i64, i64), _, _>(
+            "SELECT event.sequence,run.ordinal FROM orchestration_events event
+             JOIN orchestration_v2_projection_runs run ON run.run_id=json_extract(event.payload_json,'$.id')
+             WHERE event.event_type='run.updated' AND json_extract(event.payload_json,'$.status')='running'
+             AND event.stream_id='browser-thread' AND run.run_id=?1",
+            [run], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let selected_order = order(&inherited_run);
+        let third_order = order(&third_run);
+        let earlier_order = order(&queued_run);
+        assert!(selected_order.0 < third_order.0 && third_order.0 < earlier_order.0);
+        assert!(selected_order.1 < third_order.1 && third_order.1 < earlier_order.1);
+        let resume = json!({"type":"queue.resume","commandId":"browser-resume","threadId":"browser-thread"});
+        let resumed = rpc("resume", "orchestration.dispatchCommand", &resume);
+        assert_eq!(resumed["_tag"], "Success", "{}", resumed["cause"]);
+        assert_eq!(resumed["value"], rpc("retry-resume", "orchestration.dispatchCommand", &resume)["value"]);
+        assert_eq!(selected_model(), "fixture-next-model");
+        assert_eq!(queued_response["value"], rpc("9", "orchestration.dispatchCommand", &queued)["value"]);
+        assert_eq!(cancelled["value"], rpc("retry-cancel", "orchestration.dispatchCommand", &cancel)["value"]);
+        let discarded_state: (String, String, bool) = db.query_row(
+            "SELECT job.state,node.status,json_extract(run.payload_json,'$.startedAt') IS NULL
+             FROM native_provider_jobs job JOIN orchestration_v2_projection_runs run USING(run_id)
+             JOIN orchestration_v2_projection_nodes node USING(run_id) WHERE run.run_id=?1",
+            [&discarded_run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(discarded_state, ("cancelled".into(), "cancelled".into(), true));
+        let projection = rpc("after-cancel", "orchestration.getThreadProjection", &json!({"threadId":"browser-thread"}));
+        assert_eq!(projection["_tag"], "Success");
+        assert!(!projection["value"]["visibleTurnItems"].as_array().unwrap().iter()
+            .any(|item| item["item"]["runId"] == discarded_run));
+
+        let session: Value = serde_json::from_str(&agent.get(&format!("{origin}/api/auth/session"))
+            .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();
+        command(home, bin, &["auth", "session", "revoke", session["sessionId"].as_str().unwrap()]);
+        let url = format!("{origin}{}", upload["value"]["relativeUrl"].as_str().unwrap());
+        assert!(matches!(agent.post(&url).send_bytes(b"abc"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(agent.get(&asset_url).call(), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(agent.get(&text_preview_url).call(), Err(ureq::Error::Status(404, _))));
+    }
+}
+fn wait(db:&Connection,rid:&str,expected:&str){
+    let end=Instant::now()+Duration::from_secs(20);
+    loop{
+        let(state,reason):(String,Option<String>)=db.query_row("SELECT state,error FROM native_provider_jobs WHERE run_id=?1",[rid],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if state==expected{return}
+        assert!(state!="failed" && Instant::now()<end,"job {rid}: {state}: {reason:?}");
+        thread::sleep(Duration::from_millis(60));
+    }
+}

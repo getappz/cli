@@ -1,0 +1,340 @@
+use super::{
+    Arc, Message, READ_SCOPE, Value, WebSocket, auth, exit, json, missing_thread, read_denied,
+    rpc_config, shell, thread_detail, thread_id,
+};
+use crate::mcp_server::WorkflowFeed;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Runs {
+        changes: bool,
+    },
+    Counts,
+    Config,
+    Shell {
+        completion: bool,
+    },
+    Thread {
+        completion: bool,
+        after_sequence: Option<u64>,
+    },
+}
+
+struct Subscription {
+    kind: Kind,
+    thread: Option<thread_detail::Selection>,
+    waiting_for_ack: bool,
+    previous: Option<Arc<Value>>,
+}
+
+#[derive(Default)]
+pub(super) struct Subscriptions {
+    feed: WorkflowFeed,
+    shell: shell::Feed,
+    threads: thread_detail::Feed,
+    active: BTreeMap<String, Subscription>,
+}
+
+impl Subscriptions {
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.active.contains_key(id)
+    }
+
+    pub(super) fn start(&mut self, id: &str, input: &Value) -> bool {
+        if self.active.len() >= 8 || !input["payload"].is_object() {
+            return false;
+        }
+        let changes = match input["payload"].get("changes") {
+            None => false,
+            Some(Value::Bool(changes)) => *changes,
+            _ => return false,
+        };
+        let mut thread = None;
+        let kind = match input["tag"].as_str() {
+            Some("workflows.counts") => Kind::Counts,
+            Some("subscribeServerConfig") => Kind::Config,
+            Some("orchestration.subscribeShell") => Kind::Shell {
+                completion: input["payload"]["requestCompletionMarker"] == true,
+            },
+            Some("orchestration.subscribeThread") => {
+                let Some(id) = thread_id(input) else {
+                    return false;
+                };
+                let after_sequence = match input["payload"].get("afterSequence") {
+                    None => None,
+                    Some(sequence) => match sequence.as_u64() {
+                        Some(sequence) => Some(sequence),
+                        None => return false,
+                    },
+                };
+                thread = Some(thread_detail::Selection {
+                    id: id.to_owned(),
+                    bounded: input["payload"]["acceptBoundedSnapshot"] == true,
+                });
+                Kind::Thread {
+                    completion: input["payload"]["requestCompletionMarker"] == true,
+                    after_sequence,
+                }
+            }
+            _ => Kind::Runs { changes },
+        };
+        self.active.insert(
+            id.into(),
+            Subscription {
+                kind,
+                thread,
+                waiting_for_ack: false,
+                previous: None,
+            },
+        );
+        true
+    }
+
+    pub(super) fn ack(&mut self, id: &str) {
+        if let Some(stream) = self.active.get_mut(id) {
+            stream.waiting_for_ack = false;
+        }
+    }
+
+    pub(super) fn interrupt(&mut self, id: &str) -> Option<Value> {
+        self.active.remove(id)?;
+        Some(
+            json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}}),
+        )
+    }
+
+    pub(super) async fn update(
+        &mut self,
+        authority: &Arc<auth::Authority>,
+        config: &Value,
+        sid: &str,
+        socket: &mut WebSocket,
+    ) -> bool {
+        if self.active.is_empty() {
+            self.threads = thread_detail::Feed::default();
+            return true;
+        }
+        let mut runs = false;
+        let mut counts = false;
+        let mut settings = false;
+        let mut wants_shell = false;
+        let active_threads: BTreeSet<_> = self
+            .active
+            .values()
+            .filter_map(|stream| stream.thread.clone())
+            .collect();
+        let mut requested_threads = BTreeMap::new();
+        for (request_id, stream) in self
+            .active
+            .iter()
+            .filter(|(_, stream)| !stream.waiting_for_ack)
+        {
+            match stream.kind {
+                Kind::Runs { .. } => runs = true,
+                Kind::Counts => counts = true,
+                Kind::Config => settings = true,
+                Kind::Shell { .. } => wants_shell = true,
+                Kind::Thread { after_sequence, .. } => {
+                    if let Some(thread) = &stream.thread {
+                        let after = stream
+                            .previous
+                            .as_ref()
+                            .and_then(|snapshot| snapshot["snapshotSequence"].as_u64())
+                            .or(after_sequence);
+                        requested_threads.insert(request_id.clone(), (thread.clone(), after));
+                    }
+                }
+            }
+        }
+        let a = authority.clone();
+        let sid = sid.to_owned();
+        let mut feed = std::mem::take(&mut self.feed);
+        let mut shell = std::mem::take(&mut self.shell);
+        let mut threads = std::mem::take(&mut self.threads);
+        let result = tokio::task::spawn_blocking(move || {
+            if !a.has_scope(&sid, READ_SCOPE) {
+                return None;
+            }
+            let values = if runs || counts {
+                feed.read(a.dir(), runs, counts)
+            } else {
+                Ok([None, None])
+            };
+            let settings = settings.then(|| Arc::new(rpc_config::settings(a.dir())));
+            let snapshot = wants_shell
+                .then(|| shell.read(a.dir()).map_err(|_| ()))
+                .transpose();
+            let details = threads
+                .read(a.dir(), &active_threads, &requested_threads)
+                .map_err(|_| ());
+            a.has_scope(&sid, READ_SCOPE)
+                .then_some((feed, shell, threads, values, settings, snapshot, details))
+        })
+        .await;
+        let (values, settings, snapshot, details) = match result {
+            Ok(Some((feed, shell, threads, values, settings, snapshot, details))) => {
+                self.feed = feed;
+                self.shell = shell;
+                self.threads = threads;
+                (values, settings, snapshot, details)
+            }
+            failure => {
+                let denied = matches!(failure, Ok(None));
+                for (id, _) in std::mem::take(&mut self.active) {
+                    let reply = if denied {
+                        read_denied(&id)
+                    } else {
+                        exit(&id, None)
+                    };
+                    if socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+        let failed: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(id, stream)| match stream.kind {
+                Kind::Runs { .. } | Kind::Counts => values.is_err(),
+                Kind::Shell { .. } => snapshot.is_err(),
+                Kind::Thread { .. } => match &details {
+                    Ok(details) => details.get(*id).is_some_and(Option::is_none),
+                    Err(()) => true,
+                },
+                Kind::Config => false,
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in failed {
+            let reply = match self.active.remove(&id).and_then(|stream| stream.thread) {
+                Some(thread) => missing_thread(&id, &thread.id),
+                None => exit(&id, None),
+            };
+            if socket
+                .send(Message::Text(reply.to_string().into()))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let values = values.unwrap_or([None, None]);
+        let snapshot = snapshot.unwrap_or_default();
+        let mut details = details.unwrap_or_default();
+        for (id, stream) in self
+            .active
+            .iter_mut()
+            .filter(|(_, stream)| !stream.waiting_for_ack)
+        {
+            let (thread_snapshot, replay) =
+                details.remove(id).flatten().map_or((None, None), |update| {
+                    (Some(update.snapshot), update.replay)
+                });
+            let value = match stream.kind {
+                Kind::Runs { .. } => &values[0],
+                Kind::Counts => &values[1],
+                Kind::Config => &settings,
+                Kind::Shell { .. } => &snapshot,
+                Kind::Thread { .. } => &thread_snapshot,
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            if stream.previous.as_ref().is_some_and(|previous| {
+                Arc::ptr_eq(previous, value)
+                    || (matches!(stream.kind, Kind::Config) && previous == value)
+            }) {
+                continue;
+            }
+            let initial = stream.previous.is_none();
+            let caught_up = initial
+                && matches!(stream.kind, Kind::Thread { after_sequence: Some(sequence), .. }
+                    if value["snapshotSequence"].as_u64() == Some(sequence));
+            let mut items = replay.unwrap_or_default();
+            if !caught_up && items.is_empty() {
+                items.push(match (&stream.previous, stream.kind) {
+                    (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
+                    (_, Kind::Config) => json!({"version":1,"type":"snapshot",
+                    "config":rpc_config::snapshot(config, value.as_ref().clone())}),
+                    (_, Kind::Shell { .. }) => json!({"kind":"snapshot","snapshot":value.as_ref()}),
+                    _ => value.as_ref().clone(),
+                });
+            }
+            if initial
+                && matches!(
+                    stream.kind,
+                    Kind::Shell { completion: true }
+                        | Kind::Thread {
+                            completion: true,
+                            ..
+                        }
+                )
+            {
+                items.push(json!({"kind":"synchronized"}));
+            }
+            if !items.is_empty() {
+                let frame = json!({"_tag":"Chunk","requestId":id,"values":items});
+                if socket
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                stream.waiting_for_ack = true;
+            }
+            stream.previous = Some(value.clone());
+        }
+        true
+    }
+}
+
+fn changes(previous: &Value, next: &Value) -> Value {
+    // After toggling workflows, clients need the entire new catalog and state.
+    if previous["workflows"] != next["workflows"] || previous["definition"] != next["definition"] {
+        return next.clone();
+    }
+    let (runs, removed) = changed_entries(&previous["runs"], &next["runs"], "runId");
+    let (questions, closed) = changed_entries(&previous["questions"], &next["questions"], "name");
+    let removed: Vec<_> = removed.iter().map(|run| &run["runId"]).collect();
+    let closed: Vec<_> = closed
+        .iter()
+        .map(|q| json!({"runId":q["runId"],"name":q["name"]}))
+        .collect();
+    json!({"_tag":"changed","runs":runs,"removed":removed,"questions":questions,"closed":closed})
+}
+
+fn changed_entries<'a>(
+    previous: &'a Value,
+    next: &'a Value,
+    field: &str,
+) -> (Vec<&'a Value>, Vec<&'a Value>) {
+    fn key<'a>(entry: &'a Value, field: &str) -> (&'a str, &'a str) {
+        (
+            entry["runId"].as_str().unwrap_or_default(),
+            entry[field].as_str().unwrap_or_default(),
+        )
+    }
+    let previous = previous.as_array().map_or(&[][..], Vec::as_slice);
+    let next = next.as_array().map_or(&[][..], Vec::as_slice);
+    let mut old: HashMap<_, _> = previous
+        .iter()
+        .map(|entry| (key(entry, field), entry))
+        .collect();
+    let updated = next
+        .iter()
+        .filter(|entry| old.remove(&key(entry, field)) != Some(*entry))
+        .collect();
+    let removed = previous
+        .iter()
+        .filter(|entry| old.contains_key(&key(entry, field)))
+        .collect();
+    (updated, removed)
+}

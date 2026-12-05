@@ -1,0 +1,936 @@
+use super::{Options, Result, Status, VERSION, env_entries, hint, read};
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::time::Duration;
+
+pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().ok_or("Missing service directory")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    file.write_all(bytes)
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    file.persist(path)
+        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    Ok(())
+}
+fn call(program: &Path, args: &[&str]) -> Result<()> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} {}: {}",
+        program.display(),
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+#[cfg(target_os = "linux")]
+fn systemd_ready() -> Result<()> {
+    if call(Path::new("systemctl"), &["--user", "show-environment"]).is_err() {
+        return Err("[user-manager-unavailable] Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run T3 with sudo.".into());
+    }
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let response = Command::new("loginctl")
+        .args(["show-user", &uid, "--property=Linger", "--value"])
+        .output()
+        .ok()
+        .filter(|r| r.status.success());
+    match response.as_ref().map(|r|String::from_utf8_lossy(&r.stdout).trim().to_owned()).as_deref() {
+        Some("yes")=>Ok(()),
+        Some("no")=>Err("[linger-disabled] Lingering is disabled. T3 Code will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger \"$(id -un)\"` on this machine, then retry the service command as your normal user.".into()),
+        _=>Err("[linger-unavailable] Cannot check whether this user can run services after logout. Run `loginctl show-user \"$(id -un)\" --property=Linger` and check that systemd-logind is available.".into()),
+    }
+}
+fn xml(v: &str) -> String {
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+fn systemd_arg(v: &str) -> String {
+    format!(
+        "\"{}\"",
+        v.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    )
+}
+fn system32(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32")
+        .join(name)
+}
+fn task_name() -> String {
+    format!(
+        "t3code-{}-{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    )
+}
+
+fn definition(s: &Status, exe: &Path) -> Result<String> {
+    let base = s.base.to_str().ok_or("Service path must be UTF-8")?;
+    let exe = exe.to_str().ok_or("Executable path must be UTF-8")?;
+    let log = s.log().display().to_string();
+    if [base, exe, &log]
+        .iter()
+        .any(|s| s.chars().any(char::is_control))
+    {
+        return Err("The service path contains an unsupported control character.".into());
+    }
+    Ok(match std::env::consts::OS {
+        "linux" => format!(
+            "[Unit]\nDescription=T3 Code server\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nWorkingDirectory=%h\nEnvironment=T3CODE_HOME={}\nEnvironment=T3_BOOT_SERVICE_UNIT=t3code.service\nExecStart={} __service-launcher\nKillMode=mixed\nOOMPolicy=continue\nRestart=always\nRestartSec=5\nCPUWeight=1000\nIOWeight=1000\nMemoryLow=1536M\nOOMScoreAdjust=100\nManagedOOMPreference=avoid\nStandardOutput=append:{}\nStandardError=append:{}\n\n[Install]\nWantedBy=default.target\n",
+            systemd_arg(base),
+            systemd_arg(exe).replace('$', "$$"),
+            log.replace('%', "%%"),
+            log.replace('%', "%%")
+        ),
+        "macos" => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>com.t3tools.t3code.service</string><key>ProgramArguments</key><array><string>{}</string><string>__service-launcher</string></array><key>EnvironmentVariables</key><dict><key>T3CODE_HOME</key><string>{}</string><key>T3_BOOT_SERVICE_UNIT</key><string>com.t3tools.t3code.service.plist</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
+            xml(exe),
+            xml(base),
+            xml(&log),
+            xml(&log)
+        ),
+        "windows" => {
+            let user = format!(
+                "{}\\{}",
+                std::env::var("USERDOMAIN").unwrap_or_default(),
+                std::env::var("USERNAME").unwrap_or_default()
+            );
+            let args = format!(
+                "--headless \"{exe}\" \"__service-launcher\" \"--base-dir\" \"{}\" \"--log-file\" \"{log}\" \"--service-unit\" \"t3code-task.xml\"",
+                format!(
+                    "{base}{}",
+                    "\\".repeat(base.len() - base.trim_end_matches('\\').len())
+                )
+            );
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>T3 Code server</Description></RegistrationInfo><Triggers><LogonTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><UserId>{}</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>{}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings><Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>\r\n",
+                xml(&user),
+                xml(&user),
+                xml(&system32("conhost.exe").to_string_lossy()),
+                xml(&args)
+            )
+        }
+        _ => return Err("Background service unavailable.".into()),
+    })
+}
+fn encode(text: &str) -> Vec<u8> {
+    if cfg!(windows) {
+        [255, 254]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+fn command(action: &str, unit: &Path) -> Result<()> {
+    match std::env::consts::OS {
+        "linux" => {
+            let ctl = Path::new("systemctl");
+            match action {
+                "install" => {
+                    call(ctl, &["--user", "daemon-reload"])?;
+                    call(ctl, &["--user", "enable", "t3code.service"])?;
+                    call(ctl, &["--user", "restart", "t3code.service"])
+                }
+                "maintenance-stop" => call(ctl, &["--user", "stop", "t3code.service"]),
+                "maintenance-start" => call(ctl, &["--user", "start", "t3code.service"]),
+                "restart" => call(ctl, &["--user", "restart", "t3code.service"]),
+                "uninstall" => call(ctl, &["--user", "disable", "--now", "t3code.service"]),
+                "reload" => call(ctl, &["--user", "daemon-reload"]),
+                _ => unreachable!(),
+            }
+        }
+        "macos" => {
+            let uid = Command::new("id")
+                .arg("-u")
+                .output()
+                .map_err(|e| e.to_string())?;
+            let uid = String::from_utf8_lossy(&uid.stdout)
+                .trim()
+                .parse::<u32>()
+                .map_err(|e| e.to_string())?;
+            let domain = format!("gui/{uid}");
+            let target = format!("{domain}/com.t3tools.t3code.service");
+            let ctl = Path::new("launchctl");
+            match action {
+                "install" => {
+                    let _ = call(ctl, &["bootout", &target]);
+                    call(ctl, &["enable", &target])?;
+                    call(
+                        ctl,
+                        &[
+                            "bootstrap",
+                            &domain,
+                            unit.to_str().ok_or("Invalid plist path")?,
+                        ],
+                    )
+                }
+                "maintenance-stop" => call(ctl, &["bootout", &target]),
+                "maintenance-start" => call(
+                    ctl,
+                    &[
+                        "bootstrap",
+                        &domain,
+                        unit.to_str().ok_or("Invalid plist path")?,
+                    ],
+                ),
+                "restart" => call(ctl, &["kickstart", "-k", &target]),
+                "uninstall" => call(ctl, &["bootout", &target]),
+                "reload" => Ok(()),
+                _ => unreachable!(),
+            }
+        }
+        "windows" => {
+            let ctl = system32("schtasks.exe");
+            let name = task_name();
+            match action {
+                "install" => {
+                    call(
+                        &ctl,
+                        &[
+                            "/Create",
+                            "/TN",
+                            &name,
+                            "/XML",
+                            unit.to_str().ok_or("Invalid task path")?,
+                            "/F",
+                        ],
+                    )?;
+                    let _ = call(&ctl, &["/End", "/TN", &name]);
+                    call(&ctl, &["/Run", "/TN", &name])
+                }
+                "maintenance-stop" => {
+                    call(&ctl, &["/Change", "/TN", &name, "/Disable"])?;
+                    call(&ctl, &["/End", "/TN", &name])
+                }
+                "maintenance-start" => {
+                    call(&ctl, &["/Change", "/TN", &name, "/Enable"])?;
+                    call(&ctl, &["/Run", "/TN", &name])
+                }
+                "restart" => {
+                    let _ = call(&ctl, &["/End", "/TN", &name]);
+                    call(&ctl, &["/Run", "/TN", &name])
+                }
+                "uninstall" => {
+                    let _ = call(&ctl, &["/End", "/TN", &name]);
+                    call(&ctl, &["/Delete", "/TN", &name, "/F"])
+                }
+                "reload" => Ok(()),
+                _ => unreachable!(),
+            }
+        }
+        _ => Err("Background service unavailable.".into()),
+    }
+}
+
+fn install(s: &Status, unit: &Path, opts: &Options) -> Result<bool> {
+    let state_path = s.base.join("runtime/service-state.json");
+    let old_state = read(&state_path)?;
+    let state = old_state
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok());
+    if state
+        .as_ref()
+        .and_then(|s| s.pointer("/update/status"))
+        .is_some_and(|v| v == "pending")
+    {
+        return Err("A service update is pending.".into());
+    }
+    let numbers = |v: &str| {
+        v.split('.')
+            .take(3)
+            .map(|n| n.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    if !opts.downgrade
+        && let Some(v) = s.version.as_deref()
+        && numbers(v) > numbers(VERSION)
+    {
+        return Err(format!(
+            "Refusing to replace t3@{v} with older t3@{VERSION}. Run the command again with --allow-downgrade to continue."
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    systemd_ready()?;
+    let binary = crate::install_cli::pin_service_binary(&s.base)?;
+    let rendered = definition(s, &binary)?;
+    let same = s.definition.as_deref() == Some(&rendered)
+        && s.version.as_deref() == Some(VERSION)
+        && binary.is_file();
+    if same && running(unit) {
+        return Ok(false);
+    }
+    fs::create_dir_all(s.log().parent().unwrap()).map_err(|e| e.to_string())?;
+    let backup = fs::read(unit).ok();
+    write(unit, &encode(&rendered))?;
+    let service_env = s.base.join("service.env");
+    let new_local_only = !s.installed()
+        && !s.variables.contains_key("T3CODE_HOST")
+        && !s.variables.contains_key("T3CODE_LAN");
+    let mut prior_env = None;
+    let mut wrote_env = false;
+    let mut activation_attempted = false;
+    let result = write(
+        &state_path,
+        serde_json::to_string_pretty(&json!({"protocol":4,"activeVersion":VERSION}))
+            .unwrap()
+            .as_bytes(),
+    )
+    .and_then(|_| {
+        if new_local_only {
+            prior_env = read(&service_env)?;
+            let mut settings = prior_env.clone().unwrap_or_default();
+            if !settings.is_empty() && !settings.ends_with('\n') {
+                settings.push('\n');
+            }
+            settings.push_str("T3CODE_LAN=false\n");
+            write(&service_env, settings.as_bytes())?;
+            wrote_env = true;
+        }
+        activation_attempted = true;
+        command("install", unit)
+    });
+    if let Err(e) = result {
+        if activation_attempted {
+            let _ = command("uninstall", unit);
+        }
+        if let Some(old) = backup {
+            write(unit, &old)?;
+            if activation_attempted {
+                let _ = command("install", unit);
+            }
+        } else {
+            fs::remove_file(unit).map_err(|e| e.to_string())?;
+            if activation_attempted {
+                let _ = command("reload", unit);
+            }
+        }
+        if let Some(old) = old_state {
+            write(&state_path, old.as_bytes())?;
+        } else if state_path.exists() {
+            fs::remove_file(state_path).map_err(|e| e.to_string())?;
+        }
+        if wrote_env {
+            if let Some(old) = prior_env {
+                write(&service_env, old.as_bytes())?;
+            } else if service_env.exists() {
+                fs::remove_file(service_env).map_err(|e| e.to_string())?;
+            }
+        }
+        return Err(e);
+    }
+    Ok(true)
+}
+pub(super) fn running(_unit: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        return call(
+            Path::new("systemctl"),
+            &["--user", "is-active", "t3code.service"],
+        )
+        .is_ok();
+    }
+    if cfg!(windows) {
+        let cmd = system32("WindowsPowerShell/v1.0/powershell.exe");
+        if cmd.is_file() {
+            // Task Scheduler's numeric state is locale-independent.
+            return Command::new(cmd).args(["-NoProfile","-NonInteractive","-Command",
+                "$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); $t=$s.GetFolder('\\').GetTask($env:T3_SERVICE_TASK_QUERY); if($t.State -eq 4){exit 0}else{exit 1}"])
+                .env("T3_SERVICE_TASK_QUERY",task_name()).output().is_ok_and(|p|p.status.success());
+        }
+        return call(&system32("schtasks.exe"), &["/Query", "/TN", &task_name()]).is_ok();
+    }
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    uid.is_some_and(|uid| {
+        call(
+            Path::new("launchctl"),
+            &["print", &format!("gui/{uid}/com.t3tools.t3code.service")],
+        )
+        .is_ok()
+    })
+}
+pub(super) fn change(action: &str, s: &Status, opts: &Options) -> Result<()> {
+    change_version(action, s, opts, None)
+}
+pub(super) fn change_version(
+    action: &str,
+    s: &Status,
+    opts: &Options,
+    target_version: Option<&str>,
+) -> Result<()> {
+    let unit = s.unit.as_deref().ok_or("Background service unavailable.")?;
+    fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(unit.with_extension("t3-lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Another service operation is in progress.")?;
+    let refreshed = Status::load(opts.base.as_deref())?;
+    if let Some(other) = refreshed.other() {
+        return Err(format!(
+            "The T3 Code service serves {}. Pass its --base-dir to manage it.",
+            other.display()
+        ));
+    }
+    if refreshed.installed() && refreshed.owner.is_none() {
+        return Err(format!(
+            "The service's T3 home could not be determined. Check {}.",
+            unit.display()
+        ));
+    }
+    match action {
+        "activate-native" => {
+            if !is_native_service(&refreshed)? {
+                return Err("The standalone service definition changed.".into());
+            }
+            let v = target_version.ok_or("Missing target version")?;
+            crate::install_cli::pinned_service_binary(&s.base, v)?;
+            let path = s.base.join("runtime/service-state.json");
+            let old = fs::read(&path).map_err(|e| e.to_string())?;
+            let mut state: Value = serde_json::from_slice(&old).map_err(|e| e.to_string())?;
+            if state
+                .pointer("/update/status")
+                .is_some_and(|v| v == "pending")
+            {
+                return Err("A service update is pending.".into());
+            }
+            state["activeVersion"] = json!(v);
+            write(
+                &path,
+                &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
+            )?;
+            if opts.yes
+                && let Err(err) = command("restart", unit)
+            {
+                write(&path, &old)?;
+                let _ = command("restart", unit);
+                return Err(err);
+            }
+        }
+        "install" | "update" => {
+            if action == "update" {
+                println!(
+                    "`t3 service update` is deprecated: run `t3 update` to move to a newer release, or `t3 service install` to repair the service. Repairing now."
+                );
+            }
+            if install(&refreshed, unit, opts)? {
+                println!(
+                    "Service {} · t3@{VERSION}\nLog: {}",
+                    if refreshed.installed() {
+                        "updated"
+                    } else {
+                        "installed"
+                    },
+                    s.log().display()
+                );
+                if action == "install" && !refreshed.installed() {
+                    println!(
+                        "Run `{}` to choose how your other devices reach it.",
+                        hint("up", opts.base.as_deref())
+                    );
+                }
+            } else {
+                println!(
+                    "T3 Code service is already installed with t3@{VERSION} ({}).",
+                    std::env::current_exe()
+                        .map_err(|e| e.to_string())?
+                        .display()
+                );
+            }
+        }
+        "restart" => {
+            command("restart", unit)?;
+            println!(
+                "Restarted the T3 Code service{}.",
+                refreshed
+                    .version
+                    .as_ref()
+                    .map(|v| format!(" on t3@{v}"))
+                    .unwrap_or_default()
+            );
+        }
+        "uninstall" | "uninstall-native" => {
+            if action == "uninstall-native" && !is_native_service(&refreshed)? {
+                return Err("The standalone service definition changed.".into());
+            }
+            command("uninstall", unit)?;
+            fs::remove_file(unit).map_err(|e| e.to_string())?;
+            command("reload", unit)?;
+            println!("Removed the T3 Code service.");
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+pub(super) fn is_native_service(s: &Status) -> Result<bool> {
+    if s.other().is_some() || s.owner.is_none() {
+        return Ok(false);
+    }
+    let Some(unit_text) = s.definition.as_deref() else {
+        return Ok(false);
+    };
+    let versions = s.base.join("runtime/standalone");
+    if !versions.is_dir() {
+        return Ok(false);
+    }
+    for e in fs::read_dir(versions).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let Some(v) = e.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let exe = e.path().join(if cfg!(windows) { "t3.exe" } else { "t3" });
+        if definition(s, &exe)? == unit_text
+            && crate::install_cli::pinned_service_binary(&s.base, &v).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+pub(super) fn launch(args: &[OsString]) -> Result<ExitCode> {
+    let mut args = args.iter();
+    let mut base = std::env::var_os("T3CODE_HOME").map(PathBuf::from);
+    let mut log = None;
+    let mut unit = None;
+    while let Some(key) = args.next() {
+        let value = args.next().ok_or("Missing service launcher argument")?;
+        match key.to_str() {
+            Some("--base-dir") => base = Some(value.into()),
+            Some("--log-file") => log = Some(PathBuf::from(value)),
+            Some("--service-unit") => unit = Some(value),
+            _ => return Err("Unknown service launcher argument".into()),
+        }
+    }
+    let base = base.ok_or("Missing service T3 home")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(supervise(&base, log.as_deref(), unit))
+}
+
+fn service_command(base: &Path, log: Option<&fs::File>, unit: Option<&OsString>) -> Result<Command> {
+    let active = read(&base.join("runtime/service-state.json"))?;
+    let binary = if let Some(text) = active {
+        let state: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        crate::install_cli::pinned_service_binary(
+            base,
+            state["activeVersion"]
+                .as_str()
+                .ok_or("Missing active service version")?,
+        )?
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string())?
+    };
+    let mut cmd = Command::new(binary);
+    let vars: std::collections::HashMap<_, _> =
+        env_entries(&read(&base.join("service.env"))?.unwrap_or_default())
+            .into_iter()
+            .map(|(k, v, _)| (k, v))
+            .collect();
+    cmd.args(["serve", "--no-browser", "--base-dir"])
+        .arg(base)
+        .envs(&vars)
+        .env("T3CODE_HOME", base);
+    if let Some(unit) = unit {
+        cmd.env("T3_BOOT_SERVICE_UNIT", unit);
+    }
+    if !vars.contains_key("T3CODE_HOST")
+        && std::env::var_os("T3CODE_HOST").is_none()
+        && vars.get("T3CODE_LAN").map_or_else(
+            || std::env::var_os("T3_BOOT_SERVICE_UNIT").is_some() || unit.is_some(),
+            |v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"),
+        )
+    {
+        cmd.args(["--host", "0.0.0.0"]);
+    }
+    if let Some(file) = log {
+        cmd.stdout(Stdio::from(file.try_clone().map_err(|e| e.to_string())?))
+            .stderr(Stdio::from(file.try_clone().map_err(|e| e.to_string())?));
+    }
+    Ok(cmd)
+}
+
+async fn supervise(
+    base: &Path,
+    log_path: Option<&Path>,
+    unit: Option<&OsString>,
+) -> Result<ExitCode> {
+    use crate::{ownership, provider_run::Tree};
+
+    let log = log_path
+        .map(|path| OpenOptions::new().create(true).append(true).open(path))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let log_state = |line: &str| {
+        let mut stderr = std::io::stderr().lock();
+        let mut file = log.as_ref();
+        let writer: &mut dyn Write = match file.as_mut() {
+            Some(file) => file,
+            None => &mut stderr,
+        };
+        let _ = writeln!(writer, "[service-launcher] {line}");
+    };
+    let serving_path = ownership::serving_lock_path(base);
+    let state_dir = base.join("userdata");
+    let stop = launcher_shutdown();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(ExitCode::SUCCESS),
+            () = std::future::ready(()) => {}
+        }
+        // Match the upstream advisory lock. A transient probe or an unwritable lock
+        // must not prevent the server from trying to acquire its actual state lock.
+        let serving = fs::create_dir_all(base.join("runtime"))
+            .ok()
+            .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
+        let mut child = Tree::new(&mut service_command(base, log.as_ref(), unit)?)
+            .map_err(|error| error.to_string())?;
+        let status = tokio::select! {
+            biased;
+            _ = &mut stop => {
+                #[cfg(unix)]
+                {
+                    child.terminate();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            status = child_exit(&mut child) => status.map_err(|error| error.to_string())?,
+        };
+        drop(child);
+        drop(serving);
+        if status.code() != Some(i32::from(ownership::STATE_DIR_OWNED_EXIT_CODE)) {
+            let code = status
+                .code()
+                .map_or_else(|| "unknown".into(), |code| code.to_string());
+            return Err(format!("Active child exited unexpectedly ({code})."));
+        }
+        log_state("Another T3 Code server owns this T3 home. This service starts again once it stops.");
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(ExitCode::SUCCESS),
+            () = wait_for_free_home(&state_dir) => {}
+        }
+        log_state("The T3 home is free again. Starting the server.");
+    }
+}
+
+async fn launcher_shutdown() {
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+
+        if std::io::stdin().is_terminal() {
+            let (closed, console_lost) = tokio::sync::oneshot::channel();
+            // Task Scheduler ends the headless console without sending Ctrl+C.
+            let watcher = std::thread::Builder::new().spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                let _ = closed.send(());
+            });
+            if watcher.is_ok() {
+                tokio::select! {
+                    _ = console_lost => {}
+                    _ = crate::serve::shutdown() => {}
+                }
+                return;
+            }
+        }
+    }
+    crate::serve::shutdown().await;
+}
+
+async fn wait_for_free_home(dir: &Path) {
+    let mut free = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let available = !crate::ownership::state_dir_owned(dir);
+        // A restarting desktop server gets the same two-probe grace period as Node.
+        if available && free {
+            return;
+        }
+        free = available;
+    }
+}
+
+async fn child_exit(child: &mut crate::provider_run::Tree) -> std::io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(super) fn protect(_s: &Status, _o: &Options) -> Result<()> {
+    println!("Service protection needs Linux with systemd.");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn protect(s: &Status, o: &Options) -> Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    const NAME: &str = "90-t3code-protect.conf";
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        println!(
+            "Run `t3 service protect` as the user that runs T3 Code, without sudo. It asks for sudo when it needs root."
+        );
+        return Ok(());
+    }
+    let Some(user_dir) = s.unit.as_ref().and_then(|p| p.parent()) else {
+        println!("Service protection needs Linux with systemd.");
+        return Ok(());
+    };
+    if call(Path::new("systemctl"), &["--user", "show-environment"]).is_err() {
+        println!("Service protection needs Linux with systemd.");
+        return Ok(());
+    }
+    let ask = |message: &str| -> Result<bool> {
+        if o.yes {
+            return Ok(true);
+        }
+        if !std::io::stdin().is_terminal() {
+            return Ok(false);
+        }
+        print!("{message} [y/N] ");
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        Ok(matches!(
+            line.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ))
+    };
+    let root = Path::new("/etc/systemd/system");
+    let manager = format!("user@{uid}.service");
+    let mut system = vec![
+        ("user.slice".to_owned(), "[Slice]\nMemoryLow=2G\n", true),
+        (
+            format!("user-{uid}.slice"),
+            "[Slice]\nMemoryLow=2G\n",
+            false,
+        ),
+        (
+            manager.clone(),
+            "[Service]\nMemoryLow=2G\nOOMScoreAdjust=-900\n",
+            false,
+        ),
+    ];
+    let mut remote = vec![];
+    for unit in ["tailscaled.service", "ssh.service", "sshd.service"] {
+        let output = Command::new("systemctl")
+            .args(["show", "--property=Id,LoadState", unit])
+            .output();
+        if let Ok(output) = output {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let id = text.lines().find_map(|l| l.strip_prefix("Id="));
+            if text.lines().any(|s| s == "LoadState=loaded") && id == Some(unit) {
+                remote.push(unit);
+            }
+        }
+    }
+    if o.undo || (!remote.is_empty() && ask("Protect SSH and Tailscale from memory pressure too?")?)
+    {
+        system.push(("system.slice".to_owned(), "[Slice]\nMemoryLow=512M\n", true));
+        for unit in ["tailscaled.service", "ssh.service", "sshd.service"] {
+            if o.undo || remote.contains(&unit) {
+                system.push((
+                    unit.into(),
+                    "[Service]\nMemoryLow=256M\nOOMScoreAdjust=-900\n",
+                    true,
+                ));
+            }
+        }
+    }
+    let defaults = user_dir
+        .parent()
+        .unwrap_or(user_dir)
+        .join("user.conf.d")
+        .join(NAME);
+    let user = [
+        (
+            user_dir.join("app.slice.d").join(NAME),
+            "[Slice]\nMemoryLow=1536M\n",
+        ),
+        (
+            user_dir.join("init.scope.d").join(NAME),
+            "[Scope]\nMemoryLow=256M\n",
+        ),
+        (
+            user_dir.join("t3code.service.d").join(NAME),
+            "[Service]\nOOMScoreAdjust=-900\n",
+        ),
+    ];
+    let dropin = |unit: &str| root.join(format!("{unit}.d")).join(NAME);
+    if o.undo
+        && !defaults.exists()
+        && !user.iter().any(|(p, _)| p.exists())
+        && !system.iter().any(|(u, _, _)| dropin(u).exists())
+    {
+        println!("T3 Code service protection is not set up.");
+        return Ok(());
+    }
+    for (unit, _, _) in &system {
+        println!("  {}", dropin(unit).display());
+    }
+    if !ask(if o.undo {
+        "Remove these settings?"
+    } else {
+        "Apply these settings?"
+    })? {
+        return Ok(());
+    }
+    let remove = |path: &Path| match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    };
+    if o.undo {
+        for (p, _) in &user {
+            remove(p)?;
+        }
+        call(Path::new("systemctl"), &["--user", "daemon-reload"])?;
+    }
+    let had_defaults = defaults.exists();
+    if !o.undo {
+        write(&defaults, b"[Manager]\nDefaultOOMScoreAdjust=200\n")?;
+    }
+    // Every privileged path below is derived exclusively from the numeric uid or fixed unit names.
+    let mut script = String::from("set -eu\n");
+    if o.undo {
+        for (unit, _, shared) in &system {
+            if !shared {
+                script.push_str(&format!("rm -f '{}'\n", dropin(unit).display()));
+            }
+        }
+        script.push_str("set -- /etc/systemd/system/user@*.service.d/90-t3code-protect.conf\nif [ ! -e \"$1\" ]; then\n");
+        for (unit, _, shared) in &system {
+            if *shared {
+                script.push_str(&format!("rm -f '{}'\n", dropin(unit).display()));
+            }
+        }
+        script.push_str("fi\n");
+    } else {
+        for (unit, contents, _) in &system {
+            let file = dropin(unit);
+            script.push_str(&format!(
+                "mkdir -p '{}'\ncat > '{}' <<'T3CONFIG'\n{contents}T3CONFIG\n",
+                file.parent().unwrap().display(),
+                file.display()
+            ));
+        }
+    }
+    script.push_str("systemctl daemon-reload\n");
+    for unit in std::iter::once(manager.as_str()).chain(remote) {
+        script.push_str(&format!("pid=$(systemctl show --property=MainPID --value '{unit}')\ncase \"$pid\" in ''|0|*[!0-9]*) ;; *) systemctl show --property=OOMScoreAdjust --value '{unit}' > \"/proc/$pid/oom_score_adj\" || true ;; esac\n"));
+    }
+    let result = Command::new("sudo")
+        .args(["--", "/bin/sh", "-c", &script])
+        .status()
+        .map_err(|e| e.to_string());
+    if !matches!(result,Ok(s) if s.success()) {
+        if !o.undo && !had_defaults && !dropin(&manager).exists() {
+            remove(&defaults)?;
+        }
+        return Err("Could not change privileged systemd protection settings.".into());
+    }
+    if o.undo {
+        remove(&defaults)?;
+    } else {
+        for (p, contents) in &user {
+            write(p, contents.as_bytes())?;
+        }
+    }
+    call(Path::new("systemctl"), &["--user", "daemon-reload"])?;
+    println!(
+        "{}",
+        if o.undo {
+            "Removed T3 Code service protection."
+        } else {
+            "Protected T3 Code. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`."
+        }
+    );
+    Ok(())
+}
+
+pub(super) fn with_stopped(base: &Path, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+    let base = base.to_str().ok_or("Invalid home path")?;
+    let s = Status::load(Some(base))?;
+    if s.owner.is_none() || s.other().is_some() {
+        return operation();
+    }
+    let unit = s.unit.as_deref().ok_or("Missing service definition")?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(unit.with_extension("t3-lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Another service operation is in progress.")?;
+    let s = Status::load(Some(base))?;
+    if s.owner.is_none() || s.other().is_some() {
+        return operation();
+    }
+    let mut restore = running(unit);
+    if cfg!(target_os = "linux") {
+        restore |= call(
+            Path::new("systemctl"),
+            &["--user", "is-enabled", "t3code.service"],
+        )
+        .is_ok();
+    }
+    #[cfg(windows)]
+    {
+        let shell = system32("WindowsPowerShell/v1.0/powershell.exe");
+        if shell.is_file() {
+            let out=Command::new(shell).args(["-NoProfile","-NonInteractive","-Command",
+            "$ErrorActionPreference='Stop';$s=New-Object -ComObject Schedule.Service;$s.Connect();$t=$s.GetFolder('\\').GetTask($env:T3_SERVICE_TASK_QUERY);if($t.Enabled -or $t.State -eq 4){exit 0}else{exit 1}"]).env("T3_SERVICE_TASK_QUERY",task_name()).output().map_err(|e|e.to_string())?;
+            match out.status.code() {
+                Some(0) => restore = true,
+                Some(1) => {}
+                _ => return Err("Cannot determine task state.".into()),
+            }
+        }
+    }
+    let stopped = command("maintenance-stop", unit);
+    let result = if restore {
+        stopped.and_then(|_| operation())
+    } else {
+        operation()
+    };
+    let resumed = if restore {
+        command("maintenance-start", unit)
+    } else {
+        Ok(())
+    };
+    result.and(resumed)
+}

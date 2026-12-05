@@ -1,0 +1,412 @@
+use super::*;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{cmp::Ordering, io::Read, process::Stdio, time::Duration};
+use url::Url;
+#[derive(Default)]
+pub(super) struct Options {
+    pub version: Option<String>,
+    pub channel: Option<String>,
+    pub token: Option<String>,
+    pub downgrade: bool,
+}
+fn track(v: &str) -> &'static str {
+    if v.contains("-nightly.") {
+        "nightly"
+    } else if v.contains("-preview.") {
+        "preview"
+    } else {
+        "stable"
+    }
+}
+fn version_cmp(a: &str, b: &str) -> Ordering {
+    fn key(v: &str) -> (Vec<(usize, &str)>, bool, Option<&str>, Vec<(usize, &str)>) {
+        let (core, suffix) = v.split_once('-').unwrap_or((v, ""));
+        let mut suffix = suffix.split('.');
+        let channel = suffix.next().filter(|s| !s.is_empty());
+        let numeric = |s: &str| s.trim_start_matches('0').len();
+        (
+            core.split('.').map(|s| (numeric(s), s)).collect(),
+            channel.is_none(),
+            channel,
+            suffix.map(|s| (numeric(s), s)).collect(),
+        )
+    }
+    key(a).cmp(&key(b))
+}
+fn http(url: &Url, token: Option<&str>) -> Result<Box<dyn Read + Send + Sync>> {
+    let trusted = url.scheme() == "https"
+        || url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !trusted {
+        return Err("Release URLs must use HTTPS or a loopback mirror.".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build();
+    let mut req = agent
+        .get(url.as_str())
+        .set("User-Agent", "t3-standalone-updater");
+    if url.host_str() == Some("api.github.com") && url.path().contains("/releases/assets/") {
+        req = req.set("Accept", "application/octet-stream");
+    }
+    if let Some(token) = token.filter(|_| url.host_str() == Some("api.github.com")) {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    req.call().map(|r| r.into_reader()).map_err(|e| match e {
+        ureq::Error::Status(status, _) => format!("Release source returned HTTP {status}.").into(),
+        _ => "Could not reach the release source.".into(),
+    })
+}
+fn text(url: &Url, token: Option<&str>) -> Result<String> {
+    let mut s = String::new();
+    http(url, token)?.take(4_000_001).read_to_string(&mut s)?;
+    if s.len() > 4_000_000 {
+        return Err("Release metadata too large.".into());
+    }
+    Ok(s)
+}
+fn url(base: &str, parts: &[&str]) -> Result<Url> {
+    let mut u = Url::parse(base)?;
+    u.path_segments_mut()
+        .map_err(|_| "Invalid release URL")?
+        .pop_if_empty()
+        .extend(parts);
+    Ok(u)
+}
+fn newest(channel: &str, mirror: Option<&str>, token: Option<&str>) -> Result<String> {
+    if let Some(mirror) = mirror {
+        if channel == "preview" {
+            return Err("Select an exact preview version for this mirror.".into());
+        }
+        let suffix = match (env::consts::OS, env::consts::ARCH) {
+            ("macos", _) => "-mac",
+            ("linux", "aarch64") => "-linux-arm64",
+            ("linux", _) => "-linux",
+            _ => "",
+        };
+        let file = format!(
+            "{}{suffix}.yml",
+            if channel == "stable" {
+                "latest"
+            } else {
+                "nightly"
+            }
+        );
+        let s = text(&url(mirror, &[&file])?, None)?;
+        let v = regex::Regex::new(r#"(?m)^version:\s*["']?([^"'\s]+)"#)?
+            .captures(&s)
+            .and_then(|c| c.get(1))
+            .ok_or("Missing mirror version")?
+            .as_str();
+        if track(checked_version(v)?) != channel {
+            return Err("Mirror returned a different release channel.".into());
+        }
+        return Ok(v.into());
+    }
+    for page in 1..=10 {
+        let u = Url::parse(&format!(
+            "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=100&page={page}"
+        ))?;
+        let records: Vec<Value> = serde_json::from_str(&text(&u, token)?)?;
+        for r in &records {
+            if r["draft"] == true && token.is_none() {
+                continue;
+            }
+            if let Some(v) = r["tag_name"].as_str().and_then(|s| s.strip_prefix('v'))
+                && checked_version(v).is_ok()
+                && track(v) == channel
+            {
+                return Ok(v.into());
+            }
+        }
+        if records.len() < 100 {
+            break;
+        }
+    }
+    Err(format!("No {channel} release was found.").into())
+}
+const MAX: u64 = 512 * 1024 * 1024;
+fn download(
+    layout: &Layout,
+    v: &str,
+    base: &str,
+    token: Option<&str>,
+    require_published: bool,
+) -> Result<PathBuf> {
+    let target = layout.image(v)?;
+    let cached = real_image(&target, v)?;
+    if cached && !require_published {
+        return Ok(target);
+    }
+    if target.exists() && !cached {
+        return Err("The pinned executable is unrecognized.".into());
+    }
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return Err("Unsupported release architecture".into()),
+    };
+    let os = if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let stem = format!("t3-{v}-{os}-{arch}");
+    let file = format!("{stem}.{}", if cfg!(windows) { "zip" } else { "tar.gz" });
+    let tag = format!("v{v}");
+    let mut assets = std::collections::HashMap::new();
+    if token.is_some() {
+        let api = Url::parse(&format!(
+            "https://api.github.com/repos/pingdotgg/t3code/releases/tags/{tag}"
+        ))?;
+        let release: Value = serde_json::from_str(&text(&api, token)?)?;
+        for a in release["assets"]
+            .as_array()
+            .ok_or("Cannot read GitHub release assets.")?
+        {
+            if let (Some(name), Some(id)) = (a["name"].as_str(), a["id"].as_u64()) {
+                assets.insert(
+                    name.to_owned(),
+                    Url::parse(&format!(
+                        "https://api.github.com/repos/pingdotgg/t3code/releases/assets/{id}"
+                    ))?,
+                );
+            }
+        }
+    }
+    let asset = |name: &str| -> Result<Url> {
+        if token.is_some() {
+            return assets
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("Release asset {name} is unavailable.").into());
+        }
+        url(base, &[&tag, name])
+    };
+    let sums = text(&asset("SHA256SUMS")?, token)?;
+    let hash = sums
+        .lines()
+        .find_map(|s| {
+            let mut parts = s.split_whitespace();
+            let digest = parts.next()?;
+            if parts.next()?.trim_start_matches('*') == file
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                Some(digest.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .ok_or("The release does not provide a checksum for this machine.")?;
+    let archive = NamedTempFile::new_in(&layout.runtime)?;
+    let mut reader = http(&asset(&file)?, token)?.take(MAX + 1);
+    if io::copy(&mut reader, &mut archive.as_file())? > MAX {
+        return Err("Release archive is too large.".into());
+    }
+    let mut digest = Sha256::new();
+    io::copy(&mut fs::File::open(archive.path())?, &mut digest)?;
+    if format!("{:x}", digest.finalize()) != hash {
+        return Err("The release archive checksum did not match SHA256SUMS.".into());
+    }
+    let dir = target.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let mut staged = NamedTempFile::new_in(dir)?;
+    // Only the named executable is streamed. Archive entries cannot create files or symlinks.
+    let tar = if cfg!(windows) {
+        env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .ok_or("Missing SystemRoot")?
+            .join("System32/tar.exe")
+    } else {
+        PathBuf::from("/usr/bin/tar")
+    };
+    let mut extract = Command::new(tar);
+    #[cfg(target_os = "linux")]
+    extract.arg("--use-compress-program=/usr/bin/gzip");
+    let mut child = extract
+        .arg("-xOf")
+        .arg(archive.path())
+        .arg(format!("{stem}/{BIN}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let copy = io::copy(&mut child.stdout.take().unwrap().take(MAX + 1), &mut staged);
+    if !copy.as_ref().is_ok_and(|n| *n <= MAX) {
+        let _ = child.kill();
+    }
+    let ok = child.wait()?.success();
+    if copy? > MAX || !ok {
+        return Err("Unable to read the release executable.".into());
+    }
+    if !real_image(staged.path(), v)? {
+        return Err(
+            "The release does not contain the requested standalone Rust executable.".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o755))?
+    }
+    if cached {
+        let digest_file = |p: &Path| -> Result<_> {
+            let mut hash = Sha256::new();
+            io::copy(&mut fs::File::open(p)?, &mut hash)?;
+            Ok(hash.finalize())
+        };
+        if digest_file(&target)? != digest_file(staged.path())? {
+            return Err("Cached executable differs from the managed release.".into());
+        }
+    } else {
+        staged.persist_noclobber(&target)?;
+    }
+    Ok(target)
+}
+pub(super) fn update(layout: &Layout, opts: Options, yes: bool) -> Result<()> {
+    let policy = crate::policy_cli::installed_policy()?;
+    let mirror = policy
+        .as_ref()
+        .and_then(|(_, p)| p.pointer("/limits/updates/feedUrl")?.as_str());
+    let release_env = env::var("T3CODE_RELEASE_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let source = mirror.or(release_env.as_deref());
+    let token = opts
+        .token
+        .or_else(|| env::var("GH_TOKEN").ok())
+        .or_else(|| env::var("GITHUB_TOKEN").ok());
+    let channel = opts
+        .channel
+        .as_deref()
+        .unwrap_or_else(|| opts.version.as_deref().map(track).unwrap_or(track(VERSION)));
+    if !matches!(channel, "stable" | "nightly" | "preview") {
+        return Err("Unknown release channel.".into());
+    }
+    if let Some((_, doc)) = &policy {
+        let updates = doc.pointer("/limits/updates");
+        if updates
+            .and_then(|p| p.get("mode"))
+            .is_some_and(|m| m == "off")
+        {
+            return Err(format!(
+                "{} manages T3 Code updates.",
+                doc["organization"].as_str().unwrap_or("Your organization")
+            )
+            .into());
+        }
+        if channel != "stable"
+            && updates
+                .and_then(|p| p.get("allowNightly"))
+                .is_some_and(|v| v == false)
+        {
+            return Err(format!(
+                "{} manages T3 Code updates. Only stable releases can be installed.",
+                doc["organization"].as_str().unwrap_or("Your organization")
+            )
+            .into());
+        }
+    }
+    let v = if let Some(s) = opts.version {
+        checked_version(&s)?;
+        s
+    } else {
+        newest(channel, source, token.as_deref())?
+    };
+    if track(&v) != channel {
+        return Err("The requested version belongs to another channel.".into());
+    }
+    let links = layout
+        .links()?
+        .into_iter()
+        .map(|link| Ok((layout.target(&link)?, link)))
+        .collect::<Result<Vec<_>>>()?;
+    let service = crate::service_cli::owned_for_lifecycle(&layout.base)?;
+    let service_version = if service {
+        crate::service_cli::owned_version(&layout.base)?
+    } else {
+        None
+    };
+    let mut current = vec![VERSION];
+    current.extend(service_version.as_deref());
+    current.extend(
+        links
+            .iter()
+            .filter_map(|(target, _)| target.as_ref()?.parent()?.file_name()?.to_str()),
+    );
+    if !opts.downgrade
+        && let Some(newest) = current.iter().max_by(|a, b| version_cmp(a, b))
+        && version_cmp(&v, newest) == Ordering::Less
+    {
+        return Err(format!("t3@{v} is older than the installed {newest}. Pass --allow-downgrade to install it anyway.").into());
+    }
+    if current.iter().all(|&n| n == v) {
+        println!("t3 is already on {v} ({channel}).");
+        return Ok(());
+    }
+    if channel == "preview" && opts.channel.is_none() && !confirm("Install the preview build?")? {
+        return Ok(());
+    }
+    let target = download(
+        layout,
+        &v,
+        source.unwrap_or("https://github.com/pingdotgg/t3code/releases/download"),
+        if source.is_none() {
+            token.as_deref()
+        } else {
+            None
+        },
+        mirror.is_some(),
+    )?;
+    let db = crate::policy_cli::state_directory(layout.base.to_str()).join("statev2.sqlite");
+    let output = Command::new(&target)
+        .arg("__service-preflight")
+        .arg("--database-path")
+        .arg(db)
+        .args(["--launcher-protocol", "4"])
+        .output()?;
+    let outcome: Value = serde_json::from_slice(&output.stdout)?;
+    if !output.status.success() || outcome["status"] != "ready" || outcome["version"] != v {
+        return Err(outcome["reason"]
+            .as_str()
+            .unwrap_or("Release preflight failed.")
+            .into());
+    }
+    let restart = service
+        && service_version.as_deref() != Some(&v)
+        && (yes
+            || (io::stdin().is_terminal()
+                && io::stdout().is_terminal()
+                && confirm("Restart the background service and interrupt active sessions?")?));
+    let mut switched = Vec::new();
+    let activation = (|| -> Result<()> {
+        for (old, link) in &links {
+            if let Some(old) = old {
+                layout.link(link, &target)?;
+                switched.push((link, old));
+            }
+        }
+        if service && service_version.as_deref() != Some(&v) {
+            crate::service_cli::activate_native(&layout.base, &v, restart)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = activation {
+        for (link, old) in switched.into_iter().rev() {
+            if layout.target(link)?.as_ref() == Some(&target) {
+                layout.link(link, old)?
+            }
+        }
+        return Err(e);
+    }
+    if service && !restart && service_version.as_deref() != Some(&v) {
+        println!(
+            "The running service keeps its current version until you run `t3 service restart`."
+        );
+    }
+    println!("Standalone t3 {v} is available at {}.", target.display());
+    Ok(())
+}

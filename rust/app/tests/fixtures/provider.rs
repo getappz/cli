@@ -1,0 +1,148 @@
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    process::Command,
+    thread,
+    time::Duration,
+};
+const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args == ["descendant"] {
+        thread::sleep(Duration::from_secs(2));
+        fs::write("orphan", "uncontained").unwrap();
+        return;
+    }
+    let mut prompt = String::new();
+    io::stdin().read_to_string(&mut prompt).unwrap();
+    if let Some(path) = prompt.strip_prefix("[Attached file \"notes.TXT\" is saved at: \"")
+        .and_then(|path| path.strip_suffix("\"]"))
+    {
+        assert_eq!(fs::read(path.replace("\\\\", "\\")).unwrap(), b"fixture document contents\n");
+        prompt = if args[0] == "exec" { "fixture file launch" } else { "fixture continuation" }.into();
+    }
+    if let Some(file) = prompt.strip_prefix("fixture document extraction\n\n[Attached file \"notes.pdf\" is saved at: \"")
+        .or_else(|| prompt.strip_prefix("fixture document extraction\n\n[Attached file \"notes.docx\" is saved at: \""))
+        .or_else(|| prompt.strip_prefix("fixture document extraction\n\n[Attached file \"notes.ipynb\" is saved at: \""))
+    {
+        let (original, extracted) = file.strip_suffix("\")]").unwrap().split_once("\" (text extracted to: \"").unwrap();
+        let original = original.replace("\\\\", "\\");
+        let extracted = extracted.replace("\\\\", "\\");
+        assert_eq!(extracted, format!("{original}.txt"));
+        let text = fs::read_to_string(extracted).unwrap();
+        assert!(text.contains("T3 document sidecar fixture"));
+        if original.ends_with(".ipynb") {
+            assert!(text.contains("## Cell 2 (code)"));
+            assert!(text.contains("print(42)"));
+            assert!(text.contains("\n42\n"));
+            assert!(text.contains("image preview"));
+            assert!(text.contains("ValueError: bad input"));
+            assert!(text.contains("traceback frame"));
+            assert!(!text.contains("binary-image-marker"));
+        }
+        prompt = "fixture continuation".into();
+    }
+    if let Some(file) = prompt.strip_prefix("fixture damaged document\n\n[Attached file \"notes.pdf\" is saved at: \"") {
+        assert!(!file.contains("text extracted to:"));
+        let original = file.strip_suffix("\"]").unwrap().replace("\\\\", "\\");
+        assert_eq!(fs::read(original).unwrap(), b"%PDF-1.4\nnot a complete document");
+        prompt = "fixture continuation".into();
+    }
+    if args.windows(2).any(|pair| pair == ["--input-format", "stream-json"]) {
+        let resumed = args.windows(2).any(|pair| pair == ["--resume", SESSION]);
+        let text = if resumed { "" } else { r#",{"type":"text","text":"fixture Claude image launch"}"# };
+        let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA1cAAAAASUVORK5CYII=";
+        assert_eq!(prompt, format!(concat!(
+            r#"{{"type":"user","message":{{"role":"user","content":["#,
+            r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}{}"#,
+            r#"]}},"parent_tool_use_id":null}}"#, "\n"), image, text));
+        prompt = if resumed { "fixture continuation" } else { "fixture Claude image launch" }.into();
+    }
+    assert!(prompt.starts_with("fixture ") || prompt.is_empty());
+    assert!(std::path::Path::new("workspace").is_file());
+    assert!(prompt.is_empty() || !args.iter().any(|a| a == &prompt));
+    if prompt == "fixture cancellation" {
+        Command::new(env::current_exe().unwrap())
+            .arg("descendant")
+            .spawn()
+            .unwrap();
+        fs::write("started", "yes").unwrap();
+        thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    if prompt == "fixture malformed" {
+        println!("malformed");
+        return;
+    }
+    if prompt == "fixture held" {
+        fs::write("held-started", "started").unwrap();
+        thread::sleep(Duration::from_secs(10));
+        panic!("fixture provider was not stopped");
+    }
+    if args[0] == "exec" {
+        assert!(args.windows(2).any(|a| a == ["--sandbox", "read-only"]));
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["-c", "approval_policy=\"never\""])
+        );
+        assert!(args.iter().any(|a| a == "--json"));
+        if let Some(image) = args.iter().position(|arg| arg == "--image") {
+            assert_eq!(args[image - 1], if prompt.is_empty() { "" } else { "-" });
+        } else {
+            assert_eq!(args.last().unwrap(), "-");
+        }
+        if prompt == "fixture continuation" {
+            assert!(args.windows(2).any(|a| a == ["resume", SESSION]));
+        }
+        if prompt == "fixture switched model" {
+            assert!(args.windows(2).any(|a| a == ["resume", SESSION]));
+            assert!(args.windows(2).any(|a| a == ["--model", "fixture-next-model"]));
+        }
+        if let Some(path) = prompt.strip_prefix("fixture edited message\n\n[Attached file \"edit.txt\" is saved at: \"") {
+            assert!(args.windows(2).any(|a| a == ["--model", "fixture-edited-model"]));
+            let image = args.windows(2).find(|pair| pair[0] == "--image").unwrap();
+            assert!(fs::read(&image[1]).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+            let path = path.strip_suffix("\"]").unwrap().replace("\\\\", "\\");
+            assert_eq!(fs::read(path).unwrap(), b"queued edit attachment");
+        } else {
+            assert!(!prompt.starts_with("fixture edit"));
+        }
+        if prompt == "fixture image launch" || prompt.is_empty() {
+            let image = args.windows(2).find(|pair| pair[0] == "--image").unwrap();
+            assert!(!image[1].contains(','), "Codex splits image arguments at commas");
+            assert!(fs::read(&image[1]).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+            if prompt.is_empty() {
+                assert!(args.windows(2).any(|a| a == ["resume", SESSION]));
+            }
+        }
+        println!(r#"{{"type":"thread.started","thread_id":"{SESSION}"}}"#);
+        println!(
+            r#"{{"type":"item.completed","item":{{"id":"item_0","type":"agent_message","text":"Codex response"}}}}"#
+        );
+        if prompt != "fixture unfinished" {
+            println!(
+                r#"{{"type":"turn.completed","usage":{{"input_tokens":2,"output_tokens":2}}}}"#
+            );
+        }
+    } else {
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--output-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--permission-mode", "manual"])
+        );
+        if prompt == "fixture continuation" {
+            assert!(args.windows(2).any(|a| a == ["--resume", SESSION]));
+        }
+        println!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Claude response"}}]}}}}"#
+        );
+        println!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Claude response","session_id":"{SESSION}"}}"#
+        );
+    }
+    io::stdout().flush().unwrap();
+}

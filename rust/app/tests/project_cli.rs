@@ -1,0 +1,201 @@
+use rusqlite::Connection;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+#[test]
+fn live_project_calls_use_revocable_local_bearer() {
+    use std::{
+        net::TcpListener,
+        process::{Child, Stdio},
+        time::{Duration, Instant},
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempdir().unwrap();
+    let base = home.path();
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_t3"))
+            .args(["serve", "--base-dir"])
+            .arg(base)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--no-browser",
+            ])
+            .env("PATH", "")
+            .env("HOME", base)
+            .env("USERPROFILE", base)
+            .env("T3CODE_HOME", base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let end = Instant::now() + Duration::from_secs(25);
+    while !base.join("userdata/server-runtime.json").exists() {
+        assert!(Instant::now() < end && server.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(30))
+    }
+    let workspace = base.join("live");
+    fs::create_dir(&workspace).unwrap();
+    let path = workspace.to_str().unwrap();
+    ok(run(base, &["add", path]));
+    ok(run(base, &["rename", path, "Live"]));
+    ok(run(base, &["remove", path]));
+    let db = Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM auth_sessions WHERE subject='cli' AND revoked_at IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+}
+#[test]
+fn force_records_thread_cancellations_and_cleanup_before_parent() {
+    let home = tempdir().unwrap();
+    let base = home.path();
+    let root = base.join("force");
+    fs::create_dir(&root).unwrap();
+    ok(run(base, &["add", root.to_str().unwrap()]));
+    let db = Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
+    let id: String = db
+        .query_row("SELECT project_id FROM projection_projects", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json,provider_instance_id) VALUES('th',?1,'Example','codex','full-access','default','2026-01-01','2026-01-01',json_object('id','th','projectId',?1,'providerInstanceId','codex'),'codex')",[&id]).unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json,provider_instance_id) VALUES ('run','th',0,'codex','running','2026-01-01','{\"id\":\"run\",\"status\":\"running\",\"providerInstanceId\":\"codex\"}','codex')",[]).unwrap();
+    assert!(!run(base, &["remove", &id]).status.success());
+    ok(run(base, &["remove", &id, "--force"]));
+    let status: String = db
+        .query_row(
+            "SELECT status FROM orchestration_v2_projection_runs",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "cancelled");
+    let events:String=db.query_row("SELECT group_concat(event_type,',') FROM (SELECT event_type FROM orchestration_events ORDER BY sequence)",[],|r|r.get(0)).unwrap();
+    assert_eq!(
+        events,
+        "project.created,thread.deleted,run.updated,project.deleted"
+    );
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM orchestration_v2_effect_outbox WHERE status='pending' AND thread_id='th'",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+    assert_eq!(db.query_row("SELECT result_sequence FROM orchestration_command_receipts WHERE command_type='thread.delete'",[],|r|r.get::<_,i64>(0)).unwrap(),3)
+}
+fn run(base: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_t3"))
+        .arg("project")
+        .args(args)
+        .env("T3CODE_HOME", base)
+        .env("HOME", base)
+        .env("USERPROFILE", base)
+        .env("PATH", "")
+        .output()
+        .unwrap()
+}
+fn ok(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+#[test]
+fn add_rename_restore_and_remove_use_original_events_and_receipts() {
+    let home = tempdir().unwrap();
+    let base = home.path();
+    let workspace = base.join("workspace");
+    let extra = base.join("external");
+    fs::create_dir_all(workspace.join("packages/inside/.git")).unwrap();
+    fs::create_dir(&extra).unwrap();
+    let path = workspace.to_str().unwrap();
+    let track = extra.to_str().unwrap();
+    let output = ok(run(
+        base,
+        &["add", path, "--track", track, "--title", "  Sample "],
+    ));
+    assert!(
+        output.contains("It also covers 2 other folders."),
+        "{output}"
+    );
+    let db = Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
+    let (id, raw): (String, String) = db
+        .query_row(
+            "SELECT project_id,tracked_folders_json FROM projection_projects",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let folders: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(folders[0]["discovered"], true);
+    assert_eq!(folders[1]["path"], track);
+    assert!(!run(base, &["add", path]).status.success());
+    assert!(ok(run(base, &["rename", &id, "New title"])).contains("to New title."));
+    assert!(ok(run(base, &["rename", path, "New title"])).contains("already named"));
+    db.execute("UPDATE projection_projects SET archived_at=updated_at", [])
+        .unwrap();
+    assert!(ok(run(base, &["add", path])).contains("Unarchived project"));
+    assert!(ok(run(base, &["remove", &id])).contains("Removed project"));
+    assert!(!run(base, &["rename", &id, "gone"]).status.success());
+    let events:Vec<(String,i64,String)>=db.prepare("SELECT e.event_type, e.stream_version,r.command_type FROM orchestration_events e JOIN orchestration_command_receipts r ON r.result_sequence=e.sequence AND r.command_id=e.command_id WHERE application_event_version=2 ORDER BY sequence").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(
+        events,
+        vec![
+            ("project.created".into(), 0, "project.create".into()),
+            (
+                "project.meta-updated".into(),
+                1,
+                "project.meta.update".into()
+            ),
+            (
+                "project.meta-updated".into(),
+                2,
+                "project.meta.update".into()
+            ),
+            ("project.deleted".into(), 3, "project.delete".into())
+        ]
+    );
+}
+#[test]
+fn no_changes_commit_after_rejected_tracking_or_failed_event() {
+    let home = tempdir().unwrap();
+    let workspace = home.path().join("repo");
+    fs::create_dir(&workspace).unwrap();
+    let path = workspace.to_str().unwrap();
+    assert!(
+        !run(home.path(), &["add", path, "--track", path])
+            .status
+            .success()
+    );
+    let db = Connection::open(home.path().join("userdata/statev2.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON orchestration_events BEGIN SELECT RAISE(ABORT,'forced test error'); END;").unwrap();
+    assert!(!run(home.path(), &["add", path]).status.success());
+    for table in [
+        "projection_projects",
+        "orchestration_events",
+        "orchestration_command_receipts",
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        )
+    }
+}

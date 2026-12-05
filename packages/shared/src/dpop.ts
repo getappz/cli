@@ -120,15 +120,24 @@ function publicKeyBytesFromJwk(jwk: DpopPublicJwkType): Uint8Array {
   return publicKey;
 }
 
-export function verifyDpopProof(input: {
-  readonly proof: string | null | undefined;
-  readonly method: string;
-  readonly url: string;
-  readonly nowEpochSeconds: number;
-  readonly expectedThumbprint?: string;
-  readonly expectedAccessToken?: string;
-  readonly maxAgeSeconds?: number;
-}): DpopVerificationResult {
+export type DpopSignatureVerifier = (
+  signature: Uint8Array,
+  digest: Uint8Array,
+  publicKey: Uint8Array,
+) => boolean | null | undefined;
+
+export function verifyDpopProof(
+  input: {
+    readonly proof: string | null | undefined;
+    readonly method: string;
+    readonly url: string;
+    readonly nowEpochSeconds: number;
+    readonly expectedThumbprint?: string;
+    readonly expectedAccessToken?: string;
+    readonly maxAgeSeconds?: number;
+  },
+  verifySignature?: DpopSignatureVerifier,
+): DpopVerificationResult {
   if (!input.proof?.trim()) {
     return { ok: false, code: "missing_proof", reason: "Missing DPoP proof." };
   }
@@ -172,15 +181,13 @@ export function verifyDpopProof(input: {
 
     const signature = base64UrlToBytes(parts[2]);
     const signatureInputHash = sha256(new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
-    const verified = p256.verify(
-      signature,
-      signatureInputHash,
-      publicKeyBytesFromJwk(header.value.jwk),
-      {
+    const publicKey = publicKeyBytesFromJwk(header.value.jwk);
+    const verified =
+      verifySignature?.(signature, signatureInputHash, publicKey) ??
+      p256.verify(signature, signatureInputHash, publicKey, {
         prehash: false,
         format: "compact",
-      },
-    );
+      });
     if (!verified) {
       return { ok: false, code: "invalid_signature", reason: "Invalid DPoP signature." };
     }

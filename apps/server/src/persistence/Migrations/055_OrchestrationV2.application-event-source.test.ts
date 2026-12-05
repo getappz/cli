@@ -3,10 +3,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { runMigrations } from "../Migrations.ts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { layerMigrationDatabase, runMigrations } from "../testkit/migrationDatabase.ts";
 
-const layer = it.layer(Layer.mergeAll(NodeSqliteClient.layer({ filename: ":memory:" })));
+const layer = it.layer(Layer.mergeAll(layerMigrationDatabase));
 
 layer("055_OrchestrationV2 application event source", (it) => {
   it.effect("baselines current V1 project state in the shared event log", () =>

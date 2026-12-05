@@ -1,5 +1,6 @@
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createConnection, createServer } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -52,6 +53,19 @@ reservation.close();
 await once(reservation, "close");
 
 const args = ["serve", "--host", host, "--port", String(port), "--no-browser"];
+const configFile = process.env.T3CODE_MIGRATION_SESSION_CONFIG_FILE;
+if (configFile && process.env.T3CODE_BOOTSTRAP_FD === undefined) {
+  writeFileSync(
+    configFile,
+    JSON.stringify({
+      mode: process.env.T3CODE_MODE ?? "web",
+      host,
+      port,
+      stateDir: join(process.env.T3CODE_HOME, "userdata"),
+      development: Boolean(testToken) || process.env.VITE_DEV_SERVER_URL !== undefined,
+    }),
+  );
+}
 if (testToken) {
   process.env.T3CODE_DEV_AUTH_TOKEN = testToken;
   args.push("--dev-url", testDevUrl);

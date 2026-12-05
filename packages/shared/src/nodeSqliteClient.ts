@@ -1,4 +1,7 @@
-import * as NodeSqlite from "node:sqlite";
+import * as HostProcess from "./HostProcess.ts";
+import { NativeSqliteWorker } from "./nativeSqliteWorker.ts";
+import type * as NodeSqlite from "node:sqlite";
+import { openNodeSqlite } from "./openNodeSqlite.ts";
 import * as NodeUtil from "node:util";
 import * as NodeWorkerThreads from "node:worker_threads";
 
@@ -32,6 +35,7 @@ const ATTR_DB_SYSTEM_NAME = "db.system.name";
 export interface SqliteClientConfig {
   readonly filename: string;
   readonly readonly?: boolean | undefined;
+  readonly busyTimeoutMs?: number | undefined;
   readonly spanAttributes?: Record<string, unknown> | undefined;
   /** Ignored for in-memory databases, which cannot share a second connection. */
   readonly readerWorker?: boolean | undefined;
@@ -360,6 +364,8 @@ const READER_RETRY_MAX_DELAY = Duration.minutes(1);
 // Bind transactions to one worker; fail after its exit instead of resuming outside the transaction on a replacement.
 const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly filename: string;
+  readonly nativeCli?: string | undefined;
+  readonly busyTimeoutMs?: number | undefined;
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
   readonly onReply?: () => void;
@@ -368,7 +374,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   const readOnly = options.readOnly;
   let current:
     | {
-        readonly worker: NodeWorkerThreads.Worker;
+        readonly worker: NodeWorkerThreads.Worker | NativeSqliteWorker;
         readonly connection: Connection;
         readonly started: Promise<WorkerStartup>;
       }
@@ -380,16 +386,18 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   let writerStopped: string | undefined;
 
   const start = () => {
-    const worker = new NodeWorkerThreads.Worker(workerSource, {
-      eval: true,
-      workerData: {
-        filename: options.filename,
-        readOnly,
-        requireWal: options.role === "reader",
-        allowExtension: false,
-        prepareCacheSize: 200,
-      },
-    });
+    const worker = options.nativeCli
+      ? new NativeSqliteWorker(options.nativeCli, options.filename, options.role, readOnly, options.busyTimeoutMs)
+      : new NodeWorkerThreads.Worker(workerSource, {
+          eval: true,
+          workerData: {
+            filename: options.filename,
+            readOnly,
+            requireWal: options.role === "reader",
+            allowExtension: false,
+            prepareCacheSize: 200,
+          },
+        });
     let announce: (startup: WorkerStartup) => void = () => {};
     const started = new Promise<WorkerStartup>((resolve) => {
       announce = resolve;
@@ -458,7 +466,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         }
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
         const reply = Effect.callback<ReadonlyArray<any>, SqlError>((resume) => {
-          const id = nextRequestId++;
+          const id = nextRequestId++ >>> 0;
           const received = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
           pending.set(id, {
             endsTransaction,
@@ -488,7 +496,16 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock
         // must not move on while the worker is still applying it. Reads stay cancellable.
-        return options.role === "writer" ? Effect.uninterruptible(reply) : reply;
+        if (options.role === "writer") return Effect.uninterruptible(reply);
+        if (!(worker instanceof NativeSqliteWorker)) return reply;
+        return reply.pipe(
+          Effect.onInterrupt(() =>
+            Effect.promise(async () => {
+              if (current?.worker === worker) current = undefined;
+              await worker.terminate();
+            }),
+          ),
+        );
       });
 
     const connection = identity<Connection>({
@@ -556,7 +573,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     }),
   );
 
-  const retire = (worker: NodeWorkerThreads.Worker) => {
+  const retire = (worker: NodeWorkerThreads.Worker | NativeSqliteWorker) => {
     if (current?.worker === worker) current = undefined;
     void worker.terminate();
   };
@@ -614,8 +631,17 @@ const startFailure = (error: SqlError) => {
 
 // A reader that cannot start turns off the whole pool, so routing never picks a dead slot, until
 // one background retry starts it again.
-const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavailable: boolean }) {
-  const acquire = yield* makeWorkerConnection({ filename, role: "reader", readOnly: true });
+const makeReader = Effect.fnUntraced(function* (
+  filename: string,
+  pool: { unavailable: boolean },
+  nativeCli?: string,
+) {
+  const acquire = yield* makeWorkerConnection({
+    filename,
+    role: "reader",
+    readOnly: true,
+    nativeCli,
+  });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
 
@@ -715,7 +741,7 @@ parentPort.on("message", () => run(false));
 `;
 
 const sqliteVersion = () => {
-  const db = new NodeSqlite.DatabaseSync(":memory:");
+  const db = openNodeSqlite(":memory:");
   try {
     return String(db.prepare("SELECT sqlite_version() AS version").get()?.version);
   } finally {
@@ -784,17 +810,18 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
 const make = Effect.fn("makeWithDatabase")(function* (
   options: SqliteClientConfig,
 ): Effect.fn.Return<Client.SqlClient, SqlError, Scope.Scope | Reactivity.Reactivity> {
-  yield* checkNodeSqliteCompat();
-
   const compiler = Statement.makeCompilerSqlite();
   const isFileDatabase = options.filename !== ":memory:" && options.filename !== "";
+  const nativeCli = (yield* HostProcess.Environment).T3CODE_RUST_SQLITE_WORKER;
+  if (!nativeCli) yield* checkNodeSqliteCompat();
 
   const makeConnection = Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const db = yield* Effect.try({
       try: () =>
-        new NodeSqlite.DatabaseSync(options.filename, {
+        openNodeSqlite(options.filename, {
           readOnly: options.readonly ?? false,
+          ...(options.busyTimeoutMs === undefined ? {} : { timeout: options.busyTimeoutMs }),
           allowExtension: false,
         }),
       catch: (cause) =>
@@ -927,20 +954,22 @@ const make = Effect.fn("makeWithDatabase")(function* (
   });
 
   const semaphore = yield* Semaphore.make(1);
-  const writerWorker = options.writerWorker === true && isFileDatabase;
+  const writerWorker = Boolean(nativeCli) || (isFileDatabase && options.writerWorker === true);
   let checkpointAfterWrite: (() => void) | undefined;
   const writerConnection: Effect.Effect<Connection, SqlError> = writerWorker
     ? yield* makeWorkerConnection({
         filename: options.filename,
         role: "writer",
+        nativeCli,
         readOnly: options.readonly ?? false,
+        busyTimeoutMs: options.busyTimeoutMs,
         onReply: () => checkpointAfterWrite?.(),
       })
     : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
-  if (writerWorker && options.readonly !== true) {
+  if (writerWorker && options.readonly !== true && !nativeCli) {
     checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
@@ -955,7 +984,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     options.readerWorker && isFileDatabase
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
           Effect.map(
-            Effect.all([makeReader(options.filename, readerPool), Semaphore.make(1)]),
+            Effect.all([makeReader(options.filename, readerPool, nativeCli), Semaphore.make(1)]),
             ([acquire, lock]) => ({
               acquire,
               lock,
@@ -1112,7 +1141,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   );
 
   const client = yield* Client.make({
-    driver: "node:sqlite",
+    driver: nativeCli ? "rusqlite" : "node:sqlite",
     acquirer: transactionAcquirer,
     borrower,
     compiler,

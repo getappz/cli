@@ -303,6 +303,7 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
 
 const makeEventStore = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const nativeReplay = sql.driver === "rusqlite";
   const committedEvents = yield* PubSub.unbounded<ApplicationStoredEvent>();
   const promptHints = new Map<string, number>();
   const restoredPayloadJson = sql`CASE
@@ -411,8 +412,32 @@ const makeEventStore = Effect.gen(function* () {
     readonly eventType?: OrchestrationV2DomainEvent["type"];
     readonly onlyAgentEvents?: boolean;
     readonly limit: number;
-  }) =>
-    sql<ApplicationEventRow>`
+  }) => {
+    if (nativeReplay) {
+      const fields: string[] = [
+        "T3 REPLAY events",
+        input.onlyAgentEvents ? "agent" : "application",
+      ];
+      const params: Array<string | number> = [
+        input.afterSequence,
+        input.throughSequence ?? Number.MAX_SAFE_INTEGER,
+      ];
+      for (const [name, value] of [
+        ["thread", input.threadId],
+        ["command", input.commandId],
+        ["type", input.eventType],
+      ] as const) {
+        if (value !== undefined) {
+          fields.push(name);
+          params.push(value);
+        }
+      }
+      params.push(input.limit);
+      return sql
+        .unsafe<ApplicationEventRow>(fields.join(" "), params)
+        .pipe(NodeSqliteClient.readOnly);
+    }
+    return sql<ApplicationEventRow>`
       SELECT
         sequence,
         event_id,
@@ -453,6 +478,7 @@ const makeEventStore = Effect.gen(function* () {
       ORDER BY sequence ASC
       LIMIT ${input.limit}
     `.pipe(NodeSqliteClient.readOnly);
+  };
 
   const appendAgentEvents: OrchestrationEventStore["Service"]["appendAgentEvents"] = (input) =>
     Effect.forEach(
@@ -608,11 +634,22 @@ const makeEventStore = Effect.gen(function* () {
   };
 
   const getAgentReplayStats: OrchestrationEventStore["Service"]["getAgentReplayStats"] = (input) =>
-    sql<{
-      readonly eventCount: number;
-      readonly rawPayloadBytes: number;
-      readonly hasCreateEvent: number;
-    }>`
+    (nativeReplay
+      ? sql.unsafe<{
+          readonly eventCount: number;
+          readonly rawPayloadBytes: number;
+          readonly hasCreateEvent: number;
+        }>("T3 REPLAY agent-stats", [
+          input.threadId,
+          input.afterSequence,
+          input.throughSequence,
+          Math.max(0, Math.floor(input.maxEvents)) + 1,
+        ])
+      : sql<{
+          readonly eventCount: number;
+          readonly rawPayloadBytes: number;
+          readonly hasCreateEvent: number;
+        }>`
       SELECT
         COUNT(*) AS "eventCount",
         COALESCE(SUM(octet_length(payload_json)), 0) AS "rawPayloadBytes",
@@ -628,7 +665,8 @@ const makeEventStore = Effect.gen(function* () {
         ORDER BY sequence ASC
         LIMIT ${Math.max(0, Math.floor(input.maxEvents)) + 1}
       )
-    `.pipe(
+    `
+    ).pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.getAgentReplayStats:query")),
       Effect.map((rows) => ({
@@ -639,7 +677,12 @@ const makeEventStore = Effect.gen(function* () {
     );
 
   const getReplayStats: OrchestrationEventStore["Service"]["getReplayStats"] = (input) =>
-    sql<{ readonly eventCount: number; readonly rawPayloadBytes: number }>`
+    (nativeReplay
+      ? sql.unsafe<{ readonly eventCount: number; readonly rawPayloadBytes: number }>(
+          "T3 REPLAY application-stats",
+          [input.afterSequence, input.throughSequence],
+        )
+      : sql<{ readonly eventCount: number; readonly rawPayloadBytes: number }>`
       SELECT
         COUNT(*) AS "eventCount",
         COALESCE(SUM(octet_length(${restoredPayloadJson})), 0) AS "rawPayloadBytes"
@@ -650,7 +693,8 @@ const makeEventStore = Effect.gen(function* () {
           aggregate_kind = 'project'
           OR (application_event_version = 2 AND aggregate_kind = 'thread')
         )
-    `.pipe(
+    `
+    ).pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.getReplayStats:query")),
       Effect.map((rows) => ({
@@ -662,7 +706,12 @@ const makeEventStore = Effect.gen(function* () {
   const latestAgentSequence: OrchestrationEventStore["Service"]["latestAgentSequence"] = (
     threadId,
   ) =>
-    sql<{ readonly sequence: number | null }>`
+    (nativeReplay
+      ? sql.unsafe<{ readonly sequence: number | null }>(
+          threadId === undefined ? "T3 REPLAY latest-agent" : "T3 REPLAY latest-thread",
+          threadId === undefined ? [] : [threadId],
+        )
+      : sql<{ readonly sequence: number | null }>`
       SELECT MAX(sequence) AS sequence
       FROM orchestration_events
       ${
@@ -674,19 +723,24 @@ const makeEventStore = Effect.gen(function* () {
       WHERE application_event_version = 2
         AND aggregate_kind = 'thread'
         ${threadId === undefined ? sql`` : sql`AND stream_id = ${threadId}`}
-    `.pipe(
+    `
+    ).pipe(
       NodeSqliteClient.readOnly,
       Effect.map((rows) => rows[0]?.sequence ?? 0),
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.latestAgentSequence:query")),
     );
 
   // The OR planner otherwise scans every V2 event instead of seeking the final sequence.
-  const latestApplicationSequence = sql<{ readonly sequence: number | null }>`
+  const latestApplicationSequence = (
+    nativeReplay
+      ? sql.unsafe<{ readonly sequence: number | null }>("T3 REPLAY latest-application")
+      : sql<{ readonly sequence: number | null }>`
     SELECT MAX(sequence) AS sequence
     FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
     WHERE aggregate_kind = 'project'
       OR (application_event_version = 2 AND aggregate_kind = 'thread')
-  `.pipe(
+  `
+  ).pipe(
     NodeSqliteClient.readOnly,
     Effect.map((rows) => rows[0]?.sequence ?? 0),
     Effect.mapError(
@@ -694,10 +748,16 @@ const makeEventStore = Effect.gen(function* () {
     ),
   );
 
-  const prunedThroughSequence = sql<{ readonly last_sequence: number }>`
+  const prunedThroughSequence = (
+    nativeReplay
+      ? sql.unsafe<{ readonly last_sequence: number }>("T3 REPLAY pruned-through", [
+          EVENT_LOG_PRUNED_THROUGH,
+        ])
+      : sql<{ readonly last_sequence: number }>`
     SELECT last_sequence FROM orchestration_v2_projection_metadata
     WHERE projection_name = ${EVENT_LOG_PRUNED_THROUGH}
-  `.pipe(
+  `
+  ).pipe(
     NodeSqliteClient.readOnly,
     Effect.map((rows) => rows[0]?.last_sequence ?? 0),
     Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.prunedThroughSequence:query")),

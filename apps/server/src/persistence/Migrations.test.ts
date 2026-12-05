@@ -1,12 +1,12 @@
 import { assert, describe, it } from "@effect/vitest";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { layerMigrationDatabase, runMigrations } from "./testkit/migrationDatabase.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
-import * as Ref from "effect/Ref";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Logger from "effect/Logger";
 import * as Console from "effect/Console";
 import * as NodeUtil from "node:util";
@@ -17,7 +17,7 @@ import {
 } from "@t3tools/shared/databaseMigrationLog";
 import * as DatabaseMigrationProgress from "./DatabaseMigrationProgress.ts";
 
-import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { migrationManifest } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
@@ -55,7 +55,7 @@ describe("runMigrations", () => {
       assert.include(String(exit), "55_OrchestrationV2 (recorded: FutureMainMigration)");
       assert.deepStrictEqual(yield* history, before);
       assert.strictEqual(yield* v2TableCount, 0);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("refuses to start when a later id would skip V2 migrations", () =>
@@ -76,14 +76,14 @@ describe("runMigrations", () => {
       }
       assert.deepStrictEqual(yield* history, before);
       assert.strictEqual(yield* v2TableCount, 0);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("upgrades a database at exactly 54, then rechecks it without a write lock", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations({ toMigrationInclusive: 54 });
-      const current = yield* Ref.make<Progress | null>(null);
+      const current = yield* SubscriptionRef.make<Progress | null>(null);
       const steps: Array<Progress | null> = [];
       const loggedSteps: Array<Progress | null> = [];
       let output = "";
@@ -91,7 +91,7 @@ describe("runMigrations", () => {
       const logger = Logger.make((options) => {
         pretty.log(options);
         if (String(options.message).startsWith(DATABASE_MIGRATION_PROGRESS_MESSAGE)) {
-          steps.push(Ref.getUnsafe(current));
+          steps.push(SubscriptionRef.getUnsafe(current));
           loggedSteps.push(databaseMigrationProgress(output.slice(-4_000)));
         }
       });
@@ -113,14 +113,14 @@ describe("runMigrations", () => {
         v2Migrations.map((_, index) => ({ current: index + 1, total: v2Migrations.length })),
       );
       assert.deepStrictEqual(loggedSteps, steps);
-      assert.isNull(yield* Ref.get(current));
+      assert.isNull(yield* SubscriptionRef.get(current));
       assert.deepStrictEqual(
         yield* runMigrations().pipe(
           Effect.provideService(DatabaseMigrationProgress.DatabaseMigrationProgress, { current }),
         ),
         [],
       );
-      assert.isNull(yield* Ref.get(current));
+      assert.isNull(yield* SubscriptionRef.get(current));
       assert.deepStrictEqual(yield* history, migrationManifest);
       assert.isAbove(yield* v2TableCount, 0);
 
@@ -128,7 +128,7 @@ describe("runMigrations", () => {
       yield* sql`PRAGMA query_only = ON`;
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* history, migrationManifest);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("drops the unused correlation index and keeps correlation values", () =>
@@ -166,7 +166,7 @@ describe("runMigrations", () => {
         SELECT correlation_id FROM orchestration_events WHERE event_id = 'event-1'
       `;
       assert.deepStrictEqual(events, [{ correlation_id: "correlation-1" }]);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect.each([30, 54])("still starts with a site-local migration at id %s", (id) =>
@@ -179,7 +179,7 @@ describe("runMigrations", () => {
 
       assert.deepStrictEqual(yield* runMigrations(), v2Migrations);
       assert.isAbove(yield* v2TableCount, 0);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("only checks V2 migrations within the requested limit", () =>
@@ -201,7 +201,7 @@ describe("runMigrations", () => {
       );
       assert.notInclude(String(exit), "57_ScheduledTaskWebhooks");
       assert.deepStrictEqual(yield* history, before);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("keeps the migrations that finished before a later one failed", () =>
@@ -210,7 +210,7 @@ describe("runMigrations", () => {
       yield* runMigrations({ toMigrationInclusive: 81 });
       yield* sql`CREATE TABLE orchestration_v2_projection_turn_item_counts (thread_id TEXT)`;
 
-      const current = yield* Ref.make<Progress | null>(null);
+      const current = yield* SubscriptionRef.make<Progress | null>(null);
       const exit = yield* Effect.exit(
         runMigrations().pipe(
           Effect.provideService(DatabaseMigrationProgress.DatabaseMigrationProgress, { current }),
@@ -218,12 +218,12 @@ describe("runMigrations", () => {
       );
 
       assert.isTrue(Exit.isFailure(exit));
-      assert.isNull(yield* Ref.get(current));
+      assert.isNull(yield* SubscriptionRef.get(current));
       assert.deepStrictEqual(
         yield* history,
         migrationManifest.filter(([id]) => id <= 84),
       );
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("reapplies peer link migrations whose ledger rows are missing", () =>
@@ -237,7 +237,7 @@ describe("runMigrations", () => {
         migrationManifest.filter(([id]) => id >= 70),
       );
       assert.deepStrictEqual(yield* history, migrationManifest);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 
   it.effect("still starts after a newer build recorded a later V2 migration", () =>
@@ -250,7 +250,7 @@ describe("runMigrations", () => {
       `;
 
       assert.deepStrictEqual(yield* runMigrations(), []);
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(layerMigrationDatabase)),
   );
 });
 

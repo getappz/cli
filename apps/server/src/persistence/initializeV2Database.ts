@@ -1,9 +1,12 @@
+import * as NodeChildProcessSpawner from "@effect/platform-node/NodeChildProcessSpawner";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 export class V2DatabaseImportError extends Schema.TaggedError<V2DatabaseImportError>()(
   "V2DatabaseImportError",
@@ -74,20 +77,39 @@ export const initializeV2Database = Effect.fn("initializeV2Database")(function* 
       prefix: `.v2-import-${process.pid}-`,
     });
     const snapshotPath = path.join(temporaryDirectory, "snapshot.sqlite");
-    yield* Effect.callback<void, V2DatabaseImportError>((resume) => {
-      const fail = (cause: unknown) =>
-        resume(Effect.fail(new V2DatabaseImportError({ sourcePath, destinationPath, cause })));
-      const worker = new NodeWorkerThreads.Worker(snapshotWorkerSource, {
-        eval: true,
-        workerData: { sourcePath, snapshotPath },
+    const cli = (yield* HostProcess.Environment).T3CODE_RUST_V1_SNAPSHOT_CLI;
+    if (cli) {
+      const command = ChildProcess.make(cli, ["__snapshot-v1-database", sourcePath, snapshotPath], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "inherit",
       });
-      worker.once("error", fail);
-      worker.once("exit", (code) =>
-        code === 0 ? resume(Effect.void) : fail(new Error(`Snapshot worker exited with ${code}`)),
-      );
-      // Interruption waits for the worker to exit before the scope removes its directory.
-      return Effect.promise(() => worker.terminate());
-    });
+      const code = yield* Effect.flatMap(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
+        spawner.exitCode(command),
+      ).pipe(Effect.provide(NodeChildProcessSpawner.layer));
+      if (code !== 0) {
+        return yield* new V2DatabaseImportError({
+          sourcePath,
+          destinationPath,
+          cause: new Error(`Snapshot process exited with ${code}`),
+        });
+      }
+    } else {
+      yield* Effect.callback<void, V2DatabaseImportError>((resume) => {
+        const fail = (cause: unknown) =>
+          resume(Effect.fail(new V2DatabaseImportError({ sourcePath, destinationPath, cause })));
+        const worker = new NodeWorkerThreads.Worker(snapshotWorkerSource, {
+          eval: true,
+          workerData: { sourcePath, snapshotPath },
+        });
+        worker.once("error", fail);
+        worker.once("exit", (code) =>
+          code === 0 ? resume(Effect.void) : fail(new Error(`Snapshot worker exited with ${code}`)),
+        );
+        // Interruption waits for the worker to exit before the scope removes its directory.
+        return Effect.promise(() => worker.terminate());
+      });
+    }
     // Publish only a complete snapshot, without replacing an existing V2 database.
     yield* fs.link(snapshotPath, destinationPath).pipe(
       Effect.catchIf(

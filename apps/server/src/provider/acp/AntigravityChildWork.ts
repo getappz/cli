@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- node:sqlite reads the native session database read-only.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeSqlite from "node:sqlite";
+import type * as SqlClient from "effect/sql/SqlClient";
+import { readProviderDatabase } from "@t3tools/shared/providerDatabase";
 import * as NodeURL from "node:url";
 
 import type {
@@ -240,31 +241,27 @@ interface BatchLaunch {
   readonly prompt: string;
 }
 
-const plannerCallIdsAt = (database: NodeSqlite.DatabaseSync, plannerIdx: number) => {
-  const planner = payloadOf(
-    database
-      .prepare(
-        "SELECT step_payload FROM steps WHERE idx = ? AND step_format = 0 AND length(step_payload) <= ?",
-      )
-      .get(plannerIdx, MAX_STEP_BYTES),
-  );
+const plannerCallIdsAt = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, plannerIdx: number) {
+  const [row] = yield* sql`SELECT step_payload FROM steps WHERE idx = ${plannerIdx}
+    AND step_format = 0 AND length(step_payload) <= ${MAX_STEP_BYTES} LIMIT 1`;
+  const planner = payloadOf(row);
   return planner === undefined ? undefined : plannerInvokeCallIds(planner);
-};
+});
 
 /**
  * Auto-approved calls carry `<sessionId>:<plannerStep>`; the record with that planner call's id
  * is the proof. Permission prompts carry a random id, so the launch text must match one record
  * no auto-approved sibling claims, and no sibling may share the text.
  */
-function findInvokeRecord(
-  database: NodeSqlite.DatabaseSync,
+const findInvokeRecord = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
   input: {
     readonly rootSessionId: string;
     readonly nativeTaskId: string;
     readonly launch: BatchLaunch;
     readonly siblings: ReadonlyArray<BatchLaunch & { readonly nativeTaskId: string }>;
   },
-): InvokeRecord | undefined {
+) {
   const plannerIdxOf = (nativeTaskId: string) => {
     const stepId = /^(.+):(\d+)$/.exec(nativeTaskId);
     return stepId === null ? undefined : stepId[1] === input.rootSessionId ? Number(stepId[2]) : -1;
@@ -272,34 +269,33 @@ function findInvokeRecord(
   const plannerIdx = plannerIdxOf(input.nativeTaskId);
   if (plannerIdx !== undefined) {
     if (plannerIdx < 0) return undefined;
-    const callIds = plannerCallIdsAt(database, plannerIdx) ?? [];
+    const callIds = (yield* plannerCallIdsAt(sql, plannerIdx)) ?? [];
     const [callId] = callIds;
     if (callIds.length !== 1) return undefined;
     // The record follows the planner step that issued the call.
-    let rows = 0;
     let bytes = 0;
-    for (const row of database
-      .prepare(
-        // SQLite returns only in-bound payloads, so an oversized row never reaches this process.
-        "SELECT length(step_payload) AS size, CASE WHEN length(step_payload) <= ? THEN step_payload END AS step_payload FROM steps WHERE step_type = ? AND step_format = 0 AND idx > ? ORDER BY idx",
-      )
-      .iterate(MAX_STEP_BYTES, INVOKE_SUBAGENT_STEP_TYPE, plannerIdx)) {
-      const size = row !== null && typeof row === "object" && "size" in row ? Number(row.size) : 0;
-      rows += 1;
-      bytes += size;
-      if (rows > MAX_INVOKE_ROWS || size > MAX_STEP_BYTES || bytes > MAX_SCAN_BYTES)
-        return undefined;
-      const payload = payloadOf(row);
-      const record = payload === undefined ? undefined : decodeInvokeRecord(payload);
-      if (record !== undefined && record.toolCallId === callId) return complete(record);
+    for (let offset = 0; offset < MAX_INVOKE_ROWS; offset += 4) {
+      // A read transaction fixes row positions across these bounded batches.
+      const batch = yield* sql<{size: number; step_payload: Uint8Array | null}>`
+        SELECT length(step_payload) AS size,
+          CASE WHEN length(step_payload) <= ${MAX_STEP_BYTES} THEN step_payload END AS step_payload
+        FROM steps WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE} AND step_format = 0 AND idx > ${plannerIdx}
+        ORDER BY idx LIMIT ${Math.min(4, MAX_INVOKE_ROWS - offset)} OFFSET ${offset}`;
+      for (const row of batch) {
+        bytes += Number(row.size);
+        if (row.size > MAX_STEP_BYTES || bytes > MAX_SCAN_BYTES) return undefined;
+        const payload = payloadOf(row);
+        const record = payload === undefined ? undefined : decodeInvokeRecord(payload);
+        if (record !== undefined && record.toolCallId === callId) return complete(record);
+      }
+      if (batch.length < 4) break;
     }
     return undefined;
   }
-  const totals = database
-    .prepare(
-      "SELECT count(*) AS rows, coalesce(sum(length(step_payload)), 0) AS bytes, coalesce(max(length(step_payload)), 0) AS largest, sum(step_format != 0) AS other FROM steps WHERE step_type = ?",
-    )
-    .get(INVOKE_SUBAGENT_STEP_TYPE);
+  const [totals] = yield* sql<Record<string, number | null>>`
+    SELECT count(*) AS rows, coalesce(sum(length(step_payload)), 0) AS bytes,
+      coalesce(max(length(step_payload)), 0) AS largest, sum(step_format != 0) AS other
+    FROM steps WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE}`;
   const total = (key: string) =>
     totals !== undefined && key in totals ? Number(totals[key as keyof typeof totals] ?? 0) : 0;
   const sameText = (launch: BatchLaunch) =>
@@ -329,14 +325,12 @@ function findInvokeRecord(
       continue;
     }
     if (idx < 0) continue;
-    const callIds = plannerCallIdsAt(database, idx);
+    const callIds = yield* plannerCallIdsAt(sql, idx);
     if (callIds === undefined || callIds.length === 0) return undefined;
     for (const callId of callIds) claimed.add(callId);
   }
   const matches: Array<InvokeRecord> = [];
-  for (const row of database
-    .prepare("SELECT step_payload FROM steps WHERE step_type = ? ORDER BY idx")
-    .iterate(INVOKE_SUBAGENT_STEP_TYPE)) {
+  for (const row of yield* sql`SELECT step_payload FROM steps WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE} ORDER BY idx`) {
     const payload = payloadOf(row);
     const record = payload === undefined ? undefined : decodeInvokeRecord(payload);
     // An unreadable record could be an identical launch, so uniqueness is unproven.
@@ -355,7 +349,7 @@ function findInvokeRecord(
   }
   const [match] = matches;
   return matches.length === 1 && match !== undefined ? complete(match) : undefined;
-}
+});
 
 const complete = (record: InvokeRecord) =>
   record.launches.length === record.children.length && record.children.length <= MAX_CHILDREN
@@ -1051,12 +1045,7 @@ async function resolveAntigravityInvokeRecord(
     )
   )?.path;
   if (databasePath === undefined) return undefined;
-  const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-  try {
-    return findInvokeRecord(database, input);
-  } finally {
-    database.close();
-  }
+  return Effect.runPromise(readProviderDatabase(databasePath, 0, (sql) => findInvokeRecord(sql, input)));
 }
 
 /**

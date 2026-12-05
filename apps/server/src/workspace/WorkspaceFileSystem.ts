@@ -27,6 +27,11 @@ import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
+import {
+  readWorkspaceFileWithRust,
+  readWorkspaceMetadataWithRust,
+  writeWorkspaceFileWithRust,
+} from "../assets/assetByteRangeNative.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
@@ -189,6 +194,17 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
+    const nativeMetadata = readWorkspaceMetadataWithRust;
+    if (nativeMetadata && expandedPath.isWellFormed()) {
+      if (yield* isServerInternalPath(expandedPath)) return null;
+      const info = yield* Effect.promise(() =>
+        nativeMetadata(expandedPath, path.extname(expandedPath) === ""),
+      );
+      if (!info) return null;
+      if (info.kind !== "file") return { kind: info.kind };
+      const mimeType = info.header && fileHeaderMimeType(info.header);
+      return { kind: "file", byteLength: info.size, ...(mimeType && { mimeType }) } as const;
+    }
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
@@ -413,6 +429,47 @@ export const make = Effect.gen(function* () {
       });
     }
 
+    const nativeRead = readWorkspaceFileWithRust;
+    if (nativeRead && realTargetPath.isWellFormed()) {
+      const location = {
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: realTargetPath,
+      };
+      const result = yield* Effect.tryPromise({
+        try: () => nativeRead(realTargetPath, PROJECT_READ_FILE_MAX_BYTES),
+        catch: (cause) =>
+          new WorkspaceFileSystemOperationError({
+            ...location,
+            operationPath: realTargetPath,
+            operation: "read",
+            cause,
+          }),
+      });
+      switch (result.status) {
+        case "ok":
+          return {
+            relativePath: target.relativePath,
+            contents: result.text,
+            byteLength: result.size,
+            truncated: result.truncated,
+            ...(target.outsideRoot ? { readOnly: true } : {}),
+          };
+        case "notFile":
+          return yield* new WorkspacePathNotFileError(location);
+        case "binary":
+          return yield* new WorkspaceBinaryFileError(location);
+        default:
+          if (result.status === "missing" && input.allowMissing) return absentResult;
+          return yield* new WorkspaceFileSystemOperationError({
+            ...location,
+            operationPath: realTargetPath,
+            operation: result.status === "missing" ? "open" : result.status,
+            cause: new Error(result.message),
+          });
+      }
+    }
+
     return yield* Effect.acquireUseRelease(
       Effect.tryPromise({
         // Non-blocking opens prevent FIFO hangs before stat rejects them; Windows lacks the flag.
@@ -609,6 +666,26 @@ export const make = Effect.gen(function* () {
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
+    const nativeWrite = writeWorkspaceFileWithRust;
+    if (nativeWrite && realTargetPath.isWellFormed()) {
+      const failed = (operation: "make-directory" | "write-file", cause: unknown) =>
+        new WorkspaceFileSystemOperationError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: realTargetPath,
+          operationPath:
+            operation === "make-directory" ? path.dirname(realTargetPath) : realTargetPath,
+          operation,
+          cause,
+        });
+      const saved = yield* Effect.tryPromise({
+        try: () => nativeWrite(realTargetPath, input.contents.toWellFormed()),
+        catch: (cause) => failed("write-file", cause),
+      });
+      if (saved.operation) return yield* failed(saved.operation, new Error(saved.message));
+      if (!saved.replaced) yield* workspaceEntries.refresh(input.cwd);
+      return { relativePath: target.relativePath };
+    }
     const replacesFile = yield* fileSystem
       .exists(realTargetPath)
       .pipe(Effect.orElseSucceed(() => false));

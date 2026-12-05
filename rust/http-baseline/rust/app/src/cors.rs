@@ -8,24 +8,75 @@ use serde::Deserialize;
 
 const MCP_HTTP_PATH: &str = "/mcp";
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub struct BrowserConfig {
     pub origins: Vec<String>,
-    #[serde(flatten)]
     pub dev_redirect: crate::dev_redirect::DevRedirectConfig,
 }
 
-pub async fn browser_config() -> Option<BrowserConfig> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevServer {
+    url: String,
+    allowed_origins: Vec<String>,
+}
+
+impl DevServer {
+    pub fn browser_config(self) -> Result<BrowserConfig, url::ParseError> {
+        let url = url::Url::parse(&self.url)?;
+        let origin = url.origin().ascii_serialization();
+        let mut origins = vec![
+            origin.clone(),
+            "t3code://app".into(),
+            "t3code-dev://app".into(),
+        ];
+        origins.extend(self.allowed_origins);
+        let dev_redirect = if matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            crate::dev_redirect::DevRedirectConfig {
+                dev_redirect_origin: Some(origin),
+                dev_proxied_path_prefixes: ["/api", "/oauth", "/.well-known", "/ws", "/mcp"]
+                    .map(String::from)
+                    .into(),
+            }
+        } else {
+            Default::default()
+        };
+        Ok(BrowserConfig {
+            origins,
+            dev_redirect,
+        })
+    }
+}
+
+pub fn browser_config() -> Option<BrowserConfig> {
     if !uses_browser_cors() {
         return None;
     }
-    if std::env::var_os("VITE_DEV_SERVER_URL").is_some()
-        || std::env::var_os("T3CODE_MIGRATION_WS_TEST_TOKEN").is_some()
-    {
-        return crate::original::launcher_config("--print-browser-config").await;
+    let url = if std::env::var_os("T3CODE_MIGRATION_WS_TEST_TOKEN").is_some_and(|v| !v.is_empty()) {
+        "http://127.0.0.1:1/dev?source=fixture#ignored".into()
+    } else {
+        match std::env::var("VITE_DEV_SERVER_URL") {
+            Ok(url) => url,
+            Err(std::env::VarError::NotPresent) => return Some(BrowserConfig::default()),
+            Err(_) => return None,
+        }
+    };
+    let extra = std::env::var("T3CODE_DEV_ALLOWED_ORIGINS").unwrap_or_default();
+    let allowed_origins = extra
+        .split(',')
+        .map(|s| s.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    DevServer {
+        url,
+        allowed_origins,
     }
-    Some(BrowserConfig::default())
+    .browser_config()
+    .ok()
 }
 
 pub fn uses_browser_cors() -> bool {
@@ -134,6 +185,48 @@ pub fn apply_browser_origin(
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    #[test]
+    fn dev_origins_and_redirects_follow_url_origin_semantics() {
+        for (url, origin, redirect) in [
+            (
+                "https://DEV.example:443/path?q=1",
+                "https://dev.example",
+                true,
+            ),
+            (
+                "http://user:pass@dev.example:8080/",
+                "http://dev.example:8080",
+                false,
+            ),
+            ("http://[::1]:3000/dev", "http://[::1]:3000", true),
+            ("file:///tmp/index.html", "null", false),
+        ] {
+            let config = DevServer {
+                url: url.into(),
+                allowed_origins: vec!["https://extra.example".into()],
+            }
+            .browser_config()
+            .unwrap();
+            assert_eq!(
+                config.origins,
+                [
+                    origin,
+                    "t3code://app",
+                    "t3code-dev://app",
+                    "https://extra.example"
+                ]
+            );
+            assert_eq!(
+                config.dev_redirect.dev_redirect_origin.as_deref(),
+                redirect.then_some(origin)
+            );
+            assert_eq!(
+                config.dev_redirect.dev_proxied_path_prefixes.is_empty(),
+                !redirect
+            );
+        }
+    }
 
     fn request(method: Method, uri: &str) -> Request {
         Request::builder()

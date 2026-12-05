@@ -25,6 +25,7 @@ import * as Option from "effect/Option";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import { loadRustAddon } from "../rustAddon.ts";
 import type {
   ServerAuthInternalError,
   ServerAuthInvalidCredentialError,
@@ -521,6 +522,17 @@ const WebSocketClaims = Schema.Struct({
 });
 type WebSocketClaims = typeof WebSocketClaims.Type;
 
+const nativeWebSocketTicket = loadRustAddon<{
+  encodeWebSocketClaims(claims: typeof WebSocketClaims.Encoded): string;
+}>(
+  "T3CODE_RUST_WEBSOCKET_TICKET",
+  "RUST_ANYTHING_UNIT_WEBSOCKET_TICKET",
+  ["encodeWebSocketClaims"],
+  "websocket_ticket_rs.node",
+);
+
+const encodeWsClaims = Schema.encodeEffect(WebSocketClaims);
+
 const decodeSessionClaims = Schema.decodeUnknownEffect(Schema.fromJsonString(SessionClaims));
 const decodeWebSocketClaims = Schema.decodeUnknownEffect(Schema.fromJsonString(WebSocketClaims));
 
@@ -561,7 +573,34 @@ const make = Effect.gen(function* () {
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const authSessions = yield* AuthSessions.AuthSessionRepository;
-  const signer = yield* PayloadSigner.fromSecret(
+  const checkRow = Effect.fnUntraced(function* (
+    session: AuthSessionId,
+    mode: "dev" | "signed" | "peer" | "websocket",
+    now: number,
+  ) {
+    const native =
+      authSessions.inspectAuthority &&
+      (yield* authSessions.inspectAuthority({ mode, session, now }));
+    const row = native
+      ? Option.fromUndefinedOr(native.rows[0])
+      : yield* authSessions.getById({ sessionId: session });
+    if (Option.isNone(row)) return { row, state: "missing" as const };
+    if (native && native.state !== "legacy") {
+      if (
+        native.rows.length !== 1 ||
+        !["active", "expired", "revoked"].includes(native.state) ||
+        (native.state === "revoked" && row.value.revokedAt === null)
+      ) {
+        return yield* Effect.die(new Error("Invalid session authority response"));
+      }
+      return { row, state: native.state };
+    }
+    const expired = mode !== "signed" && row.value.expiresAt.epochMilliseconds <= now;
+    if (mode === "websocket" && expired) return { row, state: "expired" as const };
+    if (row.value.revokedAt !== null) return { row, state: "revoked" as const };
+    return { row, state: expired ? ("expired" as const) : ("active" as const) };
+  });
+  const signer = yield* PayloadSigner.fromSessionSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32),
   );
   const connectedSessionsRef = yield* Ref.make(new Map<AuthSessionId, number>());
@@ -826,25 +865,27 @@ const make = Effect.gen(function* () {
   const verify: SessionStore["Service"]["verify"] = Effect.fn("SessionStore.verify")(
     function* (token) {
       if (devAuth?.matches(token)) {
-        const row = yield* authSessions
-          .getById({ sessionId: devAuth.sessionId })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new SessionCredentialVerificationError({ sessionId: devAuth.sessionId, cause }),
-            ),
-          );
+        const observedAt = yield* DateTime.now;
+        const { row, state } = yield* checkRow(
+          devAuth.sessionId,
+          "dev",
+          observedAt.epochMilliseconds,
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new SessionCredentialVerificationError({ sessionId: devAuth.sessionId, cause }),
+          ),
+        );
         if (Option.isNone(row)) {
           return yield* new UnknownSessionTokenError({ sessionId: devAuth.sessionId });
         }
-        if (row.value.revokedAt !== null) {
+        if (state === "revoked" && row.value.revokedAt !== null) {
           return yield* new SessionTokenRevokedError({
             sessionId: devAuth.sessionId,
             revokedAt: row.value.revokedAt,
           });
         }
-        const observedAt = yield* DateTime.now;
-        if (row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds) {
+        if (state === "expired") {
           return yield* new SessionTokenExpiredError({
             sessionId: devAuth.sessionId,
             expiresAt: row.value.expiresAt,
@@ -861,14 +902,15 @@ const make = Effect.gen(function* () {
           scopes: row.value.scopes,
         } satisfies VerifiedSession;
       }
-      const [encodedPayload, signature] = token.split(".");
-      if (!encodedPayload || !signature) {
+      const envelope = yield* signer.openToken(token);
+      if (envelope.status === "Malformed") {
         return yield* new MalformedSessionTokenError({});
       }
 
-      if (!(yield* signer.verify(encodedPayload, signature))) {
+      if (envelope.status !== "Verified") {
         return yield* new InvalidSessionTokenSignatureError({});
       }
+      const encodedPayload = envelope.payload;
 
       const claims = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
         Effect.mapError((cause) => new InvalidSessionTokenPayloadError({ cause })),
@@ -893,26 +935,25 @@ const make = Effect.gen(function* () {
         });
       }
 
-      const row = yield* authSessions
-        .getById({ sessionId: claims.sid })
-        .pipe(
-          Effect.mapError(
-            (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
-          ),
-        );
+      const { row, state } = yield* checkRow(
+        claims.sid,
+        rowHoldsDeadline ? "peer" : "signed",
+        observedAt.epochMilliseconds,
+      ).pipe(
+        Effect.mapError(
+          (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
+        ),
+      );
       if (Option.isNone(row)) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
-      if (row.value.revokedAt !== null) {
+      if (state === "revoked" && row.value.revokedAt !== null) {
         return yield* new SessionTokenRevokedError({
           sessionId: claims.sid,
           revokedAt: row.value.revokedAt,
         });
       }
-      if (
-        rowHoldsDeadline &&
-        row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds
-      ) {
+      if (state === "expired") {
         return yield* new SessionTokenExpiredError({
           sessionId: claims.sid,
           expiresAt: row.value.expiresAt,
@@ -967,13 +1008,14 @@ const make = Effect.gen(function* () {
 
   const renew: SessionStore["Service"]["renew"] = Effect.fn("SessionStore.renew")(
     function* (token, input) {
-      const [encodedPayload, signature] = token.split(".");
-      if (!encodedPayload || !signature) {
+      const envelope = yield* signer.openToken(token);
+      if (envelope.status === "Malformed") {
         return yield* new MalformedSessionTokenError({});
       }
-      if (!(yield* signer.verify(encodedPayload, signature))) {
+      if (envelope.status !== "Verified") {
         return yield* new InvalidSessionTokenSignatureError({});
       }
+      const encodedPayload = envelope.payload;
       const claims = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
         Effect.mapError((cause) => new InvalidSessionTokenPayloadError({ cause })),
       );
@@ -1045,7 +1087,6 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const encodeWsClaims = Schema.encodeEffect(Schema.fromJsonString(WebSocketClaims));
   const issueWebSocketToken: SessionStore["Service"]["issueWebSocketToken"] = Effect.fn(
     "SessionStore.issueWebSocketToken",
   )(function* (sessionId, input) {
@@ -1063,7 +1104,15 @@ const make = Effect.gen(function* () {
       exp: expiresAt.epochMilliseconds,
     };
     const encodedPayload = yield* encodeWsClaims(claims).pipe(
-      Effect.map(base64UrlEncode),
+      Effect.map((valid) =>
+        nativeWebSocketTicket &&
+        valid.sid.isWellFormed() &&
+        (valid.jkt?.isWellFormed() ?? true) &&
+        Number.isSafeInteger(valid.iat) &&
+        Number.isSafeInteger(valid.exp)
+          ? nativeWebSocketTicket.encodeWebSocketClaims(valid)
+          : base64UrlEncode(JSON.stringify(valid)),
+      ),
       Effect.mapError(
         (cause) =>
           new WebSocketTokenIssueError({
@@ -1086,14 +1135,15 @@ const make = Effect.gen(function* () {
   const verifyWebSocketToken: SessionStore["Service"]["verifyWebSocketToken"] = Effect.fn(
     "SessionStore.verifyWebSocketToken",
   )(function* (token) {
-    const [encodedPayload, signature] = token.split(".");
-    if (!encodedPayload || !signature) {
+    const envelope = yield* signer.openToken(token);
+    if (envelope.status === "Malformed") {
       return yield* new MalformedWebSocketTokenError({});
     }
 
-    if (!(yield* signer.verify(encodedPayload, signature))) {
+    if (envelope.status !== "Verified") {
       return yield* new InvalidWebSocketTokenSignatureError({});
     }
+    const encodedPayload = envelope.payload;
 
     const claims = yield* decodeWebSocketClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
       Effect.mapError((cause) => new InvalidWebSocketTokenPayloadError({ cause })),
@@ -1118,24 +1168,26 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const row = yield* authSessions
-      .getById({ sessionId: claims.sid })
-      .pipe(
-        Effect.mapError(
-          (cause) => new WebSocketTokenVerificationError({ sessionId: claims.sid, cause }),
-        ),
-      );
+    const { row, state } = yield* checkRow(
+      claims.sid,
+      "websocket",
+      observedAt.epochMilliseconds,
+    ).pipe(
+      Effect.mapError(
+        (cause) => new WebSocketTokenVerificationError({ sessionId: claims.sid, cause }),
+      ),
+    );
     if (Option.isNone(row)) {
       return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
     }
-    if (row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds) {
+    if (state === "expired") {
       return yield* new WebSocketSessionExpiredError({
         sessionId: claims.sid,
         expiresAt: row.value.expiresAt,
         observedAt,
       });
     }
-    if (row.value.revokedAt !== null) {
+    if (state === "revoked" && row.value.revokedAt !== null) {
       return yield* new WebSocketSessionRevokedError({
         sessionId: claims.sid,
         revokedAt: row.value.revokedAt,
@@ -1299,6 +1351,47 @@ const make = Effect.gen(function* () {
         });
         let current = original.value;
         while (true) {
+          if (authSessions.inspectAuthority) {
+            const candidate =
+              renewalKey === undefined ? undefined : latestSessionByProofKey.get(renewalKey);
+            const observedAt = yield* DateTime.now;
+            const result = yield* authSessions
+              .inspectAuthority({
+                mode: "watch",
+                chain,
+                subject: original.value.subject,
+                scopes: original.value.scopes,
+                ...(candidate === undefined ? {} : { successor: candidate }),
+                now: observedAt.epochMilliseconds,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) => new SessionCredentialVerificationError({ sessionId, cause }),
+                ),
+              );
+            if (result.state === "wait" && result.deadline !== undefined) {
+              const delay = result.deadline - (yield* DateTime.now).epochMilliseconds;
+              if (delay > 0)
+                yield* Effect.raceFirst(nextRemoval, Effect.sleep(Duration.millis(delay)));
+              continue;
+            }
+            if (result.state === "closed") return;
+            if (result.state === "successor" || result.state === "expired") {
+              // Issuance may have changed the process-local key mapping during the DB read.
+              if (renewalKey !== undefined && latestSessionByProofKey.get(renewalKey) !== candidate)
+                continue;
+              if (
+                result.state === "expired" ||
+                candidate === undefined ||
+                chain.includes(candidate)
+              )
+                return;
+              chain.push(candidate);
+              continue;
+            }
+            if (result.state !== "legacy")
+              return yield* new SessionCredentialVerificationError({sessionId, cause: new Error("Invalid session watch response")});
+          }
           const rows = yield* Effect.forEach(chain, readRow);
           if (rows.some((row) => Option.isNone(row) || row.value.revokedAt !== null)) return;
           // Renewal moves a session's expiry in place, so the snapshot can be stale.

@@ -6,6 +6,7 @@ const native = loadRustAddon<typeof legacy>(
   "T3CODE_RUST_GIT_PATCH_PATH",
   "RUST_ANYTHING_UNIT_GITPATCHPATH",
   ["quoteGitPatchPath", "unquoteGitPatchPath"],
+  "gitpatchpath_rs.node",
 );
 
 export function quoteGitPatchPath(path: string): string {

@@ -19,11 +19,13 @@ use serde::Deserialize;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
-use crate::original::{self, Original};
+use crate::original::Original;
 
 // Use the same weak comparison as the Node asset addon.
 #[path = "../../../../asset-byte-range-rs/src/http_validators.rs"]
 mod http_validators;
+#[path = "../../../../asset-byte-range-rs/src/manifest.rs"]
+mod manifest;
 
 const INDEX_HTML: &str = "index.html";
 const HTML_MIME: &str = "text/html; charset=utf-8";
@@ -51,8 +53,70 @@ impl StaticAssets {
         if Self::uses_original() {
             return None;
         }
-        let build = original::launcher_config("--print-static-build").await?;
-        Self::from_build(original, build).await
+        let repo = Path::new(crate::original::ROOT).join("../..");
+        for relative in ["apps/server/src/client", "apps/web/dist"] {
+            let root = repo.join(relative);
+            if fs::try_exists(root.join(INDEX_HTML)).await.unwrap_or(false) {
+                return Self::from_directory(original, root).await;
+            }
+        }
+        None
+    }
+
+    pub async fn from_directory(original: Original, root: PathBuf) -> Option<Arc<Self>> {
+        if Self::uses_original() {
+            return None;
+        }
+        let source = fs::read_to_string(root.join(".vite/manifest.json"))
+            .await
+            .ok();
+        let files = source
+            .as_deref()
+            .and_then(manifest::paths)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|path| {
+                let mime = asset_mime(&path)?;
+                Some((path, mime.to_owned()))
+            })
+            .collect();
+        let unlisted_types = [
+            ("js", "text/javascript"),
+            ("css", "text/css"),
+            ("svg", "image/svg+xml"),
+        ]
+        .map(|(ext, mime)| (ext.to_owned(), mime.to_owned()))
+        .into();
+        let public_files = [
+            ".well-known/apple-app-site-association.json",
+            ".well-known/assetlinks.json",
+            "apple-touch-icon.png",
+            "epub-preview.html",
+            "favicon-16x16.png",
+            "favicon-32x32.png",
+            "favicon.ico",
+            "icon-192x192.png",
+            "icon-512x512.png",
+            "manifest.webmanifest",
+            "third-party-licenses.json",
+        ]
+        .map(|path| {
+            (
+                path.to_owned(),
+                asset_mime(path).expect("known public asset").to_owned(),
+            )
+        })
+        .into();
+        Self::from_build(
+            original,
+            BuildDescription {
+                root,
+                files,
+                unlisted_types,
+                public_files,
+            },
+        )
+        .await
     }
 
     pub async fn from_build(original: Original, build: BuildDescription) -> Option<Arc<Self>> {
@@ -102,16 +166,8 @@ impl StaticAssets {
         let headers = request.headers();
         if !matches!(*request.method(), Method::GET | Method::HEAD)
             || !request.body().is_end_stream()
-            || [
-                header::IF_MATCH,
-                header::IF_UNMODIFIED_SINCE,
-                header::IF_RANGE,
-                header::RANGE,
-                header::EXPECT,
-                header::UPGRADE,
-            ]
-            .iter()
-            .any(|name| headers.contains_key(name))
+            || headers.contains_key(header::EXPECT)
+            || headers.contains_key(header::UPGRADE)
         {
             return None;
         }
@@ -236,6 +292,32 @@ impl StaticAssets {
         };
         response.header(header::CONTENT_LENGTH, len).body(body).ok()
     }
+}
+
+fn asset_mime(path: &str) -> Option<&'static str> {
+    Some(
+        match Path::new(path)
+            .extension()?
+            .to_str()?
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "js" | "mjs" => "text/javascript",
+            "css" => "text/css",
+            "svg" => "image/svg+xml",
+            "html" => "text/html",
+            "png" => "image/png",
+            "json" => "application/json",
+            "webmanifest" => "application/manifest+json",
+            "woff2" => "font/woff2",
+            "wasm" => "application/wasm",
+            "glb" => "model/gltf-binary",
+            "ttf" => "font/ttf",
+            "mp3" => "audio/mpeg",
+            "bcmap" | "pfb" | "ico" => "application/octet-stream",
+            _ => return None,
+        },
+    )
 }
 
 fn is_compressible(mime: &str) -> bool {
@@ -401,15 +483,20 @@ fn safe_file_segment(part: &str) -> bool {
 }
 
 fn content_encoding(headers: &HeaderMap) -> Option<Option<&'static str>> {
-    let mut values = headers.get_all(header::ACCEPT_ENCODING).iter();
-    let Some(value) = values.next() else {
+    let mut fields = headers.get_all(header::ACCEPT_ENCODING).iter().peekable();
+    let Some(first) = fields.next() else {
         return Some(None);
     };
-    // shortcut: Delegate repeated and non-ASCII fields until Node's header joining is ported.
-    if values.next().is_some() {
-        return None;
+    let first = first.to_str().ok()?;
+    if fields.peek().is_none() {
+        return Some(negotiate_content_encoding(first));
     }
-    Some(negotiate_content_encoding(value.to_str().ok()?))
+    let mut combined = first.to_owned();
+    for field in fields {
+        combined.push_str(", ");
+        combined.push_str(field.to_str().ok()?);
+    }
+    Some(negotiate_content_encoding(&combined))
 }
 
 fn negotiate_content_encoding(value: &str) -> Option<&'static str> {
@@ -469,6 +556,45 @@ fn quality_allows_encoding(parameter: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reads_vite_manifest_and_serves_fingerprinted_files_without_a_backend() {
+        let root = tempfile::tempdir().unwrap();
+        let asset = "assets/font-12345678.woff2";
+        fs::create_dir(root.path().join("assets")).await.unwrap();
+        fs::create_dir(root.path().join(".vite")).await.unwrap();
+        fs::write(root.path().join(asset), b"test font")
+            .await
+            .unwrap();
+        fs::write(
+            root.path().join(".vite/manifest.json"),
+            serde_json::json!({
+                "entry": {"file": asset}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let backend = Original::attach(1, HeaderValue::from_static("fixture"));
+        let assets = StaticAssets::from_directory(backend, root.path().into())
+            .await
+            .unwrap();
+        let response = assets
+            .response(asset, false, &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "font/woff2");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 32)
+                .await
+                .unwrap(),
+            &b"test font"[..]
+        );
+    }
 
     #[test]
     fn spa_fallback_recognizes_copied_and_direct_uuid_thread_links() {
@@ -572,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_single_ascii_encoding_fields() {
+    fn combines_ascii_encoding_fields_in_wire_order() {
         let mut headers = header::HeaderMap::new();
         assert_eq!(content_encoding(&headers), Some(None));
         headers.insert(
@@ -583,7 +709,9 @@ mod tests {
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         assert_eq!(content_encoding(&headers), Some(Some("gzip")));
         headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
-        assert_eq!(content_encoding(&headers), None);
+        assert_eq!(content_encoding(&headers), Some(Some("br")));
+        headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br;q=0"));
+        assert_eq!(content_encoding(&headers), Some(Some("gzip")));
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_bytes(b"br, \xa0gzip").unwrap(),

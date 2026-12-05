@@ -10,9 +10,19 @@ pub struct NetworkListener {
     private_only: bool,
 }
 
-pub fn bind(host: Option<IpAddr>, port: u16, private_only: bool) -> io::Result<NetworkListener> {
+pub async fn bind(
+    host: Option<&str>,
+    port: u16,
+    private_only: bool,
+) -> io::Result<NetworkListener> {
     let listener = match host {
-        Some(host) => bind_tcp(SocketAddr::new(host, port)),
+        Some(host) => {
+            let address = tokio::net::lookup_host((host, port))
+                .await?
+                .next()
+                .ok_or_else(|| io::Error::other(format!("No address found for {host}")))?;
+            bind_tcp(address)
+        }
         None => match bind_tcp(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))) {
             Err(error) if ipv6_unavailable(&error) => {
                 bind_tcp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))

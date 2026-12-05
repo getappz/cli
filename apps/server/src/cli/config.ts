@@ -31,6 +31,7 @@ import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
+import type { makeNativeSelector } from "./automaticPort.ts";
 
 const modeFlag = Flag.Literals("mode", ServerConfig.RuntimeMode.literals).pipe(
   Flag.withDescription("Runtime mode. `desktop` keeps loopback defaults unless overridden."),
@@ -277,6 +278,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     readonly forceAutoBootstrapProjectFromCwd?: boolean;
     readonly rejectRunningServer?: boolean;
     readonly prepareDirectories?: boolean;
+    readonly selectNativePort?: Effect.Success<typeof makeNativeSelector>;
     readonly selectAutomaticPort?: (
       preferred: number,
       host: string | undefined,
@@ -449,22 +451,25 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const host = Option.getOrElse(explicitHost, () =>
     privateNetworkOnly ? "0.0.0.0" : mode === "desktop" ? "127.0.0.1" : undefined,
   );
-  const port = yield* Option.match(
-    resolveOptionPrecedence(
-      normalizedFlags.port,
-      Option.fromUndefinedOr(env.port),
-      Option.fromUndefinedOr(bootstrap?.port),
-    ),
-    {
-      onSome: (value) => Effect.succeed(value),
-      onNone: () => {
-        if (mode === "desktop") {
-          return Effect.succeed(ServerConfig.DEFAULT_PORT);
-        }
-        return selectAutomaticPort(ServerConfig.DEFAULT_PORT, host);
-      },
-    },
-  );
+  const cliPort = Option.getOrUndefined(normalizedFlags.port);
+  const nativePort = options?.selectNativePort
+    ? yield* options.selectNativePort(
+        [cliPort, env.port, bootstrap?.port],
+        mode,
+        ServerConfig.DEFAULT_PORT,
+        host,
+      )
+    : undefined;
+  const configuredPort =
+    nativePort ??
+    cliPort ??
+    env.port ??
+    bootstrap?.port ??
+    (mode === "desktop" ? ServerConfig.DEFAULT_PORT : "auto");
+  const port =
+    configuredPort === "auto"
+      ? yield* selectAutomaticPort(ServerConfig.DEFAULT_PORT, host)
+      : configuredPort;
   const logLevel = Option.getOrElse(cliLogLevel, () => env.logLevel);
 
   const otel = yield* OtelEnvironment.load;

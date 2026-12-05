@@ -1,5 +1,5 @@
 import * as NodeOS from "node:os";
-import * as NodeSqlite from "node:sqlite";
+import { readProviderDatabase } from "@t3tools/shared/providerDatabase";
 import * as NodeZlib from "node:zlib";
 
 import {
@@ -1673,18 +1673,11 @@ export const make = Effect.gen(function* () {
   ) {
     const rootsByThread = new Map<string, Array<string>>();
     const databasePath = path.join(homePath, CODEX_STATE_DATABASE);
-    return yield* Effect.try({
-      try: () => {
-        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-        try {
-          database.exec("PRAGMA busy_timeout = 100");
-          const rows = database
-            .prepare(
-              `SELECT threads.id AS id, project_roots.path AS path
+    return yield* readProviderDatabase(databasePath, 100, (sql) =>
+        Effect.gen(function* () {
+          const rows = yield* sql<{id: string; path: string}>`SELECT threads.id AS id, project_roots.path AS path
                FROM threads JOIN project_roots ON project_roots.project_id = threads.project_id
-               ORDER BY threads.rowid DESC, project_roots.position LIMIT ?`,
-            )
-            .all(MAX_CODEX_PROJECT_ROOT_ROWS);
+               ORDER BY threads.rowid DESC, project_roots.position LIMIT ${MAX_CODEX_PROJECT_ROOT_ROWS}`;
           for (const { id, path: root } of rows) {
             if (typeof id !== "string" || typeof root !== "string" || root.trim().length === 0) {
               continue;
@@ -1694,12 +1687,9 @@ export const make = Effect.gen(function* () {
             else roots.push(root);
           }
           return rootsByThread;
-        } finally {
-          database.close();
-        }
-      },
-      catch: (cause) => new CodexStateReadError({ databasePath, cause }),
-    }).pipe(Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()));
+        }),
+    ).pipe(Effect.mapError((cause) => new CodexStateReadError({ databasePath, cause })),
+      Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()));
   });
 
   // Only chats left in a scratch folder, such as Codex's, take their project's root; T3's own stay excluded.

@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The service launcher starts before the CLI runtime.
 import * as NodeModule from "node:module";
+import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
@@ -70,6 +72,32 @@ if (
     const { run } = await import("@effect/platform-node-shared/NodeChildProcessProxy");
     run();
   } else {
+    if (process.argv[2] === "serve" && NodeSea.isSea()) {
+      const runtime = NodePath.join(
+        NodePath.dirname(process.execPath),
+        process.platform === "win32" ? "t3-native.exe" : "t3-native",
+      );
+      if (NodeFs.existsSync(runtime)) {
+        if (process.platform === "linux") process.env.T3CODE_RUST_CLAUDE_WATCHDOG ??= runtime;
+        if (process.env.T3CODE_RUST_HTTP_FRONTEND === undefined) {
+          process.env.T3CODE_RUST_HTTP_FRONTEND = runtime;
+          process.env.T3CODE_RUST_HTTP_CONFIG_V2_CLI ??= runtime;
+        }
+        for (const key of [
+          "T3CODE_RUST_CLI",
+          "T3CODE_RUST_SCHEMA_WORKER",
+          "T3CODE_RUST_MIGRATOR",
+          "T3CODE_RUST_SQLITE_WORKER",
+          "T3CODE_RUST_OWNERSHIP",
+          "T3CODE_RUST_PROCESS_PROXY",
+          "T3CODE_RUST_V1_SNAPSHOT_CLI",
+          "T3CODE_RUST_SERVE_PORT_CLI",
+          "T3CODE_RUST_PROVIDER_DISCOVERY_CLI",
+          "T3CODE_RUST_IDENTITY_CLI",
+        ])
+          process.env[key] ??= runtime;
+      }
+    }
     const { runCliCommand } = await loadCliMain();
     await runCliCommand();
   }

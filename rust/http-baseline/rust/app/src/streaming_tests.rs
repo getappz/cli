@@ -38,6 +38,44 @@ async fn read_headers(socket: &mut BufReader<TcpStream>) -> String {
     headers
 }
 
+#[tokio::test]
+async fn rejected_upgrade_sockets_are_not_reused_by_regular_requests() {
+    let backend = listen().await;
+    let (proxy, mut client) = connect_proxy(&backend).await;
+    let server = async {
+        let mut rejected = BufReader::new(backend.accept().await.unwrap().0);
+        assert!(read_headers(&mut rejected).await.starts_with("GET /ws "));
+        rejected
+            .get_mut()
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        // A fresh socket must arrive while the rejected connection is still finishing.
+        let mut next = BufReader::new(backend.accept().await.unwrap().0);
+        assert!(read_headers(&mut next).await.starts_with("POST /next "));
+        next.get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let requests = async {
+        client.get_mut().write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
+        assert!(read_headers(&mut client).await.starts_with("HTTP/1.1 401 "));
+        client
+            .get_mut()
+            .write_all(b"POST /next HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_headers(&mut client).await.starts_with("HTTP/1.1 204 "));
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(server, requests)
+    })
+    .await
+    .unwrap();
+    proxy.abort();
+}
+
 async fn read_chunk(socket: &mut BufReader<TcpStream>) -> Vec<u8> {
     let mut size = String::new();
     socket.read_line(&mut size).await.unwrap();

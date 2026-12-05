@@ -20,6 +20,7 @@ import {
 import { makeChildStdio, makeStderrTail, makeTerminationError } from "./_internal/stdio.ts";
 
 export interface CodexAppServerClientOptions {
+  readonly makeIncomingFramer?: (limit: number) => CodexProtocol.CodexStdioFramer;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (
@@ -225,6 +226,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
 
   const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
     stdio,
+    ...(options.makeIncomingFramer ? { makeIncomingFramer: options.makeIncomingFramer } : {}),
     ...(terminationError ? { terminationError } : {}),
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
     ...(options.logOutgoing !== undefined ? { logOutgoing: options.logOutgoing } : {}),
@@ -303,15 +305,20 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
   });
 });
 
+export type CodexChildProcessHandle = Pick<
+  ChildProcessSpawner.ChildProcessHandle,
+  "pid" | "exitCode" | "stdin" | "stdout" | "stderr"
+>;
+
 export const layerChildProcess = (
-  handle: ChildProcessSpawner.ChildProcessHandle,
+  handle: CodexChildProcessHandle,
   options: CodexAppServerClientOptions = {},
 ): Layer.Layer<CodexAppServerClient> =>
   Layer.effect(CodexAppServerClient, makeChildProcessClient(handle, options));
 
 const makeChildProcessClient = Effect.fn(
   "effect-codex-app-server/CodexAppServerClient.makeChildProcessClient",
-)(function* (handle: ChildProcessSpawner.ChildProcessHandle, options: CodexAppServerClientOptions) {
+)(function* (handle: CodexChildProcessHandle, options: CodexAppServerClientOptions) {
   const stderrTail = yield* makeStderrTail(handle.stderr);
   return yield* make(
     makeChildStdio(handle, stderrTail.awaitDrained),

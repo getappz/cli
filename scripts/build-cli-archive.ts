@@ -38,7 +38,8 @@ const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
 const BuildArch = Schema.Literals(["arm64", "x64"]);
 type BuildPlatform = typeof BuildPlatform.Type;
 type BuildArch = typeof BuildArch.Type;
-const HTTP_FRONTEND_MANIFEST = "rust/http-baseline/rust/app/Cargo.toml";
+const NATIVE_MANIFEST = "rust/app/Cargo.toml";
+const NATIVE_RUNTIME_NAME = "t3-native";
 const HTTP_FRONTEND_NAME = "t3-http-frontend";
 
 const WorkspaceConfig = Schema.Struct({
@@ -436,7 +437,8 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
         entry.endsWith("t3-resource-monitor") ||
-        entry === HTTP_FRONTEND_NAME,
+        entry === HTTP_FRONTEND_NAME ||
+        entry === NATIVE_RUNTIME_NAME,
     )
     .map((entry) => path.join(input.contentDir, entry));
 
@@ -597,6 +599,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   readonly outputDir: string;
   readonly resourceMonitorDir: Option.Option<string>;
   readonly httpFrontend: Option.Option<string>;
+  readonly nativeRuntime: Option.Option<string>;
   readonly notarySubmissionFile: Option.Option<string>;
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -625,15 +628,18 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   );
   const rustTarget = resolveResourceMonitorRustTargets(input.platform, input.arch)[0]!;
   const executableExtension = input.platform === "win" ? ".exe" : "";
-  const builtHttpFrontend = Option.getOrElse(input.httpFrontend, () =>
-    path.join(
-      repoRoot,
-      path.dirname(HTTP_FRONTEND_MANIFEST),
-      "target",
-      rustTarget,
-      "release",
-      `t3-migration-baseline${executableExtension}`,
-    ),
+  const legacyFrontend = Option.isSome(input.httpFrontend) && Option.isNone(input.nativeRuntime);
+  const builtHttpFrontend = Option.getOrElse(
+    Option.orElse(input.nativeRuntime, () => input.httpFrontend),
+    () =>
+      path.join(
+        repoRoot,
+        path.dirname(NATIVE_MANIFEST),
+        "target",
+        rustTarget,
+        "release",
+        `t3${executableExtension}`,
+      ),
   );
 
   yield* requireInput(
@@ -647,19 +653,44 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   );
   yield* requireInput(
     builtHttpFrontend,
-    `Run \`cargo build --locked --release --manifest-path ${HTTP_FRONTEND_MANIFEST} --target ${rustTarget}\` or pass --http-frontend.`,
+    `Run \`cargo build --locked --release --manifest-path ${NATIVE_MANIFEST} --target ${rustTarget}\` or pass --native-runtime.`,
   );
 
   const stem = cliArchiveStem(input.version, input.platform, input.arch);
   const stageRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-archive-" });
   const contentDir = path.join(stageRoot, stem);
   const executablePath = path.join(contentDir, executableName);
-  const httpFrontendPath = path.join(contentDir, `${HTTP_FRONTEND_NAME}${executableExtension}`);
+  const httpFrontendPath = path.join(
+    contentDir,
+    `${legacyFrontend ? HTTP_FRONTEND_NAME : NATIVE_RUNTIME_NAME}${executableExtension}`,
+  );
   yield* fs.makeDirectory(contentDir, { recursive: true });
 
   yield* Effect.log(`[cli-archive] Staging ${stem}...`);
   yield* fs.copyFile(builtExecutable, executablePath);
   yield* fs.copyFile(builtHttpFrontend, httpFrontendPath);
+  const stagedAddons: string[] = [];
+  const crates = legacyFrontend
+    ? ["websocket-ticket-rs"]
+    : ["websocket-ticket-rs", "asset-byte-range-rs", "gitpatchpath-rs", "imagemime-rs"];
+  for (const crate of crates) {
+    const name = crate.replaceAll("-", "_");
+    const library =
+      input.platform === "win"
+        ? `${name}.dll`
+        : `lib${name}.${input.platform === "mac" ? "dylib" : "so"}`;
+    const colocated = path.join(path.dirname(builtHttpFrontend), library);
+    const source = (yield* fs.exists(colocated))
+      ? colocated
+      : path.join(repoRoot, "rust", crate, "target", rustTarget, "release", library);
+    yield* requireInput(
+      source,
+      `Build rust/${crate}/Cargo.toml for ${rustTarget} in release mode.`,
+    );
+    const destination = path.join(contentDir, `${name}.node`);
+    yield* fs.copyFile(source, destination);
+    stagedAddons.push(destination);
+  }
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
   yield* stageRuntimeExternals({
@@ -691,6 +722,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   } else if (input.platform === "win") {
     yield* signWindowsExecutable(executablePath);
     yield* signWindowsExecutable(httpFrontendPath);
+    for (const addon of stagedAddons) yield* signWindowsExecutable(addon);
   }
   if (input.platform !== "win") {
     yield* fs.chmod(executablePath, 0o755);
@@ -753,8 +785,12 @@ const command = Command.make(
       Flag.optional,
     ),
     httpFrontend: Flag.String("http-frontend").pipe(
+      Flag.withDescription("Use a separately built HTTP-only frontend."),
+      Flag.optional,
+    ),
+    nativeRuntime: Flag.String("native-runtime").pipe(
       Flag.withDescription(
-        "Rust HTTP frontend executable (defaults to the crate's target release build).",
+        "Rust t3 executable for HTTP and server runtime operations (defaults to the target release build).",
       ),
       Flag.optional,
     ),

@@ -9,11 +9,9 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as OrchestrationEventStore from "./OrchestrationEventStore.ts";
-import * as SqlitePersistence from "./Sqlite.ts";
+import { layerReplayDatabase } from "./testkit/replayDatabase.ts";
 
-const layerEventStore = OrchestrationEventStore.layer.pipe(
-  Layer.provideMerge(SqlitePersistence.layerMemory),
-);
+const layerEventStore = OrchestrationEventStore.layer.pipe(Layer.provideMerge(layerReplayDatabase));
 const occurredAt = "2026-09-03T00:00:00.000Z";
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -68,6 +66,43 @@ const seedEvents = Effect.fn("test.seedSequenceEvents")(function* (
     RETURNING sequence, aggregate_kind, application_event_version, stream_id, command_id
   `;
 });
+
+it.effect("reads the current transaction's replay cursor and rolls back with its events", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const sql = yield* SqlClient.SqlClient;
+    const before = yield* store.prunedThroughSequence;
+    const head = yield* store.latestAgentSequence();
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const [row] = yield* seedEvents([eventRow(99, "thread", 2)]);
+          assert.ok(row);
+          yield* sql`INSERT OR REPLACE INTO orchestration_v2_projection_metadata
+        (projection_name, schema_version, last_sequence, updated_at)
+        VALUES (${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH}, 1, ${row.sequence}, ${occurredAt})`;
+          assert.equal(yield* store.prunedThroughSequence, row.sequence);
+          assert.equal(yield* store.latestAgentSequence(), row.sequence);
+          const events = yield* store
+            .readAgentEvents({ afterSequence: head })
+            .pipe(Stream.runCollect);
+          assert.deepEqual(
+            events.map((event) => event.sequence),
+            [row.sequence],
+          );
+          return yield* Effect.fail("rollback" as const);
+        }),
+      )
+      .pipe(
+        Effect.catchIf(
+          (e) => e === "rollback",
+          () => Effect.void,
+        ),
+      );
+    assert.equal(yield* store.prunedThroughSequence, before);
+    assert.equal(yield* store.latestAgentSequence(), head);
+  }).pipe(Effect.provide(Layer.fresh(layerEventStore))),
+);
 
 it.effect("keeps application and scoped agent high-water marks separate from legacy history", () =>
   Effect.gen(function* () {

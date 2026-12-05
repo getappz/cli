@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import { mkdir, mkdtemp, readFile } from "node:fs/promises";
@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { verifyBoundClient, verifyWireFrames } from "./ws-bound-client.mjs";
 
 let invocation = process.argv.slice(2);
 const serve = invocation[0] === "--serve";
@@ -36,6 +37,9 @@ const credential = randomBytes(32).toString("hex");
 const original = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
 const env = {
   ...process.env,
+  ...(serve && process.env.T3_TEST_FORBID_NODE_SQLITE === "1"
+    ? { NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("../app/tests/forbid-node-sqlite.mjs", import.meta.url).href].filter(Boolean).join(" ") }
+    : {}),
   PORT: String(port),
   T3CODE_MIGRATION_WS_TEST_TOKEN: credential,
   T3CODE_DEV_ALLOWED_ORIGINS: " https://configured.example, ,https://second.example ",
@@ -133,12 +137,35 @@ try {
     const descriptor = await (await fetch(`${http}/.well-known/t3/environment`)).json();
     const persistedId = await readFile(join(baseDir, "userdata", "environment-id"), "utf8");
     assert.equal(descriptor.environmentId, persistedId.trim());
-    const db = new DatabaseSync(join(baseDir, "userdata", "statev2.sqlite"), { readOnly: true });
+    const databasePath = join(baseDir, "userdata", "statev2.sqlite");
+    const db = new DatabaseSync(databasePath);
     try {
       const { head } = db
         .prepare("SELECT MAX(migration_id) AS head FROM effect_sql_migrations")
         .get();
       assert.equal(descriptor.databaseMigration, head);
+      const insert = db.prepare(`INSERT INTO peer_environment_links
+        (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, fenced)
+        VALUES (?, ?, ?, '[]', 'read-only', '2000-01-01T00:00:00.000Z', ?, ?)`);
+      for (const [id, label, expiry, fenced] of [
+        ["b", "Box", "2999-01-01T00:00:00.000Z", 1],
+        ["a", "Box", "2999-01-01T00:00:00.000Z", 1],
+        ["expired", "Expired", "2001-01-01T00:00:00.000Z", 1],
+        ["legacy", "Legacy", "2999-01-01T00:00:00.000Z", 0],
+      ])
+        insert.run(id, `fixture-${id}`, label, expiry, fenced);
+      assert.deepEqual(
+        JSON.parse(
+          execFileSync(command, ["__peer-link-names", databasePath], {
+            encoding: "utf8",
+            env: { ...env, PATH: "" },
+          }),
+        ),
+        [
+          { environmentId: "a", label: "Box" },
+          { environmentId: "b", label: "Box" },
+        ],
+      );
     } finally {
       db.close();
     }
@@ -349,14 +376,154 @@ try {
     if (method === undefined) continue;
     assert.equal(reply.exit._tag, "Success", method);
     if (method === "peerLinks.names") {
-      assert.deepEqual(reply.exit.value, { links: [] });
+      assert.deepEqual(reply.exit.value, {
+        links:
+          baseDir === undefined
+            ? []
+            : [
+                { environmentId: "a", label: "Box" },
+                { environmentId: "b", label: "Box" },
+              ],
+      });
     } else {
       assert.equal(typeof reply.exit.value, "object");
     }
     pending.delete(reply.requestId);
     if (pending.size === 0) break;
   }
-  console.log("Authenticated WebSocket ping/pong, server.getConfig, and peerLinks.names passed");
+  if (serve && env.RUST_ANYTHING_UNIT_PEER_LINK_NAMES !== "original") {
+    // Prove the already-open socket's native dispatcher reads the current grant.
+    const db = new DatabaseSync(join(baseDir, "userdata", "statev2.sqlite"));
+    const id = authenticatedState.sessionId;
+    const { scopes } = db.prepare("SELECT scopes FROM auth_sessions WHERE session_id = ?").get(id);
+    try {
+      db.prepare("UPDATE auth_sessions SET scopes = '[]' WHERE session_id = ?").run(id);
+      const reply = once(socket, "message", { signal: AbortSignal.timeout(5_000) });
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "31",
+          tag: "peerLinks.names",
+          payload: {},
+          headers: [],
+        }),
+      );
+      const denied = JSON.parse((await reply)[0].data);
+      assert.equal(denied.requestId, "31");
+      assert.equal(denied.exit._tag, "Failure");
+      assert.match(JSON.stringify(denied.exit), /orchestration:read/);
+    } finally {
+      db.prepare("UPDATE auth_sessions SET scopes = ? WHERE session_id = ?").run(scopes, id);
+      db.close();
+    }
+  }
+  const post = (path, cookie, payload) =>
+    fetch(http + path, {
+      method: "POST",
+      headers: {
+        ...(cookie && { cookie }),
+        ...(payload && { "content-type": "application/json" }),
+      },
+      body: payload && JSON.stringify(payload),
+      signal: AbortSignal.timeout(5_000),
+    });
+  const rejectUpgrade = (ticket, dpop, scenario = "unauthorized ticket") =>
+    new Promise((resolve, reject) => {
+      const query = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: ticket });
+      if (dpop) query.set("dpop", dpop);
+      const request = sendRequest(
+        http + "/ws?" + query,
+        {
+          agent: false,
+          headers: {
+            connection: "Upgrade",
+            upgrade: "websocket",
+            "sec-websocket-version": "13",
+            "sec-websocket-key": randomBytes(16).toString("base64"),
+          },
+          signal: AbortSignal.timeout(5_000),
+        },
+        (response) => {
+          response.resume();
+          resolve(response.statusCode);
+        },
+      );
+      request.on("upgrade", (_response, socket) => {
+        socket.destroy();
+        reject(new Error("Unexpected upgrade"));
+      });
+      request.on("error", (error) =>
+        reject(new Error("Upgrade check failed for " + scenario, { cause: error })),
+      );
+      request.end();
+    });
+  const adminCookie = cookie.split(";", 1)[0];
+  const pairing = await post("/api/auth/pairing-token", adminCookie, { scopes: ["access:read"] });
+  assert.equal(pairing.status, 200);
+  const paired = await post("/api/auth/browser-session", undefined, {
+    credential: (await pairing.json()).credential,
+  });
+  assert.equal(paired.status, 200);
+  const pairedCookie = paired.headers.getSetCookie()[0].split(";", 1)[0];
+  const pairedState = await (
+    await fetch(http + "/api/auth/session", { headers: { cookie: pairedCookie } })
+  ).json();
+  assert.equal(pairedState.authenticated, true);
+  assert.ok(pairedState.sessionId);
+  const denied = await post("/api/auth/pairing-token", pairedCookie, {});
+  assert.equal(denied.status, 403);
+  const issued = await post("/api/auth/websocket-ticket/rpc", pairedCookie);
+  assert.equal(issued.status, 200);
+  const scoped = (await issued.json()).ticket;
+  await verifyWireFrames(
+    "ws://127.0.0.1:" +
+      port +
+      "/ws?" +
+      new URLSearchParams({ orchestrationProtocol: "2", wsTicket: scoped }),
+  );
+  const scopedSocket = new WebSocket(
+    "ws://127.0.0.1:" +
+      port +
+      "/ws?" +
+      new URLSearchParams({ orchestrationProtocol: "2", wsTicket: scoped }),
+  );
+  try {
+    await once(scopedSocket, "open", { signal: AbortSignal.timeout(5_000) });
+    const reply = once(scopedSocket, "message", { signal: AbortSignal.timeout(5_000) });
+    scopedSocket.send(JSON.stringify({ _tag: "Ping" }));
+    assert.equal(JSON.parse((await reply)[0].data)._tag, "Pong");
+    const forbidden = once(scopedSocket, "message", { signal: AbortSignal.timeout(5_000) });
+    scopedSocket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id: "33",
+        tag: "peerLinks.names",
+        payload: {},
+        headers: [],
+      }),
+    );
+    const deniedRpc = JSON.parse((await forbidden)[0].data);
+    assert.equal(deniedRpc.requestId, "33");
+    assert.equal(deniedRpc.exit._tag, "Failure");
+    assert.match(JSON.stringify(deniedRpc.exit), /orchestration:read/);
+    const media = await post("/api/auth/websocket-ticket/media", pairedCookie);
+    assert.equal(media.status, 200);
+    assert.equal(await rejectUpgrade((await media.json()).ticket), 401);
+    const closed = once(scopedSocket, "close", { signal: AbortSignal.timeout(10_000) });
+    const revoke = await post("/api/auth/clients/revoke", adminCookie, {
+      sessionId: pairedState.sessionId,
+    });
+    assert.equal(revoke.status, 200);
+    assert.equal((await revoke.json()).revoked, true);
+    await closed;
+  } finally {
+    scopedSocket.close();
+  }
+  assert.equal(await rejectUpgrade(scoped), 401);
+  await verifyBoundClient(http, adminCookie, post, rejectUpgrade);
+  console.log(
+    "Authenticated RPC, compressed and uncompressed fragments, control frames, scopes, audience, DPoP replay, expiry and live revocation passed",
+  );
 } finally {
   socket?.close();
   if (child.exitCode === null) child.kill();

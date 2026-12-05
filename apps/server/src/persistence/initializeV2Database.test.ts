@@ -9,6 +9,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { rustDatabaseEnvironment } from "./testkit/rustCli.ts";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
@@ -156,6 +158,7 @@ it.effect("includes committed WAL data and does not publish a failed snapshot", 
       source.close();
     }
   }).pipe(
+    Effect.provideService(HostProcess.Environment, rustDatabaseEnvironment),
     Effect.provide(NodeServices.layer),
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true }))),
   );

@@ -28,12 +28,20 @@ const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promise<void>>());
 const silentWorkers = vi.hoisted(() => ({ on: false, readyOnTerminate: false }));
 const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefined }));
+const readerFileOverride = vi.hoisted(() => ({ filename: undefined as string | undefined }));
 const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 
 vi.mock("node:worker_threads", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeWorkerThreads>();
   class RecordedWorker extends actual.Worker {
     constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+      const options = args[1];
+      if (options?.workerData?.requireWal && readerFileOverride.filename !== undefined) {
+        args[1] = {
+          ...options,
+          workerData: { ...options.workerData, filename: readerFileOverride.filename },
+        };
+      }
       super(
         ...((silentWorkers.on
           ? ["setInterval(() => {}, 1 << 30);", { eval: true }]
@@ -668,7 +676,16 @@ it.effect("uses the writer when the reader cannot open the database", () =>
       yield* sql`PRAGMA journal_mode = WAL`;
       yield* sql`CREATE TABLE entries(name TEXT NOT NULL)`;
       yield* sql`INSERT INTO entries VALUES ('kept')`;
-      yield* (yield* FileSystem.FileSystem).remove(filename);
+      // Keep the writer open and make new readers open a missing file on every platform.
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          readerFileOverride.filename = filename + ".missing";
+        }),
+        () =>
+          Effect.sync(() => {
+            readerFileOverride.filename = undefined;
+          }),
+      );
       const startedBefore = startedWorkers.length;
 
       assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 1);
@@ -693,7 +710,7 @@ it.effect("uses the writer when the reader cannot open the database", () =>
       yield* Fiber.join(holder);
       assert.equal(yield* Fiber.join(other), 1);
       assert.equal(startedWorkers.length, startedBefore + 1);
-    }),
+    }).pipe(Effect.scoped),
   ),
 );
 

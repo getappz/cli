@@ -8,10 +8,48 @@ import { loadRustAddon } from "../rustAddon.ts";
 
 const native = loadRustAddon<{
   assetByteRange(header: string, size: string): string;
+  sweepStalePendingAttachments?(directory: string, nowMs: number): number;
+  prepareServerDirectories?(state: string, database: string, directories: string[]): Promise<{
+    path: string; tag: "PermissionDenied" | "AlreadyExists" | "NotFound" | "TimedOut" | "Unknown";
+    message: string; warning: boolean;
+  } | null>;
+  readWorkspaceMetadata?(
+    path: string,
+    inspectHeader: boolean,
+  ): Promise<
+    { kind: "directory" | "other" } | { kind: "file"; size: number; header?: Uint8Array } | null
+  >;
+  writeWorkspaceFile?(
+    path: string,
+    contents: string,
+  ): Promise<{
+    replaced: boolean;
+    operation?: "make-directory" | "write-file";
+    message?: string;
+  }>;
+  readWorkspaceFile?(
+    path: string,
+    limit: number,
+  ): Promise<
+    | { status: "ok"; text: string; size: number; truncated: boolean }
+    | { status: "binary" | "notFile" }
+    | { status: "open" | "stat" | "read" | "close" | "missing"; message: string }
+  >;
   downloadContentDisposition?(fileName: string): string;
   immutableManifestAssets?(source: string): string;
   matchesStaticEtag?(ifNoneMatch: string, opaqueTag: string): boolean;
-}>("T3CODE_RUST_ASSET_BYTE_RANGE", "RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE", ["assetByteRange"]);
+}>(
+  "T3CODE_RUST_ASSET_BYTE_RANGE",
+  "RUST_ANYTHING_UNIT_ASSET_BYTE_RANGE",
+  ["assetByteRange"],
+  "asset_byte_range_rs.node",
+);
+
+export const sweepPendingWithRust = native?.sweepStalePendingAttachments;
+export const prepareDirectoriesWithRust = native?.prepareServerDirectories;
+export const readWorkspaceFileWithRust = native?.readWorkspaceFile;
+export const readWorkspaceMetadataWithRust = native?.readWorkspaceMetadata;
+export const writeWorkspaceFileWithRust = native?.writeWorkspaceFile;
 
 export function downloadContentDisposition(fileName?: string): string {
   if (fileName === undefined) return "attachment";

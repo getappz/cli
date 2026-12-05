@@ -21,6 +21,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
+import { rustDatabaseEnvironment } from "./testkit/rustCli.ts";
 
 const workerData = vi.hoisted((): Array<unknown> => []);
 
@@ -120,43 +121,49 @@ it.effect("drops planner statistics a database already has", () => {
   );
 });
 
-it.effect("upgrades an existing database on a read-write worker connection", () => {
-  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-upgrade-"));
-  const dbPath = NodePath.join(tempDir, "state.sqlite");
+it.effect.each([2, 81])(
+  "upgrades a database from migration %i on a read-write worker connection",
+  (fromId) => {
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-upgrade-"));
+    const dbPath = NodePath.join(tempDir, "state.sqlite");
 
-  return Effect.gen(function* () {
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`PRAGMA journal_mode = WAL;`;
-      yield* runMigrations({ toMigrationInclusive: 81 });
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
-    const startedBefore = workerData.length;
+    return Effect.gen(function* () {
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        yield* runMigrations({ toMigrationInclusive: fromId });
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+      const startedBefore = workerData.length;
 
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const rows = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ readonly migration_id: number; readonly name: string }>`
         SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
       `;
-      assert.deepStrictEqual(
-        rows.map((row) => [row.migration_id, row.name] as const),
-        migrationManifest,
+        assert.deepStrictEqual(
+          rows.map((row) => [row.migration_id, row.name] as const),
+          migrationManifest,
+        );
+      }).pipe(
+        Effect.provide(
+          SqlitePersistence.layerFromPath(dbPath).pipe(Layer.provide(NodeServices.layer)),
+        ),
+        Effect.provideService(HostProcess.Environment, rustDatabaseEnvironment),
       );
+      const started = workerData.slice(startedBefore);
+      if (rustDatabaseEnvironment.T3CODE_RUST_SQLITE_WORKER) assert.lengthOf(started,0);
+      else assert.deepInclude(started, {
+        filename: dbPath,
+        readOnly: false,
+        requireWal: false,
+        allowExtension: false,
+        prepareCacheSize: 200,
+      });
     }).pipe(
-      Effect.provide(
-        SqlitePersistence.layerFromPath(dbPath).pipe(Layer.provide(NodeServices.layer)),
-      ),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
     );
-    assert.deepInclude(workerData.slice(startedBefore), {
-      filename: dbPath,
-      readOnly: false,
-      requireWal: false,
-      allowExtension: false,
-      prepareCacheSize: 200,
-    });
-  }).pipe(
-    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
-  );
-});
+  },
+);
 
 it.effect("names a database file that is not SQLite", () => {
   const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-notadb-"));
@@ -180,6 +187,38 @@ it.effect("names a database file that is not SQLite", () => {
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
   );
 });
+
+it.effect.skipIf(!rustDatabaseEnvironment.T3CODE_RUST_SCHEMA_WORKER)(
+  "builds the same SQLite schema with the native worker and the Effect migrator",
+  () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-schema-parity-"));
+    const schema = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql`
+        SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name
+      `;
+    });
+    const readSchema = (file: string) =>
+      schema.pipe(Effect.provide(SqlitePersistence.layerFromPath(NodePath.join(directory, file))));
+    return Effect.gen(function* () {
+      const expected = yield* readSchema("reference.sqlite").pipe(
+        Effect.provideService(HostProcess.Environment, {}),
+      );
+      const actual = yield* readSchema("native.sqlite").pipe(
+        Effect.provideService(HostProcess.Environment, rustDatabaseEnvironment),
+      );
+      assert.equal(actual.length, expected.length);
+      for (const [index, row] of expected.entries()) {
+        assert.deepStrictEqual(actual[index], row);
+      }
+    }).pipe(
+      Effect.provide(NodeServices.layer),
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+      ),
+    );
+  },
+);
 
 const ownT3Home = Effect.fn(function* () {
   const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
@@ -230,7 +269,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
       if (opened._tag === "Failure") {
         assert.instanceOf(opened.failure, SqlitePersistence.ServerOwnsDatabaseError);
       }
-    }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerT3Home),
+      Effect.provideService(HostProcess.Environment, rustDatabaseEnvironment),
+    ),
   );
 
   it.effect("opens a current T3 home while a running server owns it", () =>
@@ -239,6 +282,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
       yield* ownT3Home();
 
       yield* Effect.void.pipe(Effect.provide(SqlitePersistence.layerCliConfig));
-    }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerT3Home),
+      Effect.provideService(HostProcess.Environment, rustDatabaseEnvironment),
+    ),
   );
 });

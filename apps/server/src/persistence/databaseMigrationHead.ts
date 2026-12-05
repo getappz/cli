@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - read synchronously by the preflight subprocess and at startup.
 import { execFileSync } from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeSqlite from "node:sqlite";
+import type * as NodeSqlite from "node:sqlite";
+import { openNodeSqlite } from "@t3tools/shared/openNodeSqlite";
 import * as Schema from "effect/Schema";
 
 import { migrationManifest } from "./Migrations.ts";
@@ -36,7 +37,7 @@ export function recordedMigrations(
   }
   let db: NodeSqlite.DatabaseSync;
   try {
-    db = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    db = openNodeSqlite(databasePath, { readOnly: true });
   } catch {
     return NodeFS.existsSync(databasePath) ? null : [];
   }

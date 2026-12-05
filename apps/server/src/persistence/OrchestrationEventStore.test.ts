@@ -27,13 +27,11 @@ import {
 import { PersistenceDecodeError } from "./Errors.ts";
 import { toShellApplicationEvent } from "../orchestration-v2/ShellStream.ts";
 import * as OrchestrationEventStore from "./OrchestrationEventStore.ts";
-import * as SqlitePersistence from "./Sqlite.ts";
+import { layerReplayDatabase } from "./testkit/replayDatabase.ts";
 const isPersistenceDecodeError = Schema.is(PersistenceDecodeError);
 const isLiveStreamBufferError = Schema.is(LiveStreamBufferError);
 
-const layerTest = OrchestrationEventStore.layer.pipe(
-  Layer.provideMerge(SqlitePersistence.layerMemory),
-);
+const layerTest = OrchestrationEventStore.layer.pipe(Layer.provideMerge(layerReplayDatabase));
 const layer = it.layer(layerTest);
 
 layer("OrchestrationEventStore", (it) => {
@@ -591,8 +589,9 @@ it.effect.each(["high-water", "replay"] as const)(
         const blockRead: Statement.Transformer = (statement) => {
           const [query] = statement.compile();
           if (
-            query.includes("FROM orchestration_events") &&
-            query.includes("MAX(sequence)") === (phase === "high-water")
+            (query.includes("FROM orchestration_events") || query.startsWith("T3 REPLAY ")) &&
+            (query.includes("MAX(sequence)") || query === "T3 REPLAY latest-application") ===
+              (phase === "high-water")
           ) {
             return Deferred.succeed(readStarted, undefined).pipe(
               Effect.andThen(Effect.never),

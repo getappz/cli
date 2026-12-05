@@ -29,6 +29,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeCrypto from "node:crypto";
 import * as ServerConfig from "../config.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import { selectManagedRelease } from "./managedRelease.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 
@@ -57,6 +58,16 @@ const LocalProbe = Schema.fromJsonString(
   Schema.Struct({ executablePath: Schema.String, fingerprint: Schema.String, version: Version }),
 );
 const decodeLocalProbe = Schema.decodeEffect(LocalProbe);
+const decodeLocalInstallation = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.NullOr(
+      Schema.Struct({
+        kind: Schema.Literals(["native", "launcher"]),
+        npmVersion: Schema.NullOr(Schema.String),
+      }),
+    ),
+  ),
+);
 const encodeLocalProbe = Schema.encodeEffect(LocalProbe);
 const decodeNpmCodexPackage = Schema.decodeEffect(
   Schema.fromJsonString(
@@ -200,6 +211,11 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
+  const discoveryCli =
+    platform === HostProcess.Platform.defaultValue()
+      ? environment.T3CODE_RUST_PROVIDER_DISCOVERY_CLI
+      : undefined;
+  const discoveryRunner = discoveryCli ? yield* ProcessRunner.make() : undefined;
   const arch = yield* HostProcess.Architecture;
   const asset =
     options.releaseAsset === undefined
@@ -495,6 +511,33 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     return null;
   });
   const localCache = new Map<string, { fingerprint: string; executable: CodexExecutable | null }>();
+  const inspectLocal = Effect.fn("CodexInstallation.inspectLocal")(function* (
+    executablePath: string,
+    realExecutablePath: string,
+  ) {
+    if (discoveryCli && discoveryRunner) {
+      const result = yield* discoveryRunner
+        .run({
+          command: discoveryCli,
+          args: ["__codex-local-install", executablePath, realExecutablePath],
+          timeout: "5 seconds",
+          timeoutBehavior: "timedOutResult",
+        })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (result?.timedOut) return null;
+      if (result?.code === 0) {
+        const decoded = yield* decodeLocalInstallation(result.stdout).pipe(Effect.option);
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+    }
+    const kind = yield* localKind(realExecutablePath);
+    if (kind === null) return null;
+    return {
+      kind,
+      npmVersion:
+        kind === "launcher" ? yield* npmCodexVersion(executablePath, realExecutablePath) : null,
+    };
+  });
   const resolveLocal = Effect.fn("CodexInstallation.resolveLocal")(
     function* () {
       const executablePath = yield* resolveCommandPath("codex", { env: environment }).pipe(
@@ -512,11 +555,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         )
       )
         return null;
-      const kind = yield* localKind(realExecutablePath);
-      if (kind === null) return null;
+      const layout = yield* inspectLocal(executablePath, realExecutablePath);
+      if (layout === null) return null;
       // A launcher's own file cannot show a Codex switch, so only a native binary or npm's package persists.
-      const npmVersion =
-        kind === "launcher" ? yield* npmCodexVersion(executablePath, realExecutablePath) : null;
+      const { kind, npmVersion } = layout;
       const persists = kind === "native" || npmVersion !== null;
       const info = yield* fs.stat(executablePath);
       const fingerprint = `${realExecutablePath}:${info.size}:${Option.getOrUndefined(info.mtime)?.getTime()}:${Option.getOrUndefined(info.ino)}:${npmVersion ?? ""}`;

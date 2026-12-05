@@ -1,7 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - The ownership lock is a native SQLite handle held for the server's lifetime.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
+import type * as NodeSqlite from "node:sqlite";
+import { openNodeSqlite } from "@t3tools/shared/openNodeSqlite";
+import { holdOwnership, probeOwnership } from "./nativeOwnership.ts";
 
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -176,9 +178,10 @@ const ownershipLockPath = (stateDir: string) => NodePath.join(stateDir, "server-
  * holds data and must never be unlinked: the OS releases it when the process
  * exits, even on SIGKILL, so a crashed owner never blocks the next start.
  */
-const openOwnershipLock = (stateDir: string) =>
-  Effect.try({
-    try: () => {
+const openOwnershipLock = Effect.fnUntraced(function* (stateDir: string) {
+  const cli = (yield* HostProcess.Environment).T3CODE_RUST_OWNERSHIP;
+  return yield* Effect.tryPromise({
+    try: async () => {
       const lockPath = ownershipLockPath(stateDir);
       NodeFS.mkdirSync(stateDir, { recursive: true });
       let before = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
@@ -186,18 +189,28 @@ const openOwnershipLock = (stateDir: string) =>
         NodeFS.closeSync(NodeFS.openSync(lockPath, "a", 0o644));
         before = NodeFS.statSync(lockPath, { bigint: true });
       }
-      const db = new NodeSqlite.DatabaseSync(lockPath);
+      const close = cli
+        ? await holdOwnership(cli, lockPath)
+        : (() => {
+            const db = openNodeSqlite(lockPath);
+            try {
+              // An idle service launcher probes this lock for a moment; wait out that probe.
+              db.exec("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;");
+            } catch (cause) {
+              db.close();
+              throw cause;
+            }
+            return () => db.close();
+          })();
       try {
-        // An idle service launcher probes this lock for a moment; wait out that probe.
-        db.exec("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;");
         const identity = NodeFS.statSync(lockPath, { bigint: true });
         return {
-          db,
+          close: Effect.promise(async () => close()),
           identity,
           replacedDuringAcquire: before.dev !== identity.dev || before.ino !== identity.ino,
         };
       } catch (cause) {
-        db.close();
+        await close();
         throw cause;
       }
     },
@@ -206,12 +219,15 @@ const openOwnershipLock = (stateDir: string) =>
         ? new ServerAlreadyRunningError({ stateDir })
         : new ServerOwnershipError({ stateDir, cause }),
   });
+});
 
 /** Whether a running server holds the ownership lock. Read-only, so it never creates the lock file. */
 export const isServerOwnershipHeld = (statePath: string): boolean => {
   let db: NodeSqlite.DatabaseSync | undefined;
   try {
-    db = new NodeSqlite.DatabaseSync(ownershipLockPath(NodePath.dirname(statePath)), {
+    const cli = process.env.T3CODE_RUST_OWNERSHIP;
+    if (cli) return probeOwnership(cli, ownershipLockPath(NodePath.dirname(statePath)));
+    db = openNodeSqlite(ownershipLockPath(NodePath.dirname(statePath)), {
       readOnly: true,
       timeout: 0,
     });
@@ -228,8 +244,9 @@ export const isServerOwnershipHeld = (statePath: string): boolean => {
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
 ) {
-  yield* Effect.acquireRelease(openOwnershipLock(NodePath.dirname(statePath)), ({ db }) =>
-    Effect.sync(() => db.close()),
+  yield* Effect.acquireRelease(
+    openOwnershipLock(NodePath.dirname(statePath)),
+    ({ close }) => close,
   );
 });
 
@@ -243,7 +260,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
     .uuidV4()
     .pipe(Effect.mapError((cause) => new ServerOwnershipError({ stateDir, cause })));
   const lockPath = ownershipLockPath(stateDir);
-  const lock = yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) =>
+  const lock = yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ close }) =>
     readPersistedServerRuntimeState(statePath).pipe(
       Effect.flatMap((state) =>
         Option.isSome(state) && state.value.ownerId === ownerId
@@ -251,7 +268,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
           : Effect.void,
       ),
       Effect.ignore({ log: true }),
-      Effect.ensuring(Effect.sync(() => db.close())),
+      Effect.ensuring(close),
     ),
   );
 

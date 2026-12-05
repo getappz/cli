@@ -20,7 +20,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as LaunchedChild from "../process/launchedChild.ts";
-import * as SpawnWorker from "../process/SpawnWorker.ts";
+import { spawnClaudeUnixProbe, spawnClaudeWindowsProcess } from "./claudeProcess.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   query as claudeQuery,
@@ -240,17 +240,21 @@ const CLAUDE_CAPABILITIES_PROBE_SETTING_SOURCES = [
  * mount that stops answering freezes the server. The server's spawner launches the CLI from the
  * process launcher and enters the cwd in the child.
  */
-export function spawnClaudeProbeThroughLauncher(launch: LaunchedChild.Spawn) {
-  return ({ command, args, cwd, env, signal }: ClaudeSpawnOptions) =>
+export function spawnClaudeProbeThroughLauncher(launch: LaunchedChild.Spawn, useNative = false) {
+  return (options: ClaudeSpawnOptions) => {
+    const native = useNative ? spawnClaudeUnixProbe(options) : undefined;
+    if (native) return native;
+    const { command, args, cwd, env, signal } = options;
     // The probe ignores stderr.
-    launch(command, args, { cwd, env, signal, stdio: ["pipe", "pipe", "ignore"] }) as ReturnType<
+    return launch(command, args, { cwd, env, signal, stdio: ["pipe", "pipe", "ignore"] }) as ReturnType<
       NonNullable<ClaudeQueryOptions["spawnClaudeCodeProcess"]>
     >;
+  };
 }
 
 /** Windows runs CreateProcess on the calling thread, so the probe launches from a launcher thread. */
-function spawnClaudeProbeOffThread({ command, args, cwd, env, signal }: ClaudeSpawnOptions) {
-  const child = SpawnWorker.spawnPiped(command, args, { cwd, env, signal, windowsHide: true });
+function spawnClaudeProbeOffThread(options: ClaudeSpawnOptions) {
+  const child = spawnClaudeWindowsProcess(options);
   // The probe ignores stderr; drain it so a full pipe cannot stall the CLI.
   child.stderr.resume();
   return child;
@@ -263,13 +267,14 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
   readonly spawnVia: LaunchedChild.Spawn | "launcher-thread" | undefined;
+  readonly useNativeUnixProbe?: boolean;
 }): ClaudeQueryOptions {
   const { spawnVia } = input;
   return {
     ...(spawnVia === "launcher-thread"
       ? { spawnClaudeCodeProcess: spawnClaudeProbeOffThread }
       : spawnVia !== undefined
-        ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughLauncher(spawnVia) }
+        ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughLauncher(spawnVia, input.useNativeUnixProbe) }
         : {}),
     persistSession: false,
     pathToClaudeCodeExecutable: input.executablePath,
@@ -523,6 +528,7 @@ const probeClaudeCapabilities = (
             cwd,
             managedMcpConfig,
             spawnVia,
+            useNativeUnixProbe: platform === "linux",
           }),
         });
         const init = await q.initializationResult();

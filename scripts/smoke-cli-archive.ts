@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { once } from "node:events";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -36,6 +37,42 @@ const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
       (acc, chunk) => acc + chunk,
     ),
   );
+
+async function checkAuthenticatedRpc(origin: string, credential: string) {
+  const signal = AbortSignal.timeout(10_000);
+  const session = await fetch(`${origin}/api/auth/browser-session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ credential }),
+    signal,
+  });
+  const cookie = session.headers
+    .getSetCookie()
+    .map((value) => value.split(";", 1)[0])
+    .join("; ");
+  await session.body?.cancel();
+  if (session.status !== 200 || !cookie) throw new Error("Browser session bootstrap failed");
+  const grant = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { cookie },
+    signal,
+  });
+  if (grant.status !== 200) throw new Error(`WebSocket ticket returned ${grant.status}`);
+  const { ticket } = (await grant.json()) as { ticket?: string };
+  if (!ticket) throw new Error("Missing WebSocket ticket");
+  const url = new URL("/ws", origin);
+  url.protocol = "ws:";
+  url.search = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: ticket }).toString();
+  const socket = new WebSocket(url);
+  try {
+    await once(socket, "open", { signal });
+    const reply = once(socket, "message", { signal });
+    socket.send(JSON.stringify({ _tag: "Ping" }));
+    if (JSON.parse((await reply)[0].data)._tag !== "Pong") throw new Error("Expected RPC pong");
+  } finally {
+    socket.close();
+  }
+}
 
 const runExecutable = Effect.fn("runExecutable")(function* (
   executable: string,
@@ -98,9 +135,19 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   const contentDir = path.join(scratch, root);
   const executable = path.join(contentDir, platform === "win32" ? "t3.exe" : "t3");
   const bundledLibatomic = path.join(contentDir, "lib/libatomic.so.1");
+  const nativeRuntime = path.join(contentDir, platform === "win32" ? "t3-native.exe" : "t3-native");
+  const fullRuntime = yield* fs.exists(nativeRuntime);
   for (const required of [
     executable,
-    path.join(contentDir, platform === "win32" ? "t3-http-frontend.exe" : "t3-http-frontend"),
+    fullRuntime
+      ? nativeRuntime
+      : path.join(contentDir, platform === "win32" ? "t3-http-frontend.exe" : "t3-http-frontend"),
+    path.join(contentDir, "websocket_ticket_rs.node"),
+    ...(fullRuntime
+      ? ["asset_byte_range_rs", "gitpatchpath_rs", "imagemime_rs"].map((name) =>
+          path.join(contentDir, `${name}.node`),
+        )
+      : []),
     path.join(contentDir, "client/index.html"),
     path.join(contentDir, "client/.vite/manifest.json"),
     ...(platform === "linux" ? [bundledLibatomic, `${bundledLibatomic}.LICENSE`] : []),
@@ -129,6 +176,15 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     }
   }
 
+  if (fullRuntime) {
+    const result = yield* runExecutable(nativeRuntime, ["serve", "--help"], contentDir);
+    if (result.exitCode !== 0 || !result.stdout.includes("t3 serve")) {
+      return yield* new CliArchiveSmokeError({
+        step: "running native serve help",
+        detail: result.stderr,
+      });
+    }
+  }
   const version = yield* runExecutable(executable, ["--version"], contentDir);
   if (version.exitCode !== 0 || !version.stdout.includes(input.expectVersion)) {
     return yield* new CliArchiveSmokeError({
@@ -220,6 +276,24 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     Effect.timeout(Duration.seconds(30)),
     Effect.orElseSucceed(() => false),
   );
+  if (ready && fullRuntime) {
+    const pairing = yield* runExecutable(executable, ["pair", "--base-dir", home], contentDir);
+    const credential = /^Token: (\S+)\s*$/m.exec(pairing.stdout)?.[1];
+    if (pairing.exitCode !== 0 || !credential) {
+      return yield* new CliArchiveSmokeError({
+        step: "pairing with the server",
+        detail: `exit ${pairing.exitCode}`,
+      });
+    }
+    yield* Effect.tryPromise({
+      try: () => checkAuthenticatedRpc(origin, credential),
+      catch: () =>
+        new CliArchiveSmokeError({
+          step: "checking authenticated WebSocket RPC",
+          detail: "session, ticket, upgrade or ping failed",
+        }),
+    });
+  }
   yield* server.kill({ killSignal: "SIGTERM" }).pipe(Effect.ignore);
   yield* server.exitCode.pipe(Effect.timeout(Duration.seconds(10)), Effect.ignore);
   const [stdout, stderr] = yield* Fiber.join(output).pipe(
@@ -232,11 +306,10 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
       detail: `did not get HTTP 200 from / and ${environmentPath} and both app association files through Rust within 30s\n${stdout}${stderr}`,
     });
   }
-  const fallbacks = yield* readFallbacks;
-  if (!fallbacks.split(/\r?\n/).includes(`GET ${environmentPath}`)) {
+  if (!(yield* fs.exists(fallbackLog))) {
     return yield* new CliArchiveSmokeError({
       step: "checking the Rust frontend",
-      detail: `no proxied GET ${environmentPath} in the Rust fallback log`,
+      detail: "Rust frontend did not initialize its fallback log",
     });
   }
   yield* Effect.log(

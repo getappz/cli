@@ -26,7 +26,11 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as NodeCryptoPlatform from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
+import {
+  EnvironmentHttpApi,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  type RepositoryIdentity,
+} from "@t3tools/contracts";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -36,7 +40,7 @@ import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import {
@@ -433,7 +437,7 @@ const layerHttpServer = Layer.unwrap(
     const makeNodeServer = (privateNetworkOnly: boolean) => {
       const server = rejectRequestsUntilServing(
         keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
-        () => Ref.getUnsafe(migrationProgress.current),
+        () => SubscriptionRef.getUnsafe(migrationProgress.current),
       );
       if (privateNetworkOnly) {
         runSync(closeNonPrivateNetworkConnections(server));
@@ -447,8 +451,9 @@ const layerHttpServer = Layer.unwrap(
       // Context takeover keeps the compression window shared across WebSocket frames.
       websocket: { perMessageDeflate: true },
     };
+    const override = yield* Config.option(Config.String("T3CODE_RUST_HTTP_FRONTEND"));
     const executable =
-      Option.getOrUndefined(yield* Config.option(Config.String("T3CODE_RUST_HTTP_FRONTEND"))) ??
+      Option.getOrUndefined(override) ??
       (config.startupPresentation === "headless"
         ? bundledRustHttpFrontend(yield* HostProcess.Platform)
         : undefined);
@@ -468,28 +473,80 @@ const layerHttpServer = Layer.unwrap(
               }
               const token = NodeCrypto.randomBytes(32).toString("hex");
               const expectedToken = Buffer.from(token);
-              const host = bindHost
-                ? (yield* Effect.tryPromise({
-                    try: () => NodeDnsPromises.lookup(bindHost),
-                    catch: (cause) =>
-                      new RustHttpFrontendError({
-                        reason: `Could not resolve the Rust HTTP bind host ${bindHost}.`,
-                        cause,
-                      }),
-                  })).address
-                : null;
+              const nativeConfig = Option.contains(
+                yield* Config.option(Config.String("T3CODE_RUST_HTTP_CONFIG_V2_CLI")),
+                executable,
+              );
+              // Older separately supplied frontends accept only numeric addresses on stdin.
+              const host =
+                bindHost && !nativeConfig
+                  ? (yield* Effect.tryPromise({
+                      try: () => NodeDnsPromises.lookup(bindHost),
+                      catch: (cause) =>
+                        new RustHttpFrontendError({
+                          reason: `Could not resolve the Rust HTTP bind host ${bindHost}.`,
+                          cause,
+                        }),
+                    })).address
+                  : bindHost || null;
+              const nativeDev =
+                nativeConfig &&
+                config.devUrl &&
+                !config.devUrl.username &&
+                !config.devUrl.password &&
+                ["http:", "https:"].includes(config.devUrl.protocol)
+                  ? { url: config.devUrl.origin, allowedOrigins: config.devAllowedOrigins }
+                  : undefined;
+              const localRejections =
+                !config.otlpTracesUrl &&
+                !config.otlpMetricsUrl &&
+                !config.otlpLogsUrl &&
+                !config.logWebSocketEvents;
               const frontend = yield* startRustHttpFrontend(executable, {
+                readySignal: nativeConfig,
                 host,
                 port: config.port,
                 backendPort: backend.address.port,
                 token,
-                browserOrigins: config.devUrl
-                  ? browserDevOrigins(config.devUrl.origin, config.devAllowedOrigins)
-                  : [],
-                ...browserDevRedirectConfig(config.devUrl),
-                staticBuild: yield* describeStaticBuild(config.staticDir),
+                sessionConfig: {
+                  // Keep instrumented rejections in the backend's request logger and exporters.
+                  untracedProtocolVersion:
+                    localRejections && config.traceMinLevel === "None"
+                      ? ORCHESTRATION_PROTOCOL_VERSION
+                      : undefined,
+                  localTraceProtocolVersion:
+                    localRejections &&
+                    !config.devUrl &&
+                    config.traceTimingEnabled &&
+                    ["All", "Trace", "Debug", "Info"].includes(config.traceMinLevel)
+                      ? ORCHESTRATION_PROTOCOL_VERSION
+                      : undefined,
+                  mode: config.mode,
+                  host: config.host,
+                  port: config.port,
+                  stateDir: config.stateDir,
+                  development: config.devUrl !== undefined,
+                  environmentId: yield* ServerEnvironment.ServerEnvironmentIdentity.use(
+                    (identity) => identity.getEnvironmentId,
+                  ),
+                },
+                ...(nativeDev ? { devServer: nativeDev } : {}),
+                browserOrigins:
+                  config.devUrl && !nativeDev
+                    ? browserDevOrigins(config.devUrl.origin, config.devAllowedOrigins)
+                    : [],
+                ...browserDevRedirectConfig(nativeDev ? undefined : config.devUrl),
+                ...(nativeConfig
+                  ? { staticDir: config.staticDir }
+                  : { staticBuild: yield* describeStaticBuild(config.staticDir) }),
                 privateNetworkOnly,
               });
+              if (nativeConfig) {
+                yield* SubscriptionRef.changes(migrationProgress.current).pipe(
+                  Stream.runForEach(frontend.updateMigration),
+                  Effect.forkScoped,
+                );
+              }
               yield* frontend.awaitExit.pipe(
                 Effect.catchCause((cause) => Deferred.failCause(failure, cause)),
                 Effect.forkScoped,
@@ -533,6 +590,7 @@ const layerHttpServer = Layer.unwrap(
                     ? backend.serve(authorizedApp, middleware)
                     : backend.serve(authorizedApp);
                   return serve.pipe(
+                    Effect.tap(() => frontend.markServing),
                     Effect.updateService(Headers.CurrentRedactedNames, (names) => [
                       ...names,
                       RUST_FRONTEND_TOKEN_HEADER,
@@ -543,7 +601,10 @@ const layerHttpServer = Layer.unwrap(
                 // @effect-diagnostics anyUnknownInErrorContext:error
               });
             }),
-          ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices))
+          ).pipe(
+            Layer.provide(ServerEnvironment.layerIdentity),
+            Layer.provideMerge(NodeHttpServer.layerHttpServices),
+          )
         : NodeHttpServer.layer(() => makeNodeServer(privateNetworkOnly), options);
     return serverLayer.pipe(Layer.merge(layerSpawner), Layer.merge(layerFileSystem));
   }),

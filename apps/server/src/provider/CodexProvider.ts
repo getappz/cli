@@ -18,6 +18,7 @@ import * as Types from "effect/Types";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as CodexClient from "effect-codex-app-server/client";
+import { layerCodexChildProcess, spawnCodexChild } from "./codexStdio.ts";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as CodexErrors from "effect-codex-app-server/errors";
 
@@ -656,26 +657,25 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
     yield* resolveCodexAppServerArgs(input),
     { env: environment, extendEnv: true },
   );
-  const child = yield* spawner
-    .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        cwd: input.cwd,
-        env: environment,
-        extendEnv: true,
-        forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
-        shell: spawnCommand.shell,
-      }),
-    )
-    .pipe(
-      Effect.mapError(
-        (cause) =>
-          new CodexErrors.CodexAppServerSpawnError({
-            command: `${input.binaryPath} app-server`,
-            cause,
-          }),
-      ),
-    );
-  const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
+  const child = yield* spawnCodexChild(
+    spawner,
+    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      cwd: input.cwd,
+      env: environment,
+      extendEnv: true,
+      forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
+      shell: spawnCommand.shell,
+    }),
+  ).pipe(
+    Effect.mapError(
+      (cause) =>
+        new CodexErrors.CodexAppServerSpawnError({
+          command: `${input.binaryPath} app-server`,
+          cause,
+        }),
+    ),
+  );
+  const clientContext = yield* Layer.build(layerCodexChildProcess(child));
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );

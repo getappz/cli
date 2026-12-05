@@ -119,7 +119,10 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
     Effect.provideService(HostProcess.Platform, input.platform),
     Effect.provideService(HostProcess.UserId, 501),
     Effect.provideService(HostProcess.HomeDirectory, root),
-    Effect.provideService(HostProcess.Environment, input.environment ?? {}),
+    Effect.provideService(HostProcess.Environment, {
+      ...nativeOwnershipEnvironment,
+      ...input.environment,
+    }),
     Effect.provideService(ServiceLauncherHostProcess, {
       connected: input.connected ?? false,
       send: () => false,
@@ -135,6 +138,10 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   return { result, t3Home };
 });
 
+const nativeOwnershipEnvironment = HostProcess.Environment.defaultValue().T3_TEST_NATIVE_OWNERSHIP
+  ? { T3CODE_RUST_OWNERSHIP: HostProcess.Environment.defaultValue().T3_TEST_NATIVE_OWNERSHIP }
+  : {};
+
 describe("server ownership", () => {
   // An empty home, so no boot service unit installed on this machine is read.
   const layerOwnership = Layer.mergeAll(
@@ -145,7 +152,7 @@ describe("server ownership", () => {
         return yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
       }),
     ),
-    Layer.succeed(HostProcess.Environment, {}),
+    Layer.succeed(HostProcess.Environment, nativeOwnershipEnvironment),
   ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
   const makeState = ServerRuntimeState.makePersistedServerRuntimeState({
     config: { host: undefined, devUrl: undefined },

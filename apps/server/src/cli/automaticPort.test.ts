@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NetService from "@t3tools/shared/Net";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as CliError from "effect/cli/CliError";
 import * as FileSystem from "effect/FileSystem";
@@ -28,6 +29,7 @@ const listening = (ports: ReadonlyArray<number>, host = "127.0.0.1", foreign = "
   ports.map((port) => `  TCP    ${host}:${port}    ${foreign}    ABHÖREN    4242`).join("\r\n");
 
 interface Scenario {
+  readonly native?: boolean;
   readonly kernelRelease?: string;
   readonly windowsPorts?: ReadonlyArray<number>;
   readonly windowsPortsV6?: ReadonlyArray<number>;
@@ -40,6 +42,8 @@ interface Scenario {
 
 const select = (scenario: Scenario) => {
   const commands: string[] = [];
+  let nodeProbes = 0;
+  let nativeExclusions: string | undefined;
   const reserved = [...(scenario.reservedPorts ?? [50_001])];
   const net: NetService.NetServiceShape = {
     canListenOnHost: () => Effect.succeed(true),
@@ -48,14 +52,19 @@ const select = (scenario: Scenario) => {
     isPortAvailableOnLoopback: () => Effect.succeed(true),
     reserveLoopbackPort: () => Effect.sync(() => reserved.shift() ?? 60_000),
     findAvailablePort: (preferred, host) =>
-      Effect.sync(() =>
-        preferred === 0 || (host === "0.0.0.0" && scenario.preferredOccupiedOnLan)
+      Effect.sync(() => {
+        nodeProbes++;
+        return preferred === 0 || (host === "0.0.0.0" && scenario.preferredOccupiedOnLan)
           ? (reserved.shift() ?? 60_000)
-          : preferred,
-      ),
+          : preferred;
+      }),
   };
   const run: ProcessRunner.ProcessRunner["Service"]["run"] = (input) => {
     commands.push(input.command);
+    if (input.command === "native") {
+      nativeExclusions = input.stdin;
+      return Effect.succeed(output("50444", 0));
+    }
     if (input.command === "wslpath") {
       if (scenario.wslpathMissing) {
         return Effect.fail(
@@ -99,13 +108,45 @@ const select = (scenario: Scenario) => {
     }),
   );
   return Effect.gen(function* () {
+    if (scenario.native) {
+      const native = yield* AutomaticPort.makeNativeSelector.pipe(
+        Effect.provideService(HostProcess.Environment, { T3CODE_RUST_SERVE_PORT_CLI: "native" }),
+      );
+      const port = yield* native!([undefined, undefined, undefined], "web", 3773, scenario.host);
+      return { port, commands, nativeExclusions, nodeProbes };
+    }
     const selectAutomaticPort = yield* AutomaticPort.make;
     const port = yield* selectAutomaticPort(3773, scenario.host);
-    return { port, commands };
+    return { port, commands, nativeExclusions, nodeProbes };
   }).pipe(Effect.provide(layer));
 };
 
 describe("automatic port selection", () => {
+  it.effect(
+    "sends both Windows listener families to one native probe and skips Node socket probes",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* select({
+          native: true,
+          kernelRelease: WSL_KERNEL,
+          windowsPorts: [3773],
+          windowsPortsV6: [50001],
+        });
+        expect(result).toEqual({
+          port: 50444,
+          commands: ["wslpath", NETSTAT_PATH, NETSTAT_PATH, "native"],
+          nativeExclusions: "3773 50001",
+          nodeProbes: 0,
+        });
+        const other = yield* select({
+          native: true,
+          kernelRelease: WSL_KERNEL,
+          host: "100.64.0.7",
+        });
+        expect(other.commands).toEqual(["native"]);
+        expect(other.nodeProbes).toBe(0);
+      }),
+  );
   it.effect("moves off the default port only when Windows already listens on it", () =>
     Effect.gen(function* () {
       const free = yield* select({ kernelRelease: WSL_KERNEL, windowsPorts: [8080] });

@@ -10,6 +10,8 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { spawnManagedChild } from "./nativeChildProcess.ts";
+import { ProcessLauncher } from "./process/ProcessLauncher.ts";
 import {
   collectUint8StreamText,
   decodeUtf8,
@@ -268,6 +270,7 @@ const commandName = (command: string) => command.replace(/^.*[\\/]/, "");
 const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   input: ProcessRunInput,
+  nativeCommands: boolean,
 ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
   yield* Effect.annotateCurrentSpan("process.command", commandName(input.command));
   const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
@@ -292,25 +295,24 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       cause,
     });
 
-  const spawn = spawner
-    .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
-        ...(input.env !== undefined
-          ? {
-              env: input.env,
-              extendEnv,
-            }
-          : {}),
-        shell: spawnCommand.shell,
-        forceKillAfter: FORCE_KILL_AFTER,
-      }),
-    )
-    .pipe(
-      Effect.mapError(toSpawnError),
-      // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
-      Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
-    );
+  const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+    ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
+    ...(input.env !== undefined
+      ? {
+          env: input.env,
+          extendEnv,
+        }
+      : {}),
+    shell: spawnCommand.shell,
+    forceKillAfter: FORCE_KILL_AFTER,
+  });
+  const spawn = (
+    nativeCommands ? spawnManagedChild(spawner, command, true) : spawner.spawn(command)
+  ).pipe(
+    Effect.mapError(toSpawnError),
+    // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
+    Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
+  );
   const child = yield* input.onSpawn === undefined
     ? spawn
     : spawn.pipe(
@@ -397,9 +399,10 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
 /** @public */
 export const make = Effect.fn("ProcessRunner.make")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const { nativeCommands } = yield* ProcessLauncher;
 
   const run: ProcessRunner["Service"]["run"] = (input) =>
-    finalizeRunProcess(runProcessCore(spawner, input), input);
+    finalizeRunProcess(runProcessCore(spawner, input, nativeCommands === true), input);
 
   return ProcessRunner.of({
     run,

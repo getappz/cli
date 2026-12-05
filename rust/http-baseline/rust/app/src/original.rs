@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 #[path = "streaming_tests.rs"]
 mod streaming_tests;
 
-const ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
+pub(crate) const ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
     Some(root) => root,
     None => concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
 };
@@ -57,39 +57,31 @@ pub fn report_fallbacks() {
     let _ = log();
 }
 
-pub async fn launcher_config<T: serde::de::DeserializeOwned>(flag: &str) -> Option<T> {
-    let mut command = tokio::process::Command::new(NODE);
-    command
-        .args([LAUNCH_ORIGINAL, flag])
-        .current_dir(ROOT)
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
-}
-
 /// The original server, started on a free port of its own.
 #[derive(Clone)]
 pub struct Original {
     authority: uri::Authority,
     client: Client<HttpConnector, Body>,
+    upgrade_client: Client<HttpConnector, Body>,
     child: Arc<Mutex<Option<Child>>>,
     frontend_token: Option<HeaderValue>,
 }
 
 impl Original {
-    pub async fn start() -> Self {
+    pub async fn start() -> (Self, Option<crate::session::SessionConfig>) {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .map(|a| a.port())
             .expect("a free port");
         let (program, rest) = RUN.split_first().expect("the original's command");
-        let mut child = Command::new(resolve(program, port))
+        let config_file = tempfile::NamedTempFile::new().ok();
+        let mut command = Command::new(resolve(program, port));
+        if let Some(file) = &config_file {
+            command.env("T3CODE_MIGRATION_SESSION_CONFIG_FILE", file.path());
+        } else {
+            command.env_remove("T3CODE_MIGRATION_SESSION_CONFIG_FILE");
+        }
+        let mut child = command
             .args(rest.iter().map(|w| resolve(w, port)))
             .args(std::env::args_os().skip(1))
             .current_dir(ROOT)
@@ -114,7 +106,8 @@ impl Original {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Self::for_port(port, Some(child))
+        let config = config_file.and_then(|file| serde_json::from_reader(file.as_file()).ok());
+        (Self::for_port(port, Some(child)), config)
     }
 
     fn for_port(port: u16, child: Option<Child>) -> Self {
@@ -123,6 +116,10 @@ impl Original {
                 .parse()
                 .expect("a loopback address"),
             client: Client::builder(TokioExecutor::new()).build_http(),
+            // The backend ends a rejected upgrade's socket after flushing its HTTP response.
+            upgrade_client: Client::builder(TokioExecutor::new())
+                .pool_max_idle_per_host(0)
+                .build_http(),
             child: Arc::new(Mutex::new(child)),
             frontend_token: None,
         }
@@ -201,6 +198,11 @@ pub async fn proxy(State(original): State<Original>, mut req: Request) -> Respon
         .get(header::UPGRADE)
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
     let upgrade = websocket.then(|| on(&mut req));
+    let handshake = if websocket && original.frontend_token.is_some() {
+        crate::websocket::Handshake::prepare(&mut req)
+    } else {
+        None
+    };
     if let Some(mut file) = log() {
         let _ = writeln!(file, "{} {}", req.method(), req.uri().path());
     }
@@ -231,11 +233,23 @@ pub async fn proxy(State(original): State<Original>, mut req: Request) -> Respon
         req.headers_mut().remove(header::HOST);
     }
 
-    match original.client.request(req).await {
-        Ok(answer) if answer.status() == StatusCode::SWITCHING_PROTOCOLS => match upgrade {
-            Some(downstream) => relay_websocket(answer, downstream),
-            None => StatusCode::BAD_GATEWAY.into_response(),
-        },
+    let client = if websocket {
+        &original.upgrade_client
+    } else {
+        &original.client
+    };
+    match client.request(req).await {
+        Ok(mut answer) if answer.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            let Some(downstream) = upgrade else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let native_frames =
+                handshake.is_some() && crate::websocket::supports_frames(answer.headers());
+            if handshake.is_some_and(|handshake| !handshake.finish(answer.headers_mut())) {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            relay_websocket(answer, downstream, native_frames)
+        }
         Ok(mut answer) => {
             strip_connection_headers(answer.headers_mut(), false);
             answer.map(Body::new)
@@ -278,11 +292,20 @@ fn strip_connection_headers(headers: &mut HeaderMap, websocket: bool) {
     }
 }
 
-fn relay_websocket(mut answer: hyper::Response<Incoming>, downstream: OnUpgrade) -> Response {
+fn relay_websocket(
+    mut answer: hyper::Response<Incoming>,
+    downstream: OnUpgrade,
+    native_frames: bool,
+) -> Response {
     strip_connection_headers(answer.headers_mut(), true);
     let upstream = on(&mut answer);
     tokio::spawn(async move {
         if let Ok((upstream, downstream)) = tokio::try_join!(upstream, downstream) {
+            if native_frames {
+                let _ =
+                    crate::websocket::relay(TokioIo::new(upstream), TokioIo::new(downstream)).await;
+                return;
+            }
             let _ = tokio::io::copy_bidirectional(
                 &mut TokioIo::new(upstream),
                 &mut TokioIo::new(downstream),

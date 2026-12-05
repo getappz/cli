@@ -15,6 +15,7 @@ import * as NonBlockingSpawner from "./NonBlockingSpawner.ts";
  */
 export class ProcessLauncher extends Context.Reference<{
   readonly currentPid: Effect.Effect<number | undefined>;
+  readonly nativeCommands?: boolean;
 }>("t3/process/ProcessLauncher", {
   defaultValue: () => ({ currentPid: Effect.undefined }),
 }) {}
@@ -22,18 +23,26 @@ export class ProcessLauncher extends Context.Reference<{
 // On Linux, libuv forks the whole server for every spawn and blocks the event loop while the
 // kernel copies its page tables, so commands are launched by a small long-lived helper instead.
 export const make = Effect.fn("ProcessLauncher.make")(function* (responseTimeout?: Duration.Input) {
+  const platform = yield* HostProcess.Platform;
   const fallback = Context.make(
     ChildProcessSpawner.ChildProcessSpawner,
     yield* ChildProcessSpawner.ChildProcessSpawner,
-  ).pipe(Context.add(ProcessLauncher, { currentPid: Effect.undefined }));
-  if ((yield* HostProcess.Platform) !== "linux") return fallback;
+  ).pipe(
+    Context.add(ProcessLauncher, {
+      currentPid: Effect.undefined,
+      nativeCommands: platform === "win32",
+    }),
+  );
+  if (platform !== "linux") return fallback;
 
+  const env = yield* HostProcess.Environment;
+  const nativeProxy = env.T3CODE_RUST_PROCESS_PROXY;
   const helper = NodeChildProcessSpawner.layerProxyProcess({
-    executable: yield* HostProcess.ExecutablePath,
+    executable: nativeProxy ?? (yield* HostProcess.ExecutablePath),
     // A single executable cannot run `-e`, so it hosts the helper as a hidden subcommand of bin.ts.
-    args: (yield* HostProcess.IsExecutable) ? ["__process-launcher"] : undefined,
+    args: nativeProxy || (yield* HostProcess.IsExecutable) ? ["__process-launcher"] : undefined,
     env: {
-      ...(yield* HostProcess.Environment),
+      ...env,
       ELECTRON_RUN_AS_NODE: "1",
       NODE_OPTIONS: undefined,
       // `node --watch` children would report their imports over the helper's IPC channel.

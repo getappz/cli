@@ -15,6 +15,7 @@ import {
   resolveAttachmentRelativePath,
 } from "./attachmentPaths.ts";
 import { inferImageExtension, SAFE_IMAGE_FILE_EXTENSIONS } from "./imageMimeNative.ts";
+import { sweepPendingWithRust } from "./assets/assetByteRangeNative.ts";
 
 const ATTACHMENT_FILENAME_EXTENSIONS = [...SAFE_IMAGE_FILE_EXTENSIONS, ".bin"];
 export const ATTACHMENT_ID_THREAD_SEGMENT_MAX_CHARS = 80;
@@ -264,6 +265,9 @@ export function sweepStalePendingAttachments(input: {
   readonly attachmentsDir: string;
   readonly nowMs: number;
 }): { readonly deleted: number } {
+  if (sweepPendingWithRust && input.attachmentsDir.isWellFormed()) {
+    return { deleted: sweepPendingWithRust(input.attachmentsDir, input.nowMs) };
+  }
   let entries: string[];
   try {
     entries = NodeFS.readdirSync(input.attachmentsDir);

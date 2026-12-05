@@ -45,7 +45,7 @@ impl DevRedirect {
         }
         let mut response = Response::builder()
             .status(StatusCode::FOUND)
-            .header(header::LOCATION, format!("{}{target}", self.origin))
+            .header(header::LOCATION, redirect_location(&self.origin, target)?)
             .header(header::VARY, "Origin")
             // Node writes the redirect without a Content-Length.
             .body(Body::from_stream(empty::<Result<Bytes, Infallible>>()))
@@ -76,18 +76,18 @@ fn redirect_target<'a>(request: &'a Request, proxied_path_prefixes: &[String]) -
     {
         return None;
     }
-    // shortcut: Delegate query spellings that need WHATWG normalization until they have parity coverage.
-    if !redirectable_path(uri.path(), proxied_path_prefixes)
-        || uri.query().is_some_and(|query| {
-            query.is_empty()
-                || !query
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"%-._~=&+/:?".contains(&byte))
-        })
-    {
+    if !redirectable_path(uri.path(), proxied_path_prefixes) {
         return None;
     }
     Some(uri.path_and_query()?.as_str())
+}
+
+fn redirect_location(origin: &str, target: &str) -> Option<String> {
+    let mut url = url::Url::parse(origin).ok()?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    url.set_path(path);
+    url.set_query((!query.is_empty()).then_some(query));
+    Some(url.into())
 }
 
 fn redirectable_path(path: &str, proxied_path_prefixes: &[String]) -> bool {
@@ -216,8 +216,6 @@ mod tests {
         for path in [
             "/api/session",
             "/oauth/mcp/authorize",
-            "/pair?",
-            "/pair?name='example'",
             "/pair//",
             "http://localhost/pair",
         ] {
@@ -231,5 +229,29 @@ mod tests {
         req.headers_mut()
             .append(header::HOST, "localhost".parse().unwrap());
         assert_eq!(redirect_target(&req, &[]), None);
+    }
+
+    #[test]
+    fn normalizes_the_query_without_changing_the_configured_origin() {
+        for (target, expected) in [
+            ("/pair?", "https://dev.example/pair"),
+            (
+                "/pair?id='a'&p=%2F",
+                "https://dev.example/pair?id=%27a%27&p=%2F",
+            ),
+            (
+                "/pair?////other.example",
+                "https://dev.example/pair?////other.example",
+            ),
+        ] {
+            assert_eq!(
+                redirect_target(&request(Method::GET, target, "localhost"), &[]),
+                Some(target)
+            );
+            assert_eq!(
+                redirect_location("https://dev.example", target).as_deref(),
+                Some(expected)
+            );
+        }
     }
 }

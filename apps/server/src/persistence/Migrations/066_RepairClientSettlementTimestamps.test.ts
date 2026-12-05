@@ -1,5 +1,4 @@
 import { assert, it } from "@effect/vitest";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -9,7 +8,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as ProjectionReplay from "../../orchestration-v2/testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
-import { runMigrations } from "../Migrations.ts";
+import { layerMigrationDatabase, runMigrations } from "../testkit/migrationDatabase.ts";
 import Migration0066 from "./066_RepairClientSettlementTimestamps.ts";
 
 const layer = it.layer(
@@ -18,7 +17,7 @@ const layer = it.layer(
       Layer.mergeAll(
         EventStore.layer,
         ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
-      ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
+      ).pipe(Layer.provideMerge(layerMigrationDatabase)),
     ),
   ),
 );

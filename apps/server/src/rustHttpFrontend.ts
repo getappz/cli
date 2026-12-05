@@ -5,19 +5,34 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
 import type * as NodeStream from "node:stream";
+import type { DatabaseMigrationProgress } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { collectNativeHttpTraces, NativeHttpTrace } from "./observability/NativeHttpTrace.ts";
 
 interface RustHttpFrontendConfig {
+  readonly readySignal?: boolean;
   readonly host: string | null;
   readonly port: number;
   readonly backendPort: number;
   readonly token: string;
   readonly browserOrigins: readonly string[];
+  readonly devServer?: { readonly url: string; readonly allowedOrigins: readonly string[] };
+  readonly sessionConfig: {
+    readonly untracedProtocolVersion: number | undefined;
+    readonly localTraceProtocolVersion: number | undefined;
+    readonly mode: "web" | "desktop";
+    readonly host: string | undefined;
+    readonly port: number;
+    readonly stateDir: string;
+    readonly development: boolean;
+    readonly environmentId: string;
+  };
   readonly devRedirectOrigin: string | undefined;
   readonly devProxiedPathPrefixes: readonly string[] | undefined;
-  readonly staticBuild: unknown;
+  readonly staticDir?: string | undefined;
+  readonly staticBuild?: unknown;
   readonly privateNetworkOnly: boolean;
 }
 
@@ -73,15 +88,22 @@ export const startRustHttpFrontend = Effect.fn("RustHttpFrontend.start")(functio
   executable: string,
   config: RustHttpFrontendConfig,
 ) {
+  const sink =
+    config.sessionConfig.localTraceProtocolVersion !== undefined
+      ? Option.getOrUndefined(yield* Effect.serviceOption(NativeHttpTrace))
+      : undefined;
   const { child, stopped, startupLine } = yield* Effect.acquireRelease(
     Effect.try({
       try: () => {
         // @effect-diagnostics-next-line globalJsonInEffect:off -- Effect.try captures serialization failures before spawning.
-        const startupLine = `${JSON.stringify(config)}\n`;
+        const startupLine = `${JSON.stringify({ ...config, tracePipe: Boolean(sink) })}\n`;
         const child = NodeChildProcess.spawn(executable, ["--attach"], {
-          stdio: ["pipe", "pipe", "inherit"],
+          stdio: ["pipe", "pipe", "inherit", sink ? "pipe" : "ignore"],
           windowsHide: true,
-        });
+        }) as NodeChildProcess.ChildProcessByStdio<NodeStream.Writable, NodeStream.Readable, null>;
+        const traceStream = child.stdio[3];
+        if (sink && traceStream && "read" in traceStream)
+          collectNativeHttpTraces(traceStream, sink);
         const closeEvent = new Promise<void>((resolve) => child.once("close", () => resolve()));
         const stopped = new Promise<RustHttpFrontendError>((resolve) => {
           child.on("error", (cause) =>
@@ -141,5 +163,14 @@ export const startRustHttpFrontend = Effect.fn("RustHttpFrontend.start")(functio
         Effect.fail(new RustHttpFrontendError({ reason: "Rust HTTP frontend startup timed out." })),
     }),
   );
-  return { ...address, awaitExit };
+  const markServing = Effect.sync(() => {
+    if (config.readySignal) child.stdin.write("ready\n");
+  });
+  const updateMigration = (progress: DatabaseMigrationProgress | null) =>
+    Effect.sync(() => {
+      child.stdin.write(
+        progress ? `{"current":${progress.current},"total":${progress.total}}\n` : "null\n",
+      );
+    });
+  return { ...address, awaitExit, markServing, updateMigration };
 });

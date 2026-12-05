@@ -16,12 +16,14 @@ const publicHost = "fixture.example:43210";
 const path = "/api/attach-probe?value=hello%20world";
 const token = randomBytes(32).toString("hex");
 let fixtureResponse;
+let readinessProbes = 0;
 const backend = createServer((incoming, response) => {
   if (incoming.headers["x-t3-rust-frontend-token"] !== token) {
     response.writeHead(403).end();
     return;
   }
   if (incoming.url === "/.well-known/t3/environment") {
+    readinessProbes++;
     response.writeHead(200).end();
     return;
   }
@@ -62,7 +64,7 @@ let upload;
 try {
   const ready = once(lines, "line", { signal: AbortSignal.timeout(10_000) });
   child.stdin.write(
-    `${JSON.stringify({ host, port: 0, backendPort, token, browserOrigins: [], staticBuild: null })}\n`,
+    `${JSON.stringify({ host: "localhost", port: 0, backendPort, token, browserOrigins: [], readySignal: true })}\n`,
   );
   const [line] = await Promise.race([
     ready,
@@ -70,11 +72,46 @@ try {
       assert.fail(`frontend exited before readiness (${code}, ${signal})`),
     ),
   ]);
-  const { port } = JSON.parse(line);
+  const { host: frontendHost, port } = JSON.parse(line);
+  assert.ok(["127.0.0.1", "::1"].includes(frontendHost), "localhost must bind to loopback");
   assert.ok(Number.isInteger(port) && port > 0 && port <= 65_535, "frontend must report its port");
 
+  const origin = `http://${frontendHost.includes(":") ? `[${frontendHost}]` : frontendHost}:${port}`;
+  const preflight = () => fetch(origin, { method: "OPTIONS", signal: AbortSignal.timeout(5_000) });
+  const starting = await preflight();
+  assert.equal(starting.status, 503);
+  assert.equal(starting.headers.get("retry-after"), "1");
+  assert.deepEqual(await starting.json(), { status: "starting", migration: null });
+  child.stdin.write('{"current":2,"total":7}\n');
+  const progressDeadline = Date.now() + 5_000;
+  for (;;) {
+    const page = await fetch(origin, {
+      headers: { accept: "text/html" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(page.status, 503);
+    assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+    if ((await page.text()).includes("Upgrading database (2 of 7)")) break;
+    assert.ok(Date.now() < progressDeadline, "startup HTML must reflect migration progress");
+  }
+  child.stdin.write("ready\n");
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const response = await preflight();
+    await response.body?.cancel();
+    if (response.status === 204) break;
+    assert.ok(Date.now() < deadline, "native routes must activate after the ready signal");
+  }
+  assert.equal(readinessProbes, 0);
+
   const signal = AbortSignal.timeout(5_000);
-  upload = request({ hostname: host, port, path, method: "POST", headers: { host: publicHost } });
+  upload = request({
+    hostname: frontendHost,
+    port,
+    path,
+    method: "POST",
+    headers: { host: publicHost },
+  });
   upload.on("error", () => {});
   const reply = once(upload, "response", { signal });
   void reply.catch(() => {});
@@ -99,7 +136,7 @@ try {
   assert.deepEqual(await stopped, [0, null]);
   await stdinFinished;
 
-  const connection = createConnection({ host, port });
+  const connection = createConnection({ host: frontendHost, port });
   try {
     await assert.rejects(once(connection, "connect", { signal: AbortSignal.timeout(5_000) }), {
       code: "ECONNREFUSED",

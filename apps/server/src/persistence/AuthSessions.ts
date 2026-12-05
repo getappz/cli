@@ -108,6 +108,36 @@ export const SetAuthSessionLastConnectedAtInput = Schema.Struct({
 });
 export type SetAuthSessionLastConnectedAtInput = typeof SetAuthSessionLastConnectedAtInput.Type;
 
+export type AuthorityInput =
+  | {
+      readonly mode: "websocket" | "dev" | "signed" | "peer";
+      readonly session: AuthSessionId;
+      readonly now: number;
+    }
+  | {
+      readonly mode: "watch";
+      readonly chain: readonly AuthSessionId[];
+      readonly subject: string;
+      readonly scopes: AuthSessionRecord["scopes"];
+      readonly successor?: AuthSessionId;
+      readonly now: number;
+    };
+
+type AuthorityState =
+  | "missing"
+  | "active"
+  | "expired"
+  | "revoked"
+  | "closed"
+  | "wait"
+  | "successor"
+  | "legacy";
+export interface AuthorityResult {
+  readonly state: AuthorityState;
+  readonly deadline?: number;
+  readonly rows: ReadonlyArray<AuthSessionRecord>;
+}
+
 export class AuthSessionRepository extends Context.Service<
   AuthSessionRepository,
   {
@@ -123,6 +153,9 @@ export class AuthSessionRepository extends Context.Service<
     readonly getById: (
       input: GetAuthSessionByIdInput,
     ) => Effect.Effect<Option.Option<AuthSessionRecord>, AuthSessionRepositoryError>;
+    readonly inspectAuthority?: (
+      input: AuthorityInput,
+    ) => Effect.Effect<AuthorityResult, AuthSessionRepositoryError>;
     readonly listActive: (
       input: ListActiveAuthSessionsInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionRecord>, AuthSessionRepositoryError>;
@@ -183,6 +216,22 @@ const AuthSessionRawDbRow = Schema.Struct({
 });
 
 const decodeAuthSessionDbRow = Schema.decodeUnknownEffect(AuthSessionDbRow);
+const decodeAuthority = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    state: Schema.Literals([
+      "missing",
+      "active",
+      "expired",
+      "revoked",
+      "closed",
+      "wait",
+      "successor",
+      "legacy",
+    ]),
+    deadline: Schema.optionalKey(Schema.Number),
+    rows: Schema.Array(AuthSessionDbRow),
+  }),
+);
 
 function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionRecord {
   return {
@@ -588,6 +637,22 @@ export const make = Effect.gen(function* () {
 
   return {
     create,
+    ...(sql.driver === "rusqlite"
+      ? {
+          inspectAuthority: (input: AuthorityInput) =>
+            sql.unsafe("T3 AUTH inspect", [JSON.stringify(input)]).pipe(
+              NodeSqliteClient.readOnly,
+              Effect.flatMap((rows) => decodeAuthority(rows[0])),
+              Effect.map((result) => ({ ...result, rows: result.rows.map(toAuthSessionRecord) })),
+              Effect.mapError(
+                toPersistenceSqlOrDecodeError(
+                  "AuthSessionRepository.inspectAuthority:query",
+                  "AuthSessionRepository.inspectAuthority:decodeRow",
+                ),
+              ),
+            ),
+        }
+      : {}),
     createReplacingActive,
     createIfAbsent,
     getById,

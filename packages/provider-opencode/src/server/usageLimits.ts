@@ -1,4 +1,4 @@
-import * as NodeSqlite from "node:sqlite";
+import { readProviderDatabase } from "@t3tools/shared/providerDatabase";
 
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -53,35 +53,22 @@ class OpenCodeCredentialReadError extends Schema.TaggedError<OpenCodeCredentialR
 }
 
 const readStoredApiKey = (databasePath: string, integrationId: "opencode" | "opencode-go") =>
-  Effect.try({
-    try: () => {
-      const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-      try {
-        database.exec("PRAGMA busy_timeout = 100");
-        const row = database
-          .prepare(
-            `SELECT value FROM credential
-             WHERE integration_id = ? AND active IS NOT 0
-             ORDER BY active DESC, time_created DESC, id DESC LIMIT 1`,
-          )
-          .get(integrationId);
+  readProviderDatabase(databasePath, 100, (sql) => Effect.gen(function* () {
+        const [row] = yield* sql<{value: string}>`SELECT value FROM credential
+             WHERE integration_id = ${integrationId} AND active IS NOT 0
+             ORDER BY active DESC, time_created DESC, id DESC LIMIT 1`;
         const stored =
           typeof row?.value === "string"
             ? Option.getOrUndefined(decodeStoredKey(row.value))
             : undefined;
         const server = stored?.metadata?.server;
         if (typeof server === "string") {
-          const url = new URL(server);
-          if (`${url.origin}${url.pathname.replace(/\/+$/, "")}` !== "https://opencode.ai/console")
+          const url = URL.parse(server);
+          if (!url || `${url.origin}${url.pathname.replace(/\/+$/, "")}` !== "https://opencode.ai/console")
             return undefined;
         }
         return stored?.key.trim();
-      } finally {
-        database.close();
-      }
-    },
-    catch: (cause) => new OpenCodeCredentialReadError({ databasePath, cause }),
-  }).pipe(Effect.orElseSucceed(() => undefined));
+  })).pipe(Effect.mapError((cause) => new OpenCodeCredentialReadError({ databasePath, cause })), Effect.orElseSucceed(() => undefined));
 
 /** External OpenCode servers own their credentials; never read the host's account for them. */
 export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(function* (input: {

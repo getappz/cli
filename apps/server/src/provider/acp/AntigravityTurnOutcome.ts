@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- node:sqlite and lstat read the native session log.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
+import type * as SqlClient from "effect/sql/SqlClient";
+import { readProviderDatabase } from "@t3tools/shared/providerDatabase";
 
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -96,55 +97,36 @@ class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLo
 
 const sessionLogError = (cause: unknown) => new AntigravitySessionLogError({ cause });
 
-const readSteps = <A>(file: string, read: (database: NodeSqlite.DatabaseSync) => A) =>
-  Effect.try({
-    try: () => {
-      const database = new NodeSqlite.DatabaseSync(file, { readOnly: true });
-      try {
-        database.exec("PRAGMA busy_timeout = 100");
-        const hasSteps =
-          database
-            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
-            .get() !== undefined;
-        return hasSteps ? read(database) : undefined;
-      } finally {
-        database.close();
-      }
-    },
-    catch: sessionLogError,
-  });
+const readSteps = <A, E>(file: string, read: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
+  readProviderDatabase(file, 100, (sql) => Effect.gen(function* () {
+    const found = yield* sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'`;
+    return found.length ? yield* read(sql) : undefined;
+  })).pipe(Effect.mapError(sessionLogError));
 
-const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
-  const index = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
+const lastStepIndex = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  const [row] = yield* sql<{idx: number | null}>`SELECT max(idx) AS idx FROM steps`;
+  const index = row?.idx;
   return typeof index === "number" ? index : -1;
-};
+});
 
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
 const lastStepAfter =
   (index: number, turnStartIndex: number) =>
-  (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
-    const hasStatus =
-      database.prepare("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'").get() !==
-      undefined;
-    const row = database
-      .prepare(
-        `SELECT step_type AS type, ${hasStatus ? "status" : "NULL"} AS status,
-           substr(step_payload, 1, ?) AS payload
-         FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
-      )
-      .get(MAX_ERROR_PAYLOAD_BYTES, index);
+  Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+    const status = yield* sql`SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'`;
+    const [row] = yield* sql<{ type: number; status: number | null; payload: Uint8Array | null }>`
+      SELECT step_type AS type, ${status.length ? sql`status` : sql`NULL`} AS status,
+             substr(step_payload, 1, ${MAX_ERROR_PAYLOAD_BYTES}) AS payload
+      FROM steps WHERE idx > ${index} ORDER BY idx DESC LIMIT 1`;
     if (typeof row?.type !== "number") return undefined;
-    const reachedModel =
-      database
-        .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
-        .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
+    const model = yield* sql`SELECT 1 FROM steps WHERE idx > ${turnStartIndex} AND step_type = ${PLANNER_RESPONSE_STEP_TYPE} LIMIT 1`;
     return {
       type: row.type,
       status: typeof row.status === "number" ? row.status : null,
       payload: row.payload instanceof Uint8Array ? row.payload : null,
-      reachedModel,
-    };
-  };
+      reachedModel: model.length !== 0,
+    } satisfies LastStep;
+  });
 
 function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | undefined {
   // makeProviderFailure drops a timestamp that does not parse, so fall back to the delay.

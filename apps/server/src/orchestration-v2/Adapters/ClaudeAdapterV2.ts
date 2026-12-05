@@ -88,7 +88,8 @@ import {
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
-import * as SpawnWorker from "../../process/SpawnWorker.ts";
+import { claudeGroupArgs, readClaudeLinuxProcessTable, spawnClaudeUnixProcess, spawnClaudeWindowsProcess } from "../../provider/claudeProcess.ts";
+import { recordRustFallback } from "../../rustAddon.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { quoteGitPatchPath } from "../../vcs/gitPatchPath.ts";
@@ -424,17 +425,6 @@ const CLAUDE_ROOT_REFUSAL =
 // Claude Code's answer to a --resume whose session store is gone, as a result error and on stderr.
 const CLAUDE_CONVERSATION_NOT_FOUND = "No conversation found with session ID:";
 
-// fd 4 gates the launch until the server has recorded the process it is about to become.
-// The shell enters the cwd itself: as a native cwd, a mount that hangs chdir freezes the server.
-const CLAUDE_GROUP_WATCH_SCRIPT = [
-  "read -r _ <&4 || exit 1",
-  "exec 4<&-",
-  "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } </dev/null >/dev/null 2>&1 &",
-  'cd -P -- "$1" || exit 125',
-  "shift",
-  'exec "$@" 3<&-',
-].join("\n");
-
 /**
  * Kill the CLI's group on exit to stop MCP grandchildren; `onExit` stops its agent scope for
  * setsid daemons. The CLI keeps working after its pipes close, so a watcher stops the group on
@@ -448,19 +438,20 @@ export function spawnClaudeProcessGroup(
   onStderrClose: () => void = () => {},
   register?: (pid: number) => () => void,
   spawn: LaunchedChild.Spawn = LaunchedChild.spawnNative,
-): ClaudeSpawnedProcess & Pick<NodeChildProcess.ChildProcess, "pid" | "once"> {
-  // Relative to the server's cwd, as a native cwd is; the `./` keeps CDPATH out of it.
-  const cwd = options.cwd ?? ".";
+  useNative = false,
+): ClaudeSpawnedProcess & {
+  readonly pid?: number | undefined;
+  once(event: "spawn", handler: () => void): void;
+} {
+  const native = useNative ? spawnClaudeUnixProcess(options, register) : undefined;
+  if (native) {
+    native.stderr.setEncoding("utf8").on("data", onStderr).once("close", onStderrClose);
+    if (onExit) native.once("exit", onExit);
+    return native;
+  }
   const child = spawn(
     "/bin/sh",
-    [
-      "-c",
-      CLAUDE_GROUP_WATCH_SCRIPT,
-      "t3-claude",
-      cwd.startsWith("/") ? cwd : `./${cwd}`,
-      options.command,
-      ...options.args,
-    ],
+    claudeGroupArgs(options),
     {
       env: options.env,
       signal: options.signal,
@@ -1705,12 +1696,17 @@ export const layerQueryRunner: Layer.Layer<
       .pipe(
         Effect.map((result) => (result.code === 0 ? parseClaudeProcessTable(result.stdout) : [])),
         Effect.orElseSucceed(() => []),
+        Effect.tap(() => Effect.sync(() => recordRustFallback("provider.claude.ps-snapshot"))),
       );
     const monitor = Option.getOrUndefined(yield* Effect.serviceOption(NativeTelemetryClient));
     const nativeTable = platform === "darwin" ? monitor?.processIdentities : undefined;
     // Both readers use epoch seconds so a sidecar restart preserves tracked orphans.
     const readProcessTable =
-      nativeTable === undefined
+      platform === "linux" && readClaudeLinuxProcessTable
+        ? Effect.tryPromise({ try: readClaudeLinuxProcessTable, catch: () => "procfs unavailable" as const }).pipe(
+            Effect.catch(() => psProcessTable),
+          )
+        : nativeTable === undefined
         ? psProcessTable
         : nativeTable.pipe(
             Effect.flatMap((rows) => {
@@ -1870,6 +1866,7 @@ export const layerQueryRunner: Layer.Layer<
               stderrDone,
               providerProcesses.register,
               launchChild,
+              true,
             );
             if (unit === undefined) {
               const track = (pid: number) => {
@@ -1882,12 +1879,7 @@ export const layerQueryRunner: Layer.Layer<
             }
             return child;
           }
-          const child = SpawnWorker.spawnPiped(spawnOptions.command, spawnOptions.args, {
-            cwd: spawnOptions.cwd,
-            env: spawnOptions.env,
-            signal: spawnOptions.signal,
-            windowsHide: true,
-          });
+          const child = spawnClaudeWindowsProcess(spawnOptions);
           child.stderr.setEncoding("utf8").on("data", (chunk: string) => options.stderr?.(chunk));
           return child;
         });

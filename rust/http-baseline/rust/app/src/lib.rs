@@ -4,8 +4,11 @@ mod dev_redirect;
 mod network_listener;
 mod original;
 mod session;
+mod startup;
 mod static_assets;
+mod trace_pipe;
 mod units;
+mod websocket;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -23,8 +26,8 @@ pub async fn run_attached() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::main]
 pub async fn run_baseline() -> Result<(), Box<dyn std::error::Error>> {
     original::report_fallbacks();
-    let original = Original::start().await;
-    let (browser_origins, dev_redirect) = match cors::browser_config().await {
+    let (original, session_config) = Original::start().await;
+    let (browser_origins, dev_redirect) = match cors::browser_config() {
         Some(config) => (
             Some(Arc::<[String]>::from(config.origins)),
             config.dev_redirect,
@@ -39,10 +42,14 @@ pub async fn run_baseline() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let anonymous_session =
-        session::AnonymousSession::load(original.clone(), browser_origins.clone())
-            .await
-            .map(|session| Arc::new(OnceLock::from(session)));
+    let anonymous_session = session::AnonymousSession::load(
+        original.clone(),
+        browser_origins.clone(),
+        session_config,
+        None,
+    )
+    .await
+    .map(|session| Arc::new(OnceLock::from(session)));
     let app = router(
         original.clone(),
         assets,

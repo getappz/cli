@@ -4,6 +4,9 @@
 use napi_derive::napi;
 
 pub mod js;
+mod pending_attachments;
+mod server_directories;
+mod workspace_file;
 pub mod port;
 pub mod wire;
 

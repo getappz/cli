@@ -152,6 +152,17 @@ async function checkLiveAssets(replayDir, mode) {
     }
     assert.ok(gzip, "the test server must start");
     const expected = Buffer.from(largeAsset);
+    const conditional = await request(asset, {
+      range: "bytes=0-7",
+      "if-range": '"different"',
+      "if-match": '"different"',
+      "if-unmodified-since": "Sun, 01 Jan 1995 00:00:00 GMT",
+      "accept-encoding": ["gzip", "br"],
+    });
+    assert.equal(conditional.statusCode, 200);
+    assert.equal(conditional.headers["content-range"], undefined);
+    assert.equal(conditional.headers["content-encoding"], "br");
+    assert.deepEqual(brotliDecompressSync(await buffer(conditional)), expected);
     for (const [encoding, decode] of Object.entries({
       gzip: gunzipSync,
       br: brotliDecompressSync,

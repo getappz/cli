@@ -9,6 +9,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
@@ -40,6 +41,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     local?: { version: string; appServerFails?: boolean; versionFails?: boolean };
     platform?: NodeJS.Platform;
     spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
+    discoveryCli?: string;
     runtimeRenameFailures?: number;
     /** Served by URL instead of the pinned package. */
     responses?: Readonly<Record<string, () => Response>>;
@@ -105,6 +107,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     Effect.provideService(HostProcess.Environment, {
       PATH: input.local ? localDirectory : "",
       SystemRoot: "C:\\Windows",
+      T3CODE_RUST_PROVIDER_DISCOVERY_CLI: input.discoveryCli,
     }),
     Effect.provideService(FileSystem.FileSystem, lockingFs),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -145,6 +148,76 @@ const terminalState = (installation: CodexInstallation.CodexInstallation["Servic
     Stream.runHead,
     Effect.map(Option.getOrThrow),
   );
+
+it.effect.each(["success", "error", "timeout", "interrupt"] as const)(
+  "handles %s during native local Codex discovery",
+  (outcome) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-native-codex-" });
+      const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const started = yield* Deferred.make<number>();
+      const nativeCli = (yield* HostProcess.Environment).T3CODE_TEST_RUST_PROVIDER_DISCOVERY_CLI;
+      const discoveryCli = nativeCli ?? "discovery-fixture";
+      let probes = 0;
+      let discoveries = 0;
+      yield* fs.makeDirectory(`${baseDir}/local`, { recursive: true });
+      yield* fs.writeFileString(`${baseDir}/local/codex.shim`, "launcher marker");
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (command._tag !== "StandardCommand") return yield* Effect.die("unexpected pipeline");
+          if (command.command !== discoveryCli) {
+            probes++;
+            return yield* real.spawn(
+              ChildProcess.make(process.execPath, ["-e", "console.log('codex-cli 0.156.1')"]),
+            );
+          }
+          discoveries++;
+          if (outcome === "success" && nativeCli) {
+            return yield* real.spawn(command);
+          }
+          const script =
+            outcome === "success"
+              ? "console.log(JSON.stringify({kind:'launcher',npmVersion:null}))"
+              : outcome === "error"
+                ? "process.exit(1)"
+                : "setInterval(() => {}, 1000)";
+          const child = yield* real.spawn(ChildProcess.make(process.execPath, ["-e", script]));
+          yield* Deferred.succeed(started, child.pid);
+          return child;
+        }),
+      );
+      const init = makeHarness({
+        baseDir,
+        local: { version: "0.156.1" },
+        platform: process.platform,
+        discoveryCli,
+        spawner,
+      });
+      if (outcome === "success" || outcome === "error") {
+        const h = yield* init;
+        expect(yield* h.installation.state).toMatchObject({
+          source: "local",
+          installedVersion: "0.156.1",
+        });
+        expect(discoveries).toBe(1);
+        expect(probes).toBe(2);
+        expect(h.downloads()).toBe(0);
+        return;
+      }
+      const fiber = yield* Effect.forkScoped(init);
+      const pid = yield* Deferred.await(started);
+      if (outcome === "interrupt") {
+        yield* Fiber.interrupt(fiber);
+      } else {
+        yield* TestClock.adjust("5 seconds");
+        const h = yield* Fiber.join(fiber);
+        expect((yield* h.installation.state).installedVersion).toBeNull();
+      }
+      expect(probes).toBe(0);
+      expect(() => process.kill(pid, 0)).toThrow();
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
 
 it.effect.each(["0.156.0", "0.156.1", "0.156.2", "0.157.0"])(
   "reuses installed Codex %s without downloading or taking ownership of it",

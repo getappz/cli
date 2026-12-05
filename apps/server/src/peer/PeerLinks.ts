@@ -155,7 +155,7 @@ const encodeUrls = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema
 const decodeAccess = Schema.decodeUnknownEffect(AuthMcpClientAccess);
 
 /** Fails with a fixed storage error that keeps its cause; the log gets the details. */
-const failStorage = (cause: unknown) =>
+export const failStorage = (cause: unknown) =>
   Effect.logWarning("Peer link storage failed", cause).pipe(
     Effect.andThen(
       Effect.fail(

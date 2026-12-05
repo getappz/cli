@@ -39,6 +39,47 @@ export interface CodexAppServerIncomingRequest {
   readonly params?: unknown;
 }
 
+interface Frames {
+  readonly lines: ReadonlyArray<string>;
+  readonly overflow: boolean;
+}
+
+export interface CodexStdioFramer {
+  readonly push: (bytes: Uint8Array) => Frames;
+  readonly finish: () => Frames;
+}
+
+function makeTextFramer(limit: number): CodexStdioFramer {
+  const decoder = new TextDecoder();
+  const remainder: string[] = [];
+  let bytes = 0;
+  function frame(chunk: string, end: boolean): Frames {
+    const lines: string[] = [];
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf("\n", start);
+      const fragment = chunk.slice(start, newline === -1 ? chunk.length : newline);
+      bytes += Buffer.byteLength(fragment, "utf8");
+      if (bytes > limit) {
+        remainder.length = 0;
+        return { lines, overflow: true };
+      }
+      remainder.push(fragment);
+      if (newline === -1) break;
+      lines.push(remainder.join("").replace(/\r$/, ""));
+      remainder.length = 0;
+      bytes = 0;
+      start = newline + 1;
+    }
+    if (end) lines.push(remainder.join(""));
+    return { lines, overflow: false };
+  }
+  return {
+    push: (chunk) => frame(decoder.decode(chunk, { stream: true }), false),
+    finish: () => frame(decoder.decode(), true),
+  };
+}
+
 export interface CodexAppServerPatchedProtocolOptions {
   readonly stdio: Stdio.Stdio;
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
@@ -46,6 +87,7 @@ export interface CodexAppServerPatchedProtocolOptions {
   readonly logOutgoing?: boolean;
   // Test override; production uses MAX_INCOMING_MESSAGE_BYTES.
   readonly maxIncomingMessageBytes?: number;
+  readonly makeIncomingFramer?: (limit: number) => CodexStdioFramer;
   readonly logger?: (event: CodexAppServerProtocolLogEvent) => Effect.Effect<void, never>;
   readonly onNotification?: (
     notification: CodexAppServerIncomingNotification,
@@ -172,8 +214,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     const pending = yield* Ref.make(new Map<string, CodexAppServerPendingRequest>());
     const nextRequestId = yield* Ref.make(1);
     const maxIncomingMessageBytes = options.maxIncomingMessageBytes ?? MAX_INCOMING_MESSAGE_BYTES;
-    const remainder: Array<string> = [];
-    let remainderBytes = 0;
+    const framer = (options.makeIncomingFramer ?? makeTextFramer)(maxIncomingMessageBytes);
     const terminationHandled = yield* Ref.make(false);
     const terminationFailure = yield* Ref.make(Option.none<CodexError.CodexAppServerError>());
     const terminationSignal = yield* Deferred.make<void>();
@@ -451,46 +492,24 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       );
     };
 
+    const handleFrames = Effect.fnUntraced(function* (frames: Frames) {
+      for (const line of frames.lines) yield* handleLine(line);
+      if (frames.overflow)
+        return yield* new CodexError.CodexAppServerTransportError({
+          operation: "read-input-stream",
+          cause: new Error(`Incoming message exceeded ${maxIncomingMessageBytes} bytes.`),
+        });
+    });
     yield* options.stdio.stdin.pipe(
       Stream.interruptWhen(Deferred.await(terminationSignal)),
-      Stream.decodeText(),
-      Stream.runForEach(
-        Effect.fnUntraced(function* (chunk) {
-          let start = 0;
-          while (start < chunk.length) {
-            const newline = chunk.indexOf("\n", start);
-            const fragment = chunk.slice(start, newline === -1 ? chunk.length : newline);
-            // decodeText holds back split UTF-8 sequences, so fragment byte sums are exact.
-            remainderBytes += Buffer.byteLength(fragment, "utf8");
-            if (remainderBytes > maxIncomingMessageBytes) {
-              remainder.length = 0;
-              return yield* new CodexError.CodexAppServerTransportError({
-                operation: "read-input-stream",
-                cause: new Error(`Incoming message exceeded ${maxIncomingMessageBytes} bytes.`),
-              });
-            }
-            remainder.push(fragment);
-            if (newline === -1) break;
-            const line = remainder.join("").replace(/\r$/, "");
-            remainder.length = 0;
-            remainderBytes = 0;
-            yield* handleLine(line);
-            start = newline + 1;
-          }
-        }),
-      ),
+      Stream.runForEach((chunk) => handleFrames(framer.push(chunk))),
       Effect.matchEffect({
         onFailure: (error) =>
           handleTermination(() =>
             Effect.succeed(normalizeIncomingError(error, "read-input-stream")),
           ),
         onSuccess: () =>
-          Effect.sync(() => {
-            const line = remainder.join("");
-            remainder.length = 0;
-            return line;
-          }).pipe(
-            Effect.flatMap(handleLine),
+          Effect.suspend(() => handleFrames(framer.finish())).pipe(
             Effect.matchEffect({
               onFailure: (error) => handleTermination(() => Effect.succeed(error)),
               onSuccess: () =>

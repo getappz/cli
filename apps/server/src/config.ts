@@ -5,11 +5,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
+import { prepareDirectoriesWithRust } from "./assets/assetByteRangeNative.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
   DEFAULT_SIGNAL_EXPORT,
@@ -184,27 +186,31 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
+  const directories = [
+    derivedPaths.logsDir, derivedPaths.providerLogsDir, derivedPaths.terminalLogsDir,
+    derivedPaths.attachmentsDir, derivedPaths.worktreesDir, path.dirname(derivedPaths.keybindingsConfigPath),
+    path.dirname(derivedPaths.settingsPath), derivedPaths.providerStatusCacheDir,
+    path.dirname(derivedPaths.anonymousIdPath), path.dirname(derivedPaths.serverRuntimeStatePath),
+  ];
+  const nativePrepare = prepareDirectoriesWithRust;
+  if (nativePrepare && [derivedPaths.stateDir, derivedPaths.dbPath, ...directories].every((value) => value.isWellFormed())) {
+    const issue = yield* Effect.promise(() => nativePrepare(derivedPaths.stateDir, derivedPaths.dbPath, directories));
+    if (issue) {
+      const cause = PlatformError.systemError({
+        _tag: issue.tag, module: "FileSystem", method: issue.warning ? "chmod" : "makeDirectory",
+        description: issue.message, pathOrDescriptor: issue.path,
+      });
+      if (!issue.warning) return yield* cause;
+      yield* Effect.logWarning("Could not restrict state directory permissions.", { cause });
+    }
+  } else {
   yield* fs.makeDirectory(derivedPaths.stateDir, { recursive: true });
   // Only before the database exists: a No_COW WAL beside an existing copy-on-write database
   // could not be reflinked into one backup folder with it. When unsure, leave the folder as is.
   if (!(yield* fs.exists(derivedPaths.dbPath).pipe(Effect.orElseSucceed(() => true)))) {
     yield* Effect.promise(() => markNoCopyOnWrite(derivedPaths.stateDir));
   }
-  yield* Effect.all(
-    [
-      fs.makeDirectory(derivedPaths.logsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.providerLogsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.terminalLogsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true }),
-      fs.makeDirectory(derivedPaths.worktreesDir, { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.keybindingsConfigPath), { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true }),
-      fs.makeDirectory(derivedPaths.providerStatusCacheDir, { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.anonymousIdPath), { recursive: true }),
-      fs.makeDirectory(path.dirname(derivedPaths.serverRuntimeStatePath), { recursive: true }),
-    ],
-    { concurrency: "unbounded" },
-  );
+  yield* Effect.forEach(directories, (dir) => fs.makeDirectory(dir, { recursive: true }), { concurrency: "unbounded", discard: true });
   // Logs, traces and the database are written with the process umask; keep them owner-only.
   yield* fs
     .chmod(derivedPaths.stateDir, 0o700)
@@ -213,6 +219,7 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
         Effect.logWarning("Could not restrict state directory permissions.", { cause }),
       ),
     );
+  }
 
   const swept = sweepStalePendingAttachments({
     attachmentsDir: derivedPaths.attachmentsDir,

@@ -1,4 +1,5 @@
 import {
+  type DpopSignatureVerifier,
   type DpopVerificationFailureCode as DpopVerificationFailureCodeType,
   verifyDpopProof,
 } from "@t3tools/shared/dpop";
@@ -18,6 +19,14 @@ import {
 } from "./EnvironmentAuth.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { loadRustAddon } from "../rustAddon.ts";
+
+const native = loadRustAddon<{ verifyDpopSignature?: DpopSignatureVerifier }>(
+  "T3CODE_RUST_SESSION_AUTH",
+  "RUST_ANYTHING_UNIT_SESSION_AUTH",
+  [],
+  "websocket_ticket_rs.node",
+);
 
 export const DPOP_REPLAY_MARKER_PREFIX = "dpop-proof-";
 
@@ -69,14 +78,17 @@ export const checkRequestDpopProof = Effect.fn("dpop.checkRequestDpopProof")(fun
     });
   }
   const now = yield* DateTime.now;
-  const result = verifyDpopProof({
-    proof,
-    method: input.request.method,
-    url: url.value.href,
-    nowEpochSeconds: Math.floor(now.epochMilliseconds / 1_000),
-    ...(input.expectedThumbprint ? { expectedThumbprint: input.expectedThumbprint } : {}),
-    ...(input.expectedAccessToken ? { expectedAccessToken: input.expectedAccessToken } : {}),
-  });
+  const result = verifyDpopProof(
+    {
+      proof,
+      method: input.request.method,
+      url: url.value.href,
+      nowEpochSeconds: Math.floor(now.epochMilliseconds / 1_000),
+      ...(input.expectedThumbprint ? { expectedThumbprint: input.expectedThumbprint } : {}),
+      ...(input.expectedAccessToken ? { expectedAccessToken: input.expectedAccessToken } : {}),
+    },
+    native?.verifyDpopSignature,
+  );
   if (!result.ok) {
     yield* Effect.annotateCurrentSpan({
       "environment.dpop.failure_code": result.code,

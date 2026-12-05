@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- node:sqlite reads the native session database read-only.
-import * as NodeSqlite from "node:sqlite";
+import { readProviderDatabase } from "@t3tools/shared/providerDatabase";
 import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
@@ -69,13 +69,10 @@ async function readDatabaseWorkspacePaths(
   )?.path;
   if (databasePath === undefined) return undefined;
 
-  let database: NodeSqlite.DatabaseSync | undefined;
   try {
-    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-    database.exec("PRAGMA busy_timeout = 100");
-    const rows = database
-      .prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ? LIMIT 2")
-      .all(MAX_METADATA_BLOB_BYTES);
+    const rows = await Effect.runPromise(readProviderDatabase(databasePath, 100, (sql) =>
+      sql<{ data: Uint8Array }>`SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ${MAX_METADATA_BLOB_BYTES} LIMIT 2`
+    ));
     if (rows.length !== 1) return undefined;
     const row = rows[0];
     if (
@@ -97,8 +94,6 @@ async function readDatabaseWorkspacePaths(
     return metadata.workspaceUris.map((uri) => NodeURL.fileURLToPath(uri));
   } catch {
     return undefined;
-  } finally {
-    database?.close();
   }
 }
 

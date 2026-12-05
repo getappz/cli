@@ -3,6 +3,14 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./providerDatabase": {
+      "types": "./src/providerDatabase.ts",
+      "import": "./src/providerDatabase.ts"
+    },
+    "./openNodeSqlite": {
+      "types": "./src/openNodeSqlite.ts",
+      "import": "./src/openNodeSqlite.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

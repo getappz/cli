@@ -1,5 +1,5 @@
 use super::{Result, selection_lock, space::database_target, sync_parent, write_install_file};
-use crate::service_state::{PendingUpdate, read_selection};
+use crate::service_state::{PendingUpdate, Selection, read_selection};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -20,6 +20,62 @@ pub(super) enum Recovery {
     HomeOwned,
 }
 
+pub(super) fn discard_terminal(base: &Path, selection: &Selection) -> Result<()> {
+    let Some((id, status)) = &selection.update_identity else {
+        return Ok(());
+    };
+    // Node uses UUIDs. Restrict cleanup to portable IDs without path or staging suffixes.
+    if status == "pending"
+        || id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Ok(());
+    }
+    let path = base.join("runtime/db-backup").join(id);
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?.as_ref() == Some(selection)
+        && let Some(backup) = verified_backup_dir(&path).map_err(|error| error.to_string())?
+    {
+        let expected = fs::canonicalize(base)
+            .map_err(|error| error.to_string())?
+            .join("runtime/db-backup")
+            .join(id);
+        if backup != expected {
+            return Err("Database backup path is redirected".into());
+        }
+        match fs::remove_dir_all(&backup) {
+            Ok(()) => sync_parent(&backup)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", backup.display())),
+        }
+    }
+    Ok(())
+}
+
+fn verified_backup_dir(path: &Path) -> io::Result<Option<PathBuf>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let root = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing database backup root"))?;
+    let root = fs::canonicalize(root)?;
+    let backup = fs::canonicalize(path)?;
+    if !metadata.is_dir() || backup.parent() != Some(root.as_path()) {
+        return Err(io::Error::other("Invalid database backup directory"));
+    }
+    Ok(Some(backup))
+}
+
 pub(super) fn interrupted(
     base: &Path,
     state_dir: &Path,
@@ -38,13 +94,9 @@ pub(super) fn interrupted(
 
     let backup_path = pending.backup_dir(base);
     let restore = || -> io::Result<Recovery> {
-        let backup = fs::canonicalize(&backup_path)?;
+        let backup = verified_backup_dir(&backup_path)?
+            .ok_or_else(|| io::Error::other("Missing database backup directory"))?;
         let backup_root = fs::canonicalize(base.join("runtime/db-backup"))?;
-        if !fs::symlink_metadata(&backup_path)?.is_dir()
-            || backup.parent() != Some(backup_root.as_path())
-        {
-            return Err(io::Error::other("Invalid database backup directory"));
-        }
         regular_file(&backup.join("database"), true)?;
 
         let _owner = match crate::serve::ownership(state_dir) {

@@ -445,6 +445,105 @@ fn launcher_finishes_an_interrupted_database_restore_before_starting_the_previou
 }
 
 #[test]
+fn launcher_discards_only_the_selected_terminal_update_backup() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    let selection = runtime.join("service-state.json");
+    let backup_root = runtime.join("db-backup");
+    let unrelated = backup_root.join("unrelated-update");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("database"), "unrelated backup").unwrap();
+
+    for (status, active) in [
+        ("committed", "2.0.0"),
+        ("rolled-back", "1.0.0"),
+        ("failed", "1.0.0"),
+        ("pending", "1.0.0"),
+    ] {
+        let backup = backup_root.join(status);
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("database"), "selected backup").unwrap();
+        let mut update = serde_json::json!({
+            "id": status, "status": status, "fromVersion": "1.0.0", "targetVersion": "2.0.0",
+        });
+        if status == "pending" {
+            update["dbPath"] = serde_json::json!(f.base.join("userdata/statev2.sqlite"));
+        }
+        let state = serde_json::json!({"protocol": 4, "activeVersion": active, "update": update});
+        fs::write(&selection, state.to_string()).unwrap();
+
+        let result = f.run(&["__service-launcher"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if status == "pending" {
+            assert!(stderr.contains("A service update is pending"), "{stderr}");
+            assert!(backup.is_dir());
+        } else {
+            assert!(
+                stderr.contains("active standalone service executable is missing"),
+                "{stderr}"
+            );
+            assert!(!backup.exists(), "left the {status} backup in place");
+        }
+        assert_eq!(fs::read_to_string(&selection).unwrap(), state.to_string());
+        assert_eq!(
+            fs::read_to_string(unrelated.join("database")).unwrap(),
+            "unrelated backup"
+        );
+    }
+}
+
+#[test]
+fn launcher_ignores_backup_cleanup_ids_outside_the_backup_root() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    fs::create_dir_all(runtime.join("db-backup")).unwrap();
+    let unrelated = runtime.join("other-data");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("database"), "keep me").unwrap();
+    let state = serde_json::json!({
+        "protocol": 4, "activeVersion": "1.0.0",
+        "update": {"id": "../other-data", "status": "failed", "fromVersion": "1.0.0",
+                   "targetVersion": "2.0.0"},
+    });
+    let check = |state: &Value| {
+        fs::write(runtime.join("service-state.json"), state.to_string()).unwrap();
+        let result = f.run(&["__service-launcher"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("active standalone service executable is missing"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(unrelated.join("database")).unwrap(),
+            "keep me"
+        );
+    };
+    check(&state);
+    #[cfg(unix)]
+    {
+        let mut state = state;
+        let link = runtime.join("db-backup/linked-update");
+        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+        state["update"]["id"] = "linked-update".into();
+        check(&state);
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+
+        let redirected = f.root.path().join("redirected-backups");
+        let redirected_backup = redirected.join("linked-update");
+        fs::create_dir_all(&redirected_backup).unwrap();
+        fs::write(redirected_backup.join("database"), "keep me too").unwrap();
+        let backup_root = runtime.join("db-backup");
+        fs::rename(&backup_root, runtime.join("old-backups")).unwrap();
+        std::os::unix::fs::symlink(&redirected, &backup_root).unwrap();
+        check(&state);
+        assert_eq!(
+            fs::read_to_string(redirected_backup.join("database")).unwrap(),
+            "keep me too"
+        );
+    }
+}
+
+#[test]
 fn status_and_unconfigured_commands_run_without_node_or_a_service_manager() {
     let f = Fixture::new();
     let status = f.status();

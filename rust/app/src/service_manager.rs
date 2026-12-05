@@ -912,6 +912,7 @@ async fn supervise(
             if let Err(error) = clear_restart_pending(base, &marker, started) {
                 log_state(&format!("Could not clear {}: {error}", marker.display()));
             }
+            let _ = restore::discard_terminal(base, started);
         }
         let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
         let database = pending.map(|pending| pending.database.as_path());

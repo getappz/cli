@@ -177,6 +177,7 @@ struct Ready {
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
 }
+mod trial;
 type Shared = Arc<OnceLock<Ready>>;
 
 fn rejection(request: &Request) -> Response {
@@ -644,7 +645,9 @@ pub(crate) async fn shutdown() {
 async fn run(config: Config) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
-    if dir.file_name().is_some_and(|name| name == "userdata")
+    let trial = trial::Trial::open(&dir).await?;
+    if trial.is_none()
+        && dir.file_name().is_some_and(|name| name == "userdata")
         && let Some(base) = dir.parent()
     {
         crate::service_state::guard_database(base)?;
@@ -674,9 +677,27 @@ async fn run(config: Config) -> Result<()> {
     } else {
         app
     };
+    let staged = trial.is_some();
+    let (allow_http, http_allowed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
+    let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
+        let mut stopping = Box::pin(async move {
+            shutdown().await;
+            let _ = stop_notice.send(());
+        });
+        if staged {
+            let accepted = tokio::select! {
+                biased;
+                () = &mut stopping => return Ok(()),
+                allowed = http_allowed => match allowed {
+                    Ok(accepted) => accepted,
+                    Err(_) => return Ok(()),
+                },
+            };
+            let _ = accepted.send(());
+        }
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown())
+            .with_graceful_shutdown(stopping)
             .await
     });
     let data = dir.clone();
@@ -701,8 +722,8 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
     }
-    let _provider_workers = if local_pairing {
-        Some(crate::provider_jobs::start(&dir)?)
+    let provider_workers = if local_pairing {
+        Some(crate::provider_jobs::prepare(&dir)?)
     } else {
         None
     };
@@ -724,18 +745,44 @@ async fn run(config: Config) -> Result<()> {
         &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
     )?;
     tmp.as_file_mut().flush()?;
-    shared
-        .set(Ready {
-            rpc_config: Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?),
-            descriptor,
-            session,
-            client: assets(),
-            development,
-            authority,
-        })
-        .map_err(|_| "Server ready twice")?;
+    let ready = Ready {
+        rpc_config: Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?),
+        descriptor,
+        session,
+        client: assets(),
+        development,
+        authority,
+    };
+    if let Some(trial) = trial {
+        tokio::select! {
+            biased;
+            _ = &mut stop_requested => return Ok(()),
+            result = trial.wait_for_commit(address.port()) => result?,
+        }
+    }
+    if stop_requested.try_recv().is_ok() {
+        return Ok(());
+    }
     tmp.persist(&state)?;
     let _published = Published(state);
+    shared.set(ready).map_err(|_| "Server ready twice")?;
+    if staged {
+        let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
+        if allow_http.send(accepted).is_err() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = &mut stop_requested => return Ok(()),
+            started = wait_for_http => if started.is_err() { return Ok(()); }
+        }
+    }
+    if stop_requested.try_recv().is_ok() {
+        return Ok(());
+    }
+    if let Some(workers) = &provider_workers {
+        workers.activate();
+    }
     println!("T3 Code listening at {origin}");
     if config.browser {
         let target = if local_pairing {

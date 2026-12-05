@@ -90,7 +90,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
             .into(),
     ))
 }
-pub(crate) use worker::start;
+pub(crate) use worker::prepare;
 pub(crate) fn submit(
     dir: &Path,
     tool: &str,

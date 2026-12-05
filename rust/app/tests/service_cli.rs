@@ -557,6 +557,140 @@ fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
 }
 
 #[test]
+fn trial_server_waits_for_a_commit_message_and_a_committed_selection() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use std::cell::RefCell;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    for (authenticate_controller, commit_selection) in [(false, false), (true, false), (true, true)] {
+        let f = Fixture::new();
+        let version = env!("CARGO_PKG_VERSION");
+        let runtime = f.base.join("runtime");
+        let selection = runtime.join("service-state.json");
+        let backup = runtime.join("db-backup/fixture-trial");
+        let database = f.base.join("userdata/statev2.sqlite");
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch("PRAGMA user_version = 0").unwrap();
+        drop(db);
+        fs::copy(&database, backup.join("database")).unwrap();
+        let mut state = serde_json::json!({
+            "protocol": 4, "activeVersion": "0.0.1",
+            "update": { "id": "fixture-trial", "status": "pending", "dbPath": database,
+                        "fromVersion": "0.0.1", "targetVersion": version },
+        });
+        fs::write(&selection, state.to_string()).unwrap();
+        let owner = rusqlite::Connection::open(runtime.join("service-serving.lock")).unwrap();
+        owner.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        control.set_nonblocking(true).unwrap();
+        let token = "2bdbbf40-3180-47a8-ba5f-9f9a8801372b";
+        let context = serde_json::json!({
+            "port": control.local_addr().unwrap().port(), "token": token, "updateId": "fixture-trial",
+        });
+        let log = f.root.path().join("launcher-stderr");
+        let mut cmd = f.cmd();
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system_root);
+        }
+        cmd.args(["serve", "--no-browser"])
+            .env("T3CODE_HOST", "127.0.0.1")
+            .env_remove("T3CODE_PORT")
+            .env("T3_STANDALONE_TRIAL", context.to_string());
+        if !authenticate_controller {
+            let snapshot = backup.join("database");
+            fs::remove_file(&snapshot).unwrap();
+            fs::hard_link(&database, &snapshot).unwrap();
+            let bad_snapshot = cmd.output().unwrap();
+            assert!(String::from_utf8_lossy(&bad_snapshot.stderr).contains("overlapping paths"));
+            fs::remove_file(&snapshot).unwrap();
+            fs::copy(&database, snapshot).unwrap();
+        }
+        let mut trial = Launcher(cmd.stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
+        let accepted = RefCell::new(None);
+        await_launch(&f, &mut trial, || match control.accept() {
+            Ok((socket, _)) => {
+                accepted.replace(Some(socket));
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("{error}"),
+        });
+        let mut control = accepted.into_inner().unwrap();
+        control.set_nonblocking(false).unwrap();
+        control.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut reader = BufReader::new(control.try_clone().unwrap());
+        let mut receive = || {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let hello = receive();
+        assert_eq!(hello["type"], "hello");
+        let proof = |kind: &str| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+            mac.update(kind.as_bytes());
+            mac.update(b"\0fixture-trial");
+            serde_json::json!(mac.finalize().into_bytes().as_slice())
+        };
+        assert_eq!(hello["proof"], proof("hello"));
+        assert!(hello.get("token").is_none());
+        writeln!(control, "{}", serde_json::json!({
+            "type": "start", "updateId": "fixture-trial", "proof":
+                if authenticate_controller { proof("start") } else { hello["proof"].clone() },
+        })).unwrap();
+        if !authenticate_controller {
+            assert_eq!(await_exit(&mut trial).code(), Some(1));
+            assert!(fs::read_to_string(log).unwrap().contains("unexpected control message"));
+            let db = rusqlite::Connection::open(&database).unwrap();
+            let migrated: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'native_provider_jobs')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(!migrated);
+            continue;
+        }
+        let prepared = receive();
+        assert_eq!(prepared["type"], "prepared");
+        assert_eq!(prepared["updateId"], "fixture-trial");
+        assert_eq!(prepared["version"], version);
+        assert_eq!(prepared["proof"], proof("prepared"));
+        let port = prepared["port"].as_u64().unwrap() as u16;
+        let url = format!("http://127.0.0.1:{port}/.well-known/t3/environment");
+        let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+        let mut waiting = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        waiting.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        waiting.write_all(b"GET /.well-known/t3/environment HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let error = waiting.read(&mut [0]).unwrap_err();
+        assert!(matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+        drop(waiting);
+        let runtime_record = f.base.join("userdata/server-runtime.json");
+        assert!(!runtime_record.exists());
+        if commit_selection {
+            state["activeVersion"] = version.into();
+            state["update"]["status"] = "committed".into();
+            fs::write(&selection, state.to_string()).unwrap();
+        }
+        writeln!(control, "{}", serde_json::json!({
+            "type": "committed", "updateId": "fixture-trial", "proof": proof("committed"),
+        })).unwrap();
+        if commit_selection {
+            await_launch(&f, &mut trial, || http.get(&url).call().is_ok());
+            assert!(runtime_record.exists());
+        } else {
+            assert_eq!(await_exit(&mut trial).code(), Some(1));
+            assert!(fs::read_to_string(log).unwrap().contains("was not committed"));
+            assert!(!runtime_record.exists());
+        }
+    }
+}
+
+#[test]
 fn launcher_keeps_a_native_candidate_pending() {
     let f = Fixture::new();
     let runtime = f.base.join("runtime");

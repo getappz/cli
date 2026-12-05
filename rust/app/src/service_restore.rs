@@ -293,62 +293,12 @@ pub(super) fn pending_failure(
             }
             return Ok(Recovery::Ready);
         };
-        let backup_root = fs::canonicalize(base.join("runtime/db-backup"))?;
         regular_file(&backup.join("database"), true)?;
 
         let Some(_owner) = try_own_home(state_dir)? else {
             return Ok(Recovery::HomeOwned);
         };
-        let (database, original) = home_database(state_dir, pending)?;
-        let runtime = fs::canonicalize(base.join("runtime"))?;
-        let lock_path = fs::canonicalize(state_dir.join("server-owner.sqlite"))?;
-        let protected = protected_files(base, state_dir, &state_path)?;
-
-        let files = ["", "-wal", "-shm"].map(|suffix| {
-            let source = backup.join(format!("database{suffix}"));
-            let target = with_suffix(&database, suffix);
-            if target == lock_path
-                || target.starts_with(&runtime)
-                || target.starts_with(&backup_root)
-            {
-                return Err(io::Error::other(
-                    "A database file points into service metadata",
-                ));
-            }
-            let source_id = regular_file(&source, suffix.is_empty())?;
-            let target_id = regular_file(&target, false)?;
-            let alias = with_suffix(&original, suffix);
-            let alias = if !suffix.is_empty() && alias != target {
-                // A symlink scheduled for removal could be part of the main database path.
-                regular_file(&alias, false)?;
-                Some(alias)
-            } else {
-                None
-            };
-            Ok(RestoreFile {
-                source,
-                source_id,
-                target,
-                target_id,
-                alias,
-            })
-        });
-        let files = files.into_iter().collect::<io::Result<Vec<_>>>()?;
-        for (index, file) in files.iter().enumerate() {
-            if files.iter().enumerate().any(|(other_index, other)| {
-                (other_index != index
-                    && (file.target == other.target
-                        || file.alias.as_ref() == Some(&other.target)
-                        || (file.target_id.is_some() && file.target_id == other.target_id)))
-                    || (file.target_id.is_some() && file.target_id == other.source_id)
-            }) || protected.contains(&file.target_id)
-                || protected.contains(&file.source_id)
-            {
-                return Err(io::Error::other(
-                    "Database files resolve to overlapping paths",
-                ));
-            }
-        }
+        let files = restore_files(base, state_dir, &backup, pending)?;
         let marker = backup.join(".restore-pending");
         if reason == "target-runtime-missing" {
             if failure_reason(base, pending).map_err(io::Error::other)? != Some(reason) {
@@ -386,6 +336,84 @@ pub(super) fn pending_failure(
     restore().map_err(|error| {
         format!("The staged database restore for update {} must finish before the service can start: {error}", pending.id)
     })
+}
+
+pub(crate) fn validate_trial_snapshot(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+) -> Result<()> {
+    let backup_path = pending.backup_dir(base);
+    let expected = fs::canonicalize(base)
+        .map_err(|error| error.to_string())?
+        .join("runtime/db-backup")
+        .join(&pending.id);
+    if pending.restore_pending(base)?
+        || verified_backup_dir(&backup_path)
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            != Some(&expected)
+    {
+        return Err("The staged trial does not have a usable database snapshot".into());
+    }
+    restore_files(base, state_dir, &expected, pending).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn restore_files(
+    base: &Path,
+    state_dir: &Path,
+    backup: &Path,
+    pending: &PendingUpdate,
+) -> io::Result<Vec<RestoreFile>> {
+    let (database, original) = home_database(state_dir, pending)?;
+    let runtime = fs::canonicalize(base.join("runtime"))?;
+    let backup_root = fs::canonicalize(base.join("runtime/db-backup"))?;
+    let lock_path = fs::canonicalize(state_dir.join("server-owner.sqlite"))?;
+    let protected = protected_files(base, state_dir, &runtime.join("service-state.json"))?;
+    let files = ["", "-wal", "-shm"].map(|suffix| {
+        let source = backup.join(format!("database{suffix}"));
+        let target = with_suffix(&database, suffix);
+        if target == lock_path || target.starts_with(&runtime) || target.starts_with(&backup_root) {
+            return Err(io::Error::other(
+                "A database file points into service metadata",
+            ));
+        }
+        let source_id = regular_file(&source, suffix.is_empty())?;
+        let target_id = regular_file(&target, false)?;
+        let alias = with_suffix(&original, suffix);
+        let alias = if !suffix.is_empty() && alias != target {
+            // A symlink scheduled for removal could be part of the main database path.
+            regular_file(&alias, false)?;
+            Some(alias)
+        } else {
+            None
+        };
+        Ok(RestoreFile {
+            source,
+            source_id,
+            target,
+            target_id,
+            alias,
+        })
+    });
+    let files = files.into_iter().collect::<io::Result<Vec<_>>>()?;
+    for (index, file) in files.iter().enumerate() {
+        if files.iter().enumerate().any(|(other_index, other)| {
+            (other_index != index
+                && (file.target == other.target
+                    || file.alias.as_ref() == Some(&other.target)
+                    || (file.target_id.is_some() && file.target_id == other.target_id)))
+                || (file.target_id.is_some() && file.target_id == other.source_id)
+        }) || protected.contains(&file.target_id)
+            || protected.contains(&file.source_id)
+        {
+            return Err(io::Error::other(
+                "Database files resolve to overlapping paths",
+            ));
+        }
+    }
+    Ok(files)
 }
 
 fn publish_failure(state_path: &Path, reason: &str) -> io::Result<()> {

@@ -15,6 +15,7 @@ mod space;
 mod selection_lock;
 #[path = "service_restore.rs"]
 mod restore;
+pub(crate) use restore::validate_trial_snapshot;
 
 const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
 const WINDOWS_LAUNCHER_PID: &str = "T3_BOOT_WINDOWS_LAUNCHER_PID";

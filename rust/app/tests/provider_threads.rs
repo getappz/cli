@@ -64,8 +64,15 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         let raw=command(home,&bin,&["thread","start",path,"fixture first","--provider",instance,"--model","fixture-model","--json"]);
         let start:Value=serde_json::from_str(&raw).unwrap();let tid=start["threadId"].as_str().unwrap();let rid=start["runId"].as_str().unwrap();
         wait(&db,rid,"completed");
+        let session=||->(String,i64){db.query_row("SELECT scopes,CAST(round((julianday(expires_at)-julianday(issued_at))*1440) AS INTEGER) FROM auth_sessions WHERE subject='mcp-client' ORDER BY rowid DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()};
+        let (scopes,minutes)=session();assert!(scopes.contains("orchestration:operate"),"{scopes}");assert_eq!(minutes,10,"start");
         let result=command(home,&bin,&["thread","send",tid,"fixture continuation","--wait","--json"]);
         assert!(result.contains(expected),"{result}");
+        assert_eq!(session().1,30*24*60,"a wait has no upper bound");
+        for args in [vec!["thread","list","--project",path,"--json"],vec!["thread","show",tid,"--json"]]{
+            assert!(command(home,&bin,&args).contains(tid));
+            assert_eq!(session(),(r#"["orchestration:read"]"#.into(),10),"{args:?}");
+        }
         let rows:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant' AND json_extract(payload_json,'$.text')=?2",params![tid,expected],|r|r.get(0)).unwrap();
         assert_eq!(rows,2);
         let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);
@@ -157,7 +164,7 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         assert_eq!(capabilities["attachmentUploads"], true);
         assert_eq!(capabilities["fileAttachments"]["maxUploadBytes"], 50 * 1024 * 1024);
         let upload = rpc("upload", "attachments.createUploadUrl", &json!({
-            "type":"image","name":"test.png","mimeType":"image/png","sizeBytes":3,
+            "type":"image","name":"test.png","mimeType":"image/png","sizeBytes":4,
         }));
         if operate {
             assert_eq!(upload["_tag"], "Success", "{}", upload["cause"]);
@@ -169,14 +176,16 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
                 Err(error) => panic!("upload failed: {error}"),
             };
             assert_eq!(post(&format!("{url}x"), b"abc"), 404);
-            assert_eq!(post(&url, b"ab"), 400);
-            assert!(matches!(agent.post(&url).send(std::io::Cursor::new(b"abcd")),
+            assert_eq!(post(&url, b"abc"), 400);
+            assert!(matches!(agent.post(&url).send(std::io::Cursor::new(b"abcde")),
                 Err(ureq::Error::Status(400, _))));
-            assert_eq!(post(&url, b"abc"), 204);
-            assert_eq!(post(&url, b"abc"), 204);
-            assert_eq!(post(&url, b"xyz"), 409);
             let path = home.join("userdata/attachments").join(format!("{id}.png"));
-            assert_eq!(fs::read(&path).unwrap(), b"abc");
+            assert_eq!(post(&url, b"iVBO"), 400, "base64 text is not an image");
+            assert!(!path.exists());
+            assert_eq!(post(&url, b"\xff\xd8\xffa"), 204);
+            assert_eq!(post(&url, b"\xff\xd8\xffa"), 204);
+            assert_eq!(post(&url, b"\xff\xd8\xffz"), 409);
+            assert_eq!(fs::read(&path).unwrap(), b"\xff\xd8\xffa");
             let removed = rpc("delete", "attachments.delete", &json!({"attachmentId":id}));
             assert_eq!(removed["_tag"], "Success", "{}", removed["cause"]);
             assert!(!path.exists());
@@ -691,7 +700,7 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();
         command(home, bin, &["auth", "session", "revoke", session["sessionId"].as_str().unwrap()]);
         let url = format!("{origin}{}", upload["value"]["relativeUrl"].as_str().unwrap());
-        assert!(matches!(agent.post(&url).send_bytes(b"abc"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(agent.post(&url).send_bytes(b"\xff\xd8\xffa"), Err(ureq::Error::Status(404, _))));
         assert!(matches!(agent.get(&asset_url).call(), Err(ureq::Error::Status(404, _))));
         assert!(matches!(agent.get(&text_preview_url).call(), Err(ureq::Error::Status(404, _))));
     }

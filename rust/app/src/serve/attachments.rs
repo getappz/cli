@@ -27,6 +27,17 @@ const IMAGE_TYPES: [(&str, &str); 4] = [
 ];
 const PART_PREFIX: &str = "native-upload-";
 
+/// Whether these first bytes belong to one of `IMAGE_TYPES`. Providers refuse a whole turn
+/// over an image they cannot decode, and every later turn on the thread sends it again.
+fn is_image(path: &std::path::Path) -> io::Result<bool> {
+    let mut head = Vec::new();
+    fs::File::open(path)?.take(12).read_to_end(&mut head)?;
+    Ok([&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"GIF89a"]
+        .iter()
+        .any(|signature| head.starts_with(signature))
+        || head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+}
+
 fn extension(mime: &str) -> Option<&'static str> {
     IMAGE_TYPES
         .into_iter()
@@ -224,6 +235,8 @@ async fn receive_status(
         .filter(|size| (1..=limit).contains(size))
         .ok_or(Status::NOT_FOUND)?;
     let exp = claims["exp"].as_i64().ok_or(Status::NOT_FOUND)?;
+    // A file upload carries its extension in the id; an image upload does not.
+    let image = suffix.is_none();
     if request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -277,6 +290,9 @@ async fn receive_status(
     tokio::task::spawn_blocking(move || {
         if exp <= auth::millis() || !authority.has_scope(&session, OPERATE_SCOPE) {
             return Err(Status::NOT_FOUND);
+        }
+        if image && !is_image(&part).map_err(|_| Status::INTERNAL_SERVER_ERROR)? {
+            return Err(Status::BAD_REQUEST);
         }
         match part.persist_noclobber(&target) {
             Ok(()) => Ok(Status::NO_CONTENT),

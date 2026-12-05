@@ -252,7 +252,7 @@ impl Layout {
             fs::create_dir_all(dir)?;
             let temp = NamedTempFile::new_in(dir)?;
             fs::copy(env::current_exe()?, temp.path())?;
-            temp.persist_noclobber(&target)?;
+            release::persist_durably(temp, &target)?;
         }
         Ok(target)
     }

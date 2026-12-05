@@ -76,7 +76,12 @@ fn read_command(action: &str, args: &[OsString]) -> Result<(), String> {
     if action == "show" && positional[0].trim().is_empty() {
         return Err(format!("'{}' is not a thread id.", positional[0]));
     }
-    let mut client = Client::local(base, "t3 thread cli")?;
+    let mut client = Client::local_as(
+        base,
+        "t3 thread cli",
+        "read-only",
+        crate::mcp_client::SHORT_LEASE,
+    )?;
     if action == "list" {
         let id = project_id(&mut client, project)?;
         let mut threads = pages(

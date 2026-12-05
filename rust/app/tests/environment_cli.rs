@@ -83,6 +83,16 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
     let a = Host::start(&tmp.path().join("a"), "Machine A");
     let b = Host::start(&tmp.path().join("b"), "Machine B");
     let read = b.credential(Some("orchestration:read"));
+    let own = a.credential(Some("orchestration:read"));
+    for code in [own.clone(), format!(" {} ", own.to_ascii_lowercase())] {
+        let refused = cli(&a.base)
+            .args(["environment", "link", &b.url, "--pairing-code", &code, "--access", "read-only"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let message = String::from_utf8_lossy(&refused.stderr);
+        assert!(message.contains("created on this environment"), "{message}");
+    }
     let peer_db=rusqlite::Connection::open(b.base.join("userdata/statev2.sqlite")).unwrap();
     peer_db.execute("UPDATE auth_pairing_links SET proof_key_thumbprint='device-key' WHERE credential=?",[&read]).unwrap();
     assert!(!cli(&a.base).args(["environment","link",&b.url,"--pairing-code",&read,"--access","read-only"]).output().unwrap().status.success());

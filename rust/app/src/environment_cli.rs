@@ -247,6 +247,18 @@ fn link(
         )
         .into());
     }
+    // A code issued here, even a used or expired one, must not reach the peer.
+    let pasted = approval.trim().replace([' ', '-'], "").to_ascii_uppercase();
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auth_pairing_links WHERE credential=?1)",
+        [pasted],
+        |r| r.get(0),
+    )? {
+        return Err(format!(
+            "That pairing code was created on this environment, not on the {name} at {primary}. Create the link there and paste its code here."
+        )
+        .into());
+    }
     let (token, exp) = login(primary, &label(), approval, level)?;
     let exp = iso(exp)?;
     let secret = format!("peer-link-{}", uuid::Uuid::new_v4().simple());

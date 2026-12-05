@@ -262,9 +262,26 @@ fn download(
             return Err("Cached executable differs from the managed release.".into());
         }
     } else {
-        staged.persist_noclobber(&target)?;
+        persist_durably(staged, &target)?;
     }
     Ok(target)
+}
+/// A crash before the page cache is written back must not leave a truncated executable
+/// under the name the launcher is about to use.
+pub(super) fn persist_durably(staged: NamedTempFile, target: &Path) -> Result<()> {
+    // `fs::copy` replaces the file, so flush through the path rather than the first handle.
+    fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(staged.path())?
+        .sync_all()?;
+    staged.persist_noclobber(target)?;
+    // NTFS journals the rename, and Windows cannot open a directory this way.
+    #[cfg(unix)]
+    for dir in target.ancestors().skip(1).take(3) {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 pub(super) fn update(layout: &Layout, opts: Options, yes: bool) -> Result<()> {
     let policy = crate::policy_cli::installed_policy()?;

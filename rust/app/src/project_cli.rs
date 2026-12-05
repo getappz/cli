@@ -525,6 +525,16 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let run = || -> Result<String> {
         let (base, m) = decode(&args[1..])?;
         let dir = state_directory(base.as_deref());
+        // A server registered here may be mid-restart: creating its database now
+        // would leave an empty one behind it.
+        let database = dir.join("statev2.sqlite");
+        if dir.join("server-runtime.json").is_file() && !database.is_file() {
+            return Err(format!(
+                "T3 Code's database is not at {}. The server may be restarting.",
+                database.display()
+            )
+            .into());
+        }
         let owner = crate::serve::ownership(&dir);
         let live = if owner.is_ok() {
             crate::serve::bootstrap(&dir).map_err(|e| e.to_string())?;

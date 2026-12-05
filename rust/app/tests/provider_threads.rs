@@ -73,6 +73,11 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
             assert!(command(home,&bin,&args).contains(tid));
             assert_eq!(session(),(r#"["orchestration:read"]"#.into(),10),"{args:?}");
         }
+        let shown:Value=serde_json::from_str(&command(home,&bin,&["thread","show",tid,"--messages","1","--json"])).unwrap();
+        let latest=shown["messages"].as_array().unwrap();assert_eq!(latest.len(),1,"{shown}");
+        assert_eq!(latest[0]["text"],expected,"{shown}");
+        let stored:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE message_id=?1 AND thread_id=?2",params![latest[0]["messageId"].as_str(),tid],|r|r.get(0)).unwrap();
+        assert_eq!(stored,1,"{shown}");
         let rows:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant' AND json_extract(payload_json,'$.text')=?2",params![tid,expected],|r|r.get(0)).unwrap();
         assert_eq!(rows,2);
         let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);

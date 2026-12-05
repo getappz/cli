@@ -217,6 +217,72 @@ fn launcher_releases_serving_lock_when_another_server_owns_the_home() {
 }
 
 #[test]
+fn launcher_acknowledges_only_restart_markers_for_the_active_version_or_older() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    let marker = runtime.join(".restart-pending");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(
+        runtime.join("service-state.json"),
+        r#"{"protocol":4,"activeVersion":"2.0.0"}"#,
+    )
+    .unwrap();
+
+    for (awaited, retained) in [
+        (" 1.0.0\n", false),
+        ("2.0.0+other-build\n", false),
+        ("\u{feff}2.0.0\n", false),
+        ("2.0.1-rc.1\n", true),
+        ("v2.0.0\n", true),
+        ("\u{0085}2.0.0\n", true),
+    ] {
+        fs::write(&marker, awaited).unwrap();
+        let result = f.run(&["__service-launcher"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(stderr.contains("active standalone service executable is missing"), "{stderr}");
+        if retained {
+            assert_eq!(fs::read_to_string(&marker).unwrap(), awaited);
+        } else {
+            assert!(!marker.exists(), "restart marker retained for {awaited:?}");
+        }
+    }
+}
+
+#[test]
+fn launcher_preserves_the_restart_marker_when_the_update_record_changes() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    let selection = runtime.join("service-state.json");
+    let marker = runtime.join(".restart-pending");
+    let lease = runtime.join("service-state.json.selection-lock");
+    let owner = lease.join(format!("{}.unknown.fixture", std::process::id()));
+    fs::create_dir_all(&lease).unwrap();
+    fs::write(&owner, "").unwrap();
+    let state = r#"{"protocol":4,"activeVersion":"2.0.0","update":{"id":"trial-before","status":"failed","fromVersion":"2.0.0","targetVersion":"3.0.0"}}"#;
+    fs::write(&selection, state).unwrap();
+    fs::write(&marker, "2.0.0\n").unwrap();
+
+    let mut launcher = launch(&f);
+    await_launch(&f, &mut launcher, || {
+        fs::read_dir(&runtime).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("service-state.json.selection-lock.")
+        })
+    });
+    fs::write(&selection, state.replace("trial-before", "trial-after")).unwrap();
+    fs::remove_file(owner).unwrap();
+    assert_eq!(await_exit(&mut launcher).code(), Some(1));
+    let stderr = fs::read_to_string(f.root.path().join("launcher-stderr")).unwrap();
+    assert!(stderr.contains("active standalone service executable is missing"), "{stderr}");
+    assert!(!stderr.contains("Could not clear"), "{stderr}");
+    assert_eq!(fs::read_to_string(marker).unwrap(), "2.0.0\n");
+}
+
+#[test]
 fn launcher_preserves_an_unfinished_service_update_and_its_database() {
     let f = Fixture::new();
     let selection = f.base.join("runtime/service-state.json");

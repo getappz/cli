@@ -1,5 +1,6 @@
 use super::{Options, Result, Status, VERSION, env_entries, hint, read};
-use crate::service_state::{guard_database, read_selection};
+use crate::service_state::{Selection, guard_database, read_selection};
+use crate::service_version::{compare, is_exact};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -610,6 +611,30 @@ fn service_command(
     Ok(cmd)
 }
 
+fn clear_restart_pending(base: &Path, marker: &Path, started: &Selection) -> Result<()> {
+    let _lease = selection_lock::acquire(&base.join("runtime/service-state.json"))
+        .map_err(|error| error.to_string())?;
+    let selected = read_selection(base)?;
+    let Ok(awaited) = fs::read_to_string(marker) else {
+        return Ok(());
+    };
+    // JavaScript trim includes a BOM and excludes U+0085.
+    let awaited = awaited
+        .trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{0085}'));
+    if selected.is_some_and(|selected| {
+        selected.version == started.version && selected.update_identity == started.update_identity
+    }) && is_exact(awaited)
+        && !compare(awaited, &started.version).is_gt()
+    {
+        match fs::remove_file(marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 async fn supervise(
     base: &Path,
     log: Option<&fs::File>,
@@ -632,6 +657,7 @@ async fn supervise(
     tokio::pin!(stop);
     // A low-disk retry keeps its version even if an update selects a later restart.
     let mut selection = read_selection(base)?;
+    let mut recovering = true;
     let mut serving = None;
     let mut child_failure = None;
     loop {
@@ -646,6 +672,14 @@ async fn supervise(
             serving = fs::create_dir_all(base.join("runtime"))
                 .ok()
                 .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
+        }
+        if std::mem::take(&mut recovering)
+            && let Some(started) = selection.as_ref()
+        {
+            let marker = base.join("runtime/.restart-pending");
+            if let Err(error) = clear_restart_pending(base, &marker, started) {
+                log_state(&format!("Could not clear {}: {error}", marker.display()));
+            }
         }
         let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
         if let Some(pending) = pending {

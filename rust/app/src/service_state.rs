@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     pub version: String,
+    pub update_identity: Option<(String, String)>,
     pub pending: Option<PendingUpdate>,
 }
 
@@ -71,6 +72,7 @@ fn decode(state: &Value) -> Option<Selection> {
         .filter(|version| is_exact(version))?;
     let mut selection = Selection {
         version: version.to_owned(),
+        update_identity: None,
         pending: None,
     };
     match state.get("protocol")?.as_f64()? {
@@ -89,7 +91,8 @@ fn decode(state: &Value) -> Option<Selection> {
         if !compare(to, from).is_gt() {
             return None;
         }
-        match update["status"].as_str()? {
+        let status = update["status"].as_str()?;
+        match status {
             "pending" if from == version => {
                 // Pending IDs become directory names under runtime/db-backup.
                 if id.contains(['/', '\\', ':', '\0'])
@@ -112,6 +115,7 @@ fn decode(state: &Value) -> Option<Selection> {
             "rolled-back" | "failed" if from == version && valid_reason(update) => {}
             _ => return None,
         }
+        selection.update_identity = Some((id.to_owned(), status.to_owned()));
     }
     Some(selection)
 }

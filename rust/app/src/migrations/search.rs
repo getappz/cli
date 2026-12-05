@@ -1,12 +1,47 @@
 use regex::{Captures, Regex};
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use std::{borrow::Cow, error::Error, sync::LazyLock};
 
 const JS_WHITESPACE: &str = "\t\n\u{b}\u{c}\r \u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
 const PLACEHOLDER: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
 
 // Preserve messageSearchIndex.ts SQL text as recorded in sqlite_schema.
-fn condition(row: &str) -> String {
+fn excluded_thread(alias: &str) -> String {
+    format!(
+        "
+  {alias}.deleted_at IS NOT NULL
+  OR {alias}.archived_at IS NOT NULL
+  OR (
+    json_valid({alias}.payload_json) IS 1
+    AND (
+      json_extract({alias}.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
+      OR json_extract({alias}.payload_json, '$.lineage.sideChat') IS 1
+      OR json_extract({alias}.payload_json, '$.lineage.workflowStep') IS 1
+      OR json_type({alias}.payload_json, '$.delegatedFrom') IS 'object'
+      OR json_extract({alias}.payload_json, '$.handoff.state') IS 'departed'
+    )
+  )
+"
+    )
+}
+
+// `current` is migration 130's thread filter; earlier migrations record the subagent-only one.
+fn condition(row: &str, current: bool) -> String {
+    let threads = if current {
+        format!(
+            "SELECT 1 FROM orchestration_v2_projection_threads AS excluded_threads
+    WHERE excluded_threads.thread_id = {row}.thread_id
+      AND ({})",
+            excluded_thread("excluded_threads")
+        )
+    } else {
+        format!(
+            "SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
+    WHERE subagent_threads.thread_id = {row}.thread_id
+      AND json_valid(subagent_threads.payload_json)
+      AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'"
+        )
+    };
     format!(
         "
   \n  {row}.streaming = 0
@@ -19,10 +54,7 @@ fn condition(row: &str) -> String {
     )
   )
   AND NOT EXISTS (
-    SELECT 1 FROM orchestration_v2_projection_threads AS subagent_threads
-    WHERE subagent_threads.thread_id = {row}.thread_id
-      AND json_valid(subagent_threads.payload_json)
-      AND json_extract(subagent_threads.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+    {threads}
   )
 
   AND \n  CASE
@@ -46,12 +78,77 @@ fn folded(row: &str, readable: bool) -> String {
     format!("replace(replace({source}, '’', ''''), '‘', '''')")
 }
 
-fn triggers(tx: &Transaction<'_>, replace: bool) -> rusqlite::Result<()> {
+fn has_index(db: &Connection) -> rusqlite::Result<bool> {
+    db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'orchestration_v2_message_search'")?
+        .exists([])
+}
+
+fn has_search_text(db: &Connection) -> rusqlite::Result<bool> {
+    db.prepare("SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages') WHERE name = 'search_text'")?
+        .exists([])
+}
+
+/// Refills the index from the messages table, inside the caller's transaction.
+pub(crate) fn rebuild(db: &Connection) -> rusqlite::Result<()> {
+    if !has_index(db)? {
+        return Ok(());
+    }
+    let readable = has_search_text(db)?;
+    db.execute_batch(&format!(
+        "INSERT INTO orchestration_v2_message_search (orchestration_v2_message_search) VALUES ('delete-all');
+        INSERT INTO orchestration_v2_message_search (rowid, text)
+        SELECT messages.rowid, {} FROM orchestration_v2_projection_messages AS messages
+        WHERE {} AND json_extract(messages.payload_json, '$.text') IS NOT NULL",
+        folded("messages", readable),
+        condition("messages", true)
+    ))
+}
+
+// Keep excluded threads out of FTS5 so they never eat the candidate cap.
+fn thread_triggers(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let old = excluded_thread("old");
+    let new = excluded_thread("new");
+    let text = folded("messages", has_search_text(tx)?);
+    let eligible = condition("messages", true);
+    tx.execute_batch(&format!(
+        "CREATE TRIGGER orchestration_v2_message_search_thread_exclude
+      AFTER UPDATE ON orchestration_v2_projection_threads
+      WHEN NOT ({old})
+        AND ({new})
+      BEGIN
+        DELETE FROM orchestration_v2_message_search
+        WHERE rowid IN (
+          SELECT messages.rowid
+          FROM orchestration_v2_projection_messages AS messages
+          WHERE messages.thread_id = new.thread_id
+            AND messages.streaming = 0
+        );
+      END;
+CREATE TRIGGER orchestration_v2_message_search_thread_include
+      AFTER UPDATE ON orchestration_v2_projection_threads
+      WHEN ({old})
+        AND NOT ({new})
+      BEGIN
+        DELETE FROM orchestration_v2_message_search
+        WHERE rowid IN (
+          SELECT messages.rowid
+          FROM orchestration_v2_projection_messages AS messages
+          WHERE messages.thread_id = new.thread_id
+            AND messages.streaming = 0
+        );
+        INSERT INTO orchestration_v2_message_search (rowid, text)
+        SELECT messages.rowid, {text}
+        FROM orchestration_v2_projection_messages AS messages
+        WHERE messages.thread_id = new.thread_id
+          AND {eligible}
+          AND json_extract(messages.payload_json, '$.text') IS NOT NULL;
+      END;"
+    ))
+}
+
+fn triggers(tx: &Transaction<'_>, replace: bool, current: bool) -> rusqlite::Result<()> {
     if replace {
-        if !tx
-            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'orchestration_v2_message_search'")?
-            .exists([])?
-        {
+        if !has_index(tx)? {
             return Ok(());
         }
         tx.execute_batch(
@@ -60,10 +157,10 @@ fn triggers(tx: &Transaction<'_>, replace: bool) -> rusqlite::Result<()> {
             DROP TRIGGER orchestration_v2_message_search_delete;",
         )?;
     }
-    let readable = tx.prepare("SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages') WHERE name = 'search_text'")?.exists([])?;
+    let readable = has_search_text(tx)?;
     let new_text = folded("new", readable);
     let old_text = folded("old", readable);
-    let eligible = condition("new");
+    let eligible = condition("new", current);
     tx.execute_batch(&format!(
         "CREATE TRIGGER orchestration_v2_message_search_insert
       AFTER INSERT ON orchestration_v2_projection_messages
@@ -117,21 +214,21 @@ pub(super) fn apply(tx: &Transaction<'_>, id: i64) -> Result<(), Box<dyn Error>>
                 return Ok(());
             }
             create?;
-            triggers(tx, false)?;
+            triggers(tx, false, false)?;
             tx.execute_batch(&format!(
                 "INSERT INTO orchestration_v2_message_search (rowid, text)
                 SELECT messages.rowid, {} FROM orchestration_v2_projection_messages AS messages
                 WHERE {} AND json_extract(messages.payload_json, '$.text') IS NOT NULL",
                 folded("messages", false),
-                condition("messages")
+                condition("messages", false)
             ))?;
         }
-        74 => triggers(tx, true)?,
+        74 => triggers(tx, true, false)?,
         81 => {
             tx.execute_batch(
                 "ALTER TABLE orchestration_v2_projection_messages ADD COLUMN search_text TEXT",
             )?;
-            triggers(tx, true)?;
+            triggers(tx, true, false)?;
             let mut page = tx.prepare("SELECT message_id, json_extract(payload_json, '$.text')
                 FROM orchestration_v2_projection_messages WHERE message_id > ?1
                 AND payload_json LIKE '%t3-citation://%' AND json_type(payload_json, '$.text') = 'text'
@@ -156,6 +253,13 @@ pub(super) fn apply(tx: &Transaction<'_>, id: i64) -> Result<(), Box<dyn Error>>
                 if count < 500 {
                     break;
                 }
+            }
+        }
+        130 => {
+            if has_index(tx)? {
+                triggers(tx, true, true)?;
+                thread_triggers(tx)?;
+                rebuild(tx)?;
             }
         }
         _ => return Err("Unknown search migration".into()),
@@ -368,5 +472,48 @@ mod tests {
         .unwrap();
         assert_eq!(count("\"read it\""), 500);
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn only_searchable_threads_stay_in_the_index() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch("CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,payload_json TEXT,archived_at TEXT,deleted_at TEXT);
+            CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, streaming INTEGER, payload_json TEXT);").unwrap();
+        apply(&tx, 69).unwrap();
+        apply(&tx, 81).unwrap();
+        let message = |id: &str, thread: &str| {
+            tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,payload_json) VALUES (?1,?2,'assistant',0,'{\"text\":\"needle\"}')",
+                params![id, thread]).unwrap();
+        };
+        for (thread, payload) in [
+            ("main", "{}"),
+            ("sub", r#"{"lineage":{"relationshipToParent":"subagent"}}"#),
+            ("side", r#"{"lineage":{"sideChat":true}}"#),
+            ("step", r#"{"lineage":{"workflowStep":true}}"#),
+            ("delegated", r#"{"delegatedFrom":{}}"#),
+            ("departed", r#"{"handoff":{"state":"departed"}}"#),
+            ("archived", "{}"),
+            ("deleted", "{}"),
+        ] {
+            tx.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,payload_json) VALUES (?1,?2)", [thread, payload]).unwrap();
+            message(thread, thread);
+        }
+        tx.execute_batch("UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='archived';
+            UPDATE orchestration_v2_projection_threads SET deleted_at='now' WHERE thread_id='deleted';").unwrap();
+        let count = || {
+            tx.query_row("SELECT count(*) FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH 'needle'",
+                [], |row| row.get::<_, i64>(0)).unwrap()
+        };
+        apply(&tx, 130).unwrap();
+        assert_eq!(count(), 1);
+        tx.execute_batch("UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='main'").unwrap();
+        assert_eq!(count(), 0);
+        message("while-archived", "main");
+        assert_eq!(count(), 0);
+        tx.execute_batch("UPDATE orchestration_v2_projection_threads SET archived_at=NULL WHERE thread_id='main'").unwrap();
+        assert_eq!(count(), 2);
+        rebuild(&tx).unwrap();
+        assert_eq!(count(), 2);
     }
 }

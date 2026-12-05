@@ -9,6 +9,7 @@ use serde::Serialize;
 mod pull_requests;
 pub(crate) use pull_requests::canonical_repository_key;
 mod search;
+pub(crate) use search::rebuild as rebuild_message_search;
 mod settlements;
 pub(crate) mod startup;
 mod v2;
@@ -114,7 +115,7 @@ const BATCHES: &[(i64, &str, &[Step])] = include!("../data/schema/migration_sql.
 #[test]
 fn compiles_every_ported_migration() {
     let ids = BATCHES.iter().map(|entry| entry.0).collect::<Vec<_>>();
-    assert_eq!(ids, (1..=127).collect::<Vec<_>>());
+    assert_eq!(ids, (1..=130).collect::<Vec<_>>());
 }
 
 fn writer(path: &Path) -> rusqlite::Result<Connection> {
@@ -189,7 +190,7 @@ fn execute_steps(
             Step::Custom(50 | 64) => pull_requests::apply(tx, id)?,
             Step::Custom(66) => settlements::apply(tx)?,
             Step::Custom(55) => v2::apply(tx)?,
-            Step::Custom(69 | 74 | 81) => search::apply(tx, id)?,
+            Step::Custom(69 | 74 | 81 | 130) => search::apply(tx, id)?,
             Step::Custom(_) => return Err("Unknown custom migration".into()),
             Step::Sql(sql) => tx.execute_batch(sql)?,
             Step::IgnoreError(sql) => {

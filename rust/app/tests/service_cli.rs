@@ -99,6 +99,14 @@ if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}
             "config/systemd/user/t3code.service"
         })
     }
+
+    fn node_candidate(&self, version: &str) -> PathBuf {
+        let dir = self.base.join("runtime/versions").join(version);
+        fs::create_dir_all(&dir).unwrap();
+        let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+        fs::write(dir.join(executable), "fixture candidate").unwrap();
+        dir
+    }
 }
 
 struct Launcher(Child);
@@ -324,6 +332,11 @@ fn launcher_preserves_the_restart_marker_when_the_update_record_changes() {
 #[test]
 fn launcher_preserves_an_unfinished_service_update_and_its_database() {
     let f = Fixture::new();
+    fs::write(
+        f.node_candidate("999.0.0-rc.1").join(".install-complete"),
+        "\u{feff}999.0.0-rc.1\n",
+    )
+    .unwrap();
     let selection = f.base.join("runtime/service-state.json");
     let database = f.base.join("data/statev2.sqlite");
     fs::create_dir_all(selection.parent().unwrap()).unwrap();
@@ -332,7 +345,7 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
     let state = serde_json::json!({
         "protocol": 4, "activeVersion": env!("CARGO_PKG_VERSION"),
         "update": { "id": "fixture-trial", "status": "pending", "dbPath": database,
-                    "fromVersion": env!("CARGO_PKG_VERSION"), "targetVersion": "999.0.0" },
+                    "fromVersion": env!("CARGO_PKG_VERSION"), "targetVersion": "999.0.0-rc.1" },
     })
     .to_string();
     fs::write(&selection, &state).unwrap();
@@ -445,6 +458,84 @@ fn launcher_finishes_an_interrupted_database_restore_before_starting_the_previou
 }
 
 #[test]
+fn launcher_rolls_back_when_the_staged_candidate_is_missing_or_incomplete() {
+    for snapshot_exists in [false, true] {
+        let f = Fixture::new();
+        let runtime = f.base.join("runtime");
+        let selection = runtime.join("service-state.json");
+        let database = f.base.join("userdata/statev2.sqlite");
+        let backup = runtime.join("db-backup/fixture-trial");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(&database, "current database").unwrap();
+        if snapshot_exists {
+            fs::create_dir(f.node_candidate("2.0.0").join(".install-complete")).unwrap();
+            let native = runtime.join("standalone/2.0.0");
+            fs::create_dir_all(&native).unwrap();
+            let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+            fs::write(native.join(executable), "").unwrap();
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join("database"), "previous database").unwrap();
+        }
+        let state = serde_json::json!({
+            "protocol": 4, "activeVersion": "1.0.0",
+            "update": { "id": "fixture-trial", "status": "pending", "dbPath": database,
+                        "fromVersion": "1.0.0", "targetVersion": "2.0.0" },
+        });
+        fs::write(&selection, state.to_string()).unwrap();
+
+        let result = f.run(&["__service-launcher"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("active standalone service executable is missing"),
+            "{stderr}"
+        );
+        let recovered: Value = serde_json::from_slice(&fs::read(selection).unwrap()).unwrap();
+        assert_eq!(recovered["activeVersion"], "1.0.0");
+        assert_eq!(recovered["update"]["status"], "failed");
+        assert_eq!(recovered["update"]["reason"], "target-runtime-missing");
+        assert_eq!(
+            fs::read_to_string(database).unwrap(),
+            if snapshot_exists {
+                "previous database"
+            } else {
+                "current database"
+            }
+        );
+        assert!(!backup.exists());
+    }
+}
+
+#[test]
+fn launcher_keeps_a_native_candidate_pending() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    let candidate = runtime.join("standalone/2.0.0");
+    fs::create_dir_all(&candidate).unwrap();
+    let (executable, magic): (&str, &[u8]) = if cfg!(windows) {
+        ("t3.exe", b"MZ")
+    } else if cfg!(target_os = "macos") {
+        ("t3", &[0xcf, 0xfa, 0xed, 0xfe])
+    } else {
+        ("t3", b"\x7fELF")
+    };
+    let mut image = magic.to_vec();
+    image.extend(b"T3CODE-STANDALONE-RUST/1/v2.0.0/END");
+    fs::write(candidate.join(executable), image).unwrap();
+    let selection = runtime.join("service-state.json");
+    let state = serde_json::json!({
+        "protocol": 4, "activeVersion": "1.0.0",
+        "update": { "id": "native-trial", "status": "pending", "fromVersion": "1.0.0",
+                    "targetVersion": "2.0.0", "dbPath": f.base.join("userdata/statev2.sqlite") },
+    });
+    fs::write(&selection, state.to_string()).unwrap();
+    let result = f.run(&["__service-launcher"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("A service update is pending"), "{stderr}");
+    assert_eq!(fs::read_to_string(selection).unwrap(), state.to_string());
+}
+
+#[test]
 fn launcher_discards_only_the_selected_terminal_update_backup() {
     let f = Fixture::new();
     let runtime = f.base.join("runtime");
@@ -467,6 +558,11 @@ fn launcher_discards_only_the_selected_terminal_update_backup() {
             "id": status, "status": status, "fromVersion": "1.0.0", "targetVersion": "2.0.0",
         });
         if status == "pending" {
+            fs::write(
+                f.node_candidate("2.0.0").join(".install-complete"),
+                "2.0.0\n",
+            )
+            .unwrap();
             update["dbPath"] = serde_json::json!(f.base.join("userdata/statev2.sqlite"));
         }
         let state = serde_json::json!({"protocol": 4, "activeVersion": active, "update": update});

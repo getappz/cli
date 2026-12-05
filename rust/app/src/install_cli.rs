@@ -378,6 +378,17 @@ pub(crate) fn pin_service_binary(base: &Path) -> std::result::Result<PathBuf, St
         .and_then(|s| s.pin_current())
         .map_err(|e| e.to_string())
 }
+pub(crate) fn pinned_service_candidate_exists(
+    base: &Path,
+    v: &str,
+) -> std::result::Result<bool, String> {
+    if checked_version(v).is_err() {
+        return Ok(false);
+    }
+    let base = base.to_str().ok_or("Invalid T3 home path")?;
+    (|| -> Result<bool> { real_image(&Layout::new(Some(base))?.image(v)?, v) })()
+        .map_err(|error| error.to_string())
+}
 pub(crate) fn pinned_service_binary(base: &Path, v: &str) -> std::result::Result<PathBuf, String> {
     (|| -> Result<PathBuf> {
         let p = Layout::new(base.to_str())?.image(v)?;

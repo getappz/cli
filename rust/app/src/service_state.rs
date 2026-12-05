@@ -13,6 +13,8 @@ pub(crate) struct Selection {
 pub(crate) struct PendingUpdate {
     pub id: String,
     pub database: PathBuf,
+    pub from_version: String,
+    pub target_version: String,
 }
 
 impl PendingUpdate {
@@ -111,6 +113,8 @@ fn decode(state: &Value) -> Option<Selection> {
                 selection.pending = Some(PendingUpdate {
                     id: id.to_owned(),
                     database: database.into(),
+                    from_version: from.to_owned(),
+                    target_version: to.to_owned(),
                 });
             }
             "committed" if to == version && valid_reason(update) => {}
@@ -152,7 +156,9 @@ mod tests {
                 selection.pending,
                 Some(PendingUpdate {
                     id: "test-update".into(),
-                    database: "database.sqlite".into()
+                    database: "database.sqlite".into(),
+                    from_version: "0.1.13-preview.20261205.3".into(),
+                    target_version: "0.1.13".into(),
                 }),
             );
         }

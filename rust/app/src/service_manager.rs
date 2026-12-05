@@ -934,7 +934,7 @@ async fn supervise(
             return Err(error);
         }
         if let Some(pending) = pending
-            && pending.restore_pending(base)?
+            && restore::failure_reason(base, pending)?.is_some()
         {
             if let Some(error) = serving_error {
                 return Err(format!(
@@ -944,7 +944,7 @@ async fn supervise(
             }
             if serving.is_none()
                 || matches!(
-                    restore::interrupted(base, &state_dir, pending)?,
+                    restore::pending_failure(base, &state_dir, pending)?,
                     restore::Recovery::HomeOwned
                 )
             {

@@ -76,7 +76,47 @@ fn verified_backup_dir(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
-pub(super) fn interrupted(
+pub(super) fn failure_reason(base: &Path, pending: &PendingUpdate) -> Result<Option<&'static str>> {
+    if pending.restore_pending(base)? {
+        return Ok(Some("rollback-interrupted"));
+    }
+    let version = &pending.target_version;
+    if crate::install_cli::pinned_service_candidate_exists(base, version)? {
+        return Ok(None);
+    }
+    let candidate = base.join("runtime/versions").join(version);
+    if node_candidate_installed(&candidate, version).map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    Ok(Some("target-runtime-missing"))
+}
+
+fn node_candidate_installed(candidate: &Path, version: &str) -> io::Result<bool> {
+    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    let marker = candidate.join(".install-complete");
+    for path in [candidate.join(executable), marker.clone()] {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    let contents = match fs::read_to_string(marker) {
+        Ok(contents) => contents,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    // Match JavaScript trim for the staged runtime's UTF-8 sentinel.
+    Ok(
+        contents.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+            == version,
+    )
+}
+
+pub(super) fn pending_failure(
     base: &Path,
     state_dir: &Path,
     pending: &PendingUpdate,
@@ -87,15 +127,24 @@ pub(super) fn interrupted(
         .and_then(|state| state.pending)
         .as_ref()
         != Some(pending)
-        || !pending.restore_pending(base)?
     {
         return Ok(Recovery::Ready);
     }
+    let Some(reason) = failure_reason(base, pending)? else {
+        return Ok(Recovery::Ready);
+    };
 
     let backup_path = pending.backup_dir(base);
     let restore = || -> io::Result<Recovery> {
-        let backup = verified_backup_dir(&backup_path)?
-            .ok_or_else(|| io::Error::other("Missing database backup directory"))?;
+        let Some(backup) = verified_backup_dir(&backup_path)? else {
+            if reason == "rollback-interrupted" {
+                return Err(io::Error::other("Missing database backup directory"));
+            }
+            if failure_reason(base, pending).map_err(io::Error::other)? == Some(reason) {
+                publish_failure(&state_path, reason)?;
+            }
+            return Ok(Recovery::Ready);
+        };
         let backup_root = fs::canonicalize(base.join("runtime/db-backup"))?;
         regular_file(&backup.join("database"), true)?;
 
@@ -172,6 +221,16 @@ pub(super) fn interrupted(
                 ));
             }
         }
+        let marker = backup.join(".restore-pending");
+        if reason == "target-runtime-missing" {
+            if failure_reason(base, pending).map_err(io::Error::other)? != Some(reason) {
+                return Ok(Recovery::Ready);
+            }
+            write_install_file(&marker, b"").map_err(io::Error::other)?;
+        } else {
+            // A previous attempt may have published the marker before syncing its directory.
+            sync_parent(&marker).map_err(io::Error::other)?;
+        }
         for file in files {
             if let Some(alias) = file.alias {
                 remove_file(&alias)?;
@@ -192,23 +251,26 @@ pub(super) fn interrupted(
             }
         }
 
-        let mut state: Value = serde_json::from_slice(&fs::read(&state_path)?)?;
-        let update = &state["update"];
-        state["update"] = json!({
-            "id": update["id"],
-            "fromVersion": update["fromVersion"],
-            "targetVersion": update["targetVersion"],
-            "status": "failed",
-            "reason": "rollback-interrupted",
-        });
-        write_install_file(&state_path, &serde_json::to_vec_pretty(&state)?)
-            .map_err(io::Error::other)?;
+        publish_failure(&state_path, reason)?;
         let _ = fs::remove_dir_all(&backup);
         Ok(Recovery::Ready)
     };
     restore().map_err(|error| {
         format!("The staged database restore for update {} must finish before the service can start: {error}", pending.id)
     })
+}
+
+fn publish_failure(state_path: &Path, reason: &str) -> io::Result<()> {
+    let mut state: Value = serde_json::from_slice(&fs::read(state_path)?)?;
+    let update = &state["update"];
+    state["update"] = json!({
+        "id": update["id"],
+        "fromVersion": update["fromVersion"],
+        "targetVersion": update["targetVersion"],
+        "status": "failed",
+        "reason": reason,
+    });
+    write_install_file(state_path, &serde_json::to_vec_pretty(&state)?).map_err(io::Error::other)
 }
 
 fn resolve_database(path: &Path) -> io::Result<PathBuf> {

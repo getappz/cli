@@ -20,17 +20,19 @@ pub(super) enum Recovery {
     HomeOwned,
 }
 
+fn portable_backup_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 pub(super) fn discard_terminal(base: &Path, selection: &Selection) -> Result<()> {
     let Some((id, status)) = &selection.update_identity else {
         return Ok(());
     };
     // Node uses UUIDs. Restrict cleanup to portable IDs without path or staging suffixes.
-    if status == "pending"
-        || id.is_empty()
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if status == "pending" || !portable_backup_id(id) {
         return Ok(());
     }
     let path = base.join("runtime/db-backup").join(id);
@@ -57,6 +59,152 @@ pub(super) fn discard_terminal(base: &Path, selection: &Selection) -> Result<()>
         }
     }
     Ok(())
+}
+
+pub(super) fn prepare_snapshot(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+) -> Result<Recovery> {
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?
+        .as_ref()
+        .and_then(|state| state.pending.as_ref())
+        != Some(pending)
+        || failure_reason(base, pending)?.is_some()
+    {
+        return Ok(Recovery::Ready);
+    }
+    let snapshot = || -> io::Result<Recovery> {
+        if !portable_backup_id(&pending.id) {
+            return Err(io::Error::other("Invalid database backup directory name"));
+        }
+        let expected_runtime = fs::canonicalize(base)?.join("runtime");
+        let root = expected_runtime.join("db-backup");
+        if fs::canonicalize(base.join("runtime"))? != expected_runtime {
+            return Err(io::Error::other("Database backup path is redirected"));
+        }
+        match create_snapshot_directory(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        if !fs::symlink_metadata(&root)?.is_dir() || fs::canonicalize(&root)? != root {
+            return Err(io::Error::other("Database backup path is redirected"));
+        }
+        #[cfg(unix)]
+        require_owned_directory(&root)?;
+        sync_parent(&root).map_err(io::Error::other)?;
+
+        let backup = root.join(&pending.id);
+        if snapshot_exists(&backup)? {
+            return Ok(Recovery::Ready);
+        }
+        let Some(_owner) = try_own_home(state_dir)? else {
+            return Ok(Recovery::HomeOwned);
+        };
+        let (database, _) = home_database(state_dir, pending)?;
+        let protected = protected_files(base, state_dir, &state_path)?;
+        let mut needed = super::space::MINIMUM;
+        let mut sources = Vec::new();
+        for suffix in ["", "-wal", "-shm"] {
+            let source = with_suffix(&database, suffix);
+            if source.starts_with(&expected_runtime) {
+                return Err(io::Error::other(
+                    "A database file points into service metadata",
+                ));
+            }
+            if let Some(identity) = regular_file(&source, suffix.is_empty())? {
+                if protected.contains(&Some(identity)) {
+                    return Err(io::Error::other(
+                        "A database file points into service metadata",
+                    ));
+                }
+                needed = needed.saturating_add(fs::metadata(&source)?.len());
+                sources.push((source, format!("database{suffix}")));
+            }
+        }
+        let staging = root.join(format!("{}.standalone-staging", pending.id));
+        if let Some(existing) = verified_backup_dir(&staging)? {
+            if existing != staging {
+                return Err(io::Error::other("Database staging path is redirected"));
+            }
+            #[cfg(unix)]
+            require_owned_directory(&existing)?;
+            fs::remove_dir_all(&existing)?;
+        }
+        if super::space::available_bytes(&root)? < needed {
+            return Err(io::Error::other(format!(
+                "The database snapshot needs {needed} bytes free"
+            )));
+        }
+        create_snapshot_directory(&staging)?;
+        let copy = || -> io::Result<()> {
+            for (source, name) in sources {
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let mut destination = options.open(staging.join(name))?;
+                io::copy(&mut fs::File::open(source)?, &mut destination)?;
+                destination.sync_all()?;
+            }
+            sync_parent(&staging.join("database")).map_err(io::Error::other)?;
+            if !snapshot_exists(&backup)? {
+                fs::rename(&staging, &backup)?;
+                sync_parent(&backup).map_err(io::Error::other)?;
+            }
+            Ok(())
+        };
+        let result = copy();
+        let _ = fs::remove_dir_all(&staging);
+        result.map(|()| Recovery::Ready)
+    };
+    snapshot().map_err(|error| {
+        format!(
+            "Could not snapshot the database for update {}: {error}",
+            pending.id
+        )
+    })
+}
+
+fn create_snapshot_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+#[cfg(unix)]
+fn require_owned_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is writable by another user",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn snapshot_exists(path: &Path) -> io::Result<bool> {
+    let Some(backup) = verified_backup_dir(path)? else {
+        return Ok(false);
+    };
+    if backup != path {
+        return Err(io::Error::other("Database backup path is redirected"));
+    }
+    regular_file(&backup.join("database"), true)?;
+    regular_file(&backup.join("database-wal"), false)?;
+    regular_file(&backup.join("database-shm"), false)?;
+    // Retry the publication barrier if a previous run was interrupted after rename.
+    sync_parent(path).map_err(io::Error::other)?;
+    Ok(true)
 }
 
 fn verified_backup_dir(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -148,33 +296,13 @@ pub(super) fn pending_failure(
         let backup_root = fs::canonicalize(base.join("runtime/db-backup"))?;
         regular_file(&backup.join("database"), true)?;
 
-        let _owner = match crate::serve::ownership(state_dir) {
-            Ok(owner) => owner,
-            Err(error) if error.is::<crate::serve::StateDirOwned>() => {
-                return Ok(Recovery::HomeOwned);
-            }
-            Err(error) => return Err(io::Error::other(error.to_string())),
-        };
-        if crate::ownership::legacy_owner_running(state_dir) {
+        let Some(_owner) = try_own_home(state_dir)? else {
             return Ok(Recovery::HomeOwned);
-        }
-        let home_database = std::path::absolute(state_dir.join("statev2.sqlite"))?;
-        let database = resolve_database(&pending.database)?;
-        let original = canonical_parent(&pending.database)?;
+        };
+        let (database, original) = home_database(state_dir, pending)?;
         let runtime = fs::canonicalize(base.join("runtime"))?;
-        if database != resolve_database(&home_database)?
-            || (original != database && original != canonical_parent(&home_database)?)
-        {
-            return Err(io::Error::other(
-                "The staged database does not serve this T3 home",
-            ));
-        }
         let lock_path = fs::canonicalize(state_dir.join("server-owner.sqlite"))?;
-        let protected = [
-            regular_file(&lock_path, true)?,
-            regular_file(&crate::ownership::serving_lock_path(base), true)?,
-            regular_file(&state_path, true)?,
-        ];
+        let protected = protected_files(base, state_dir, &state_path)?;
 
         let files = ["", "-wal", "-shm"].map(|suffix| {
             let source = backup.join(format!("database{suffix}"));
@@ -271,6 +399,44 @@ fn publish_failure(state_path: &Path, reason: &str) -> io::Result<()> {
         "reason": reason,
     });
     write_install_file(state_path, &serde_json::to_vec_pretty(&state)?).map_err(io::Error::other)
+}
+
+fn try_own_home(state_dir: &Path) -> io::Result<Option<rusqlite::Connection>> {
+    match crate::serve::ownership(state_dir) {
+        Ok(_) if crate::ownership::legacy_owner_running(state_dir) => Ok(None),
+        Ok(owner) => Ok(Some(owner)),
+        Err(error) if error.is::<crate::serve::StateDirOwned>() => Ok(None),
+        Err(error) => Err(io::Error::other(error.to_string())),
+    }
+}
+
+fn home_database(state_dir: &Path, pending: &PendingUpdate) -> io::Result<(PathBuf, PathBuf)> {
+    let home = std::path::absolute(state_dir.join("statev2.sqlite"))?;
+    let database = resolve_database(&pending.database)?;
+    let original = canonical_parent(&pending.database)?;
+    if database != resolve_database(&home)?
+        || (original != database && original != canonical_parent(&home)?)
+    {
+        return Err(io::Error::other(
+            "The staged database does not serve this T3 home",
+        ));
+    }
+    Ok((database, original))
+}
+
+fn protected_files(
+    base: &Path,
+    state_dir: &Path,
+    state_path: &Path,
+) -> io::Result<[Option<(u64, u128)>; 3]> {
+    Ok([
+        regular_file(
+            &fs::canonicalize(state_dir.join("server-owner.sqlite"))?,
+            true,
+        )?,
+        regular_file(&crate::ownership::serving_lock_path(base), true)?,
+        regular_file(state_path, true)?,
+    ])
 }
 
 fn resolve_database(path: &Path) -> io::Result<PathBuf> {

@@ -349,6 +349,9 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
     })
     .to_string();
     fs::write(&selection, &state).unwrap();
+    let backup = f.base.join("runtime/db-backup/fixture-trial");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("database"), "preserved snapshot").unwrap();
     let run = |message: &str| {
         let result = f.run(&["__service-launcher"]);
         assert_eq!(result.status.code(), Some(1), "{result:?}");
@@ -358,8 +361,7 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
         assert!(!f.base.join("userdata").exists());
     };
     run("A service update is pending.");
-    let backup = f.base.join("runtime/db-backup/fixture-trial");
-    fs::create_dir_all(&backup).unwrap();
+    fs::remove_file(backup.join("database")).unwrap();
     fs::write(backup.join(".restore-pending"), "").unwrap();
     run("The staged database restore for update fixture-trial must finish");
 
@@ -507,6 +509,54 @@ fn launcher_rolls_back_when_the_staged_candidate_is_missing_or_incomplete() {
 }
 
 #[test]
+fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
+    let f = Fixture::new();
+    fs::write(
+        f.node_candidate("2.0.0").join(".install-complete"),
+        "2.0.0\n",
+    )
+    .unwrap();
+    let runtime = f.base.join("runtime");
+    let selection = runtime.join("service-state.json");
+    let backup = runtime.join("db-backup/fixture-trial");
+    let staging = runtime.join("db-backup/fixture-trial.standalone-staging");
+    let database = f.base.join("userdata/statev2.sqlite");
+    let wal = database.with_extension("sqlite-wal");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join("database"), "abandoned incomplete copy").unwrap();
+    fs::write(&database, "active database").unwrap();
+    fs::write(&wal, "active WAL").unwrap();
+    let state = serde_json::json!({
+        "protocol": 4, "activeVersion": "1.0.0",
+        "update": { "id": "fixture-trial", "status": "pending", "dbPath": database,
+                    "fromVersion": "1.0.0", "targetVersion": "2.0.0" },
+    });
+    fs::write(&selection, state.to_string()).unwrap();
+
+    let run = || {
+        let result = f.run(&["__service-launcher"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("A service update is pending"), "{stderr}");
+        assert_eq!(fs::read_to_string(&selection).unwrap(), state.to_string());
+        assert_eq!(fs::read_to_string(backup.join("database")).unwrap(), "active database");
+        assert_eq!(fs::read_to_string(backup.join("database-wal")).unwrap(), "active WAL");
+        assert!(!backup.join("database-shm").exists());
+        assert!(!staging.exists());
+    };
+    run();
+    fs::write(&database, "changed after the snapshot").unwrap();
+    fs::write(&wal, "changed WAL").unwrap();
+    run();
+    assert_eq!(fs::read_to_string(&database).unwrap(), "changed after the snapshot");
+
+    fs::create_dir(backup.join("database-shm")).unwrap();
+    let result = f.run(&["__service-launcher"]);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("is not a regular file"));
+    assert_eq!(fs::read_to_string(backup.join("database")).unwrap(), "active database");
+}
+
+#[test]
 fn launcher_keeps_a_native_candidate_pending() {
     let f = Fixture::new();
     let runtime = f.base.join("runtime");
@@ -523,10 +573,13 @@ fn launcher_keeps_a_native_candidate_pending() {
     image.extend(b"T3CODE-STANDALONE-RUST/1/v2.0.0/END");
     fs::write(candidate.join(executable), image).unwrap();
     let selection = runtime.join("service-state.json");
+    let database = f.base.join("userdata/statev2.sqlite");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::write(&database, "active database").unwrap();
     let state = serde_json::json!({
         "protocol": 4, "activeVersion": "1.0.0",
         "update": { "id": "native-trial", "status": "pending", "fromVersion": "1.0.0",
-                    "targetVersion": "2.0.0", "dbPath": f.base.join("userdata/statev2.sqlite") },
+                    "targetVersion": "2.0.0", "dbPath": database },
     });
     fs::write(&selection, state.to_string()).unwrap();
     let result = f.run(&["__service-launcher"]);

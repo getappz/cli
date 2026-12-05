@@ -916,7 +916,13 @@ async fn supervise(
         }
         let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
         let database = pending.map(|pending| pending.database.as_path());
-        if let Some(available) = space::blocker(base, database) {
+        let needs_snapshot = match pending {
+            Some(pending) => restore::failure_reason(base, pending)?.is_none(),
+            None => false,
+        };
+        if !needs_snapshot
+            && let Some(available) = space::blocker(base, database)
+        {
             drop(serving.take());
             log_state(&format!(
                 "T3 Code needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
@@ -933,23 +939,28 @@ async fn supervise(
         if let Some(error) = child_failure {
             return Err(error);
         }
-        if let Some(pending) = pending
-            && restore::failure_reason(base, pending)?.is_some()
-        {
+        if let Some(pending) = pending {
+            let failed = !needs_snapshot;
             if let Some(error) = serving_error {
                 return Err(format!(
-                    "Could not lock {} for database restore: {error}",
+                    "Could not lock {} for the staged update: {error}",
                     serving_path.display()
                 ));
             }
-            if serving.is_none()
-                || matches!(
-                    restore::pending_failure(base, &state_dir, pending)?,
-                    restore::Recovery::HomeOwned
-                )
-            {
+            let recovery = if serving.is_none() {
+                restore::Recovery::HomeOwned
+            } else if failed {
+                restore::pending_failure(base, &state_dir, pending)?
+            } else {
+                restore::prepare_snapshot(base, &state_dir, pending)?
+            };
+            if matches!(recovery, restore::Recovery::HomeOwned) {
                 drop(serving.take());
-                log_state("Another T3 Code server owns this T3 home. Waiting to restore the database.");
+                if failed {
+                    log_state("Another T3 Code server owns this T3 home. Waiting to restore the database.");
+                } else {
+                    log_state("Another T3 Code server owns this T3 home. Waiting to snapshot the database.");
+                }
                 tokio::select! {
                     biased;
                     _ = &mut stop => return Ok(ExitCode::SUCCESS),

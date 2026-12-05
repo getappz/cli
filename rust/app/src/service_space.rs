@@ -88,7 +88,7 @@ pub(super) fn database_target(database: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn available_bytes(directory: &Path) -> io::Result<u64> {
+pub(super) fn available_bytes(directory: &Path) -> io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
 
     let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
@@ -101,7 +101,7 @@ fn available_bytes(directory: &Path) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-fn available_bytes(directory: &Path) -> io::Result<u64> {
+pub(super) fn available_bytes(directory: &Path) -> io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 

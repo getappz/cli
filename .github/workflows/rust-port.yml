@@ -1,0 +1,58 @@
+name: Rust port
+
+# Tests the Rust port in rust/app on GitHub-hosted runners.
+on:
+  pull_request:
+    branches: [migration/t3-cli-rust]
+    paths: &paths
+      - "rust/**"
+      - ".cargo/**"
+      - ".github/workflows/rust-port.yml"
+  push:
+    branches: [migration/t3-cli-rust]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-port-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Root files come along in cone mode.
+          sparse-checkout: |
+            .cargo
+            .github
+            rust
+
+      - uses: ./.github/actions/drop-checkout-credentials
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/app/target
+          key: rust-port-${{ runner.os }}-${{ hashFiles('rust/app/Cargo.lock') }}
+
+      - name: Test
+        run: cargo test --locked --no-fail-fast --manifest-path rust/app/Cargo.toml

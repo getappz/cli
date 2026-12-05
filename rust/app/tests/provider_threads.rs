@@ -79,6 +79,28 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
     wait(&db,rid,"interrupted");wait(&db,queued["runId"].as_str().unwrap(),"completed");
 }
 
+#[test]
+fn claude_session_that_cannot_be_resumed_is_not_asked_for_again(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"claude.exe"}else{"claude"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture first","--provider","claudeAgent","--model","fixture-model","--json"])).unwrap();
+    let tid=start["threadId"].as_str().unwrap();wait(&db,start["runId"].as_str().unwrap(),"completed");
+    let send=|prompt:&str|->String{
+        let sent:Value=serde_json::from_str(&command(home,&bin,&["thread","send",tid,prompt,"--json"])).unwrap();
+        sent["runId"].as_str().unwrap().to_owned()
+    };
+    let lost=send("fixture lost session");wait(&db,&lost,"failed");
+    wait(&db,&send("fixture lost session"),"completed");
+    let error:String=db.query_row("SELECT error FROM native_provider_jobs WHERE run_id=?1",[&lost],|r|r.get(0)).unwrap();
+    assert!(error.contains("starts a new session without the earlier conversation"),"{error}");
+}
+
 fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use tungstenite::{Message, connect, stream::MaybeTlsStream};

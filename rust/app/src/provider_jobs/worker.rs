@@ -193,7 +193,11 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<()> {
             seen = text.clone();
         }
         Ok(())
-    })?;
+    });
+    if result.as_ref().is_err_and(|error| error == provider_run::CONVERSATION_LOST) {
+        db.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid])?;
+    }
+    let result = result?;
     if !result.text.trim().is_empty() && seen.is_empty() {
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         save_response(&tx, tid, rid, &result.text)?;

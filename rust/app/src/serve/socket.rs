@@ -110,8 +110,16 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &str, payload: 
     }
     match result {
         Ok(result) => exit(id, Some(result)),
-        Err(error) => failure(id, json!({"_tag":"OrchestrationV2ThreadLaunchError",
-            "commandId":command_id,"projectId":project_id,"message":error.to_string()})),
+        Err(error) => {
+            let message = error.to_string();
+            let taken = message == crate::provider_jobs::THREAD_ID_TAKEN;
+            let mut cause = json!({"_tag":"OrchestrationV2ThreadLaunchError",
+                "commandId":command_id,"projectId":project_id,"message":message});
+            if taken {
+                cause["threadIdTaken"] = true.into();
+            }
+            failure(id, cause)
+        }
     }
 }
 

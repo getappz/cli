@@ -421,6 +421,68 @@ fn lifecycle_only_invokes_an_isolated_fake_manager_and_refuses_a_foreign_home() 
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service() {
+    let f = Fixture::new();
+    f.manager();
+    assert!(f.run(&["service", "install"]).status.success());
+    let calls = f.root.path().join("calls");
+    let restart = |inside: bool, fail: Option<&str>| {
+        fs::write(&calls, "").unwrap();
+        let mut cmd = f.cmd();
+        cmd.args(["service", "restart"]).env_remove("T3_BOOT_SERVICE_UNIT");
+        if inside {
+            cmd.env("T3_BOOT_SERVICE_UNIT", "t3code.service");
+        }
+        if let Some(step) = fail {
+            cmd.env("T3_TEST_FAIL", step);
+        }
+        let output = cmd.output().unwrap();
+        let steps = fs::read_to_string(&calls).unwrap();
+        let steps: Vec<_> = steps
+            .lines()
+            .filter(|line| {
+                matches!(
+                    line.split_whitespace().nth(1),
+                    Some("stop" | "daemon-reload" | "enable" | "reset-failed" | "restart")
+                )
+            })
+            .map(str::to_owned)
+            .collect();
+        (output, steps)
+    };
+
+    let (output, steps) = restart(false, None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(steps, [
+        "--user stop t3code.service",
+        "--user daemon-reload",
+        "--user enable t3code.service",
+        "--user reset-failed t3code.service",
+        "--user restart t3code.service",
+    ]);
+
+    let (output, steps) = restart(false, Some("daemon-reload"));
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(steps, [
+        "--user stop t3code.service",
+        "--user daemon-reload",
+        "--user reset-failed t3code.service",
+        "--user restart t3code.service",
+    ]);
+
+    let (output, steps) = restart(true, None);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Queued a restart of the T3 Code service"));
+    assert_eq!(steps, [
+        "--user daemon-reload",
+        "--user enable t3code.service",
+        "--user reset-failed t3code.service",
+        "--user restart --no-block t3code.service",
+    ]);
+}
+
+#[test]
 fn failed_registration_leaves_the_selection_retryable() {
     let f = Fixture::new();
     f.manager();

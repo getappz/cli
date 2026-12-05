@@ -248,6 +248,34 @@ fn command(action: &str, unit: &Path) -> Result<()> {
     }
 }
 
+fn restart_systemd(queued: bool) -> Result<()> {
+    const UNIT: &str = "t3code.service";
+    let systemctl = |args: &[&str]| call(Path::new("systemctl"), args);
+    let reset_failed = || {
+        let _ = systemctl(&["--user", "reset-failed", UNIT]);
+    };
+    if !queued {
+        systemctl(&["--user", "stop", UNIT])?;
+    }
+    let activate = || {
+        systemctl(&["--user", "daemon-reload"])?;
+        systemctl(&["--user", "enable", UNIT])?;
+        reset_failed();
+        if queued {
+            systemctl(&["--user", "restart", "--no-block", UNIT])
+        } else {
+            systemctl(&["--user", "restart", UNIT])
+        }
+    };
+    let result = activate();
+    if result.is_err() && !queued {
+        // Try to bring the stopped service back even if refreshing its definition failed.
+        reset_failed();
+        let _ = systemctl(&["--user", "restart", UNIT]);
+    }
+    result
+}
+
 fn validate_owner(s: &Status, unit: &Path) -> Result<()> {
     if let Some(other) = s.other() {
         return Err(format!(
@@ -492,15 +520,27 @@ pub(super) fn change_version(
             }
         }
         "restart" => {
-            command("restart", unit)?;
-            println!(
-                "Restarted the T3 Code service{}.",
-                refreshed
-                    .version
-                    .as_ref()
-                    .map(|v| format!(" on t3@{v}"))
-                    .unwrap_or_default()
-            );
+            let queued = cfg!(target_os = "linux")
+                && std::env::var_os("T3_BOOT_SERVICE_UNIT").as_deref()
+                    == Some(std::ffi::OsStr::new("t3code.service"));
+            if cfg!(target_os = "linux") {
+                restart_systemd(queued)?;
+            } else {
+                command("restart", unit)?;
+            }
+            let on_version = refreshed
+                .version
+                .as_ref()
+                .map(|v| format!(" on t3@{v}"))
+                .unwrap_or_default();
+            if queued {
+                println!(
+                    "Queued a restart of the T3 Code service{on_version}. This session runs inside the service and disconnects when it goes down.\nLogs: {}",
+                    refreshed.log().display(),
+                );
+            } else {
+                println!("Restarted the T3 Code service{on_version}.");
+            }
         }
         "uninstall" | "uninstall-native" => {
             if action == "uninstall-native" && !is_native_service(&refreshed)? {

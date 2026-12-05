@@ -164,8 +164,37 @@ fn row(tx: &Connection, id: Option<&str>, root: &Path) -> Result<Option<Row>> {
             archived,
             folders: serde_json::from_str(&raw)?,
         })),
-        None => Ok(None),
+        // Windows paths are case-insensitive: another spelling of the folder is the same project.
+        None => match other_spelling(tx, root)? {
+            Some(id) => row(tx, Some(&id), root),
+            None => Ok(None),
+        },
     }
+}
+/// What two spellings of one Windows folder share. `None` for any other kind of path.
+fn windows_key(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2).is_none_or(|c| matches!(c, b'/' | b'\\'));
+    (drive || path.starts_with(r"\\"))
+        .then(|| path.trim_end_matches(['/', '\\']).replace('/', "\\").to_lowercase())
+}
+fn other_spelling(db: &Connection, root: &Path) -> Result<Option<String>> {
+    let Some(key) = root.to_str().and_then(windows_key) else {
+        return Ok(None);
+    };
+    let mut query = db.prepare(
+        "SELECT project_id,workspace_root FROM projection_projects WHERE deleted_at IS NULL",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(found) = rows.next()? {
+        if windows_key(&found.get::<_, String>(1)?).as_ref() == Some(&key) {
+            return Ok(Some(found.get(0)?));
+        }
+    }
+    Ok(None)
 }
 struct Planned {
     request: Option<Value>,
@@ -562,5 +591,33 @@ fn post(origin: &str, token: &str, req: &Value) -> Result<()> {
         )
         .into()),
         _ => Err("Could not submit the local project mutation.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_folders_match_in_any_letter_case_and_other_paths_do_not() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r"CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title TEXT,
+            workspace_root TEXT,archived_at TEXT,deleted_at TEXT,tracked_folders_json TEXT);
+            INSERT INTO projection_projects VALUES
+            ('gone','G','C:\Work\Repo',NULL,'now','[]'),
+            ('win','W','C:\Work\Repo',NULL,NULL,'[]'),
+            ('upper','U','C:\WORK\OTHER',NULL,NULL,'[]'),
+            ('lower','L','c:\work\other',NULL,NULL,'[]'),
+            ('share','S','\\Host\Share\Repo',NULL,NULL,'[]'),
+            ('unix','X','/work/Repo',NULL,NULL,'[]');").unwrap();
+        let found = |id: Option<&str>, root: &str| row(&db, id, Path::new(root)).unwrap().map(|r| r.id);
+        assert_eq!(found(None, r"c:\work\repo").as_deref(), Some("win"));
+        assert_eq!(found(None, "c:/WORK/repo/").as_deref(), Some("win"));
+        assert_eq!(found(None, r"\\host\share\repo").as_deref(), Some("share"));
+        assert_eq!(found(None, r"c:\work\other").as_deref(), Some("lower"), "an exact folder wins");
+        assert_eq!(found(Some("upper"), r"c:\work\other").as_deref(), Some("upper"), "an id wins");
+        assert_eq!(found(Some("nope"), r"C:\work\REPO").as_deref(), Some("win"));
+        assert_eq!(found(None, "/work/repo"), None);
+        assert_eq!(found(None, r"c:\work\rep"), None);
     }
 }

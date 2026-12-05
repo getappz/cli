@@ -163,14 +163,14 @@ fn worker_preserves_existing_columns_and_continues_after_an_unsupported_request(
 }
 
 #[test]
-fn runs_all_127_migrations_and_rechecks_current_history_without_node() {
+fn runs_all_130_migrations_and_rechecks_current_history_without_node() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.sqlite");
     let start = || {
         let result = Command::new(env!("CARGO_BIN_EXE_t3"))
             .arg("__migrate-database")
             .arg(&path)
-            .args(["127", "setup"])
+            .args(["130", "setup"])
             .env("PATH", "")
             .output()
             .unwrap();
@@ -186,14 +186,14 @@ fn runs_all_127_migrations_and_rechecks_current_history_without_node() {
             .collect::<Vec<_>>()
     };
     let frames = start();
-    assert_eq!(frames.len(), 129);
+    assert_eq!(frames.len(), 132);
     assert_eq!(frames[0]["type"], "started");
-    for (index, frame) in frames[1..128].iter().enumerate() {
+    for (index, frame) in frames[1..131].iter().enumerate() {
         assert_eq!(frame["id"], index + 1);
         assert_eq!(frame["current"], index + 1);
-        assert_eq!(frame["total"], 127);
+        assert_eq!(frame["total"], 130);
     }
-    assert_eq!(frames[128]["executed"].as_array().unwrap().len(), 127);
+    assert_eq!(frames[131]["executed"].as_array().unwrap().len(), 130);
     assert_eq!(
         start(),
         [json!({"type":"complete","executed":[],"divergent":[]})]

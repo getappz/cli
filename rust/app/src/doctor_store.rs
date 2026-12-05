@@ -102,26 +102,7 @@ pub(super) fn prune(db: &mut Connection) -> Result<usize> {
     Ok(deleted)
 }
 pub(super) fn rebuild(db: &mut Connection) -> Result<()> {
-    let present: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='orchestration_v2_message_search')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !present {
-        return Ok(());
-    }
-    let readable:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages') WHERE name='search_text')",[],|r|r.get(0))?;
-    let text = if readable {
-        "coalesce(m.search_text,json_extract(m.payload_json,'$.text'))"
-    } else {
-        "json_extract(m.payload_json,'$.text')"
-    };
-    let placeholder = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
-    let ws = "\u{9}\u{a}\u{b}\u{c}\u{d} \u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
     let tx = db.transaction()?;
-    tx.execute("INSERT INTO orchestration_v2_message_search(orchestration_v2_message_search) VALUES('delete-all')",[])?;
-    tx.execute(&format!("INSERT INTO orchestration_v2_message_search(rowid,text)
-      SELECT m.rowid,replace(replace({text},'’',char(39)),'‘',char(39)) FROM orchestration_v2_projection_messages m
-      WHERE m.streaming=0 AND json_valid(m.payload_json) AND (m.role='assistant' OR (m.role='user' AND coalesce(json_extract(m.payload_json,'$.createdBy'),'user')='user')) AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id=m.thread_id AND json_valid(t.payload_json) AND json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent') AND CASE WHEN NOT json_valid(m.payload_json) THEN NULL WHEN substr(json_extract(m.payload_json,'$.text'),1,11)='Ultrathink:' COLLATE NOCASE THEN ltrim(substr(json_extract(m.payload_json,'$.text'),12),?2) ELSE json_extract(m.payload_json,'$.text') END COLLATE BINARY <> ?1"),params![placeholder,ws])?;
+    crate::migrations::rebuild_message_search(&tx)?;
     tx.commit()
 }

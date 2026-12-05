@@ -770,6 +770,72 @@ fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
 }
 
 #[test]
+fn launcher_applies_an_update_requested_by_the_active_node_server() {
+    let Ok(node) = Command::new("node").args(["-p", "process.execPath"]).output() else {
+        return;
+    };
+    assert!(node.status.success());
+    let f = Fixture::new();
+    let target = env!("CARGO_PKG_VERSION");
+    f.manager();
+    assert!(f.run(&["service", "install"]).status.success());
+    let runtime = f.base.join("runtime");
+    let selection = runtime.join("service-state.json");
+    let database = f.base.join("userdata/statev2.sqlite");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 0")
+        .unwrap();
+    let active = runtime.join("versions/0.0.1");
+    fs::create_dir_all(&active).unwrap();
+    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    fs::copy(String::from_utf8_lossy(&node.stdout).trim(), active.join(executable)).unwrap();
+    fs::write(active.join(".install-complete"), "0.0.1\n").unwrap();
+    fs::write(&selection, r#"{"protocol":4,"activeVersion":"0.0.1"}"#).unwrap();
+    fs::write(f.root.path().join("serve"), format!(r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const base = process.env.T3CODE_HOME;
+const request = (dbPath) => process.send({{ type: 'request-update', targetVersion: '{target}', dbPath }});
+let rejected = false;
+process.on('message', (message) => {{
+  if (message.type === 'update-rejected') {{
+    assert.equal(rejected, false);
+    rejected = true;
+    request(path.join(base, 'userdata/statev2.sqlite'));
+  }} else if (message.type === 'update-accepted') {{
+    assert.ok(rejected);
+    const selected = JSON.parse(fs.readFileSync(path.join(base, 'runtime/service-state.json')));
+    assert.equal(selected.activeVersion, '0.0.1');
+    assert.equal(selected.update.status, 'pending');
+    assert.equal(selected.update.id, message.updateId);
+    fs.writeFileSync(path.join(base, 'runtime/request-acknowledged'), message.updateId);
+  }} else if (message.type === 'stop') {{
+    assert.ok(fs.existsSync(path.join(base, 'runtime/request-acknowledged')));
+    fs.writeFileSync(path.join(base, 'runtime/stopped-for-update'), 'stopped');
+    process.exit(0);
+  }}
+}});
+request('statev2.sqlite');
+"#)).unwrap();
+
+    let mut launcher = launch(&f);
+    await_launch_within(&f, &mut launcher, Duration::from_secs(20), || {
+        f.base.join("userdata/server-runtime.json").is_file()
+    });
+    let selected: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    assert_eq!(selected["activeVersion"], target);
+    assert_eq!(selected["update"]["status"], "committed");
+    assert_eq!(
+        selected["update"]["id"],
+        fs::read_to_string(runtime.join("request-acknowledged")).unwrap()
+    );
+    assert!(runtime.join("stopped-for-update").is_file());
+}
+
+#[test]
 fn launcher_commits_and_restarts_a_node_backed_candidate() {
     let Ok(node) = Command::new("node").args(["-p", "process.execPath"]).output() else {
         return;

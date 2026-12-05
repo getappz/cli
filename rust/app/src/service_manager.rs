@@ -1043,29 +1043,81 @@ async fn supervise(
             let version = selection.as_ref().map(|state| state.version.as_str());
             active_child(base, version, log, unit).await?
         };
-        let status = tokio::select! {
-            biased;
-            _operation = &mut restart => {
-                // Keep the child job alive until Task Scheduler accepts the replacement.
-                end_and_run_windows_task(&system32("schtasks.exe"), &task_name())?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            _ = &mut stop => {
-                if let Some(channel) = &mut node_channel {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
-                } else {
-                    #[cfg(unix)]
+        let mut handoff = None;
+        let status = loop {
+            let message = async {
+                match (&mut node_channel, handoff) {
+                    (Some(channel), None) => channel.receive().await,
+                    _ => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _operation = &mut restart => {
+                    // Keep the child job alive until Task Scheduler accepts the replacement.
+                    end_and_run_windows_task(&system32("schtasks.exe"), &task_name())?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                _ = &mut stop => {
+                    if let Some(channel) = &mut node_channel {
+                        stop_node_child(channel, &mut child).await;
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            child.terminate();
+                            let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
+                        }
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                status = child_exit(&mut child) => break Some(status.map_err(|error| error.to_string())?),
+                () = async {
+                    match handoff {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(channel) = &mut node_channel {
+                        stop_node_child(channel, &mut child).await;
+                    }
+                    break None;
+                }
+                message = message => {
+                    let Ok(message) = message else {
+                        node_channel = None;
+                        continue;
+                    };
+                    if message["type"] != "request-update" {
+                        continue;
+                    }
+                    let channel = node_channel.as_mut().expect("message from Node channel");
+                    let result = if serving.is_some() {
+                        stage_node_request(base, selection.as_ref(), &message)
+                    } else {
+                        Err("The launcher does not hold the service lock.".into())
+                    };
+                    let reply = match result {
+                        Ok(id) => {
+                            handoff = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                            json!({"type": "update-accepted", "updateId": id})
+                        }
+                        Err(reason) => json!({"type": "update-rejected", "reason": reason}),
+                    };
+                    if !tokio::time::timeout(Duration::from_secs(2), channel.send(reply)).await
+                        .is_ok_and(|result| result.is_ok())
                     {
-                        child.terminate();
-                        let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
+                        node_channel = None;
                     }
                 }
-                return Ok(ExitCode::SUCCESS);
             }
-            status = child_exit(&mut child) => status.map_err(|error| error.to_string())?,
         };
         drop(child);
+        if handoff.is_some() {
+            drop(serving.take());
+            selection = read_selection(base)?;
+            continue;
+        }
+        let status = status.expect("active child exit without a scheduled handoff");
         if status.code() != Some(i32::from(ownership::STATE_DIR_OWNED_EXIT_CODE)) {
             let code = status
                 .code()
@@ -1083,6 +1135,54 @@ async fn supervise(
         log_state("The T3 home is free again. Starting the server.");
         selection = read_selection(base)?;
     }
+}
+
+async fn stop_node_child(channel: &mut node::Channel, child: &mut crate::provider_run::Tree) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(child)).await;
+}
+
+fn stage_node_request(base: &Path, active: Option<&Selection>, message: &Value) -> Result<String> {
+    let active = active.ok_or("The requesting server is not the selected active version.")?;
+    let version = message["targetVersion"]
+        .as_str()
+        .filter(|version| is_exact(version))
+        .ok_or("The requested target is not an exact version.")?;
+    if !compare(version, &active.version).is_gt() {
+        return Err("Remote updates must select a newer server version.".into());
+    }
+    let database = message["dbPath"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or("The requested database path is not absolute.")?;
+    let state_path = base.join("runtime/service-state.json");
+    let _lease = selection_lock::try_acquire(&state_path)
+        .map_err(|error| error.to_string())?
+        .ok_or("Another process is changing the service selection.")?;
+    let selected = read_selection(base)?;
+    if selected.as_ref().is_some_and(|state| state.pending.is_some()) {
+        return Err("Another server update is already pending.".into());
+    }
+    if selected.as_ref() != Some(active) {
+        return Err("The requesting server is not the selected active version.".into());
+    }
+    if !crate::install_cli::pinned_service_candidate_exists(base, version)?
+        && node::trial_candidate(base, version)
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        return Err("The requested target runtime is missing, incomplete, or cannot run a trial.".into());
+    }
+    let pending = PendingUpdate {
+        id: uuid::Uuid::new_v4().to_string(),
+        database: database.to_path_buf(),
+        from_version: active.version.clone(),
+        target_version: version.into(),
+    };
+    restore::check_snapshot_capacity(base, &base.join("userdata"), &pending)?;
+    restore::publish_pending(&state_path, &pending)?;
+    Ok(pending.id)
 }
 
 enum TrialResult {

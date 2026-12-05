@@ -104,6 +104,60 @@ pub(super) fn confirm_committed_selection(base: &Path, selection: &Selection) ->
     Ok(true)
 }
 
+pub(super) fn check_snapshot_capacity(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+) -> Result<()> {
+    let check = || -> io::Result<()> {
+        let runtime = fs::canonicalize(base)?.join("runtime");
+        if fs::canonicalize(base.join("runtime"))? != runtime {
+            return Err(io::Error::other("Database backup path is redirected"));
+        }
+        let root = runtime.join("db-backup");
+        let capacity_path = match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() && fs::canonicalize(&root)? == root => root.as_path(),
+            Err(error) if error.kind() == ErrorKind::NotFound => runtime.as_path(),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("Database backup path is redirected")),
+        };
+        let (database, _) = home_database(state_dir, pending)?;
+        let (needed, _) = snapshot_sources(&database, &runtime, &[])?;
+        require_snapshot_capacity(capacity_path, needed)
+    };
+    check().map_err(|error| format!("Could not prepare the database backup: {error}"))
+}
+
+fn snapshot_sources(
+    database: &Path,
+    runtime: &Path,
+    protected: &[Option<(u64, u128)>],
+) -> io::Result<(u64, Vec<(PathBuf, String)>)> {
+    let mut needed = super::space::MINIMUM;
+    let mut sources = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let source = with_suffix(database, suffix);
+        if source.starts_with(runtime) {
+            return Err(io::Error::other("A database file points into service metadata"));
+        }
+        if let Some(identity) = regular_file(&source, suffix.is_empty())? {
+            if protected.contains(&Some(identity)) {
+                return Err(io::Error::other("A database file points into service metadata"));
+            }
+            needed = needed.saturating_add(fs::metadata(&source)?.len());
+            sources.push((source, format!("database{suffix}")));
+        }
+    }
+    Ok((needed, sources))
+}
+
+fn require_snapshot_capacity(path: &Path, needed: u64) -> io::Result<()> {
+    if super::space::available_bytes(path)? < needed {
+        return Err(io::Error::other(format!("The database snapshot needs {needed} bytes free")));
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_snapshot(
     base: &Path,
     state_dir: &Path,
@@ -149,25 +203,7 @@ pub(super) fn prepare_snapshot(
         };
         let (database, _) = home_database(state_dir, pending)?;
         let protected = protected_files(base, state_dir, &state_path)?;
-        let mut needed = super::space::MINIMUM;
-        let mut sources = Vec::new();
-        for suffix in ["", "-wal", "-shm"] {
-            let source = with_suffix(&database, suffix);
-            if source.starts_with(&expected_runtime) {
-                return Err(io::Error::other(
-                    "A database file points into service metadata",
-                ));
-            }
-            if let Some(identity) = regular_file(&source, suffix.is_empty())? {
-                if protected.contains(&Some(identity)) {
-                    return Err(io::Error::other(
-                        "A database file points into service metadata",
-                    ));
-                }
-                needed = needed.saturating_add(fs::metadata(&source)?.len());
-                sources.push((source, format!("database{suffix}")));
-            }
-        }
+        let (needed, sources) = snapshot_sources(&database, &expected_runtime, &protected)?;
         let staging = root.join(format!("{}.standalone-staging", pending.id));
         if let Some(existing) = verified_backup_dir(&staging)? {
             if existing != staging {
@@ -177,11 +213,7 @@ pub(super) fn prepare_snapshot(
             require_owned_directory(&existing)?;
             fs::remove_dir_all(&existing)?;
         }
-        if super::space::available_bytes(&root)? < needed {
-            return Err(io::Error::other(format!(
-                "The database snapshot needs {needed} bytes free"
-            )));
-        }
+        require_snapshot_capacity(&root, needed)?;
         create_snapshot_directory(&staging)?;
         let copy = || -> io::Result<()> {
             for (source, name) in sources {
@@ -711,11 +743,21 @@ fn publish_outcome(
     if let Some(reason) = reason {
         update["reason"] = reason.into();
     }
+    if status == "pending" {
+        update["dbPath"] = json!(pending.database);
+        if state["protocol"] == 2 {
+            state["protocol"] = 3.into();
+        }
+    }
     if status == "committed" {
         state["activeVersion"] = pending.target_version.as_str().into();
     }
     state["update"] = update;
     write_install_file(state_path, &serde_json::to_vec_pretty(&state)?).map_err(io::Error::other)
+}
+
+pub(super) fn publish_pending(state_path: &Path, pending: &PendingUpdate) -> Result<()> {
+    publish_outcome(state_path, pending, "pending", None).map_err(|error| error.to_string())
 }
 
 fn try_own_home(state_dir: &Path) -> io::Result<Option<rusqlite::Connection>> {

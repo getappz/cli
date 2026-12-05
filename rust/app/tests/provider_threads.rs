@@ -226,6 +226,18 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         changed["initialMessage"]["text"] = "different prompt".into();
         let conflict = rpc("3", "orchestration.launchThread", &changed);
         assert_eq!(conflict["cause"][0]["error"]["_tag"], "OrchestrationV2ThreadLaunchError");
+        assert!(conflict["cause"][0]["error"].get("threadIdTaken").is_none());
+        let mut taken = payload.clone();
+        taken["commandId"] = "browser-launch-taken".into();
+        taken["initialMessage"]["messageId"] = "browser-taken-message".into();
+        taken["initialMessage"]["attachments"] = json!([]);
+        let rejected = rpc("taken", "orchestration.launchThread", &taken);
+        assert_eq!(rejected["cause"][0]["error"]["threadIdTaken"], true, "{}", rejected["cause"]);
+        let runs: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_runs WHERE thread_id='browser-thread'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(runs, 1);
         wait(db, run_id, "completed");
         let response: String = db.query_row(
             "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages

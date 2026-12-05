@@ -99,7 +99,7 @@ fn definition(s: &Status, exe: &Path) -> Result<String> {
     }
     Ok(match std::env::consts::OS {
         "linux" => format!(
-            "[Unit]\nDescription=T3 Code server\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nWorkingDirectory=%h\nEnvironment=T3CODE_HOME={}\nEnvironment=T3_BOOT_SERVICE_UNIT=t3code.service\nExecStart={} __service-launcher\nKillMode=mixed\nOOMPolicy=continue\nRestart=always\nRestartSec=5\nCPUWeight=1000\nIOWeight=1000\nMemoryLow=1536M\nOOMScoreAdjust=100\nManagedOOMPreference=avoid\nStandardOutput=append:{}\nStandardError=append:{}\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=T3 Code server\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nWorkingDirectory=%h\nEnvironment=T3CODE_HOME={}\nEnvironment=T3_BOOT_SERVICE_UNIT=t3code.service\nExecStart={} __service-launcher\nKillMode=mixed\nOOMPolicy=continue\nRestart=always\nRestartSec=5\nCPUWeight=1000\nIOWeight=1000\nMemoryLow=1536M\nOOMScoreAdjust=100\nStandardOutput=append:{}\nStandardError=append:{}\n\n[Install]\nWantedBy=default.target\n",
             systemd_arg(base),
             systemd_arg(exe).replace('$', "$$"),
             log.replace('%', "%%"),

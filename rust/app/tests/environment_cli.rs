@@ -123,6 +123,21 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
     assert!(line.contains("Linked Machine B"));
     let listed: Value = serde_json::from_str(&a.run(&["environment", "list", "--json"])).unwrap();
     assert_eq!(listed[0]["status"], "reachable");
+    // Policy that locks linking off stops the probe and says why.
+    let policy = tmp.path().join("policy.json");
+    fs::write(&policy, r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"linkedEnvironmentsEnabled":{"value":false,"locked":true}}}"#).unwrap();
+    let denied = cli(&a.base)
+        .env("T3CODE_DEV_MANAGED_POLICY_PATH", &policy)
+        .args(["environment", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(denied.status.success(), "{}", String::from_utf8_lossy(&denied.stderr));
+    let denied: Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert_eq!(denied[0]["status"], "unreachable", "{denied}");
+    assert_eq!(
+        denied[0]["lastError"],
+        "Example Corp's policy does not allow linked environments."
+    );
     let db = rusqlite::Connection::open(a.base.join("userdata/statev2.sqlite")).unwrap();
     let secret: String = db
         .query_row("SELECT secret_name FROM peer_environment_links", [], |r| {
@@ -134,6 +149,11 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
         .join("userdata/secrets")
         .join(format!("{secret}.bin"));
     let token = fs::read_to_string(&path).unwrap();
+    // Without its token a link can make no call, so only linking again helps.
+    fs::remove_file(&path).unwrap();
+    let lost: Value = serde_json::from_str(&a.run(&["environment", "list", "--json"])).unwrap();
+    assert_eq!(lost[0]["status"], "expired", "{lost}");
+    fs::write(&path, &token).unwrap();
     let auth = format!("Bearer {token}");
     let mcp = |payload: Value| {
         ureq::post(&format!("{}/mcp", b.url))
@@ -186,6 +206,7 @@ fn failed_pkce_verification_cannot_mint_or_replay_a_grant(){
     let tmp=tempfile::tempdir().unwrap();let b=Host::start(tmp.path(),"target");let redirect="http://127.0.0.1/t3code-peer-link";let verifier="a".repeat(43);
     let post=|endpoint:&str,v:Value|->Value{let r=ureq::post(&format!("{}{endpoint}",b.url)).set("Content-Type","application/json").send_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();serde_json::from_str(&r.into_string().unwrap()).unwrap()};
     let registration=post("/oauth/mcp/register",json!({"client_name":"T3 Code · test","redirect_uris":[redirect],"software_id":"t3code-peer-link"}));
+    assert_eq!(registration["software_id"],"t3code-peer-link","{registration}");
     let cid=registration["client_id"].as_str().unwrap();let resource=format!("{}/mcp",b.url);let pairing=b.credential(Some("orchestration:read"));
     let approval=post("/oauth/mcp/decision",json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":B64.encode(Sha256::digest(verifier.as_bytes())),"code_challenge_method":"S256","state":"state","resource":resource},"decision":{"_tag":"pairing-code","access":"read-only","code":pairing}}));
     let link=url::Url::parse(approval["redirectTo"].as_str().unwrap()).unwrap();let code=link.query_pairs().find(|(k,_)|k=="code").unwrap().1.to_string();
@@ -194,4 +215,37 @@ fn failed_pkce_verification_cannot_mint_or_replay_a_grant(){
     }
     let db=rusqlite::Connection::open(tmp.path().join("userdata/statev2.sqlite")).unwrap();
     assert_eq!(db.query_row("SELECT count(*) FROM auth_sessions WHERE subject='mcp-client'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+}
+
+#[test]
+fn linking_that_is_off_on_either_machine_explains_headless_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Host::start(&tmp.path().join("a"), "Machine A");
+    let b = Host::start(&tmp.path().join("b"), "Machine B");
+    let code = b.credential(Some("orchestration:read"));
+    let refusal = || {
+        let output = cli(&a.base)
+            .args(["environment", "link", &b.url, "--pairing-code", &code, "--access", "read-only"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).trim_end().to_owned()
+    };
+    let off = |host: &Host| {
+        fs::write(
+            host.base.join("userdata/settings.json"),
+            r#"{"linkedEnvironmentsEnabled":false}"#,
+        )
+        .unwrap()
+    };
+    off(&b);
+    assert_eq!(
+        refusal(),
+        r#"The peer refused to register this environment: Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its T3 home (~/.t3 by default). Both linked machines need it on."#
+    );
+    off(&a);
+    assert_eq!(
+        refusal(),
+        r#"Linked environments is off on this machine. Turn it on in Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in the T3 home (~/.t3 by default). Both linked machines need it on."#
+    );
 }

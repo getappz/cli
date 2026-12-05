@@ -162,7 +162,7 @@ fn trusted(db: &Connection) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
-fn sessions(db: &Connection) -> Result<Vec<Value>> {
+pub(crate) fn sessions(db: &Connection) -> Result<Vec<Value>> {
     let mut stmt=db.prepare("SELECT session_id,method,scopes,subject,issued_at,expires_at,last_connected_at,client_device_type,client_label,client_ip_address,client_user_agent,client_os,client_browser,client_surface,client_app_version FROM auth_sessions WHERE revoked_at IS NULL AND expires_at>? ORDER BY EXISTS(SELECT 1 FROM json_each(scopes) WHERE value='access:write') DESC,issued_at DESC,session_id DESC")?;
     let mut out = Vec::new();
     let mut rows = stmt.query([now()])?;
@@ -278,7 +278,34 @@ fn parse(group: &str, action: &str, args: &[OsString]) -> Result<Options> {
     }
     Ok(f)
 }
-fn list(group: &str, db: &Connection, json_mode: bool) -> Result<String> {
+/// The sessions the running server holds a WebSocket for. A server that cannot
+/// say leaves every session listed as disconnected.
+fn connected(dir: &Path) -> Vec<String> {
+    let ask = || -> Result<Vec<String>> {
+        // Dropping the lease revokes this command's session before the list is read.
+        let lease = auth::cli_session(dir, &["access:read"])?;
+        let reply = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .get(&format!("{}/api/auth/clients", lease.origin))
+            .set("Authorization", &format!("Bearer {}", lease.token))
+            .call()?;
+        let clients: Vec<Value> = serde_json::from_reader(reply.into_reader())?;
+        Ok(clients
+            .iter()
+            .filter(|v| v["connected"] == true)
+            .filter_map(|v| v["sessionId"].as_str().map(str::to_owned))
+            .collect())
+    };
+    ask().unwrap_or_else(|_| {
+        eprintln!(
+            "Could not ask the T3 Code server which sessions are connected; listing every session as disconnected."
+        );
+        Vec::new()
+    })
+}
+fn list(group: &str, db: &Connection, json_mode: bool, connected: &[String]) -> Result<String> {
     let mut lines = Vec::new();
     let value = match group {
         "pairing" => {
@@ -302,9 +329,15 @@ fn list(group: &str, db: &Connection, json_mode: bool) -> Result<String> {
             json!(links.into_iter().map(|l| l.pair).collect::<Vec<_>>())
         }
         "session" => {
-            let sessions = sessions(db)?;
+            let mut sessions = sessions(db)?;
+            for v in &mut sessions {
+                v["connected"] = connected
+                    .iter()
+                    .any(|id| v["sessionId"] == id.as_str())
+                    .into();
+            }
             for v in &sessions {
-                lines.push(format!("{}\n  scopes: {}\n  method: {}\n  subject: {}\n  client: {}\n  issued: {}\n  last connected: {}\n  expires: {}",string(v,"sessionId"),scopes(v),string(v,"method"),string(v,"subject"),describe(&v["client"]),string(v,"issuedAt"),v["lastConnectedAt"].as_str().unwrap_or("never"),string(v,"expiresAt")))
+                lines.push(format!("{}{}\n  scopes: {}\n  method: {}\n  subject: {}\n  client: {}\n  issued: {}\n  last connected: {}\n  expires: {}",string(v,"sessionId"),if v["connected"]==true{" connected"}else{""},scopes(v),string(v,"method"),string(v,"subject"),describe(&v["client"]),string(v,"issuedAt"),v["lastConnectedAt"].as_str().unwrap_or("never"),string(v,"expiresAt")))
             }
             if lines.is_empty() {
                 lines.push("No active sessions.".into())
@@ -374,7 +407,13 @@ fn run(group: &str, action: &str, f: Options) -> Result<String> {
     )?;
     db.busy_timeout(Duration::from_secs(3))?;
     if action == "list" {
-        return list(group, &db, f.json);
+        // Only a running server knows which sessions hold a WebSocket.
+        let open = if group == "session" && owner.is_err() {
+            connected(&dir)
+        } else {
+            Vec::new()
+        };
+        return list(group, &db, f.json, &open);
     }
     if (group, action) == ("pairing", "create") {
         if policy_cli::installed_policy()?.is_some_and(|(_, p)| {

@@ -5,6 +5,7 @@ use hmac::{Hmac, Mac};
 use rusqlite::{OpenFlags, params};
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub(crate) const SCOPES: &[&str] = &[
     "orchestration:read",
@@ -25,6 +26,7 @@ pub(crate) const SCOPES: &[&str] = &[
     "relay:write",
 ];
 const COOKIE: &str = "browser-session-cookie";
+pub(super) const BROWSER_SESSION_MS: i64 = 30 * 86_400_000;
 const CODE: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub(super) fn millis() -> i64 {
     DateTime::<Utc>::from(SystemTime::now()).timestamp_millis()
@@ -277,6 +279,21 @@ pub(crate) struct Authority {
     key: [u8; 32],
     pub cookie: String,
     pub origin: String,
+    /// The session of each open WebSocket.
+    sockets: Mutex<Vec<String>>,
+}
+/// Counts one WebSocket as open until dropped.
+pub(super) struct OpenSocket {
+    authority: Arc<Authority>,
+    session: String,
+}
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        let mut sockets = self.authority.sockets();
+        if let Some(at) = sockets.iter().position(|s| *s == self.session) {
+            sockets.swap_remove(at);
+        }
+    }
 }
 pub(crate) struct McpPrincipal {
     pub peer_link: bool,
@@ -314,7 +331,30 @@ impl Authority {
                 .map_err(|_| "Invalid server signing key")?,
             cookie,
             origin,
+            sockets: Mutex::default(),
         })
+    }
+    fn sockets(&self) -> MutexGuard<'_, Vec<String>> {
+        self.sockets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(super) fn open_socket(self: &Arc<Self>, session: &str) -> OpenSocket {
+        self.sockets().push(session.to_owned());
+        OpenSocket {
+            authority: self.clone(),
+            session: session.to_owned(),
+        }
+    }
+    /// Live sessions, saying which hold a WebSocket and which one is asking.
+    pub(super) fn clients(&self, current: &str) -> Result<Value> {
+        let mut sessions =
+            crate::auth_cli::sessions(&db(&self.path)?).map_err(|e| e.to_string())?;
+        let open = self.sockets();
+        for session in &mut sessions {
+            let id = session["sessionId"].as_str().unwrap_or_default().to_owned();
+            session["connected"] = open.contains(&id).into();
+            session["current"] = (id == current).into();
+        }
+        Ok(sessions.into())
     }
     pub(crate) fn peer_registration(&self, name: &str) -> String {
         self.sign(&json!({"kind":"peer-client","name":name,"origin":self.origin}))
@@ -425,11 +465,16 @@ impl Authority {
         let v: Value = serde_json::from_slice(&B64.decode(payload)?)?;
         let now = millis();
         let iat = v["iat"].as_i64().ok_or("Missing issue time")?;
+        // A browser session renews while used and its cookie is never re-signed,
+        // so the session row holds its deadline, not the token.
+        let row_holds_deadline = kind == "session" && v["method"] == COOKIE;
         if v["v"] != 1
             || v["kind"] != kind
             || v["sid"].as_str().is_none()
             || iat > now
-            || v["exp"].as_i64().is_none_or(|t| t <= now || t <= iat)
+            || v["exp"]
+                .as_i64()
+                .is_none_or(|t| t <= iat || (!row_holds_deadline && t <= now))
             || (!mcp && v.get("rtc").is_some())
             || ["jkt", "rnw"].iter().any(|k| v.get(k).is_some())
             || v.get("plk").is_some_and(|p| !mcp || p.as_u64() != Some(1))
@@ -496,7 +541,7 @@ impl Authority {
             return Err("Unsupported scope".into());
         }
         let sid = Uuid::new_v4().to_string();
-        let exp = now + 30 * 86400_000;
+        let exp = now + BROWSER_SESSION_MS;
         let expires = iso(exp)?;
         if let Some(prior) = prior {
             tx.execute(
@@ -551,14 +596,36 @@ impl Authority {
     }
     pub fn session(&self, token: &str) -> Result<Value> {
         let v = self.verify(token, "session")?;
-        let session = self.active(
+        let mut session = self.active(
             v["sid"].as_str().unwrap(),
             Some(v["sub"].as_str().ok_or("Invalid browser subject")?),
         )?;
         if v["method"] != COOKIE || v["scopes"] != session["permissions"] {
             return Err("Session grant mismatch".into());
         }
+        self.renew(&mut session)?;
         Ok(session)
+    }
+    /// A used browser session does not lapse: its deadline moves back out to the
+    /// full window once it is a day short, so a busy one writes once a day.
+    fn renew(&self, session: &mut Value) -> Result<()> {
+        let expires = session["expiresAt"].as_str().ok_or("Invalid session")?;
+        let renewed = millis() + BROWSER_SESSION_MS;
+        if renewed - DateTime::parse_from_rfc3339(expires)?.timestamp_millis() < 86_400_000 {
+            return Ok(());
+        }
+        let renewed = iso(renewed)?;
+        match db(&self.path)?.execute(
+            "UPDATE auth_sessions SET expires_at=?1 WHERE session_id=?2 AND revoked_at IS NULL",
+            params![renewed, session["sessionId"].as_str()],
+        ) {
+            // A revoke landed after the check.
+            Ok(0) => return Err("Session ended".into()),
+            Ok(_) => session["expiresAt"] = renewed.into(),
+            // Still valid until its current deadline; a later use renews it.
+            Err(_) => {}
+        }
+        Ok(())
     }
     fn bearer_grants(&self, conn: &Connection, token: &str) -> Result<Vec<String>> {
         let v = self.verify(token, "session")?;
@@ -639,5 +706,97 @@ impl Authority {
             return Err("Access denied".into());
         }
         Ok(result["result"].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: i64 = 86_400_000;
+
+    fn paired() -> (tempfile::TempDir, Authority, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::serve::bootstrap(dir.path()).unwrap();
+        let authority =
+            Authority::new(dir.path(), "c".into(), "http://127.0.0.1:1".into()).unwrap();
+        let scopes = ["orchestration:read".to_owned()];
+        let (code, _) = issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
+        let (_, token) = authority.redeem(&code, None, None).unwrap();
+        let sid = authority.session(&token).unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (dir, authority, token, sid)
+    }
+    fn expire_at(a: &Authority, sid: &str, ms: i64) {
+        db(&a.path)
+            .unwrap()
+            .execute(
+                "UPDATE auth_sessions SET expires_at=?1 WHERE session_id=?2",
+                params![iso(ms).unwrap(), sid],
+            )
+            .unwrap();
+    }
+    fn expiry(a: &Authority, sid: &str) -> String {
+        db(&a.path)
+            .unwrap()
+            .query_row(
+                "SELECT expires_at FROM auth_sessions WHERE session_id=?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn using_a_browser_session_moves_its_deadline_back_out() {
+        let (_dir, a, token, sid) = paired();
+        let before = millis();
+        expire_at(&a, &sid, before + 5 * DAY);
+        let session = a.session(&token).unwrap();
+        let renewed = expiry(&a, &sid);
+        assert_eq!(session["expiresAt"], renewed.as_str());
+        assert!(renewed >= iso(before + 30 * DAY).unwrap(), "{renewed}");
+    }
+
+    #[test]
+    fn a_session_used_within_the_day_is_not_rewritten() {
+        let (_dir, a, token, sid) = paired();
+        let deadline = millis() + 29 * DAY + DAY / 2;
+        expire_at(&a, &sid, deadline);
+        a.session(&token).unwrap();
+        assert_eq!(expiry(&a, &sid), iso(deadline).unwrap());
+    }
+
+    #[test]
+    fn the_row_holds_a_browser_deadline_and_no_other_token_s() {
+        let (_dir, a, token, sid) = paired();
+        let mut claims = a.verify(&token, "session").unwrap();
+        claims["iat"] = (millis() - 31 * DAY).into();
+        claims["exp"] = (millis() - DAY).into();
+        assert!(a.session(&a.sign(&claims)).is_ok());
+        claims["method"] = "bearer-access-token".into();
+        assert!(a.verify(&a.sign(&claims), "session").is_err());
+        expire_at(&a, &sid, millis() + 5 * DAY);
+        assert!(a.session(&a.sign(&claims)).is_err());
+    }
+
+    #[test]
+    fn an_expired_or_revoked_session_is_not_revived() {
+        let (_dir, a, token, sid) = paired();
+        let past = millis() - 1000;
+        expire_at(&a, &sid, past);
+        assert!(a.session(&token).is_err());
+        assert_eq!(expiry(&a, &sid), iso(past).unwrap());
+        expire_at(&a, &sid, millis() + 5 * DAY);
+        db(&a.path)
+            .unwrap()
+            .execute(
+                "UPDATE auth_sessions SET revoked_at='2026-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        assert!(a.session(&token).is_err());
     }
 }

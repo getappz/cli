@@ -13,11 +13,7 @@ pub(super) async fn upgrade(
     let deny = rejection(&request);
     let headers = request.headers();
     if request.method() != Method::GET
-        || headers.get(header::HOST).and_then(|v| v.to_str().ok())
-            != authority.origin.strip_prefix("http://")
-        || headers
-            .get(header::ORIGIN)
-            .is_some_and(|v| v != authority.origin.as_str())
+        || !same_origin(headers, &authority.origin)
         || headers.contains_key(header::AUTHORIZATION)
         || headers.contains_key("dpop")
     {
@@ -44,9 +40,14 @@ pub(super) async fn upgrade(
     };
     // The Node server inherits ws's 100 MiB message limit for inline image uploads.
     const MAX_PAYLOAD: usize = 100 * 1024 * 1024;
+    // Counted before the client learns it is connected; a failed upgrade drops it.
+    let open = authority.open_socket(&sid);
     ws.max_message_size(MAX_PAYLOAD)
         .max_frame_size(MAX_PAYLOAD)
-        .on_upgrade(move |socket| process(authority, config, sid, socket))
+        .on_upgrade(move |socket| async move {
+            let _open = open;
+            process(authority, config, sid, socket).await
+        })
 }
 
 fn exit(id: &str, result: Option<Value>) -> Value {

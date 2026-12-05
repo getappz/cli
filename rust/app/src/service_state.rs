@@ -16,15 +16,17 @@ pub(crate) struct PendingUpdate {
 }
 
 impl PendingUpdate {
+    pub(crate) fn backup_dir(&self, base: &Path) -> PathBuf {
+        base.join("runtime/db-backup").join(&self.id)
+    }
+
+    pub(crate) fn restore_pending(&self, base: &Path) -> Result<bool, String> {
+        let marker = self.backup_dir(base).join(".restore-pending");
+        marker.try_exists().map_err(|error| format!("{}: {error}", marker.display()))
+    }
+
     pub(crate) fn check_restore_marker(&self, base: &Path) -> Result<(), String> {
-        let marker = base
-            .join("runtime/db-backup")
-            .join(&self.id)
-            .join(".restore-pending");
-        if marker
-            .try_exists()
-            .map_err(|error| format!("{}: {error}", marker.display()))?
-        {
+        if self.restore_pending(base)? {
             return Err(format!(
                 "The staged database restore for update {} must finish before the service can start.",
                 self.id,

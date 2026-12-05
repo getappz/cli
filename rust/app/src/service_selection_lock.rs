@@ -298,7 +298,7 @@ impl PublishedSelection {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &fs::File) -> io::Result<(u64, u128)> {
+pub(super) fn file_identity(file: &fs::File) -> io::Result<(u64, u128)> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
@@ -306,7 +306,7 @@ fn file_identity(file: &fs::File) -> io::Result<(u64, u128)> {
 }
 
 #[cfg(windows)]
-fn file_identity(file: &fs::File) -> io::Result<(u64, u128)> {
+pub(super) fn file_identity(file: &fs::File) -> io::Result<(u64, u128)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,

@@ -56,7 +56,7 @@ fn nearest_available(
     }
 }
 
-fn database_target(database: &Path) -> io::Result<PathBuf> {
+pub(super) fn database_target(database: &Path) -> io::Result<PathBuf> {
     let mut target = database.to_path_buf();
     for _ in 0..40 {
         match fs::canonicalize(&target) {

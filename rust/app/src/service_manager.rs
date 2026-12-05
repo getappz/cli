@@ -13,6 +13,8 @@ use std::time::Duration;
 mod space;
 #[path = "service_selection_lock.rs"]
 mod selection_lock;
+#[path = "service_restore.rs"]
+mod restore;
 
 const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
 const WINDOWS_LAUNCHER_PID: &str = "T3_BOOT_WINDOWS_LAUNCHER_PID";
@@ -398,6 +400,10 @@ fn validate_owner(s: &Status, unit: &Path) -> Result<()> {
 
 fn write_install_file(path: &Path, contents: &[u8]) -> Result<()> {
     write(path, contents)?;
+    sync_parent(path)
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
     // NTFS journals the rename. POSIX needs an explicit directory sync.
     #[cfg(unix)]
     if let Some(directory) = path.parent()
@@ -406,6 +412,8 @@ fn write_install_file(path: &Path, contents: &[u8]) -> Result<()> {
     {
         return Err(format!("{}: {error}", directory.display()));
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -880,10 +888,22 @@ async fn supervise(
         }
         // Match the upstream advisory lock. A transient probe or an unwritable lock
         // must not prevent the server from trying to acquire its actual state lock.
+        let mut serving_error = None;
         if child_failure.is_none() {
-            serving = fs::create_dir_all(base.join("runtime"))
-                .ok()
-                .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
+            let attempt = fs::create_dir_all(base.join("runtime"))
+                .map_err(|error| error.to_string())
+                .and_then(|()| match ownership::acquire(&serving_path, Duration::from_millis(250)) {
+                    Ok(lock) => Ok(Some(lock)),
+                    Err(error) if ownership::busy(&error) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                });
+            match attempt {
+                Ok(lock) => serving = lock,
+                Err(error) => {
+                    drop(serving.take());
+                    serving_error = Some(error);
+                }
+            }
         }
         if std::mem::take(&mut recovering)
             && let Some(started) = selection.as_ref()
@@ -894,9 +914,6 @@ async fn supervise(
             }
         }
         let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
-        if let Some(pending) = pending {
-            pending.check_restore_marker(base)?;
-        }
         let database = pending.map(|pending| pending.database.as_path());
         if let Some(available) = space::blocker(base, database) {
             drop(serving.take());
@@ -914,6 +931,33 @@ async fn supervise(
         }
         if let Some(error) = child_failure {
             return Err(error);
+        }
+        if let Some(pending) = pending
+            && pending.restore_pending(base)?
+        {
+            if let Some(error) = serving_error {
+                return Err(format!(
+                    "Could not lock {} for database restore: {error}",
+                    serving_path.display()
+                ));
+            }
+            if serving.is_none()
+                || matches!(
+                    restore::interrupted(base, &state_dir, pending)?,
+                    restore::Recovery::HomeOwned
+                )
+            {
+                drop(serving.take());
+                log_state("Another T3 Code server owns this T3 home. Waiting to restore the database.");
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => return Ok(ExitCode::SUCCESS),
+                    () = wait_for_free_home(&state_dir) => {}
+                }
+                selection = read_selection(base)?;
+                continue;
+            }
+            selection = read_selection(base)?;
         }
         // A trial may have migrated the database before recording its outcome.
         guard_database(base)?;

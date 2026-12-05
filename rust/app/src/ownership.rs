@@ -38,6 +38,10 @@ pub(crate) fn state_dir_owned(dir: &Path) -> bool {
         Ok(lock) => drop(lock),
         Err(error) => return busy(&error),
     }
+    legacy_owner_running(dir)
+}
+
+pub(crate) fn legacy_owner_running(dir: &Path) -> bool {
     runtime_record(dir).is_some_and(|record| legacy_process_running(&record))
 }
 

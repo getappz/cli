@@ -1,0 +1,219 @@
+use super::{Result, selection_lock, space::database_target, sync_parent, write_install_file};
+use crate::service_state::{PendingUpdate, read_selection};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
+
+struct RestoreFile {
+    source: PathBuf,
+    source_id: Option<(u64, u128)>,
+    target: PathBuf,
+    target_id: Option<(u64, u128)>,
+    alias: Option<PathBuf>,
+}
+
+pub(super) enum Recovery {
+    Ready,
+    HomeOwned,
+}
+
+pub(super) fn interrupted(
+    base: &Path,
+    state_dir: &Path,
+    pending: &PendingUpdate,
+) -> Result<Recovery> {
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?
+        .and_then(|state| state.pending)
+        .as_ref()
+        != Some(pending)
+        || !pending.restore_pending(base)?
+    {
+        return Ok(Recovery::Ready);
+    }
+
+    let backup_path = pending.backup_dir(base);
+    let restore = || -> io::Result<Recovery> {
+        let backup = fs::canonicalize(&backup_path)?;
+        let backup_root = fs::canonicalize(base.join("runtime/db-backup"))?;
+        if !fs::symlink_metadata(&backup_path)?.is_dir()
+            || backup.parent() != Some(backup_root.as_path())
+        {
+            return Err(io::Error::other("Invalid database backup directory"));
+        }
+        regular_file(&backup.join("database"), true)?;
+
+        let _owner = match crate::serve::ownership(state_dir) {
+            Ok(owner) => owner,
+            Err(error) if error.is::<crate::serve::StateDirOwned>() => {
+                return Ok(Recovery::HomeOwned);
+            }
+            Err(error) => return Err(io::Error::other(error.to_string())),
+        };
+        if crate::ownership::legacy_owner_running(state_dir) {
+            return Ok(Recovery::HomeOwned);
+        }
+        let home_database = std::path::absolute(state_dir.join("statev2.sqlite"))?;
+        let database = resolve_database(&pending.database)?;
+        let original = canonical_parent(&pending.database)?;
+        let runtime = fs::canonicalize(base.join("runtime"))?;
+        if database != resolve_database(&home_database)?
+            || (original != database && original != canonical_parent(&home_database)?)
+        {
+            return Err(io::Error::other(
+                "The staged database does not serve this T3 home",
+            ));
+        }
+        let lock_path = fs::canonicalize(state_dir.join("server-owner.sqlite"))?;
+        let protected = [
+            regular_file(&lock_path, true)?,
+            regular_file(&crate::ownership::serving_lock_path(base), true)?,
+            regular_file(&state_path, true)?,
+        ];
+
+        let files = ["", "-wal", "-shm"].map(|suffix| {
+            let source = backup.join(format!("database{suffix}"));
+            let target = with_suffix(&database, suffix);
+            if target == lock_path
+                || target.starts_with(&runtime)
+                || target.starts_with(&backup_root)
+            {
+                return Err(io::Error::other(
+                    "A database file points into service metadata",
+                ));
+            }
+            let source_id = regular_file(&source, suffix.is_empty())?;
+            let target_id = regular_file(&target, false)?;
+            let alias = with_suffix(&original, suffix);
+            let alias = if !suffix.is_empty() && alias != target {
+                // A symlink scheduled for removal could be part of the main database path.
+                regular_file(&alias, false)?;
+                Some(alias)
+            } else {
+                None
+            };
+            Ok(RestoreFile {
+                source,
+                source_id,
+                target,
+                target_id,
+                alias,
+            })
+        });
+        let files = files.into_iter().collect::<io::Result<Vec<_>>>()?;
+        for (index, file) in files.iter().enumerate() {
+            if files.iter().enumerate().any(|(other_index, other)| {
+                (other_index != index
+                    && (file.target == other.target
+                        || file.alias.as_ref() == Some(&other.target)
+                        || (file.target_id.is_some() && file.target_id == other.target_id)))
+                    || (file.target_id.is_some() && file.target_id == other.source_id)
+            }) || protected.contains(&file.target_id)
+                || protected.contains(&file.source_id)
+            {
+                return Err(io::Error::other(
+                    "Database files resolve to overlapping paths",
+                ));
+            }
+        }
+        for file in files {
+            if let Some(alias) = file.alias {
+                remove_file(&alias)?;
+            }
+            if file.source_id.is_some() {
+                // The restore marker keeps partially copied data offline across retries.
+                let mut source = fs::File::open(file.source)?;
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let mut restored = options.open(&file.target)?;
+                io::copy(&mut source, &mut restored)?;
+                restored.sync_all()?;
+                sync_parent(&file.target).map_err(io::Error::other)?;
+            } else {
+                remove_file(&file.target)?;
+            }
+        }
+
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_path)?)?;
+        let update = &state["update"];
+        state["update"] = json!({
+            "id": update["id"],
+            "fromVersion": update["fromVersion"],
+            "targetVersion": update["targetVersion"],
+            "status": "failed",
+            "reason": "rollback-interrupted",
+        });
+        write_install_file(&state_path, &serde_json::to_vec_pretty(&state)?)
+            .map_err(io::Error::other)?;
+        let _ = fs::remove_dir_all(&backup);
+        Ok(Recovery::Ready)
+    };
+    restore().map_err(|error| {
+        format!("The staged database restore for update {} must finish before the service can start: {error}", pending.id)
+    })
+}
+
+fn resolve_database(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::other(
+            "The staged database path must be absolute",
+        ));
+    }
+    canonical_parent(&database_target(path)?)
+}
+
+fn canonical_parent(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing database directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing database filename"))?;
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn regular_file(path: &Path, required: bool) -> io::Result<Option<(u64, u128)>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // Closing a descriptor for a SQLite lock file can release this process's locks.
+                Ok(Some((metadata.dev(), u128::from(metadata.ino()))))
+            }
+            #[cfg(windows)]
+            selection_lock::file_identity(&fs::File::open(path)?).map(Some)
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Err(error) if !required && error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        )),
+    }
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // A previous attempt may have unlinked the file without syncing the directory.
+    sync_parent(path).map_err(io::Error::other)
+}

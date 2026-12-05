@@ -368,6 +368,83 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
 }
 
 #[test]
+fn launcher_finishes_an_interrupted_database_restore_before_starting_the_previous_version() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    let selection = runtime.join("service-state.json");
+    let backup = runtime.join("db-backup/fixture-trial");
+    let database = f.base.join("userdata/statev2.sqlite");
+    fs::create_dir_all(&backup).unwrap();
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let state = serde_json::json!({
+        "protocol": 4, "activeVersion": "1.0.0",
+        "update": { "id": "fixture-trial", "status": "pending", "dbPath": database,
+                    "fromVersion": "1.0.0", "targetVersion": "999.0.0" },
+    });
+    fs::write(&selection, state.to_string()).unwrap();
+    fs::write(&database, "trial database").unwrap();
+    fs::write(database.with_extension("sqlite-wal"), "trial WAL").unwrap();
+    fs::write(database.with_extension("sqlite-shm"), "trial SHM").unwrap();
+    fs::write(backup.join("database"), "previous database").unwrap();
+    fs::write(backup.join(".restore-pending"), "").unwrap();
+
+    fs::create_dir(backup.join("database-wal")).unwrap();
+    let result = f.run(&["__service-launcher"]);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("is not a regular file"));
+    assert_eq!(fs::read_to_string(&database).unwrap(), "trial database");
+    assert!(backup.join(".restore-pending").exists());
+    fs::remove_dir(backup.join("database-wal")).unwrap();
+    fs::write(backup.join("database-wal"), "previous WAL").unwrap();
+
+    let owner = rusqlite::Connection::open(f.base.join("userdata/server-owner.sqlite")).unwrap();
+    owner.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let log = f.root.path().join("launcher-stderr");
+    let mut waiting = Launcher(
+        f.cmd()
+            .arg("__service-launcher")
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    await_launch(&f, &mut waiting, || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("Waiting to restore the database")
+    });
+    assert_eq!(fs::read_to_string(&database).unwrap(), "trial database");
+    assert!(backup.join(".restore-pending").exists());
+    drop(waiting);
+    drop(owner);
+
+    fs::write(&database, "partially restored database").unwrap();
+    let database_alias = f.base.join("userdata/linked-database.sqlite");
+    fs::hard_link(&database, &database_alias).unwrap();
+    let result = f.run(&["__service-launcher"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("active standalone service executable is missing"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&database).unwrap(), "previous database");
+    assert_eq!(fs::read_to_string(database_alias).unwrap(), "previous database");
+    assert_eq!(
+        fs::read_to_string(database.with_extension("sqlite-wal")).unwrap(),
+        "previous WAL"
+    );
+    assert!(!database.with_extension("sqlite-shm").exists());
+    let recovered: Value = serde_json::from_slice(&fs::read(selection).unwrap()).unwrap();
+    assert_eq!(recovered["activeVersion"], "1.0.0");
+    assert_eq!(
+        recovered["update"],
+        serde_json::json!({
+            "id": "fixture-trial", "status": "failed", "reason": "rollback-interrupted",
+            "fromVersion": "1.0.0", "targetVersion": "999.0.0",
+        })
+    );
+    assert!(!backup.exists());
+}
+
+#[test]
 fn status_and_unconfigured_commands_run_without_node_or_a_service_manager() {
     let f = Fixture::new();
     let status = f.status();

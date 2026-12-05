@@ -67,14 +67,9 @@ fn origin(s: &str) -> Result<String> {
         .ok_or("Missing peer host.")?
         .trim_matches(['[', ']']);
     let local = h == "localhost"
-        || h.ends_with(".localhost")
         || h.parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     let tail = h.ends_with(".ts.net")
-        || h.parse::<std::net::Ipv4Addr>().is_ok_and(|v| {
-            let o = v.octets();
-            o[0] == 100 && (64..128).contains(&o[1])
-        })
         || h.parse::<std::net::Ipv6Addr>()
             .is_ok_and(|v| v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
     if u.scheme() != "https" && !(u.scheme() == "http" && (local || tail)) {
@@ -507,4 +502,31 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             ExitCode::FAILURE
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plain_http_peers_need_loopback_or_a_tailscale_only_address() {
+        for url in [
+            "http://localhost:3773",
+            "http://127.0.0.1:3773",
+            "http://[::1]:3773",
+            "http://box.tail.ts.net:3773",
+            "http://[fd7a:115c:a1e0::1]:3773",
+            "https://100.64.0.6:3773",
+        ] {
+            assert!(super::origin(url).is_ok(), "{url} was refused");
+        }
+        // Carrier-grade NAT and WARP share 100.64.0.0/10, and a resolver may send
+        // *.localhost off the machine.
+        for url in [
+            "http://100.64.0.6:3773",
+            "http://100.127.255.254:3773",
+            "http://box.localhost:3773",
+            "http://192.168.1.20:3773",
+        ] {
+            assert!(super::origin(url).is_err(), "{url} was accepted");
+        }
+    }
 }

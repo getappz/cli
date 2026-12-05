@@ -233,22 +233,19 @@ impl Drop for CliSession {
     }
 }
 pub(crate) fn cli_session(dir: &Path, scopes: &[&str]) -> Result<CliSession> {
-    local_session(dir, scopes, false, "t3 cli")
+    local_session(dir, scopes, None, "t3 cli")
 }
-pub(crate) fn mcp_session(dir: &Path, label: &str) -> Result<CliSession> {
-    local_session(
-        dir,
-        &[
-            "orchestration:read",
-            "orchestration:operate",
-            "settings:write",
-            "source-control:write",
-        ],
-        true,
-        label,
-    )
+/// `access` is `full-access` or `read-only`. The expiry bounds what a killed command leaves behind.
+pub(crate) fn mcp_session(dir: &Path, label: &str, access: &str, ttl: i64) -> Result<CliSession> {
+    let scopes = crate::environment_cli::access(access).ok_or("Invalid MCP access level")?;
+    local_session(dir, &scopes, Some((access, ttl)), label)
 }
-fn local_session(dir: &Path, scopes: &[&str], mcp: bool, label: &str) -> Result<CliSession> {
+fn local_session(
+    dir: &Path,
+    scopes: &[&str],
+    mcp: Option<(&str, i64)>,
+    label: &str,
+) -> Result<CliSession> {
     if !scopes.iter().all(|s| valid_scope(s)) || crate::policy_cli::installed_policy()?.is_some() {
         return Err("Invalid local CLI authorization".into());
     }
@@ -256,16 +253,15 @@ fn local_session(dir: &Path, scopes: &[&str], mcp: bool, label: &str) -> Result<
     let auth = Authority::new(dir, String::new(), origin.clone())?;
     let id = Uuid::new_v4().to_string();
     let now = millis();
-    let (subject, device, ttl) = if mcp {
-        ("mcp-client", "bot", 30 * 86400_000_i64)
-    } else {
-        ("cli", "unknown", 120_000)
+    let (subject, device, ttl) = match mcp {
+        Some((_, ttl)) => ("mcp-client", "bot", ttl),
+        None => ("cli", "unknown", 120_000),
     };
     let exp = now + ttl;
     db(&auth.path)?.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at) VALUES (?1,?2,?3,'bearer-access-token',?4,?5,?6,?7)",params![id,subject,serde_json::to_string(scopes)?,label,device,iso(now)?,iso(exp)?])?;
     let mut claims = json!({"v":1,"kind":"session","sid":id,"sub":subject,"scopes":scopes,"method":"bearer-access-token","iat":now,"exp":exp});
-    if mcp {
-        claims["rtc"] = "full-access".into();
+    if let Some((access, _)) = mcp {
+        claims["rtc"] = access.into();
     }
     let token = auth.sign(&claims);
     Ok(CliSession {
@@ -449,7 +445,7 @@ impl Authority {
         let expected = crate::environment_cli::access(ceiling).ok_or("Invalid MCP access level")?;
         if v["sub"] != "mcp-client"
             || v["method"] != "bearer-access-token"
-            || (!peer && ceiling != "full-access")
+            || (!peer && !matches!(ceiling, "full-access" | "read-only"))
             || v["scopes"] != json!(expected)
             || peer && !crate::environment_cli::enabled(self.dir())
         {

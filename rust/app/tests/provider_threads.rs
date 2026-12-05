@@ -64,8 +64,15 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         let raw=command(home,&bin,&["thread","start",path,"fixture first","--provider",instance,"--model","fixture-model","--json"]);
         let start:Value=serde_json::from_str(&raw).unwrap();let tid=start["threadId"].as_str().unwrap();let rid=start["runId"].as_str().unwrap();
         wait(&db,rid,"completed");
+        let session=||->(String,i64){db.query_row("SELECT scopes,CAST(round((julianday(expires_at)-julianday(issued_at))*1440) AS INTEGER) FROM auth_sessions WHERE subject='mcp-client' ORDER BY rowid DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()};
+        let (scopes,minutes)=session();assert!(scopes.contains("orchestration:operate"),"{scopes}");assert_eq!(minutes,10,"start");
         let result=command(home,&bin,&["thread","send",tid,"fixture continuation","--wait","--json"]);
         assert!(result.contains(expected),"{result}");
+        assert_eq!(session().1,30*24*60,"a wait has no upper bound");
+        for args in [vec!["thread","list","--project",path,"--json"],vec!["thread","show",tid,"--json"]]{
+            assert!(command(home,&bin,&args).contains(tid));
+            assert_eq!(session(),(r#"["orchestration:read"]"#.into(),10),"{args:?}");
+        }
         let rows:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant' AND json_extract(payload_json,'$.text')=?2",params![tid,expected],|r|r.get(0)).unwrap();
         assert_eq!(rows,2);
         let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);

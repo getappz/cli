@@ -142,7 +142,17 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
         input["threadId"] = target.trim().into();
         input["mode"] = "queue".into();
     }
-    let mut client = Client::local(flags.get("base-dir").copied(), "t3 thread cli")?;
+    let lease = if wait {
+        crate::mcp_client::LONG_LEASE
+    } else {
+        crate::mcp_client::SHORT_LEASE
+    };
+    let mut client = Client::local_as(
+        flags.get("base-dir").copied(),
+        "t3 thread cli",
+        "full-access",
+        lease,
+    )?;
     let mut follow = action == "start";
     if action == "start" {
         input["projectId"] = project_id(&mut client, target)?.into()

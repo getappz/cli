@@ -1,0 +1,11 @@
+{
+  "name": "@t3tools/desktop-tauri",
+  "version": "0.1.13",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cargo tauri dev",
+    "build": "cargo tauri build",
+    "test": "node --test test/*.test.mjs"
+  }
+}

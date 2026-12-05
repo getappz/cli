@@ -1,0 +1,356 @@
+use crate::DesktopState;
+use keyring::Entry;
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_shell::ShellExt;
+
+fn store_path(state: &DesktopState) -> PathBuf {
+    state.home.join("tauri-client-settings.json")
+}
+
+fn read_store(state: &DesktopState) -> Value {
+    fs::read_to_string(store_path(state))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_store(state: &DesktopState, value: &Value) -> Result<(), String> {
+    fs::create_dir_all(&state.home).map_err(|e| e.to_string())?;
+    fs::write(
+        store_path(state),
+        serde_json::to_string_pretty(value).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_client_settings(state: State<'_, DesktopState>) -> Value {
+    let store = read_store(&state);
+    store.get("clientSettings").cloned().unwrap_or(Value::Null)
+}
+
+#[tauri::command]
+pub fn set_client_settings(settings: Value, state: State<'_, DesktopState>) -> Result<(), String> {
+    let mut store = read_store(&state);
+    store["clientSettings"] = settings;
+    write_store(&state, &store)
+}
+
+#[tauri::command]
+pub fn get_connection_catalog(state: State<'_, DesktopState>) -> Option<String> {
+    read_store(&state)
+        .get("connectionCatalog")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[tauri::command]
+pub fn set_connection_catalog(body: Value, state: State<'_, DesktopState>) -> Result<bool, String> {
+    let mut store = read_store(&state);
+    let (catalog, claim) = if body.is_string() {
+        (body.as_str().unwrap_or_default().to_owned(), None)
+    } else {
+        (
+            body.get("catalog")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            body.get("sshTunnelClaim")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        )
+    };
+    store["connectionCatalog"] = Value::String(catalog);
+    if let Some(claim) = claim {
+        store["sshTunnelClaim"] = Value::String(claim);
+    }
+    write_store(&state, &store)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn get_local_environment_bearer_token(
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    if let Some(runtime) = state.server.lock().expect("server lock").as_ref() {
+        if let Some(token) = runtime.bearer_token.as_ref() {
+            return Ok(token.clone());
+        }
+    }
+    let entry =
+        Entry::new("t3code-desktop", "local-environment-bearer").map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(token) => Ok(token),
+        Err(keyring::Error::NoEntry) => {
+            let token = read_store(&state)
+                .get("localBearerToken")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if token.is_empty() {
+                Err("no local bearer token".into())
+            } else {
+                Ok(token)
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn get_local_environment_enabled(state: State<'_, DesktopState>) -> bool {
+    read_store(&state)
+        .get("localEnvironmentEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+#[tauri::command]
+pub fn set_local_environment_enabled(
+    enabled: bool,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    let mut store = read_store(&state);
+    store["localEnvironmentEnabled"] = Value::Bool(enabled);
+    write_store(&state, &store)
+}
+
+#[tauri::command]
+pub fn get_local_environment_bootstraps(state: State<'_, DesktopState>) -> Vec<Value> {
+    state
+        .server
+        .lock()
+        .expect("server lock")
+        .as_ref()
+        .map(|runtime| vec![runtime.bootstrap()])
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn get_host_environment_id(state: State<'_, DesktopState>) -> Option<String> {
+    read_store(&state)
+        .get("hostEnvironmentId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[tauri::command]
+pub fn get_database_migration_progress() -> Value {
+    Value::Null
+}
+
+#[tauri::command]
+pub fn get_relay_telemetry_enabled(state: State<'_, DesktopState>) -> Option<bool> {
+    read_store(&state)
+        .get("relayTelemetryEnabled")
+        .and_then(Value::as_bool)
+}
+
+#[tauri::command]
+pub fn set_notification_badge(app: AppHandle, _badge: Value) -> Result<(), String> {
+    app.emit("desktop://notification-badge-clear", ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_app_branding() -> Value {
+    json!({
+        "baseName": "T3 Code",
+        "stageLabel": "Dev",
+        "displayName": "T3 Code (Dev)"
+    })
+}
+
+#[tauri::command]
+pub fn reveal_window(app: AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main window missing")?;
+    window.show().map_err(|e| e.to_string())?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn sync_html_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main window missing")?;
+    window.set_fullscreen(fullscreen).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_window_fullscreen_state(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|window| window.is_fullscreen().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn get_window_zoom_factor() -> f64 {
+    1.0
+}
+
+#[tauri::command]
+pub fn pick_folder(app: AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .blocking_pick_folder()
+        .map(|path| path.to_string())
+}
+
+#[tauri::command]
+pub fn pick_project_favicon(app: AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .blocking_pick_file()
+        .map(|path| path.to_string())
+}
+
+#[tauri::command]
+pub fn pick_theme_files(app: AppHandle) -> Vec<String> {
+    app.dialog()
+        .file()
+        .blocking_pick_files()
+        .unwrap_or_default()
+        .iter()
+        .map(|path| path.to_string())
+        .collect()
+}
+
+#[tauri::command]
+#[expect(
+    deprecated,
+    reason = "shell opener is sufficient for this migration slice"
+)]
+pub fn open_external(app: AppHandle, url: String) -> bool {
+    app.shell().open(url, None).is_ok()
+}
+
+#[tauri::command]
+#[expect(
+    deprecated,
+    reason = "shell opener is sufficient for this migration slice"
+)]
+pub fn open_system_settings(app: AppHandle, pane: String) -> bool {
+    let uri = match pane.as_str() {
+        "network" => "ms-settings:network",
+        "notifications" => "ms-settings:notifications",
+        "privacy" => "ms-settings:privacy",
+        "accessibility" => "ms-settings:easeofaccess",
+        _ => "ms-settings:",
+    };
+    app.shell().open(uri, None).is_ok()
+}
+
+#[tauri::command]
+pub fn show_context_menu(
+    _items: Value,
+    _position: Option<Value>,
+    _source: Option<String>,
+) -> Value {
+    Value::Null
+}
+
+#[tauri::command]
+pub fn read_media(_url: String) -> Value {
+    Value::Null
+}
+
+#[tauri::command]
+pub fn probe_remote_editors() -> Vec<String> {
+    Vec::new()
+}
+
+#[tauri::command]
+pub fn paste_as_text() {}
+
+fn desktop_runtime_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => "other",
+    }
+}
+
+fn idle_update_state() -> Value {
+    json!({
+        "enabled": false,
+        "status": "idle",
+        "channel": "latest",
+        "currentVersion": env!("CARGO_PKG_VERSION"),
+        "hostArch": desktop_runtime_arch(),
+        "appArch": desktop_runtime_arch(),
+        "runningUnderArm64Translation": false,
+        "availableVersion": null,
+        "downloadedVersion": null,
+        "releaseNotes": [],
+        "omittedReleaseCount": 0,
+        "downloadPercent": null,
+        "checkedAt": null,
+        "message": null,
+        "errorContext": null,
+        "canRetry": false
+    })
+}
+
+#[tauri::command]
+pub fn get_update_state() -> Value {
+    idle_update_state()
+}
+
+#[tauri::command]
+pub fn set_update_channel(_channel: String, _minimum_version: Option<String>) -> Value {
+    idle_update_state()
+}
+
+#[tauri::command]
+pub fn check_for_update() -> Value {
+    json!({"state": idle_update_state()})
+}
+
+#[tauri::command]
+pub fn download_update() -> Value {
+    json!({"accepted": false, "completed": false, "state": idle_update_state()})
+}
+
+#[tauri::command]
+pub fn install_update(_expected_version: Option<String>) -> Value {
+    json!({"accepted": false, "completed": false, "state": idle_update_state()})
+}
+
+#[tauri::command]
+pub fn get_server_exposure_state() -> Value {
+    json!({"mode":"local","tailscaleServe":false,"advertisedEndpoints":[]})
+}
+
+#[tauri::command]
+pub fn get_wsl_state() -> Value {
+    json!({"available":false,"enabled":false,"distro":null,"wslOnly":false})
+}
+
+#[tauri::command]
+pub fn get_snap_shot_state() -> Value {
+    json!({"status":"unsupported","pending":[],"shortcut":null,"shortcutSuppressed":false})
+}
+
+#[tauri::command]
+pub fn request_snap_shot_permissions(_include_accessibility: bool) {}
+
+#[tauri::command]
+pub fn get_cli_command_state() -> Value {
+    json!({
+        "supported": false,
+        "installedPath": null,
+        "onPath": false,
+        "launcherPath": null
+    })
+}
+
+#[tauri::command]
+pub fn bridge_preview_noop() -> bool {
+    true
+}

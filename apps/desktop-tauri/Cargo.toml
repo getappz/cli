@@ -1,0 +1,31 @@
+[package]
+name = "t3-desktop-tauri"
+version = "0.1.13"
+description = "Tauri shell for T3 Code, reusing the Electron app's web frontend"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "t3_desktop_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+sha2 = "0.10"
+hmac = "0.12"
+getrandom = "0.3"
+tokio = { version = "1", features = ["net", "io-util", "rt", "time", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[workspace]

@@ -1,0 +1,347 @@
+use crate::DesktopState;
+use hmac::{Hmac, Mac};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::{
+    env,
+    fs::File,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Manager};
+
+const BOOTSTRAP_WINDOW_MS: u128 = 12 * 60 * 60 * 1000;
+const READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerRuntime {
+    pub port: u16,
+    pub http_base_url: String,
+    pub ws_base_url: String,
+    pub bootstrap_token: String,
+    pub bearer_token: Option<String>,
+}
+
+impl ServerRuntime {
+    pub fn bootstrap(&self) -> Value {
+        json!({
+            "id": "primary",
+            "label": "Local workspace",
+            "httpBaseUrl": self.http_base_url,
+            "wsBaseUrl": self.ws_base_url,
+            "bootstrapToken": self.bootstrap_token,
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn random_secret() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("random source");
+    hex(&bytes)
+}
+
+fn bootstrap_token(secret: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let window = now / BOOTSTRAP_WINDOW_MS;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(format!("t3-desktop-bootstrap:{window}").as_bytes());
+    hex(&mac.finalize().into_bytes())
+}
+
+fn url_encode(value: &str) -> String {
+    let mut result = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            result.push(byte as char);
+        } else {
+            result.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    result
+}
+
+fn dechunk(body: &str) -> String {
+    let mut output = String::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("\r\n") {
+        let size = usize::from_str_radix(rest[..index].trim().split(';').next().unwrap_or("0"), 16)
+            .unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        rest = &rest[index + 2..];
+        if rest.len() < size {
+            output.push_str(rest);
+            break;
+        }
+        output.push_str(&rest[..size]);
+        rest = &rest[size..];
+        rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+    }
+    output
+}
+
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .ok()?;
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: {}\r\nContent-Length: {}\r\n",
+            content_type.unwrap_or("application/x-www-form-urlencoded"),
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    if let Some(body) = body {
+        request.push_str(body);
+    }
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let status = response.split_whitespace().nth(1)?.parse().ok()?;
+    let split = response.find("\r\n\r\n")? + 4;
+    let headers = &response[..split];
+    let payload = if headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(&response[split..])
+    } else {
+        response[split..].to_owned()
+    };
+    Some((status, payload))
+}
+
+fn server_entry(app: &AppHandle) -> PathBuf {
+    if let Ok(dir) = app.path().resource_dir() {
+        for relative in [
+            PathBuf::from("apps/server/dist/bin.mjs"),
+            PathBuf::from("server/dist/bin.mjs"),
+            PathBuf::from("dist/bin.mjs"),
+            PathBuf::from("bin.mjs"),
+        ] {
+            let path = dir.join(relative);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../server/dist/bin.mjs")
+}
+
+fn wait_for_ready(port: u16) -> bool {
+    let deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        + READINESS_TIMEOUT;
+    loop {
+        if let Some((status, _)) =
+            http_request(port, "GET", "/.well-known/t3/environment", None, None)
+        {
+            if status == 200 {
+                return true;
+            }
+        }
+        if SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            >= deadline
+        {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn exchange_bearer(port: u16, credential: &str) -> Option<String> {
+    let body = format!(
+        "grant_type={}&subject_token={}&subject_token_type={}&requested_token_type={}&client_label={}&client_device_type=desktop",
+        url_encode("urn:ietf:params:oauth:grant-type:token-exchange"),
+        url_encode(credential),
+        url_encode("urn:t3:params:oauth:token-type:environment-bootstrap"),
+        url_encode("urn:ietf:params:oauth:token-type:access_token"),
+        url_encode("T3 Code Desktop"),
+    );
+    let (status, payload) = http_request(
+        port,
+        "POST",
+        "/oauth/token",
+        Some("application/x-www-form-urlencoded"),
+        Some(&body),
+    )?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&payload).ok()?;
+    value.get("access_token")?.as_str().map(str::to_owned)
+}
+
+fn sidecar_debug(home: &PathBuf, msg: &str) {
+    let _ = std::fs::create_dir_all(home);
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("tauri-sidecar.debug.log"))
+        .and_then(|mut f| {
+            use std::io::Write as _;
+            writeln!(f, "{msg}")
+        });
+}
+
+pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> {
+    if env::var_os("T3CODE_TAURI_NO_SIDECAR").is_some() {
+        sidecar_debug(home, "skipped: T3CODE_TAURI_NO_SIDECAR set");
+        return None;
+    }
+    let entry = server_entry(app);
+    if !entry.is_file() {
+        sidecar_debug(home, &format!("missing server entry: {}", entry.display()));
+        return None;
+    }
+    if let Err(err) = std::fs::create_dir_all(home) {
+        sidecar_debug(home, &format!("create_dir_all failed: {err}"));
+        return None;
+    }
+    let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(listener) => listener,
+        Err(err) => {
+            sidecar_debug(home, &format!("bind failed: {err}"));
+            return None;
+        }
+    };
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            sidecar_debug(home, &format!("local_addr failed: {err}"));
+            return None;
+        }
+    };
+    drop(listener);
+    sidecar_debug(
+        home,
+        &format!("starting node entry={} port={port}", entry.display()),
+    );
+
+    let secret = random_secret();
+    let token = bootstrap_token(&secret);
+    let envelope = json!({
+        "mode": "desktop",
+        "noBrowser": true,
+        "port": port,
+        "t3Home": home.to_string_lossy(),
+        "host": "127.0.0.1",
+        "desktopBootstrapToken": token,
+        "desktopBootstrapSecret": secret,
+        "shellEnvironmentPrepared": true,
+        "tailscaleServeEnabled": false,
+        "tailscaleServePort": port,
+    });
+
+    let stdout = match File::create(home.join("tauri-server.log")) {
+        Ok(file) => file,
+        Err(err) => {
+            sidecar_debug(home, &format!("create tauri-server.log failed: {err}"));
+            return None;
+        }
+    };
+    let stderr = match File::create(home.join("tauri-server.err")) {
+        Ok(file) => file,
+        Err(err) => {
+            sidecar_debug(home, &format!("create tauri-server.err failed: {err}"));
+            return None;
+        }
+    };
+    let mut child: Child = match Command::new("node")
+        .arg(&entry)
+        .arg("serve")
+        .current_dir(entry.parent().unwrap_or(home.as_path()))
+        .env("T3CODE_HOME", home)
+        .env("T3CODE_BOOTSTRAP_FD", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            sidecar_debug(home, &format!("spawn node failed: {err}"));
+            return None;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{envelope}");
+        let _ = stdin.flush();
+    }
+
+    if !wait_for_ready(port) {
+        sidecar_debug(home, &format!("readiness timeout on port {port}"));
+        let _ = child.kill();
+        return None;
+    }
+
+    let mut runtime = ServerRuntime {
+        port,
+        http_base_url: format!("http://127.0.0.1:{port}/"),
+        ws_base_url: format!("ws://127.0.0.1:{port}"),
+        bootstrap_token: token,
+        bearer_token: None,
+    };
+    runtime.bearer_token = exchange_bearer(port, &runtime.bootstrap_token);
+    sidecar_debug(
+        home,
+        &format!(
+            "ready port={port} bearer_present={}",
+            runtime.bearer_token.is_some()
+        ),
+    );
+    let state = app.state::<DesktopState>();
+    if let Ok(mut guard) = state.sidecar.lock() {
+        *guard = Some(child);
+    }
+    if let Ok(mut guard) = state.server.lock() {
+        *guard = Some(runtime.clone());
+    }
+    Some(runtime)
+}
+
+#[tauri::command]
+pub fn sidecar_start(app: AppHandle) -> Option<ServerRuntime> {
+    start_blocking(&app, &app.state::<DesktopState>().home)
+}
+
+#[tauri::command]
+pub fn sidecar_stop(state: tauri::State<'_, DesktopState>) -> String {
+    let mut guard = state.sidecar.lock().expect("sidecar lock");
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+    }
+    "stopped".into()
+}
+
+#[tauri::command]
+pub fn sidecar_status(state: tauri::State<'_, DesktopState>) -> Option<ServerRuntime> {
+    state.server.lock().expect("server lock").clone()
+}

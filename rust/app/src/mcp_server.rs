@@ -476,7 +476,7 @@ fn query_workflow_runs(
         SELECT * FROM (SELECT * FROM filtered WHERE ?1 IS NULL AND skipped
                        ORDER BY started_at DESC, ordinal DESC LIMIT 500)
         UNION
-        SELECT * FROM filtered WHERE ?1 IS NULL AND ?2 IS NULL AND ?3 IS NULL AND ?4 IS NULL AND (
+        SELECT * FROM filtered WHERE ?1 IS NULL AND (
             status = 'paused' OR run_id IN (SELECT run_id FROM workflow_waits
                                            WHERE request_json IS NOT NULL AND signalled_at IS NULL)
         )
@@ -677,6 +677,95 @@ pub(crate) fn workflow_run_detail(dir: &Path, id: &str) -> Result<Value, String>
                             'steps', json(steps_json), 'origin', origin)
          FROM workflow_run_references WHERE run_id = ?1 ORDER BY rowid"
     )?;
+    // The runs it directly invoked, including ones the list leaves out.
+    let children = {
+        let mut query = tx.prepare(
+            "SELECT run_id, workflow, version, title, status, detail, result_json, pauses,
+                    parent_run_id, parent_wait, started_at, updated_at, ended_at, tags_json,
+                    subject_json FROM workflow_runs WHERE parent_run_id = ?1
+             ORDER BY started_at, rowid"
+        ).map_err(|e| e.to_string())?;
+        let mut rows = query.query([id]).map_err(|e| e.to_string())?;
+        let mut children = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            children.push(workflow_summary(row)?);
+        }
+        children
+    };
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(json!({"run": run, "steps": steps, "references": references}))
+    let mut detail = json!({"run": run, "steps": steps, "references": references});
+    if !children.is_empty() {
+        detail["children"] = children.into();
+    }
+    Ok(detail)
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+
+    fn state() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::serve::bootstrap(dir.path()).unwrap();
+        fs::write(dir.path().join("settings.json"), r#"{"workflowsEnabled":true}"#).unwrap();
+        let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        (dir, db)
+    }
+
+    fn add(db: &Connection, id: &str, status: &str, parent: Option<&str>, started: &str) {
+        db.execute(
+            "INSERT INTO workflow_runs (run_id, workflow, idempotency_key, version, engine_tag,
+                title, status, tags_json, parent_run_id, started_at, updated_at)
+             VALUES (?1, 'review', ?1, 1, 'review-v1', ?1, ?2, '[\"bulk\"]', ?3, ?4, ?4)",
+            params![id, status, parent, started],
+        )
+        .unwrap();
+    }
+
+    fn ids(value: &Value) -> Vec<&str> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["runId"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_filtered_list_keeps_older_runs_that_need_a_person() {
+        let (_dir, db) = state();
+        add(&db, "old-paused", "paused", None, "2026-01-01");
+        add(&db, "old-asking", "running", None, "2026-01-01");
+        add(&db, "old-done", "completed", None, "2026-01-01");
+        db.execute(
+            "INSERT INTO workflow_waits (run_id, name, workflow, token, schema_json, request_json, opened_at)
+             VALUES ('old-asking', 'ok', 'review', 't', '{}', '{}', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        for n in 0..500 {
+            add(&db, &format!("new-{n}"), "completed", None, "2026-02-01");
+        }
+        let listed = list_workflow_runs(&db, &json!({"tag":"bulk"})).unwrap();
+        let listed = ids(&listed["runs"]);
+        assert!(listed.contains(&"old-paused") && listed.contains(&"old-asking"));
+        assert!(!listed.contains(&"old-done"));
+        assert_eq!(listed.len(), 502);
+        let completed = list_workflow_runs(&db, &json!({"status":"completed"})).unwrap();
+        assert_eq!(ids(&completed["runs"]).len(), 500);
+    }
+
+    #[test]
+    fn run_details_summarize_the_runs_it_invoked() {
+        let (dir, db) = state();
+        add(&db, "parent", "completed", None, "2026-01-01");
+        add(&db, "second", "completed", Some("parent"), "2026-01-03");
+        add(&db, "first", "running", Some("parent"), "2026-01-02");
+        add(&db, "grandchild", "completed", Some("first"), "2026-01-04");
+        let detail = workflow_run_detail(dir.path(), "parent").unwrap();
+        assert_eq!(ids(&detail["children"]), ["first", "second"]);
+        assert_eq!(detail["children"][0]["parentRunId"], "parent");
+        let leaf = workflow_run_detail(dir.path(), "second").unwrap();
+        assert!(leaf.get("children").is_none(), "{leaf}");
+    }
 }

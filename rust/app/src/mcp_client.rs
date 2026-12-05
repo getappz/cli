@@ -6,6 +6,11 @@ use std::{
     process::ExitCode,
 };
 
+/// For a command with no upper bound on its run time, such as `--wait`.
+pub const LONG_LEASE: i64 = 30 * 86_400_000;
+/// For everything else: a killed command cannot revoke its session.
+pub const SHORT_LEASE: i64 = 10 * 60_000;
+
 pub struct Client {
     agent: ureq::Agent,
     endpoint: String,
@@ -18,6 +23,15 @@ pub struct Client {
 
 impl Client {
     pub fn local(base: Option<&str>, label: &str) -> Result<Self, String> {
+        Self::local_as(base, label, "full-access", LONG_LEASE)
+    }
+
+    pub fn local_as(
+        base: Option<&str>,
+        label: &str,
+        access: &str,
+        ttl: i64,
+    ) -> Result<Self, String> {
         let dir = crate::policy_cli::state_directory(base);
         if !dir.join("server-runtime.json").is_file() {
             return Err(format!(
@@ -25,7 +39,8 @@ impl Client {
                 dir.parent().unwrap_or(&dir).display()
             ));
         }
-        let lease = crate::serve::auth::mcp_session(&dir, label).map_err(|e| e.to_string())?;
+        let lease = crate::serve::auth::mcp_session(&dir, label, access, ttl)
+            .map_err(|e| e.to_string())?;
         let mut client = Self::connect(
             format!("{}/mcp", lease.origin),
             format!("Bearer {}", lease.token),

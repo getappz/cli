@@ -8,6 +8,11 @@ use std::{
 };
 mod write;
 
+/// A blank path resolves to the current folder, which the user did not name.
+const BLANK_PROJECT: &str = "The project cannot be empty.";
+/// A `beforePosition` past every item, so a read starts at the newest.
+const NEWEST_POSITION: i64 = (1 << 53) - 1;
+
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "thread" {
         return None;
@@ -76,7 +81,15 @@ fn read_command(action: &str, args: &[OsString]) -> Result<(), String> {
     if action == "show" && positional[0].trim().is_empty() {
         return Err(format!("'{}' is not a thread id.", positional[0]));
     }
-    let mut client = Client::local(base, "t3 thread cli")?;
+    if action == "list" && project.trim().is_empty() {
+        return Err(BLANK_PROJECT.into());
+    }
+    let mut client = Client::local_as(
+        base,
+        "t3 thread cli",
+        "read-only",
+        crate::mcp_client::SHORT_LEASE,
+    )?;
     if action == "list" {
         let id = project_id(&mut client, project)?;
         let mut threads = pages(
@@ -281,6 +294,92 @@ fn timeline(client: &mut Client, id: &str, view: &str) -> Result<(Value, Vec<Val
     }
     Ok((thread, items))
 }
+/// Pages back from the newest item while `next` names another page size. Items
+/// come back oldest first; `None` means the server predates `beforePosition`.
+fn backward(
+    mut read: impl FnMut(Value) -> Result<Value, String>,
+    mut args: Value,
+    mut limit: usize,
+    mut next: impl FnMut(&[Value]) -> Option<usize>,
+) -> Result<Option<(Value, Vec<Value>)>, String> {
+    let mut before = NEWEST_POSITION;
+    let mut thread = Value::Null;
+    let mut pages = Vec::new();
+    loop {
+        args["beforePosition"] = before.into();
+        args["limit"] = limit.into();
+        let page = match read(args.clone()) {
+            Ok(page) => page,
+            Err(_) if pages.is_empty() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if pages.is_empty() && page.get("earlierPosition").is_none() {
+            return Ok(None);
+        }
+        // Only the newest page carries pull request previews; later pages omit them.
+        match (thread.as_object_mut(), page["thread"].as_object()) {
+            (Some(thread), Some(older)) => thread.extend(older.clone()),
+            _ => thread = page["thread"].clone(),
+        }
+        let items: Vec<_> = page["items"]
+            .as_array()
+            .ok_or("Invalid thread timeline")?
+            .iter()
+            .filter(|v| v["position"].as_i64().is_some_and(|p| p < before))
+            .cloned()
+            .collect();
+        let wanted = next(&items);
+        pages.push(items);
+        // A cursor that does not move back would read forever.
+        match (wanted, page["earlierPosition"].as_i64()) {
+            (Some(wanted), Some(earlier)) if earlier < before => {
+                (limit, before) = (wanted, earlier)
+            }
+            _ => break,
+        }
+    }
+    pages.reverse();
+    Ok(Some((thread, pages.concat())))
+}
+/// The newest items of `view`, oldest first. An older server is read forward in full.
+fn newest(
+    client: &mut Client,
+    id: &str,
+    view: &str,
+    chars: usize,
+    limit: usize,
+    next: impl FnMut(&[Value]) -> Option<usize>,
+) -> Result<(Value, Vec<Value>), String> {
+    let args = json!({"threadId":id,"view":view,"runLimit":1,"maxCharsPerItem":chars});
+    match backward(
+        |args| client.tool("t3_thread_read", args),
+        args,
+        limit,
+        next,
+    )? {
+        Some(read) => Ok(read),
+        None => timeline(client, id, view),
+    }
+}
+/// The newest item of `kind` that `run` produced.
+fn run_item(
+    client: &mut Client,
+    id: &str,
+    run: &Value,
+    kind: &str,
+) -> Result<Option<Value>, String> {
+    let view = if kind == "assistant_message" {
+        "messages"
+    } else {
+        "activity"
+    };
+    let found = |v: &Value| v["type"] == kind && v["runId"] == *run;
+    // One character per item: only the match's text is wanted, and `full_text` reads it.
+    let (_, items) = newest(client, id, view, 1, 100, |page| {
+        (!page.iter().any(found)).then_some(100)
+    })?;
+    Ok(items.into_iter().rev().find(found))
+}
 fn full_text(client: &mut Client, id: &str, item: &Value) -> Result<String, String> {
     let mut item = item.clone();
     let mut output = text(&item, "text").to_owned();
@@ -306,22 +405,28 @@ fn full_text(client: &mut Client, id: &str, item: &Value) -> Result<String, Stri
     Ok(output)
 }
 fn show(client: &mut Client, id: &str, count: usize, as_json: bool) -> Result<(), String> {
-    let (thread, items) = timeline(client, id, "messages")?;
+    let message = |v: &Value| {
+        matches!(
+            v["type"].as_str(),
+            Some("assistant_message" | "user_message")
+        )
+    };
+    let mut found = 0;
+    // Items can be long, so a page asks only for the messages still missing.
+    let (thread, items) = newest(client, id, "messages", 20000, count.clamp(1, 100), |page| {
+        found += page.iter().filter(|v| message(v)).count();
+        (found < count).then(|| (count - found).min(100))
+    })?;
     let mut latest: Vec<_> = items
         .iter()
         .rev()
-        .filter(|v| {
-            matches!(
-                v["type"].as_str(),
-                Some("assistant_message" | "user_message")
-            )
-        })
+        .filter(|v| message(v))
         .take(count)
         .collect();
     latest.reverse();
     let mut messages = vec![];
     for item in latest {
-        messages.push(json!({"role":if item["type"]=="assistant_message"{"assistant"}else if item["createdBy"]=="system"{"system"}else{"user"},"runId":item["runId"],"text":full_text(client,id,item)?}));
+        messages.push(json!({"messageId":item["messageId"],"role":if item["type"]=="assistant_message"{"assistant"}else if item["createdBy"]=="system"{"system"}else{"user"},"runId":item["runId"],"text":full_text(client,id,item)?}));
     }
     let mut error = Value::Null;
     if !thread["latestRunId"].is_null()
@@ -330,13 +435,8 @@ fn show(client: &mut Client, id: &str, count: usize, as_json: bool) -> Result<()
             "failed" | "cancelled" | "interrupted" | "rolled_back"
         )
     {
-        let (_, activity) = timeline(client, id, "activity")?;
-        if let Some(e) = activity
-            .iter()
-            .rev()
-            .find(|v| v["type"] == "error" && v["runId"] == thread["latestRunId"])
-        {
-            error = full_text(client, id, e)?.into()
+        if let Some(e) = run_item(client, id, &thread["latestRunId"], "error")? {
+            error = full_text(client, id, &e)?.into()
         }
     }
     if as_json {
@@ -370,4 +470,86 @@ fn show(client: &mut Client, id: &str, count: usize, as_json: bool) -> Result<()
         println!("\n[{}]\n{}", text(&m, "role"), text(&m, "text"))
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread of `total` messages served the way `t3_thread_read` pages backward.
+    fn page(total: i64, args: &Value) -> Value {
+        let before = args["beforePosition"].as_i64().unwrap().min(total);
+        let first = (before - args["limit"].as_i64().unwrap()).max(0);
+        let items: Vec<_> = (first..before).map(|n| json!({"position":n})).collect();
+        let mut thread = json!({"id":"t"});
+        if before == total {
+            thread["preview"] = "newest page only".into();
+        }
+        json!({"thread":thread,"items":items,"earlierPosition":if first > 0 {json!(first)} else {Value::Null}})
+    }
+    fn positions(items: &[Value]) -> Vec<i64> {
+        items
+            .iter()
+            .map(|v| v["position"].as_i64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reads_only_the_newest_pages_and_keeps_them_in_order() {
+        let mut limits = vec![];
+        let mut found = 0;
+        let (thread, items) = backward(
+            |args| {
+                limits.push(args["limit"].as_i64().unwrap());
+                Ok(page(10_000, &args))
+            },
+            json!({}),
+            3,
+            |newest| {
+                found += newest.len();
+                (found < 6).then_some(3)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(limits, [3, 3]);
+        assert_eq!(positions(&items), [9994, 9995, 9996, 9997, 9998, 9999]);
+        assert_eq!(thread["preview"], "newest page only");
+    }
+
+    #[test]
+    fn stops_at_the_start_of_the_thread() {
+        let (_, items) = backward(|args| Ok(page(3, &args)), json!({}), 2, |_| Some(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(positions(&items), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_cursor_that_does_not_move_back_ends_the_read() {
+        let mut reads = 0;
+        let (_, items) = backward(
+            |_| {
+                reads += 1;
+                Ok(json!({"thread":{},"items":[{"position":5}],"earlierPosition":5}))
+            },
+            json!({}),
+            1,
+            |_| Some(1),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((reads, positions(&items)), (2, vec![5]));
+    }
+
+    #[test]
+    fn a_server_without_backward_paging_is_left_to_the_forward_read() {
+        for reply in [
+            Err("Unexpected key beforePosition".to_owned()),
+            Ok(json!({"thread":{},"items":[]})),
+        ] {
+            let read = backward(|_| reply.clone(), json!({}), 1, |_| None).unwrap();
+            assert!(read.is_none(), "{reply:?}");
+        }
+    }
 }

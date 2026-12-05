@@ -17,7 +17,8 @@ use url::Url;
 pub(crate) mod oauth;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const REDIRECT: &str = "http://127.0.0.1/t3code-peer-link";
-const OFF: &str = "Linked environments is off on this machine. Turn it on in Settings → Labs.";
+const OFF: &str = r#"Linked environments is off on this machine. Turn it on in Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in the T3 home (~/.t3 by default). Both linked machines need it on."#;
+const OFF_THERE: &str = r#"Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its T3 home (~/.t3 by default). Both linked machines need it on."#;
 pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
     if !p.peer_link {
         return true;
@@ -41,6 +42,19 @@ pub(super) fn enabled(dir: &Path) -> bool {
         .ok()
         .and_then(|s| crate::theme_cli::parse_settings(&s))
         .and_then(|v|v["linkedEnvironmentsEnabled"].as_bool()).or(managed).unwrap_or(false)
+}
+/// Why linking is off, when it is a managed policy that keeps it so.
+fn policy_denial(dir: &Path) -> Result<Option<String>> {
+    let Some((_, policy)) = policy_cli::installed_policy()? else {
+        return Ok(None);
+    };
+    let locked = policy
+        .pointer("/settings/linkedEnvironmentsEnabled/locked")
+        .is_some_and(|v| v == true);
+    Ok((locked && !enabled(dir)).then(|| {
+        let organization = policy["organization"].as_str().unwrap_or_default();
+        format!("{organization}'s policy does not allow linked environments.")
+    }))
 }
 fn random(n: usize) -> Result<String> {
     let mut bytes = vec![0; n];
@@ -126,12 +140,33 @@ pub(crate) fn access(s: &str) -> Option<Vec<&'static str>> {
     }
     Some(scopes)
 }
+fn register(addr: &str, name: &str) -> Result<Value> {
+    let request = json!({"client_name":format!("T3 Code · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"});
+    let reply = agent()
+        .post(&format!("{addr}/oauth/mcp/register"))
+        .set("Content-Type", "application/json")
+        .send_bytes(&serde_json::to_vec(&request)?);
+    match reply {
+        // Only the peer's own refusal says why.
+        Err(ureq::Error::Status(code, refusal)) => {
+            let why = serde_json::from_reader::<_, Value>(refusal.into_reader().take(4096))
+                .ok()
+                .and_then(|v| v["error_description"].as_str().map(str::to_owned));
+            Err(match why {
+                // The peer's text goes to a terminal.
+                Some(why) => format!(
+                    "The peer refused to register this environment: {}",
+                    why.chars().filter(|c| !c.is_control()).collect::<String>()
+                ),
+                None => format!("The peer refused the request (HTTP {code})."),
+            }
+            .into())
+        }
+        reply => response(reply),
+    }
+}
 fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String, i64)> {
-    let reg = post(
-        addr,
-        "/oauth/mcp/register",
-        &json!({"client_name":format!("T3 Code · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"}),
-    )?;
+    let reg = register(addr, name)?;
     let cid = field(&reg, "client_id")?;
     let verifier = random(32)?;
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
@@ -247,6 +282,18 @@ fn link(
         )
         .into());
     }
+    // A code issued here, even a used or expired one, must not reach the peer.
+    let pasted = approval.trim().replace([' ', '-'], "").to_ascii_uppercase();
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auth_pairing_links WHERE credential=?1)",
+        [pasted],
+        |r| r.get(0),
+    )? {
+        return Err(format!(
+            "That pairing code was created on this environment, not on the {name} at {primary}. Create the link there and paste its code here."
+        )
+        .into());
+    }
     let (token, exp) = login(primary, &label(), approval, level)?;
     let exp = iso(exp)?;
     let secret = format!("peer-link-{}", uuid::Uuid::new_v4().simple());
@@ -284,10 +331,11 @@ fn link(
     }
     Ok((id.into(), name.into(), false, exp))
 }
-fn list(db: &Connection, json_mode: bool) -> Result<String> {
+fn list(db: &Connection, dir: &Path, json_mode: bool) -> Result<String> {
+    let denial = policy_denial(dir)?;
     let mut output = Vec::new();
     let mut lines = Vec::new();
-    let mut stmt=db.prepare("SELECT environment_id,label,urls_json,access,linked_at,CASE fenced WHEN 1 THEN expires_at ELSE linked_at END,last_reached_at,last_error FROM peer_environment_links ORDER BY label,environment_id")?;
+    let mut stmt=db.prepare("SELECT environment_id,label,urls_json,access,linked_at,CASE fenced WHEN 1 THEN expires_at ELSE linked_at END,last_reached_at,last_error,secret_name FROM peer_environment_links ORDER BY label,environment_id")?;
     let now = iso(current_ms())?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -296,9 +344,17 @@ fn list(db: &Connection, json_mode: bool) -> Result<String> {
         let urls: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?)?;
         let level: String = r.get(3)?;
         let exp: String = r.get(5)?;
-        let err: Option<String> = r.get(7)?;
+        let mut err: Option<String> = r.get(7)?;
+        let secret: String = r.get(8)?;
         let mut status = "expired";
-        if exp > now {
+        if let Some(denial) = &denial {
+            // Policy forbids even the reachability check.
+            if exp > now {
+                status = "unreachable";
+            }
+            err = Some(denial.clone());
+        } else if exp > now && secret_file(dir, &secret).is_ok_and(|p| p.is_file()) {
+            // Without its token a link can make no call, so it counts as expired.
             status = "unreachable";
             for url in &urls {
                 if let Ok(peer) = probe(url) {
@@ -417,7 +473,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         )?;
         db.busy_timeout(Duration::from_secs(5))?;
         match *cmd {
-            "list" if positional.is_none() => list(&db, json_mode),
+            "list" if positional.is_none() => list(&db, &dir, json_mode),
             "unlink" => unlink(
                 &mut db,
                 &dir,

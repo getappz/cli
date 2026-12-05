@@ -22,6 +22,8 @@ mod projection;
 mod worker;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// Nothing was created, so the client may retry with a new thread id.
+pub(crate) const THREAD_ID_TAKEN: &str = "That thread id already belongs to another thread";
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -483,6 +485,10 @@ fn prepare_submission(
             return Err("Requested runtime mode exceeds the credential ceiling".into());
         }
         let tid = browser.and_then(|b|b.thread).map(str::to_owned).unwrap_or_else(id);
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1)",
+            [&tid], |row| row.get(0))? {
+            return Err(THREAD_ID_TAKEN.into());
+        }
         (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), driver)
     } else {
         let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN native_provider_threads n ON n.thread_id=t.thread_id JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;

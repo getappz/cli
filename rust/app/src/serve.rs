@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use rusqlite::Connection;
@@ -199,6 +199,39 @@ fn rejection(request: &Request) -> Response {
     response
 }
 
+fn session_cookie(name: &str, token: &str) -> String {
+    let max_age = auth::BROWSER_SESSION_MS / 1000;
+    format!("{name}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}")
+}
+
+/// Whether `host`, a `Host` header or an `Origin` after its scheme, names the server
+/// at `origin`. Browsers leave a default port out and shorten IPv6 addresses.
+fn names(origin: &str, host: &str) -> bool {
+    let parts = |host: &str| {
+        let url = url::Url::parse(&format!("http://{host}")).ok()?;
+        Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+    };
+    !host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c))
+        && origin
+            .strip_prefix("http://")
+            .and_then(parts)
+            .is_some_and(|own| parts(host) == Some(own))
+}
+
+/// A `Host` naming this server, and no `Origin` or one that does too.
+fn same_origin(headers: &HeaderMap, origin: &str) -> bool {
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| names(origin, host))
+        && headers.get(header::ORIGIN).is_none_or(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("http://"))
+                .is_some_and(|host| names(origin, host))
+        })
+}
+
 async fn handle(State(state): State<Shared>, request: Request) -> Response {
     let Some(ready) = state.get() else {
         return (
@@ -214,13 +247,8 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         return Json(&ready.descriptor).into_response();
     }
     if let Some(authority) = &ready.authority {
-        let allowed = authority.origin.strip_prefix("http://");
         let headers = request.headers();
-        let local = headers.get(header::HOST).and_then(|v| v.to_str().ok()) == allowed
-            && headers
-                .get(header::ORIGIN)
-                .is_none_or(|v| v == authority.origin.as_str())
-            && !headers.contains_key("dpop");
+        let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
         if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
             return attachments::receive(authority.clone(), request).await;
         }
@@ -377,12 +405,7 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                 return (
                     [
                         (header::CACHE_CONTROL, "no-store".to_string()),
-                        (
-                            header::SET_COOKIE,
-                            format!(
-                                "{cookie}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000"
-                            ),
-                        ),
+                        (header::SET_COOKIE, session_cookie(&cookie, &token)),
                     ],
                     Json(json),
                 )
@@ -398,6 +421,29 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             } else {
                 token
             };
+            if read && path == "/api/auth/clients" {
+                let deny = rejection(&request);
+                let Some(token) = token else { return deny };
+                let a = authority.clone();
+                let reply = tokio::task::spawn_blocking(move || {
+                    let session = if bearer { a.bearer(&token) } else { a.session(&token) }
+                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+                    let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
+                    if !a.has_scope(sid, "access:read") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    a.clients(sid).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                })
+                .await;
+                return match reply {
+                    Ok(Ok(clients)) => {
+                        ([(header::CACHE_CONTROL, "no-store")], Json(clients)).into_response()
+                    }
+                    Ok(Err(StatusCode::UNAUTHORIZED)) => deny,
+                    Ok(Err(code)) => code.into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             if shell_snapshot || thread_snapshot.is_some() {
                 let deny = rejection(&request);
                 let Some(token) = token else { return deny };
@@ -445,6 +491,8 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                         )))
             {
                 let a = authority.clone();
+                // Re-set the cookie so its expiry follows the renewed session.
+                let refreshed = (read && !bearer).then(|| session_cookie(&a.cookie, &token));
                 if let Ok(Some(mut session)) = tokio::task::spawn_blocking(move || {
                     if bearer {
                         a.bearer(&token).ok()
@@ -463,7 +511,12 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                     } else {
                         return rejection(&request);
                     }
-                    return ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
+                    let mut response =
+                        ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
+                    if let Some(value) = refreshed.and_then(|v| v.parse().ok()) {
+                        response.headers_mut().insert(header::SET_COOKIE, value);
+                    }
+                    return response;
                 }
             }
         }
@@ -838,6 +891,36 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
             } else {
                 ExitCode::FAILURE
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::names;
+
+    #[test]
+    fn a_host_names_the_server_with_or_without_the_default_port() {
+        for (origin, host) in [
+            ("http://127.0.0.1:3773", "127.0.0.1:3773"),
+            ("http://127.0.0.1:80", "127.0.0.1"),
+            ("http://127.0.0.1:80", "127.0.0.1:80"),
+            ("http://[::1]:80", "[::1]"),
+            ("http://[::1]:3773", "[0:0:0:0:0:0:0:1]:3773"),
+        ] {
+            assert!(names(origin, host), "{host} should name {origin}");
+        }
+        for (origin, host) in [
+            ("http://127.0.0.1:3773", "127.0.0.1"),
+            ("http://127.0.0.1:80", "127.0.0.1:81"),
+            ("http://127.0.0.1:80", "localhost"),
+            ("http://127.0.0.1:80", "127.0.0.1/"),
+            ("http://127.0.0.1:80", "elsewhere@127.0.0.1"),
+            ("http://127.0.0.1:80", "127.0.0.1?x"),
+            ("http://127.0.0.1:80", " 127.0.0.1"),
+            ("http://127.0.0.1:80", ""),
+        ] {
+            assert!(!names(origin, host), "{host:?} should not name {origin}");
         }
     }
 }

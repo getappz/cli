@@ -199,3 +199,46 @@ fn no_changes_commit_after_rejected_tracking_or_failed_event() {
         )
     }
 }
+#[test]
+fn a_blank_project_is_refused_instead_of_meaning_the_current_folder() {
+    let home = tempdir().unwrap();
+    for args in [
+        &["list", "--project", "  "][..],
+        &["list", "--project="],
+        &["start", " ", "hello"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+            .arg("thread")
+            .args(args)
+            .arg("--base-dir")
+            .arg(home.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            "The project cannot be empty.",
+            "{args:?}"
+        );
+    }
+}
+#[test]
+fn a_registered_server_without_its_database_does_not_get_a_new_one() {
+    let home = tempdir().unwrap();
+    let state = home.path().join("userdata");
+    let workspace = home.path().join("workspace");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    fs::write(state.join("server-runtime.json"), "{}").unwrap();
+    let output = run(home.path(), &["add", workspace.to_str().unwrap()]);
+    assert!(!output.status.success(), "{output:?}");
+    let database = state.join("statev2.sqlite");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        format!(
+            "T3 Code's database is not at {}. The server may be restarting.",
+            database.display()
+        )
+    );
+    assert!(!database.exists());
+}

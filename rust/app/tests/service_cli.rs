@@ -1282,6 +1282,10 @@ fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service
     let f = Fixture::new();
     f.manager();
     assert!(f.run(&["service", "install"]).status.success());
+    let unit = fs::read_to_string(f.root.path().join("config/systemd/user/t3code.service")).unwrap();
+    // uresourced loops on this preference (upstream #25185).
+    assert!(!unit.contains("ManagedOOMPreference"), "{unit}");
+    assert!(unit.contains("OOMScoreAdjust=100\n"), "{unit}");
     let calls = f.root.path().join("calls");
     let restart = |inside: bool, fail: Option<&str>| {
         fs::write(&calls, "").unwrap();

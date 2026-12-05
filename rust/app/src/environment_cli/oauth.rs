@@ -1,4 +1,4 @@
-use super::{REDIRECT, access, enabled, field, random};
+use super::{OFF_THERE, REDIRECT, access, enabled, field, random};
 use crate::serve::auth::Authority;
 use axum::{
     Json,
@@ -91,6 +91,10 @@ fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCod
         return Ok((StatusCode::OK, None));
     }
     if !enabled(a.dir()) {
+        if path == "/oauth/mcp/register" {
+            let refusal = json!({"error":"invalid_client_metadata","error_description":OFF_THERE});
+            return Ok((StatusCode::BAD_REQUEST, Some(refusal)));
+        }
         return Err("Peer links disabled.".into());
     }
     let mut conn = Connection::open_with_flags(
@@ -110,7 +114,7 @@ fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCod
             Ok((
                 StatusCode::CREATED,
                 Some(
-                    json!({"client_id":a.peer_registration(name),"client_name":name,"redirect_uris":[REDIRECT],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
+                    json!({"client_id":a.peer_registration(name),"client_name":name,"software_id":"t3code-peer-link","redirect_uris":[REDIRECT],"grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
                 ),
             ))
         }

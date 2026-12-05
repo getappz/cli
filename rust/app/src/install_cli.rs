@@ -354,7 +354,8 @@ fn remove_image(p: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     let task=Command::new(shell).creation_flags(0x08000000).args(["-NoLogo","-NoProfile","-NonInteractive","-Command",r#"
         $p=$env:T3_PENDING_DELETE
-        $d=[IO.Path]::GetDirectoryName($p)
+        # Expand 8.3 names like $root below, or a short install path never matches it.
+        $d=[IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($p))
         $root=[IO.Path]::GetFullPath($env:T3_STANDALONE_DIR)
         if ([IO.Path]::GetDirectoryName($d) -ne $root -or [IO.Path]::GetFileName($p) -notmatch '^\.t3-remove-[0-9a-f-]{36}\.exe$') {exit 1}
         for($i=0;$i -lt 100;$i++) {

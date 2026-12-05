@@ -15,7 +15,9 @@ mod space;
 mod selection_lock;
 #[path = "service_restore.rs"]
 mod restore;
-pub(crate) use restore::{begin_trial, validate_trial_snapshot};
+#[path = "service_node.rs"]
+mod node;
+pub(crate) use restore::{authorize_node_ownership, begin_trial, validate_trial_snapshot};
 
 const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
 const WINDOWS_LAUNCHER_PID: &str = "T3_BOOT_WINDOWS_LAUNCHER_PID";
@@ -758,6 +760,15 @@ fn service_command(
     } else {
         std::env::current_exe().map_err(|e| e.to_string())?
     };
+    configured_service_command(base, binary, log, unit)
+}
+
+fn configured_service_command(
+    base: &Path,
+    binary: PathBuf,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+) -> Result<Command> {
     let mut cmd = Command::new(binary);
     let vars: std::collections::HashMap<_, _> =
         env_entries(&read(&base.join("service.env"))?.unwrap_or_default())
@@ -768,6 +779,10 @@ fn service_command(
         .arg(base)
         .envs(&vars)
         .env_remove(crate::service_trial::ENV)
+        .env_remove(node::CONTEXT)
+        .env_remove(node::OWNER_ATTEMPT)
+        .env_remove("NODE_CHANNEL_FD")
+        .env_remove("NODE_CHANNEL_SERIALIZATION_MODE")
         .env("T3CODE_HOME", base);
     if let Some(unit) = unit {
         cmd.env("T3_BOOT_SERVICE_UNIT", unit);
@@ -847,7 +862,7 @@ async fn supervise(
     log: Option<&fs::File>,
     unit: Option<&OsString>,
 ) -> Result<ExitCode> {
-    use crate::{ownership, provider_run::Tree};
+    use crate::ownership;
 
     let log_state = |line: &str| {
         let mut stderr = std::io::stderr().lock();
@@ -975,35 +990,45 @@ async fn supervise(
             selection = read_selection(base)?;
             if !failed
                 && selection.as_ref().and_then(|state| state.pending.as_ref()) == Some(pending)
-                && crate::install_cli::pinned_service_candidate_exists(base, &pending.target_version)?
             {
-                match activate_trial(base, pending, log, unit, stop.as_mut()).await? {
-                    TrialResult::Active(child) => {
-                        selection = read_selection(base)?;
-                        activated = Some(child);
-                    }
-                    TrialResult::Stopped => return Ok(ExitCode::SUCCESS),
-                    TrialResult::Retry => {
-                        drop(serving.take());
-                        selection = read_selection(base)?;
-                        continue;
-                    }
-                    TrialResult::HomeOwned => {
-                        drop(serving.take());
-                        log_state("Another T3 Code server owns this T3 home. Waiting to retry the staged update.");
-                        tokio::select! {
-                            biased;
-                            _ = &mut stop => return Ok(ExitCode::SUCCESS),
-                            () = wait_for_free_home(&state_dir) => {}
+                let native = crate::install_cli::pinned_service_candidate_exists(
+                    base,
+                    &pending.target_version,
+                )?;
+                let node_binary = if native {
+                    None
+                } else {
+                    node::trial_candidate(base, &pending.target_version).map_err(|error| error.to_string())?
+                };
+                if native || node_binary.is_some() {
+                    match activate_trial(base, pending, log, unit, stop.as_mut(), node_binary).await? {
+                        TrialResult::Active(child, channel) => {
+                            selection = read_selection(base)?;
+                            activated = Some((child, channel));
                         }
-                        selection = read_selection(base)?;
-                        continue;
+                        TrialResult::Stopped => return Ok(ExitCode::SUCCESS),
+                        TrialResult::Retry => {
+                            drop(serving.take());
+                            selection = read_selection(base)?;
+                            continue;
+                        }
+                        TrialResult::HomeOwned => {
+                            drop(serving.take());
+                            log_state("Another T3 Code server owns this T3 home. Waiting to retry the staged update.");
+                            tokio::select! {
+                                biased;
+                                _ = &mut stop => return Ok(ExitCode::SUCCESS),
+                                () = wait_for_free_home(&state_dir) => {}
+                            }
+                            selection = read_selection(base)?;
+                            continue;
+                        }
                     }
                 }
             }
         }
-        let mut child = if let Some(child) = activated {
-            child
+        let (mut child, mut node_channel) = if let Some(activated) = activated {
+            activated
         } else {
             // A trial may have migrated the database before recording its outcome.
             guard_database(base)?;
@@ -1016,8 +1041,7 @@ async fn supervise(
                 continue;
             }
             let version = selection.as_ref().map(|state| state.version.as_str());
-            let mut command = service_command(base, version, log, unit)?;
-            Tree::new(&mut command).map_err(|error| error.to_string())?
+            active_child(base, version, log, unit).await?
         };
         let status = tokio::select! {
             biased;
@@ -1027,10 +1051,15 @@ async fn supervise(
                 return Ok(ExitCode::SUCCESS);
             }
             _ = &mut stop => {
-                #[cfg(unix)]
-                {
-                    child.terminate();
+                if let Some(channel) = &mut node_channel {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
+                } else {
+                    #[cfg(unix)]
+                    {
+                        child.terminate();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
+                    }
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1057,10 +1086,40 @@ async fn supervise(
 }
 
 enum TrialResult {
-    Active(crate::provider_run::Tree),
+    Active(crate::provider_run::Tree, Option<node::Channel>),
     Stopped,
     Retry,
     HomeOwned,
+}
+
+async fn active_child(
+    base: &Path,
+    version: Option<&str>,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+) -> Result<(crate::provider_run::Tree, Option<node::Channel>)> {
+    if let Some(version) = version
+        && !crate::install_cli::pinned_service_candidate_exists(base, version)?
+        && let Some(binary) = node::candidate(base, version).map_err(|error| error.to_string())?
+    {
+        let mut command = configured_service_command(base, binary, log, unit)?;
+        let channel = node::Channel::attach(&mut command, base, version, None).await?;
+        let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
+        return Ok((child, Some(channel)));
+    }
+    let mut command = service_command(base, version, log, unit)?;
+    let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
+    Ok((child, None))
+}
+
+enum TrialChannel {
+    Native(tokio::net::TcpListener, crate::service_trial::Context),
+    Node(node::Channel),
+}
+
+enum PreparedChannel {
+    Native(crate::service_trial::Control),
+    Node(node::Channel),
 }
 
 async fn activate_trial(
@@ -1069,17 +1128,16 @@ async fn activate_trial(
     log: Option<&fs::File>,
     unit: Option<&OsString>,
     mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    node_binary: Option<PathBuf>,
 ) -> Result<TrialResult> {
     use crate::{provider_run::Tree, service_trial::{Context, ENV}};
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await.map_err(|error| error.to_string())?;
-    let context = Context {
-        port: listener.local_addr().map_err(|error| error.to_string())?.port(),
-        token: uuid::Uuid::new_v4().to_string(),
-        update_id: pending.id.clone(),
-    };
-    let env = serde_json::to_string(&context).map_err(|error| error.to_string())?;
+    let node_attempt = node_binary.as_ref().map(|_| uuid::Uuid::new_v4().to_string());
     let rollback = |status, reason: &str| {
+        if let Some(attempt) = &node_attempt
+            && !restore::node_trial_admitted(base, pending, attempt)?
+        {
+            restore::preserve_unadmitted_node_trial(base, pending, false)?;
+        }
         let recovery = restore::rollback_trial(base, &base.join("userdata"), pending, status, reason)?;
         Ok(match recovery {
             restore::Recovery::Ready => TrialResult::Retry,
@@ -1094,13 +1152,49 @@ async fn activate_trial(
         let code = status.code().map_or_else(|| "unknown".into(), |code| code.to_string());
         rollback("rolled-back", &format!("candidate-exited:{code}"))
     };
-    let mut child = match service_command(base, Some(&pending.target_version), log, unit)
-        .and_then(|mut command| Tree::new(command.env(ENV, &env)).map_err(|error| error.to_string()))
-    {
+    let (mut command, channel) = if let Some(binary) = node_binary {
+        let mut command = configured_service_command(base, binary, log, unit)?;
+        command.env("T3CODE_RUST_OWNERSHIP", std::env::current_exe().map_err(|error| error.to_string())?)
+            .env(node::OWNER_ATTEMPT, node_attempt.as_deref().expect("Node trial attempt"));
+        let channel = node::Channel::attach(&mut command, base, &pending.target_version, Some(&pending.id)).await?;
+        if !restore::preflight_node_trial(base, pending)? {
+            restore::invalidate_contended_trial(base, pending)?;
+            return Ok(TrialResult::HomeOwned);
+        }
+        (command, TrialChannel::Node(channel))
+    } else {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await.map_err(|error| error.to_string())?;
+        let context = Context {
+            port: listener.local_addr().map_err(|error| error.to_string())?.port(),
+            token: uuid::Uuid::new_v4().to_string(),
+            update_id: pending.id.clone(),
+        };
+        let env = serde_json::to_string(&context).map_err(|error| error.to_string())?;
+        let mut command = match service_command(base, Some(&pending.target_version), log, unit) {
+            Ok(command) => command,
+            Err(_) => return rollback("failed", "candidate-start-failed"),
+        };
+        command.env(ENV, env);
+        (command, TrialChannel::Native(listener, context))
+    };
+    let mut child = match Tree::new(&mut command) {
         Ok(child) => child,
         Err(_) => return rollback("failed", "candidate-start-failed"),
     };
-    let prepared = wait_for_trial_ready(listener, context, &pending.target_version);
+    drop(command);
+    let prepared = async {
+        match channel {
+            TrialChannel::Native(listener, context) => wait_for_trial_ready(listener, context, &pending.target_version).await.map(PreparedChannel::Native),
+            TrialChannel::Node(mut channel) => {
+                let message = channel.receive().await?;
+                if message["type"] != "prepared" || message["updateId"] != pending.id {
+                    return Err("The Node trial reported an unexpected update".into());
+                }
+                Ok(PreparedChannel::Node(channel))
+            }
+        }
+    };
     let result = tokio::select! {
         biased;
         _ = &mut stop => return Ok(TrialResult::Stopped),
@@ -1131,6 +1225,13 @@ async fn activate_trial(
             return rollback("rolled-back", "prepared-timeout");
         }
     };
+    if let Some(attempt) = &node_attempt
+        && !restore::node_trial_admitted(base, pending, attempt)?
+    {
+        drop(child);
+        restore::preserve_unadmitted_node_trial(base, pending, true)?;
+        return Ok(TrialResult::Retry);
+    }
     let state_path = base.join("runtime/service-state.json");
     let lease = tokio::select! {
         biased;
@@ -1155,14 +1256,27 @@ async fn activate_trial(
         _ = &mut stop => return Ok(TrialResult::Stopped),
         () = std::future::ready(()) => {}
     }
+    if let Some(attempt) = &node_attempt
+        && !restore::node_trial_owner_alive(base, pending, attempt)?
+    {
+        drop(lease);
+        drop(child);
+        return rollback("rolled-back", "node-ownership-lost");
+    }
     if !restore::commit_trial(base, pending, lease)? {
         return Ok(TrialResult::Retry);
     }
     // Once the selection is durable, a lost reply restarts the committed version.
+    let reply = async {
+        match &mut control {
+            PreparedChannel::Native(control) => control.send("committed", json!({})).await,
+            PreparedChannel::Node(channel) => channel.send(json!({"type":"committed", "updateId": pending.id})).await,
+        }
+    };
     let sent = tokio::select! {
         biased;
         _ = &mut stop => return Ok(TrialResult::Stopped),
-        reply = tokio::time::timeout(Duration::from_secs(5), control.send("committed", json!({}))) =>
+        reply = tokio::time::timeout(Duration::from_secs(5), reply) =>
             reply.is_ok_and(|result| result.is_ok()),
     };
     if let Ok(Some(selected)) = read_selection(base)
@@ -1171,7 +1285,11 @@ async fn activate_trial(
         eprintln!("[service-launcher] Could not discard the trial snapshot: {error}");
     }
     if sent {
-        Ok(TrialResult::Active(child))
+        let channel = match control {
+            PreparedChannel::Node(channel) => Some(channel),
+            PreparedChannel::Native(_) => None,
+        };
+        Ok(TrialResult::Active(child, channel))
     } else {
         Ok(TrialResult::Retry)
     }

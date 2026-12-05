@@ -107,6 +107,21 @@ if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}
         fs::write(dir.join(executable), "fixture candidate").unwrap();
         dir
     }
+
+    fn native_candidate(&self, version: &str, body: &str) {
+        let dir = self.base.join("runtime/standalone").join(version);
+        fs::create_dir_all(&dir).unwrap();
+        let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+        let source = self.root.path().join("candidate.rs");
+        fs::write(&source, format!(
+            r#"fn main() {{ eprintln!("T3CODE-STANDALONE-RUST/1/v{version}/END"); {body} }}"#,
+        )).unwrap();
+        assert!(Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(dir.join(executable))
+            .status().unwrap().success());
+    }
 }
 
 struct Launcher(Child);
@@ -367,7 +382,7 @@ fn launcher_preserves_an_unfinished_service_update_and_its_database() {
         assert!(String::from_utf8_lossy(&result.stderr).contains(message), "{result:?}");
         assert_eq!(fs::read_to_string(&selection).unwrap(), state);
         assert_eq!(fs::read_to_string(&database).unwrap(), "trial database contents");
-        assert!(!f.base.join("userdata").exists());
+        assert!(!f.base.join("userdata/statev2.sqlite").exists());
     };
     run("A service update is pending.");
     fs::remove_file(backup.join("database")).unwrap();
@@ -520,12 +535,13 @@ fn launcher_rolls_back_when_the_staged_candidate_is_missing_or_incomplete() {
 #[test]
 fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
     let f = Fixture::new();
-    fs::write(
-        f.node_candidate("2.0.0").join(".install-complete"),
-        "2.0.0\n",
-    )
-    .unwrap();
+    f.native_candidate("2.0.0", r#"
+        let home = std::path::PathBuf::from(std::env::var_os("T3CODE_HOME").unwrap());
+        std::fs::write(home.join("runtime/candidate-started"), "").unwrap();
+        loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
+    "#);
     let runtime = f.base.join("runtime");
+    let started = runtime.join("candidate-started");
     let selection = runtime.join("service-state.json");
     let backup = runtime.join("db-backup/fixture-trial");
     let staging = runtime.join("db-backup/fixture-trial.standalone-staging");
@@ -544,14 +560,15 @@ fn launcher_creates_one_snapshot_before_a_staged_update_trial() {
     fs::write(&selection, state.to_string()).unwrap();
 
     let run = || {
-        let result = f.run(&["__service-launcher"]);
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains("A service update is pending"), "{stderr}");
+        let mut launcher = launch(&f);
+        await_launch_within(&f, &mut launcher, Duration::from_secs(60), || started.is_file());
         assert_eq!(fs::read_to_string(&selection).unwrap(), state.to_string());
         assert_eq!(fs::read_to_string(backup.join("database")).unwrap(), "active database");
         assert_eq!(fs::read_to_string(backup.join("database-wal")).unwrap(), "active WAL");
         assert!(!backup.join("database-shm").exists());
         assert!(!staging.exists());
+        drop(launcher);
+        fs::remove_file(&started).unwrap();
     };
     run();
     fs::write(&database, "changed after the snapshot").unwrap();
@@ -716,19 +733,7 @@ fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
         drop(db);
         let (previous, target) = if fails { (current, "999.0.0") } else { ("0.0.1", current) };
         if fails {
-            let candidate = runtime.join("standalone").join(target);
-            fs::create_dir_all(&candidate).unwrap();
-            let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
-            let source = f.root.path().join("failed_trial.rs");
-            fs::write(
-                &source,
-                format!(r#"fn main() {{ eprintln!("T3CODE-STANDALONE-RUST/1/v{target}/END"); std::process::exit(17); }}"#),
-            ).unwrap();
-            assert!(Command::new("rustc")
-                .arg(&source)
-                .arg("-o")
-                .arg(candidate.join(executable))
-                .status().unwrap().success());
+            f.native_candidate(target, "std::process::exit(17);");
             fs::create_dir_all(&backup).unwrap();
             fs::copy(&database, backup.join("database")).unwrap();
             fs::write(backup.join(".trial-started"), "").unwrap();
@@ -762,6 +767,122 @@ fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
             assert_eq!(selected["update"]["status"], "committed");
         }
     }
+}
+
+#[test]
+fn launcher_commits_and_restarts_a_node_backed_candidate() {
+    let Ok(node) = Command::new("node").args(["-p", "process.execPath"]).output() else {
+        return;
+    };
+    if !node.status.success() {
+        return;
+    }
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    let selection = runtime.join("service-state.json");
+    let database = f.base.join("userdata/statev2.sqlite");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::write(&database, "fixture database").unwrap();
+    let candidate = runtime.join("versions/2.0.0");
+    fs::create_dir_all(&candidate).unwrap();
+    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    fs::copy(String::from_utf8_lossy(&node.stdout).trim(), candidate.join(executable)).unwrap();
+    let companion = if cfg!(windows) { "t3-native.exe" } else { "t3-native" };
+    let companion = candidate.join(companion);
+    fs::write(&companion, "fixture ownership helper").unwrap();
+    fs::write(candidate.join(".install-complete"), "2.0.0\n").unwrap();
+    fs::write(f.root.path().join("serve"), r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const base = process.env.T3CODE_HOME;
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+assert.equal(context.protocol, 3);
+assert.equal(context.childVersion, '2.0.0');
+assert.equal(context.update.id, 'node-trial');
+const publish = () => {
+  const selected = JSON.parse(fs.readFileSync(path.join(base, 'runtime/service-state.json'), 'utf8'));
+  assert.equal(selected.activeVersion, '2.0.0');
+  assert.equal(selected.update.status, 'committed');
+  fs.writeFileSync(path.join(base, 'userdata/server-runtime.json'), context.update.status);
+};
+if (context.update.status === 'pending') {
+  process.on('message', (message) => {
+    assert.deepEqual(message, { type: 'committed', updateId: 'node-trial' });
+    publish();
+  });
+  const competingWriter = path.join(base, 'runtime/competing-writer');
+  if (fs.existsSync(competingWriter)) {
+    fs.writeFileSync(context.update.dbPath, 'new data from a competing writer');
+  }
+  const ownership = spawn(process.env.T3CODE_RUST_OWNERSHIP,
+    ['__hold-ownership', path.join(base, 'userdata/server-owner.sqlite')],
+    { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
+  ownership.stdout.once('data', (data) => {
+    if (fs.existsSync(competingWriter)) {
+      assert.equal(data.toString().trim(), 'busy');
+      fs.writeFileSync(competingWriter, 'refused');
+      process.exit(78);
+    }
+    assert.equal(data.toString().trim(), 'held');
+    const prepare = () => process.send({type: 'prepared', updateId: 'node-trial'});
+    if (fs.existsSync(path.join(base, 'runtime/release-owner'))) {
+      ownership.once('exit', prepare);
+      ownership.stdin.end();
+    } else {
+      prepare();
+    }
+  });
+} else {
+  publish();
+}
+process.on('disconnect', () => process.exit(0));
+setInterval(() => {}, 1000);
+"#).unwrap();
+    let state = serde_json::json!({
+        "protocol": 4, "activeVersion": "1.0.0",
+        "update": { "id": "node-trial", "status": "pending", "dbPath": database,
+                    "fromVersion": "1.0.0", "targetVersion": "2.0.0" },
+    });
+    fs::write(&selection, state.to_string()).unwrap();
+    let record = f.base.join("userdata/server-runtime.json");
+    let mut launcher = launch(&f);
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || record.is_file());
+    assert_eq!(fs::read_to_string(&record).unwrap(), "pending");
+    drop(launcher);
+    fs::remove_file(&record).unwrap();
+    fs::remove_file(&companion).unwrap();
+
+    let mut restarted = launch(&f);
+    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || record.is_file());
+    assert_eq!(fs::read_to_string(&record).unwrap(), "committed");
+    drop(restarted);
+    fs::remove_file(&record).unwrap();
+    fs::write(&companion, "fixture ownership helper").unwrap();
+
+    fs::write(&selection, state.to_string()).unwrap();
+    let release_owner = runtime.join("release-owner");
+    fs::write(&release_owner, "ready").unwrap();
+    let mut abandoned = launch(&f);
+    await_launch_within(&f, &mut abandoned, Duration::from_secs(60), || {
+        fs::read_to_string(&selection).is_ok_and(|value| value.contains("node-ownership-lost"))
+    });
+    assert!(!record.exists());
+    drop(abandoned);
+    fs::remove_file(release_owner).unwrap();
+
+    fs::write(&selection, state.to_string()).unwrap();
+    let writer = runtime.join("competing-writer");
+    fs::write(&writer, "ready").unwrap();
+    let backup = runtime.join("db-backup/node-trial");
+    let mut refused = launch(&f);
+    await_launch_within(&f, &mut refused, Duration::from_secs(60), || {
+        fs::read_to_string(&writer).is_ok_and(|value| value == "refused") && !backup.exists()
+    });
+    assert_eq!(fs::read_to_string(selection).unwrap(), state.to_string());
+    assert_eq!(fs::read_to_string(database).unwrap(), "new data from a competing writer");
+    assert!(!record.exists());
 }
 
 #[test]
@@ -829,6 +950,7 @@ fn launcher_discards_only_the_selected_terminal_update_backup() {
             )
             .unwrap();
             update["dbPath"] = serde_json::json!(f.base.join("userdata/statev2.sqlite"));
+            fs::create_dir(backup.join("database-wal")).unwrap();
         }
         let state = serde_json::json!({"protocol": 4, "activeVersion": active, "update": update});
         fs::write(&selection, state.to_string()).unwrap();
@@ -836,7 +958,7 @@ fn launcher_discards_only_the_selected_terminal_update_backup() {
         let result = f.run(&["__service-launcher"]);
         let stderr = String::from_utf8_lossy(&result.stderr);
         if status == "pending" {
-            assert!(stderr.contains("A service update is pending"), "{stderr}");
+            assert!(stderr.contains("is not a regular file"), "{stderr}");
             assert!(backup.is_dir());
         } else {
             assert!(

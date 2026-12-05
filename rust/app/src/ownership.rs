@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) const NODE_OWNER_ATTEMPT: &str = "T3_STANDALONE_NODE_OWNER_ATTEMPT";
+
 pub(crate) fn busy(error: &Error) -> bool {
     error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
 }
@@ -202,6 +204,20 @@ pub fn run(file: &Path, probe: bool) -> ExitCode {
             }
             return ExitCode::FAILURE;
         }
+    };
+    let _node_attempt = match std::env::var_os(NODE_OWNER_ATTEMPT) {
+        None => None,
+        Some(attempt) => match crate::service_cli::authorize_node_ownership(file, &attempt) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                println!("busy");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("Could not admit staged Node runtime: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     let mut output = io::stdout().lock();
     if writeln!(output, "held")

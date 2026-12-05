@@ -283,36 +283,137 @@ pub(super) fn failure_reason(base: &Path, pending: &PendingUpdate) -> Result<Opt
     if crate::install_cli::pinned_service_candidate_exists(base, version)? {
         return Ok(None);
     }
-    let candidate = base.join("runtime/versions").join(version);
-    if node_candidate_installed(&candidate, version).map_err(|error| error.to_string())? {
+    if super::node::candidate(base, version)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
         return Ok(None);
     }
     Ok(Some("target-runtime-missing"))
 }
 
-fn node_candidate_installed(candidate: &Path, version: &str) -> io::Result<bool> {
-    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
-    let marker = candidate.join(".install-complete");
-    for path in [candidate.join(executable), marker.clone()] {
-        match fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+pub(super) fn preflight_node_trial(base: &Path, pending: &PendingUpdate) -> Result<bool> {
+    let state_dir = base.join("userdata");
+    let Some(_owner) = try_own_home(&state_dir).map_err(|error| error.to_string())? else {
+        return Ok(false);
+    };
+    validate_trial_snapshot(base, &state_dir, pending)?;
+    Ok(true)
+}
+
+pub(crate) fn authorize_node_ownership(
+    owner_path: &Path,
+    attempt: &std::ffi::OsStr,
+) -> Result<Option<fs::File>> {
+    let attempt = attempt
+        .to_str()
+        .filter(|attempt| uuid::Uuid::parse_str(attempt).is_ok())
+        .ok_or("Invalid Node trial ownership attempt")?;
+    let state_dir = owner_path
+        .parent()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "userdata"))
+        .filter(|_| {
+            owner_path
+                .file_name()
+                .is_some_and(|name| name == "server-owner.sqlite")
+        })
+        .ok_or("Invalid Node trial ownership path")?;
+    let base = state_dir.parent().ok_or("Missing T3 home")?;
+    let context: Value = serde_json::from_str(
+        &std::env::var(super::node::CONTEXT).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let pending = read_selection(base)?
+        .and_then(|state| state.pending)
+        .filter(|pending| {
+            context["update"]["id"] == pending.id
+                && context["update"]["status"] == "pending"
+                && context["childVersion"] == pending.target_version
+        })
+        .ok_or("The Node trial no longer matches the pending selection")?;
+    if !begin_trial(base, state_dir, &pending)? {
+        return Ok(None);
+    }
+    let marker = node_owner_marker(base, &pending, attempt);
+    let guard = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .map_err(|error| error.to_string())?;
+    guard.lock().map_err(|error| error.to_string())?;
+    Ok(Some(guard))
+}
+
+fn node_owner_marker(base: &Path, pending: &PendingUpdate, attempt: &str) -> PathBuf {
+    pending
+        .backup_dir(base)
+        .join(format!(".node-trial-owner-{attempt}"))
+}
+
+pub(super) fn node_trial_admitted(
+    base: &Path,
+    pending: &PendingUpdate,
+    attempt: &str,
+) -> Result<bool> {
+    node_owner_marker(base, pending, attempt)
+        .try_exists()
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn node_trial_owner_alive(
+    base: &Path,
+    pending: &PendingUpdate,
+    attempt: &str,
+) -> Result<bool> {
+    let marker = node_owner_marker(base, pending, attempt);
+    let guard = match fs::File::options().write(true).open(marker) {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    match guard.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn preserve_unadmitted_node_trial(
+    base: &Path,
+    pending: &PendingUpdate,
+    after_prepared: bool,
+) -> Result<()> {
+    let state_path = base.join("runtime/service-state.json");
+    let _selection = selection_lock::acquire(&state_path).map_err(|error| error.to_string())?;
+    if read_selection(base)?
+        .as_ref()
+        .and_then(|state| state.pending.as_ref())
+        != Some(pending)
+    {
+        return Ok(());
+    }
+    let state_dir = base.join("userdata");
+    let backup = pending.backup_dir(base);
+    if !after_prepared
+        && let Some(_owner) = try_own_home(&state_dir).map_err(|error| error.to_string())?
+    {
+        let files = trial_snapshot_files(base, &state_dir, pending)?;
+        if snapshot_matches_live(&files).map_err(|error| error.to_string())? {
+            return Ok(());
         }
     }
-    let contents = match fs::read_to_string(marker) {
-        Ok(contents) => contents,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    // Match JavaScript trim for the staged runtime's UTF-8 sentinel.
-    Ok(
-        contents.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
-            == version,
-    )
+    let expected = fs::canonicalize(base)
+        .map_err(|error| error.to_string())?
+        .join("runtime/db-backup")
+        .join(&pending.id);
+    if verified_backup_dir(&backup)
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        == Some(&expected)
+    {
+        write_install_file(&expected.join(RECOVERY_BLOCKED), b"")?;
+    }
+    Err("The Node candidate did not validate its snapshot under the ownership lock. The snapshot was preserved.".into())
 }
 
 pub(super) fn pending_failure(

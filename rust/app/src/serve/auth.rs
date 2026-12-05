@@ -733,6 +733,23 @@ mod tests {
             .to_owned();
         (dir, authority, token, sid)
     }
+    #[test]
+    fn a_listed_client_shows_legacy_scopes_and_every_permission() {
+        let (dir, a, _, sid) = paired();
+        let scopes = ["orchestration:read", "settings:write"].map(str::to_owned);
+        let (code, _) = issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
+        a.redeem(&code, None, None).unwrap();
+        let listed = a.clients(&sid).unwrap();
+        let client = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["sessionId"] != sid.as_str())
+            .unwrap();
+        // As the TypeScript server answers: older clients read `scopes`.
+        assert_eq!(client["scopes"], json!(["orchestration:read"]));
+        assert_eq!(client["permissions"], json!(scopes));
+    }
     fn expire_at(a: &Authority, sid: &str, ms: i64) {
         db(&a.path)
             .unwrap()
@@ -802,23 +819,5 @@ mod tests {
             )
             .unwrap();
         assert!(a.session(&token).is_err());
-    }
-
-    #[test]
-    fn a_listed_client_shows_legacy_scopes_and_every_permission() {
-        let (dir, a, _, sid) = paired();
-        let scopes = ["orchestration:read", "settings:write"].map(str::to_owned);
-        let (code, _) = issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
-        a.redeem(&code, None, None).unwrap();
-        let listed = a.clients(&sid).unwrap();
-        let client = listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["sessionId"] != sid.as_str())
-            .unwrap();
-        // As the TypeScript server answers: older clients read `scopes`.
-        assert_eq!(client["scopes"], json!(["orchestration:read"]));
-        assert_eq!(client["permissions"], json!(scopes));
     }
 }

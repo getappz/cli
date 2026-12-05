@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::cmp::Ordering;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -158,53 +157,10 @@ fn keeps_server(file: &Path, pid: i64) -> bool {
         return false;
     };
     runtime["pid"].as_f64() == Some(pid as f64)
-        && runtime["serverVersion"]
-            .as_str()
-            .is_some_and(|version| version_at_least(version, env!("CARGO_PKG_VERSION")))
-}
-
-fn version_at_least(version: &str, own_version: &str) -> bool {
-    let number = r"(?:0|[1-9][0-9]*)";
-    let identifier = format!(r"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)");
-    let exact = regex::Regex::new(&format!(
-        r"^{number}\.{number}\.{number}(?:-{identifier}(?:\.{identifier})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-    )).expect("valid service SemVer expression");
-    if !exact.is_match(version) {
-        return false;
-    }
-    fn parts(version: &str) -> (&str, Option<&str>) {
-        let version = version.split('+').next().unwrap_or(version);
-        version
-            .split_once('-')
-            .map_or((version, None), |(core, pre)| (core, Some(pre)))
-    }
-    let (core, pre) = parts(version);
-    let (own_core, own_pre) = parts(own_version);
-    let numeric = |left: &str, right: &str| (left.len(), left).cmp(&(right.len(), right));
-    // Exact numeric components cannot contain leading zeros, so lengths compare arbitrary-size values.
-    for (left, right) in core.split('.').zip(own_core.split('.')) {
-        if let order @ (Ordering::Less | Ordering::Greater) = numeric(left, right) {
-            return order.is_gt();
-        }
-    }
-    let (Some(pre), Some(own_pre)) = (pre, own_pre) else {
-        return pre.is_none();
-    };
-    for (left, right) in pre.split('.').zip(own_pre.split('.')) {
-        let order = match (
-            left.bytes().all(|b| b.is_ascii_digit()),
-            right.bytes().all(|b| b.is_ascii_digit()),
-        ) {
-            (true, true) => numeric(left, right),
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => left.cmp(right),
-        };
-        if order != Ordering::Equal {
-            return order.is_gt();
-        }
-    }
-    pre.split('.').count() >= own_pre.split('.').count()
+        && runtime["serverVersion"].as_str().is_some_and(|version| {
+            crate::service_version::is_exact(version)
+                && !crate::service_version::compare(version, env!("CARGO_PKG_VERSION")).is_lt()
+        })
 }
 
 fn wait_ready(port: u16, timeout_ms: u64, probe_timeout_ms: u64) -> ExitCode {

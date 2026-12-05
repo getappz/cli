@@ -6,19 +6,18 @@ use std::{
 
 pub(super) const MINIMUM: u64 = 64 * 1024 * 1024;
 
-pub(super) fn blocker(base: &Path) -> Option<u64> {
+pub(super) fn blocker(base: &Path, database: Option<&Path>) -> Option<u64> {
     let base = std::path::absolute(base).ok()?;
-    blocker_with(
-        &base,
-        &base.join("userdata/statev2.sqlite"),
-        available_bytes,
-    )
+    let database = database
+        .and_then(|path| std::path::absolute(path).ok())
+        .unwrap_or_else(|| base.join("userdata/statev2.sqlite"));
+    blocker_with(&base, &database, available_bytes)
 }
 
-pub(super) async fn wait_for_space(base: &Path) {
+pub(super) async fn wait_for_space(base: &Path, database: Option<&Path>) {
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
-        if blocker(base).is_none() {
+        if blocker(base, database).is_none() {
             return;
         }
     }

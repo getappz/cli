@@ -1,0 +1,180 @@
+use crate::service_version::{compare, is_exact};
+use serde_json::Value;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub version: String,
+    pub pending: Option<PendingUpdate>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingUpdate {
+    pub id: String,
+    pub database: PathBuf,
+}
+
+impl PendingUpdate {
+    pub(crate) fn check_restore_marker(&self, base: &Path) -> Result<(), String> {
+        let marker = base
+            .join("runtime/db-backup")
+            .join(&self.id)
+            .join(".restore-pending");
+        if marker
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", marker.display()))?
+        {
+            return Err(format!(
+                "The staged database restore for update {} must finish before the service can start.",
+                self.id,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn parse(text: &str) -> Result<Selection, String> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|state| decode(&state))
+        .ok_or_else(|| "Service state is invalid or unsupported.".into())
+}
+
+pub(crate) fn read_selection(base: &Path) -> Result<Option<Selection>, String> {
+    crate::service_cli::read(&base.join("runtime/service-state.json"))?
+        .as_deref()
+        .map(parse)
+        .transpose()
+}
+
+pub(crate) fn guard_database(base: &Path) -> Result<(), String> {
+    let Some(text) = crate::service_cli::read(&base.join("runtime/service-state.json"))? else {
+        return Ok(());
+    };
+    let Ok(state) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    if state.pointer("/update/status").and_then(Value::as_str) != Some("pending") {
+        return Ok(());
+    }
+    if let Some(pending) = decode(&state).and_then(|state| state.pending) {
+        pending.check_restore_marker(base)?;
+    }
+    Err("A service update is pending.".into())
+}
+
+fn decode(state: &Value) -> Option<Selection> {
+    let state = state.as_object()?;
+    let version = state
+        .get("activeVersion")?
+        .as_str()
+        .filter(|version| is_exact(version))?;
+    let mut selection = Selection {
+        version: version.to_owned(),
+        pending: None,
+    };
+    match state.get("protocol")?.as_f64()? {
+        2.0 if state.len() == 2 => return Some(selection),
+        3.0 | 4.0 => {}
+        _ => return None,
+    }
+    if let Some(update) = state.get("update") {
+        let id = update["id"].as_str().filter(|id| !id.trim().is_empty())?;
+        let from = update["fromVersion"]
+            .as_str()
+            .filter(|version| is_exact(version))?;
+        let to = update["targetVersion"]
+            .as_str()
+            .filter(|version| is_exact(version))?;
+        if !compare(to, from).is_gt() {
+            return None;
+        }
+        match update["status"].as_str()? {
+            "pending" if from == version => {
+                // Pending IDs become directory names under runtime/db-backup.
+                if id.contains(['/', '\\', ':', '\0'])
+                    || !matches!(
+                        Path::new(id).components().next(),
+                        Some(Component::Normal(_))
+                    )
+                {
+                    return None;
+                }
+                let database = update["dbPath"]
+                    .as_str()
+                    .filter(|path| !path.trim().is_empty())?;
+                selection.pending = Some(PendingUpdate {
+                    id: id.to_owned(),
+                    database: database.into(),
+                });
+            }
+            "committed" if to == version && valid_reason(update) => {}
+            "rolled-back" | "failed" if from == version && valid_reason(update) => {}
+            _ => return None,
+        }
+    }
+    Some(selection)
+}
+
+fn valid_reason(update: &Value) -> bool {
+    update.get("reason").is_none_or(|reason| {
+        reason
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_pending_database_from_supported_protocols() {
+        for protocol in [3, 4] {
+            let selection = decode(&json!({
+                "protocol": protocol,
+                "activeVersion": "0.1.13-preview.20261205.3",
+                "update": {
+                    "status": "pending", "id": "test-update", "dbPath": "database.sqlite",
+                    "fromVersion": "0.1.13-preview.20261205.3", "targetVersion": "0.1.13",
+                },
+            }))
+            .unwrap();
+            assert_eq!(selection.version, "0.1.13-preview.20261205.3");
+            assert_eq!(
+                selection.pending,
+                Some(PendingUpdate {
+                    id: "test-update".into(),
+                    database: "database.sqlite".into()
+                }),
+            );
+        }
+        assert!(decode(&json!({"protocol": 2, "activeVersion": "0.1.13"})).is_some());
+        assert!(
+            decode(&json!({"protocol": 2, "activeVersion": "0.1.13", "extra": true})).is_none()
+        );
+        assert!(decode(&json!({"protocol": 5, "activeVersion": "0.1.13"})).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_pending_and_inconsistent_terminal_records() {
+        let state = |status, active, target, id, db| {
+            json!({
+                "protocol": 4, "activeVersion": active,
+                "update": {"status": status, "id": id, "dbPath": db,
+                           "fromVersion": "0.1.13", "targetVersion": target},
+            })
+        };
+        assert!(decode(&state("pending", "0.1.14", "0.1.14", "update", "db")).is_none());
+        assert!(decode(&state("pending", "0.1.13", "0.1.13+build", "update", "db")).is_none());
+        assert!(decode(&state("pending", "0.1.13", "0.1.14", "../update", "db")).is_none());
+        assert!(decode(&state("pending", "0.1.13", "0.1.14", "update", "  ")).is_none());
+        assert!(decode(&state("committed", "0.1.13", "0.1.14", "update", "db")).is_none());
+        for status in ["rolled-back", "failed"] {
+            assert!(decode(&state(status, "0.1.14", "0.1.14", "update", "db")).is_none());
+            assert!(decode(&state(status, "0.1.13", "0.1.14", "update", "db")).is_some());
+        }
+        assert!(decode(&state("committed", "0.1.14", "0.1.14", "update", "db")).is_some());
+    }
+}

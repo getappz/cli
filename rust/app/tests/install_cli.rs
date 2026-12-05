@@ -294,6 +294,14 @@ fn service_activation_rolls_back_a_failed_restart_and_can_defer_until_restart() 
     fs::write(&login, "#!/bin/sh\necho yes\n").unwrap();
     fs::set_permissions(login, fs::Permissions::from_mode(0o755)).unwrap();
     success(f.run(&["service", "install"]));
+    let state = f.home.join("runtime/service-state.json");
+    let installed = serde_json::json!({
+        "protocol": 4, "activeVersion": VERSION,
+        "update": {"id": "previous-update", "status": "committed",
+                   "fromVersion": "0.0.1", "targetVersion": VERSION},
+    });
+    fs::write(&state, installed.to_string()).unwrap();
+    let selected = || serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap();
     let v = "9.4.0";
     let (file, archive) = release_archive(&f, v, true);
     let hash = format!("{:x}", Sha256::digest(&archive));
@@ -313,11 +321,7 @@ fn service_activation_rolls_back_a_failed_restart_and_can_defer_until_restart() 
         .unwrap();
     task.join().unwrap();
     assert!(!o.status.success());
-    let state = f.home.join("runtime/service-state.json");
-    let active = || {
-        serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap()["activeVersion"].clone()
-    };
-    assert_eq!(active(), VERSION);
+    assert_eq!(selected(), installed);
     assert_eq!(fs::read_link(f.bin.join(LINK)).unwrap(), f.image(VERSION));
     success(
         f.cmd()
@@ -327,8 +331,9 @@ fn service_activation_rolls_back_a_failed_restart_and_can_defer_until_restart() 
             .output()
             .unwrap(),
     );
-    assert_eq!(active(), v);
+    assert_eq!(selected(), serde_json::json!({"protocol": 4, "activeVersion": v}));
     let out = f.run(&["__service-launcher", "--base-dir", f.home.to_str().unwrap()]);
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Active child exited unexpectedly (0)."));
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), v);
 }

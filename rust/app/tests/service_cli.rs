@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Fixture {
@@ -134,6 +134,17 @@ fn await_launch(f: &Fixture, launcher: &mut Launcher, condition: impl Fn() -> bo
     }
 }
 
+fn await_exit(launcher: &mut Launcher) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = launcher.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "launcher did not stop");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn launcher_holds_serving_lock_until_shutdown() {
     let f = Fixture::new();
@@ -162,15 +173,7 @@ fn launcher_holds_serving_lock_until_shutdown() {
             unsafe { libc::kill(launcher.0.id() as i32, libc::SIGTERM) },
             0
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = launcher.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "launcher did not stop");
-            std::thread::sleep(Duration::from_millis(25));
-        };
-        assert!(status.success());
+        assert!(await_exit(&mut launcher).success());
         assert!(!runtime.exists());
     }
     #[cfg(windows)]
@@ -200,6 +203,52 @@ fn launcher_releases_serving_lock_when_another_server_owns_the_home() {
     lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
     assert!(launcher.0.try_wait().unwrap().is_none());
     assert!(!userdata.join("server-runtime.json").exists());
+}
+
+#[test]
+fn launcher_preserves_an_unfinished_service_update_and_its_database() {
+    let f = Fixture::new();
+    let selection = f.base.join("runtime/service-state.json");
+    let database = f.base.join("data/statev2.sqlite");
+    fs::create_dir_all(selection.parent().unwrap()).unwrap();
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::write(&database, "trial database contents").unwrap();
+    let state = serde_json::json!({
+        "protocol": 4, "activeVersion": env!("CARGO_PKG_VERSION"),
+        "update": { "id": "fixture-trial", "status": "pending", "dbPath": database,
+                    "fromVersion": env!("CARGO_PKG_VERSION"), "targetVersion": "999.0.0" },
+    })
+    .to_string();
+    fs::write(&selection, &state).unwrap();
+    let run = |message: &str| {
+        let result = f.run(&["__service-launcher"]);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(message), "{result:?}");
+        assert_eq!(fs::read_to_string(&selection).unwrap(), state);
+        assert_eq!(fs::read_to_string(&database).unwrap(), "trial database contents");
+        assert!(!f.base.join("userdata").exists());
+    };
+    run("A service update is pending.");
+    let backup = f.base.join("runtime/db-backup/fixture-trial");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join(".restore-pending"), "").unwrap();
+    run("The staged database restore for update fixture-trial must finish");
+
+    let service_log = f.root.path().join("service.log");
+    let logged = f.run(&["__service-launcher", "--log-file", service_log.to_str().unwrap()]);
+    assert_eq!(logged.status.code(), Some(1), "{logged:?}");
+    assert!(fs::read_to_string(service_log).unwrap().contains("[service-launcher] The staged database restore"));
+
+    let direct_log = f.root.path().join("direct.log");
+    let mut direct = Launcher(f.cmd()
+        .args(["serve", "--no-browser"])
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&direct_log).unwrap())
+        .spawn().unwrap());
+    assert_eq!(await_exit(&mut direct).code(), Some(1));
+    assert!(fs::read_to_string(direct_log).unwrap().contains("The staged database restore"));
+    assert!(!f.base.join("userdata/statev2.sqlite").exists());
+    assert_eq!(fs::read_to_string(&database).unwrap(), "trial database contents");
 }
 
 #[test]

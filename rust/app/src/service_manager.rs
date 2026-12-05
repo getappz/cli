@@ -1,4 +1,5 @@
 use super::{Options, Result, Status, VERSION, env_entries, hint, read};
+use crate::service_state::{guard_database, read_selection};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -411,14 +412,14 @@ pub(super) fn change_version(
             crate::install_cli::pinned_service_binary(&s.base, v)?;
             let path = s.base.join("runtime/service-state.json");
             let old = fs::read(&path).map_err(|e| e.to_string())?;
-            let mut state: Value = serde_json::from_slice(&old).map_err(|e| e.to_string())?;
+            let state: Value = serde_json::from_slice(&old).map_err(|e| e.to_string())?;
             if state
                 .pointer("/update/status")
                 .is_some_and(|v| v == "pending")
             {
                 return Err("A service update is pending.".into());
             }
-            state["activeVersion"] = json!(v);
+            let state = json!({"protocol": 4, "activeVersion": v});
             write(
                 &path,
                 &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,
@@ -531,20 +532,15 @@ pub(super) fn launch(args: &[OsString]) -> Result<ExitCode> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    runtime.block_on(supervise(&base, log.as_deref(), unit))
-}
-
-fn selected_version(base: &Path) -> Result<Option<String>> {
-    let Some(text) = read(&base.join("runtime/service-state.json"))? else {
-        return Ok(None);
-    };
-    let state: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    Ok(Some(
-        state["activeVersion"]
-            .as_str()
-            .ok_or("Missing active service version")?
-            .to_owned(),
-    ))
+    let log = log
+        .map(|path| OpenOptions::new().create(true).append(true).open(path))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(supervise(&base, log.as_ref(), unit));
+    if let (Err(error), Some(mut log)) = (&result, log.as_ref()) {
+        let _ = writeln!(log, "[service-launcher] {error}");
+    }
+    result
 }
 
 fn service_command(
@@ -589,18 +585,14 @@ fn service_command(
 
 async fn supervise(
     base: &Path,
-    log_path: Option<&Path>,
+    log: Option<&fs::File>,
     unit: Option<&OsString>,
 ) -> Result<ExitCode> {
     use crate::{ownership, provider_run::Tree};
 
-    let log = log_path
-        .map(|path| OpenOptions::new().create(true).append(true).open(path))
-        .transpose()
-        .map_err(|error| error.to_string())?;
     let log_state = |line: &str| {
         let mut stderr = std::io::stderr().lock();
-        let mut file = log.as_ref();
+        let mut file = log;
         let writer: &mut dyn Write = match file.as_mut() {
             Some(file) => file,
             None => &mut stderr,
@@ -612,7 +604,7 @@ async fn supervise(
     let stop = launcher_shutdown();
     tokio::pin!(stop);
     // A low-disk retry keeps its version even if an update selects a later restart.
-    let mut version = selected_version(base)?;
+    let mut selection = read_selection(base)?;
     let mut serving = None;
     let mut child_failure = None;
     loop {
@@ -628,7 +620,12 @@ async fn supervise(
                 .ok()
                 .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
         }
-        if let Some(available) = space::blocker(base) {
+        let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
+        if let Some(pending) = pending {
+            pending.check_restore_marker(base)?;
+        }
+        let database = pending.map(|pending| pending.database.as_path());
+        if let Some(available) = space::blocker(base, database) {
             drop(serving.take());
             log_state(&format!(
                 "T3 Code needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
@@ -637,7 +634,7 @@ async fn supervise(
             tokio::select! {
                 biased;
                 _ = &mut stop => return Ok(ExitCode::SUCCESS),
-                () = space::wait_for_space(base) => {}
+                () = space::wait_for_space(base, database) => {}
             }
             child_failure = None;
             continue;
@@ -645,7 +642,10 @@ async fn supervise(
         if let Some(error) = child_failure {
             return Err(error);
         }
-        let mut command = service_command(base, version.as_deref(), log.as_ref(), unit)?;
+        // A trial may have migrated the database before recording its outcome.
+        guard_database(base)?;
+        let version = selection.as_ref().map(|state| state.version.as_str());
+        let mut command = service_command(base, version, log, unit)?;
         let mut child = Tree::new(&mut command).map_err(|error| error.to_string())?;
         let status = tokio::select! {
             biased;
@@ -675,7 +675,7 @@ async fn supervise(
             () = wait_for_free_home(&state_dir) => {}
         }
         log_state("The T3 home is free again. Starting the server.");
-        version = selected_version(base)?;
+        selection = read_selection(base)?;
     }
 }
 

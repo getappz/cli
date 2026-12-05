@@ -15,7 +15,7 @@ type Result<T> = std::result::Result<T, String>;
 #[path = "service_manager.rs"]
 mod manager;
 
-fn read(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read(path: &Path) -> Result<Option<String>> {
     match fs::read(path) {
         Ok(bytes) if bytes.starts_with(&[255, 254]) => Ok(Some(String::from_utf16_lossy(
             &bytes[2..]

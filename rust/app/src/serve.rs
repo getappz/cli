@@ -644,6 +644,11 @@ pub(crate) async fn shutdown() {
 async fn run(config: Config) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
+    if dir.file_name().is_some_and(|name| name == "userdata")
+        && let Some(base) = dir.parent()
+    {
+        crate::service_state::guard_database(base)?;
+    }
     if crate::ownership::legacy_server_running(&dir) {
         return Err(StateDirOwned(dir).into());
     }

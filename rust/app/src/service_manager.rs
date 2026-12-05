@@ -14,6 +14,10 @@ mod space;
 #[path = "service_selection_lock.rs"]
 mod selection_lock;
 
+const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
+const WINDOWS_LAUNCHER_PID: &str = "T3_BOOT_WINDOWS_LAUNCHER_PID";
+const WINDOWS_RESTART_REQUEST: &str = "runtime/.windows-restart-request";
+
 fn prepare_write(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().ok_or("Missing service directory")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -209,7 +213,7 @@ fn command(action: &str, unit: &Path) -> Result<()> {
             let ctl = system32("schtasks.exe");
             let name = task_name();
             match action {
-                "install" => {
+                "install" | "restart-prepare" => {
                     call(
                         &ctl,
                         &[
@@ -221,8 +225,11 @@ fn command(action: &str, unit: &Path) -> Result<()> {
                             "/F",
                         ],
                     )?;
-                    let _ = call(&ctl, &["/End", "/TN", &name]);
-                    call(&ctl, &["/Run", "/TN", &name])
+                    if action == "restart-prepare" {
+                        Ok(())
+                    } else {
+                        end_and_run_windows_task(&ctl, &name)
+                    }
                 }
                 "maintenance-stop" => {
                     call(&ctl, &["/Change", "/TN", &name, "/Disable"])?;
@@ -232,10 +239,7 @@ fn command(action: &str, unit: &Path) -> Result<()> {
                     call(&ctl, &["/Change", "/TN", &name, "/Enable"])?;
                     call(&ctl, &["/Run", "/TN", &name])
                 }
-                "restart" => {
-                    let _ = call(&ctl, &["/End", "/TN", &name]);
-                    call(&ctl, &["/Run", "/TN", &name])
-                }
+                "restart" => end_and_run_windows_task(&ctl, &name),
                 "uninstall" => {
                     let _ = call(&ctl, &["/End", "/TN", &name]);
                     call(&ctl, &["/Delete", "/TN", &name, "/F"])
@@ -246,6 +250,11 @@ fn command(action: &str, unit: &Path) -> Result<()> {
         }
         _ => Err("Background service unavailable.".into()),
     }
+}
+
+fn end_and_run_windows_task(scheduler: &Path, task: &str) -> Result<()> {
+    let _ = call(scheduler, &["/End", "/TN", task]);
+    call(scheduler, &["/Run", "/TN", task])
 }
 
 fn restart_systemd(queued: bool) -> Result<()> {
@@ -272,6 +281,52 @@ fn restart_systemd(queued: bool) -> Result<()> {
         // Try to bring the stopped service back even if refreshing its definition failed.
         reset_failed();
         let _ = systemctl(&["--user", "restart", UNIT]);
+    }
+    result
+}
+
+fn restart_windows(base: &Path, unit: &Path) -> Result<()> {
+    use crate::ownership;
+
+    let scheduler = system32("schtasks.exe");
+    let task = task_name();
+    let xml = unit.to_str().ok_or("Invalid task path")?;
+    {
+        let _unit = selection_lock::acquire(unit).map_err(|error| error.to_string())?;
+        if let Err(error) = call(&scheduler, &["/Change", "/TN", &task, "/DISABLE"]) {
+            let absent = Command::new(&scheduler)
+                .args(["/Query", "/TN", &task, "/HRESULT"])
+                .output()
+                .is_ok_and(|out| out.status.code().map(|code| code as u32) == Some(0x80070002));
+            if !absent {
+                return Err(error);
+            }
+        }
+    }
+    // Ending the scheduled task can return before the console and launcher exit.
+    let _ = call(&scheduler, &["/End", "/TN", &task]);
+    let path = launcher_lock_path(base);
+    let start = std::time::Instant::now();
+    while path
+        .try_exists()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+    {
+        match ownership::acquire(&path, Duration::ZERO) {
+            Ok(_) => break,
+            Err(error) if !ownership::busy(&error) => {
+                return Err(format!("{}: {error}", path.display()));
+            }
+            Err(_) if start.elapsed() >= Duration::from_secs(120) => {
+                return Err("Timed out waiting for the T3 Code service launcher to stop.".into());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let run = || call(&scheduler, &["/Run", "/TN", &task]);
+    let result = call(&scheduler, &["/Create", "/XML", xml, "/TN", &task, "/F"])
+        .and_then(|()| run());
+    if result.is_err() {
+        let _ = call(&scheduler, &["/Change", "/TN", &task, "/ENABLE"]).and_then(|()| run());
     }
     result
 }
@@ -430,6 +485,15 @@ pub(super) fn running(_unit: &Path) -> bool {
 pub(super) fn change(action: &str, s: &Status, opts: &Options) -> Result<()> {
     change_version(action, s, opts, None)
 }
+
+fn service_operation_lock(unit: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(unit.with_extension("t3-lock"))
+}
+
 pub(super) fn change_version(
     action: &str,
     s: &Status,
@@ -438,12 +502,7 @@ pub(super) fn change_version(
 ) -> Result<()> {
     let unit = s.unit.as_deref().ok_or("Background service unavailable.")?;
     fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(unit.with_extension("t3-lock"))
-        .map_err(|e| e.to_string())?;
+    let lock = service_operation_lock(unit).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Another service operation is in progress.")?;
     let refreshed = Status::load(opts.base.as_deref())?;
@@ -520,11 +579,30 @@ pub(super) fn change_version(
             }
         }
         "restart" => {
-            let queued = cfg!(target_os = "linux")
-                && std::env::var_os("T3_BOOT_SERVICE_UNIT").as_deref()
-                    == Some(std::ffi::OsStr::new("t3code.service"));
+            let service_unit = std::env::var_os("T3_BOOT_SERVICE_UNIT");
+            let queued = service_unit.as_deref().is_some_and(|unit| {
+                (cfg!(target_os = "linux") && unit == "t3code.service")
+                    || (cfg!(windows) && unit == WINDOWS_SERVICE_UNIT)
+            });
             if cfg!(target_os = "linux") {
                 restart_systemd(queued)?;
+            } else if cfg!(windows) {
+                if queued {
+                    command("restart-prepare", unit)?;
+                    if let Some(pid) = std::env::var(WINDOWS_LAUNCHER_PID)
+                        .ok()
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                    {
+                        write(
+                            &refreshed.base.join(WINDOWS_RESTART_REQUEST),
+                            pid.to_string().as_bytes(),
+                        )?;
+                    } else {
+                        command("restart", unit)?;
+                    }
+                } else {
+                    restart_windows(&refreshed.base, unit)?;
+                }
             } else {
                 command("restart", unit)?;
             }
@@ -635,6 +713,9 @@ fn service_command(
     if let Some(unit) = unit {
         cmd.env("T3_BOOT_SERVICE_UNIT", unit);
     }
+    if cfg!(windows) && unit.is_some_and(|unit| unit == WINDOWS_SERVICE_UNIT) {
+        cmd.env(WINDOWS_LAUNCHER_PID, std::process::id().to_string());
+    }
     if !vars.contains_key("T3CODE_HOST")
         && std::env::var_os("T3CODE_HOST").is_none()
         && vars.get("T3CODE_LAN").map_or_else(
@@ -675,13 +756,17 @@ fn clear_restart_pending(base: &Path, marker: &Path, started: &Selection) -> Res
     Ok(())
 }
 
+fn launcher_lock_path(base: &Path) -> PathBuf {
+    base.join("runtime/service-launcher.lock")
+}
+
 #[cfg(windows)]
 async fn acquire_launcher_lock(base: &Path) -> Result<rusqlite::Connection> {
     use crate::ownership;
 
     let runtime = base.join("runtime");
     fs::create_dir_all(&runtime).map_err(|error| format!("{}: {error}", runtime.display()))?;
-    let path = runtime.join("service-launcher.lock");
+    let path = launcher_lock_path(base);
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -725,6 +810,14 @@ async fn supervise(
         _ = &mut stop => return Ok(ExitCode::SUCCESS),
         lock = acquire_launcher_lock(base) => lock?,
     };
+    let restart_request = base.join(WINDOWS_RESTART_REQUEST);
+    let accepts_restart = cfg!(windows) && unit.is_some_and(|unit| unit == WINDOWS_SERVICE_UNIT);
+    if accepts_restart {
+        // Discard a request left by an interrupted launcher before accepting new requests.
+        let _ = fs::remove_file(&restart_request);
+    }
+    let restart = wait_for_windows_restart(base, &restart_request, accepts_restart);
+    tokio::pin!(restart);
     // A low-disk retry keeps its version even if an update selects a later restart.
     let mut selection = read_selection(base)?;
     let mut recovering = true;
@@ -780,6 +873,11 @@ async fn supervise(
         let mut child = Tree::new(&mut command).map_err(|error| error.to_string())?;
         let status = tokio::select! {
             biased;
+            _operation = &mut restart => {
+                // Keep the child job alive until Task Scheduler accepts the replacement.
+                end_and_run_windows_task(&system32("schtasks.exe"), &task_name())?;
+                return Ok(ExitCode::SUCCESS);
+            }
             _ = &mut stop => {
                 #[cfg(unix)]
                 {
@@ -807,6 +905,27 @@ async fn supervise(
         }
         log_state("The T3 home is free again. Starting the server.");
         selection = read_selection(base)?;
+    }
+}
+
+async fn wait_for_windows_restart(base: &Path, request: &Path, enabled: bool) -> fs::File {
+    let (Some(base), Some(unit)) = (base.to_str(), super::unit_path().filter(|_| enabled)) else {
+        return std::future::pending().await;
+    };
+    let pid = std::process::id().to_string();
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if read(request).is_ok_and(|contents| contents.as_deref() == Some(pid.as_str()))
+            && let Ok(lock) = service_operation_lock(&unit)
+            && lock.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(request);
+            if Status::load(Some(base))
+                .is_ok_and(|status| status.owner.is_some() && status.other().is_none())
+            {
+                return lock;
+            }
+        }
     }
 }
 
@@ -1058,12 +1177,7 @@ pub(super) fn with_stopped(base: &Path, operation: impl FnOnce() -> Result<()>) 
         return operation();
     }
     let unit = s.unit.as_deref().ok_or("Missing service definition")?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(unit.with_extension("t3-lock"))
-        .map_err(|e| e.to_string())?;
+    let lock = service_operation_lock(unit).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Another service operation is in progress.")?;
     let s = Status::load(Some(base))?;

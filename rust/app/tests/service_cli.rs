@@ -460,6 +460,164 @@ fn lifecycle_only_invokes_an_isolated_fake_manager_and_refuses_a_foreign_home() 
 }
 
 #[test]
+#[cfg(windows)]
+fn task_scheduler_restart_waits_for_launcher_exit_before_registering() {
+    let f = Fixture::new();
+    f.manager();
+    assert!(f.run(&["service", "install"]).status.success());
+    let calls = f.root.path().join("calls");
+    fs::write(&calls, "").unwrap();
+    let lock = rusqlite::Connection::open(f.base.join("runtime/service-launcher.lock")).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let stderr = f.root.path().join("launcher-stderr");
+    let mut restart = Launcher(
+        f.cmd()
+            .args(["service", "restart"])
+            .env_remove("T3_BOOT_SERVICE_UNIT")
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    await_launch(&f, &mut restart, || {
+        fs::read_to_string(&calls).unwrap().contains("/End /TN")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let stopping = fs::read_to_string(&calls).unwrap();
+    assert!(
+        stopping.starts_with("/Change /TN t3code-T3-fixture /DISABLE\n/End /TN"),
+        "{stopping}"
+    );
+    assert!(!stopping.contains("/Create") && !stopping.contains("/Run"), "{stopping}");
+    assert!(restart.0.try_wait().unwrap().is_none());
+
+    drop(lock);
+    assert!(
+        await_exit(&mut restart).success(),
+        "{}",
+        fs::read_to_string(stderr).unwrap()
+    );
+    let activated = fs::read_to_string(&calls).unwrap();
+    let mut activation = activated.lines().skip(2);
+    let registered = activation
+        .next()
+        .and_then(|line| line.strip_prefix("/Create /XML "))
+        .and_then(|args| args.strip_suffix(" /TN t3code-T3-fixture /F"))
+        .unwrap_or_else(|| panic!("{activated}"));
+    assert_eq!(
+        fs::canonicalize(registered).unwrap(),
+        fs::canonicalize(f.unit()).unwrap()
+    );
+    assert_eq!(activation.next(), Some("/Run /TN t3code-T3-fixture"));
+    assert_eq!(activation.next(), None);
+
+    fs::write(&calls, "").unwrap();
+    let failed = f
+        .cmd()
+        .args(["service", "restart"])
+        .env_remove("T3_BOOT_SERVICE_UNIT")
+        .env("T3_TEST_FAIL", "/Create")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let fallback = fs::read_to_string(calls).unwrap();
+    assert!(
+        fallback.ends_with("/Change /TN t3code-T3-fixture /ENABLE\n/Run /TN t3code-T3-fixture\n"),
+        "{fallback}"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn task_scheduler_queues_restart_from_inside_the_service() {
+    let f = Fixture::new();
+    f.manager();
+    assert!(f.run(&["service", "install"]).status.success());
+    let calls = f.root.path().join("calls");
+    fs::write(&calls, "").unwrap();
+    let lock = rusqlite::Connection::open(f.base.join("runtime/service-launcher.lock")).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let restart = |fail_registration| {
+        let mut cmd = f.cmd();
+        cmd.args(["service", "restart"])
+            .env("T3_BOOT_SERVICE_UNIT", "t3code-task.xml")
+            .env_remove("T3_BOOT_WINDOWS_LAUNCHER_PID");
+        if fail_registration {
+            cmd.env("T3_TEST_FAIL", "/Create");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(!restart(true).status.success());
+    let failed = fs::read_to_string(&calls).unwrap();
+    assert!(failed.starts_with("/Create "), "{failed}");
+    assert_eq!(failed.lines().count(), 1, "{failed}");
+
+    fs::write(&calls, "").unwrap();
+    let output = restart(false);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Queued a restart"));
+    let activated = fs::read_to_string(calls).unwrap();
+    assert!(activated.starts_with("/Create "), "{activated}");
+    assert_eq!(
+        activated.lines().skip(1).collect::<Vec<_>>(),
+        ["/End /TN t3code-T3-fixture", "/Run /TN t3code-T3-fixture"]
+    );
+    drop(lock);
+}
+
+#[test]
+#[cfg(windows)]
+fn task_scheduler_handoff_runs_from_the_launcher() {
+    let f = Fixture::new();
+    f.manager();
+    assert!(f.run(&["service", "install"]).status.success());
+    fs::write(
+        f.base.join("service.env"),
+        format!("SystemRoot={}\n", std::env::var("SystemRoot").unwrap()),
+    )
+    .unwrap();
+    let calls = f.root.path().join("calls");
+    fs::write(&calls, "").unwrap();
+    let stderr = f.root.path().join("launcher-stderr");
+    let mut launcher = Launcher(
+        f.cmd()
+            .args(["__service-launcher", "--service-unit", "t3code-task.xml"])
+            .env("T3CODE_HOST", "127.0.0.1")
+            .env_remove("T3CODE_PORT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    await_launch(&f, &mut launcher, || {
+        f.base.join("userdata/server-runtime.json").exists()
+    });
+
+    let output = f
+        .cmd()
+        .args(["service", "restart"])
+        .env("T3_BOOT_SERVICE_UNIT", "t3code-task.xml")
+        .env("T3_BOOT_WINDOWS_LAUNCHER_PID", launcher.0.id().to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Queued a restart"));
+    assert!(
+        await_exit(&mut launcher).success(),
+        "{}",
+        fs::read_to_string(stderr).unwrap()
+    );
+    let activated = fs::read_to_string(calls).unwrap();
+    assert!(activated.starts_with("/Create "), "{activated}");
+    assert_eq!(
+        activated.lines().skip(1).collect::<Vec<_>>(),
+        ["/End /TN t3code-T3-fixture", "/Run /TN t3code-T3-fixture"]
+    );
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service() {
     let f = Fixture::new();

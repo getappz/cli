@@ -214,6 +214,45 @@ fn launcher_releases_serving_lock_when_another_server_owns_the_home() {
     lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
     assert!(launcher.0.try_wait().unwrap().is_none());
     assert!(!userdata.join("server-runtime.json").exists());
+    #[cfg(windows)]
+    {
+        let lifetime_path = f.base.join("runtime/service-launcher.lock");
+        assert!(lifetime_path.is_file());
+        let lifetime = rusqlite::Connection::open(lifetime_path).unwrap();
+        lifetime.busy_timeout(Duration::ZERO).unwrap();
+        assert_eq!(
+            lifetime.execute_batch("BEGIN EXCLUSIVE").unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+        );
+        drop(launcher);
+        lifetime.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn launcher_waits_for_the_previous_launcher_before_reading_the_selection() {
+    let f = Fixture::new();
+    let runtime = f.base.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let previous = rusqlite::Connection::open(runtime.join("service-launcher.lock")).unwrap();
+    previous.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let selection = runtime.join("service-state.json");
+    fs::write(&selection, r#"{"protocol":4,"activeVersion":"1.0.0"}"#).unwrap();
+    let marker = runtime.join(".restart-pending");
+    fs::write(&marker, "2.0.0\n").unwrap();
+
+    let mut next = launch(&f);
+    std::thread::sleep(Duration::from_millis(750));
+    assert!(next.0.try_wait().unwrap().is_none());
+    assert!(!runtime.join("service-serving.lock").exists());
+    fs::write(&selection, r#"{"protocol":4,"activeVersion":"2.0.0"}"#).unwrap();
+    drop(previous);
+
+    assert_eq!(await_exit(&mut next).code(), Some(1));
+    let stderr = fs::read_to_string(f.root.path().join("launcher-stderr")).unwrap();
+    assert!(stderr.contains("active standalone service executable is missing"), "{stderr}");
+    assert!(!marker.exists());
 }
 
 #[test]

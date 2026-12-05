@@ -675,6 +675,29 @@ fn clear_restart_pending(base: &Path, marker: &Path, started: &Selection) -> Res
     Ok(())
 }
 
+#[cfg(windows)]
+async fn acquire_launcher_lock(base: &Path) -> Result<rusqlite::Connection> {
+    use crate::ownership;
+
+    let runtime = base.join("runtime");
+    fs::create_dir_all(&runtime).map_err(|error| format!("{}: {error}", runtime.display()))?;
+    let path = runtime.join("service-launcher.lock");
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match ownership::acquire(&path, Duration::ZERO) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if !ownership::busy(&error) => {
+                return Err(format!("{}: {error}", path.display()));
+            }
+            Err(_) if attempt == 240 => {
+                return Err("Another T3 Code service launcher still runs for this T3 home.".into());
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+}
+
 async fn supervise(
     base: &Path,
     log: Option<&fs::File>,
@@ -695,6 +718,13 @@ async fn supervise(
     let state_dir = base.join("userdata");
     let stop = launcher_shutdown();
     tokio::pin!(stop);
+    // Task Scheduler can report the old task stopped before its launcher exits.
+    #[cfg(windows)]
+    let _launcher = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(ExitCode::SUCCESS),
+        lock = acquire_launcher_lock(base) => lock?,
+    };
     // A low-disk retry keeps its version even if an update selects a later restart.
     let mut selection = read_selection(base)?;
     let mut recovering = true;

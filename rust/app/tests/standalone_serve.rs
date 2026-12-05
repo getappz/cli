@@ -337,7 +337,15 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16) {
         .next()
         .unwrap();
     let header = format!("Cookie: {cookie}\r\n");
-    let (_, _, session) = auth_request(port, "/api/auth/session", "GET", &header, "");
+    let (_, session_headers, session) =
+        auth_request(port, "/api/auth/session", "GET", &header, "");
+    // The cookie's lifetime follows the session, which each use keeps alive.
+    assert!(
+        session_headers.contains(&format!(
+            "set-cookie: {cookie}; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000"
+        )),
+        "{session_headers}"
+    );
     assert_eq!(
         session["permissions"],
         serde_json::json!(["orchestration:read", "settings:write"])
@@ -365,6 +373,48 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16) {
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
     }
+    let connected = || -> Vec<(String, bool)> {
+        let output = Command::new(executable)
+            .args(["auth", "session", "list", "--json", "--base-dir"])
+            .arg(base)
+            .env("PATH", "")
+            .env("HOME", base)
+            .env("USERPROFILE", base)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["method"].as_str().unwrap().to_owned(),
+                    v["connected"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    // The CLI's own short session is gone by the time it lists.
+    assert_eq!(connected(), [("browser-session-cookie".to_owned(), true)]);
+    let text = Command::new(executable)
+        .args(["auth", "session", "list", "--base-dir"])
+        .arg(base)
+        .env("PATH", "")
+        .env("HOME", base)
+        .env("USERPROFILE", base)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.lines().next().unwrap().ends_with(" connected"), "{text}");
+    // Listing other sessions takes access:read.
+    assert_eq!(auth_request(port, "/api/auth/clients", "GET", &header, "").0, 403);
+    assert_eq!(auth_request(port, "/api/auth/clients", "GET", "", "").0, 401);
     let config_request = |id, tag| {
         Message::Text(serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":{},"headers":[]}).to_string().into())
     };

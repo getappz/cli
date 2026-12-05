@@ -179,35 +179,8 @@ fn command(action: &str, unit: &Path) -> Result<()> {
                 .parse::<u32>()
                 .map_err(|e| e.to_string())?;
             let domain = format!("gui/{uid}");
-            let target = format!("{domain}/com.t3tools.t3code.service");
             let ctl = Path::new("launchctl");
-            match action {
-                "install" => {
-                    let _ = call(ctl, &["bootout", &target]);
-                    call(ctl, &["enable", &target])?;
-                    call(
-                        ctl,
-                        &[
-                            "bootstrap",
-                            &domain,
-                            unit.to_str().ok_or("Invalid plist path")?,
-                        ],
-                    )
-                }
-                "maintenance-stop" => call(ctl, &["bootout", &target]),
-                "maintenance-start" => call(
-                    ctl,
-                    &[
-                        "bootstrap",
-                        &domain,
-                        unit.to_str().ok_or("Invalid plist path")?,
-                    ],
-                ),
-                "restart" => call(ctl, &["kickstart", "-k", &target]),
-                "uninstall" => call(ctl, &["bootout", &target]),
-                "reload" => Ok(()),
-                _ => unreachable!(),
-            }
+            launchd_command(action, &domain, unit, |args| call(ctl, args))
         }
         "windows" => {
             let ctl = system32("schtasks.exe");
@@ -249,6 +222,82 @@ fn command(action: &str, unit: &Path) -> Result<()> {
             }
         }
         _ => Err("Background service unavailable.".into()),
+    }
+}
+
+fn launchd_command(
+    action: &str,
+    domain: &str,
+    unit: &Path,
+    mut run: impl FnMut(&[&str]) -> Result<()>,
+) -> Result<()> {
+    let target = format!("{domain}/com.t3tools.t3code.service");
+    let plist = || unit.to_str().ok_or("Invalid plist path");
+    match action {
+        "install" => {
+            let _ = run(&["bootout", &target]);
+            run(&["enable", &target])?;
+            run(&["bootstrap", domain, plist()?])
+        }
+        "maintenance-stop" | "uninstall" => run(&["bootout", &target]),
+        "maintenance-start" => run(&["bootstrap", domain, plist()?]),
+        "restart" => {
+            let bootstrap = ["bootstrap", domain, plist()?];
+            // Wait for launchd to unload the old agent before reloading its plist.
+            let _ = run(&["bootout", "--wait", &target]);
+            let _ = run(&["enable", &target]);
+            let result = run(&bootstrap);
+            if result.is_err() {
+                let _ = run(&bootstrap);
+            }
+            result
+        }
+        "reload" => Ok(()),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    use super::*;
+
+    #[test]
+    fn restart_reloads_the_saved_plist_even_if_the_agent_was_unloaded() {
+        let mut calls = Vec::new();
+        let result =
+            launchd_command("restart", "gui/501", Path::new("saved agent.plist"), |args| {
+                calls.push(args.join(" "));
+                match args[0] {
+                    "bootout" | "enable" => Err("agent not loaded".into()),
+                    _ => Ok(()),
+                }
+            });
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            [
+                "bootout --wait gui/501/com.t3tools.t3code.service",
+                "enable gui/501/com.t3tools.t3code.service",
+                "bootstrap gui/501 saved agent.plist",
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_attempts_to_restore_service_after_bootstrap_failure() {
+        let mut starts = 0;
+        let result =
+            launchd_command("restart", "gui/501", Path::new("saved agent.plist"), |args| {
+                if args[0] == "bootstrap" {
+                    starts += 1;
+                    if starts == 1 {
+                        return Err("first bootstrap failed".into());
+                    }
+                }
+                Ok(())
+            });
+        assert_eq!(starts, 2);
+        assert_eq!(result, Err("first bootstrap failed".into()));
     }
 }
 

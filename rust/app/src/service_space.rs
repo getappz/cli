@@ -4,6 +4,104 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimShortfall {
+    pub(crate) directory: PathBuf,
+    pub(crate) needed: u64,
+    pub(crate) available: u64,
+}
+
+fn reclaim_space_shortfall_with(
+    database_directory: &Path,
+    temp_directory: &Path,
+    live_bytes: u64,
+    probe: impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> io::Result<Option<ReclaimShortfall>> {
+    let (database_volume, database_free) = probe(database_directory)?;
+    let (temp_volume, temp_free) = probe(temp_directory)?;
+    // VACUUM writes a temporary copy of the live pages and then writes them to the WAL.
+    let copy_bytes = live_bytes.saturating_add(live_bytes.div_ceil(10));
+    let shortfall = |directory: &Path, needed, available| {
+        (available < needed).then(|| ReclaimShortfall {
+            directory: directory.to_owned(),
+            needed,
+            available,
+        })
+    };
+    if database_volume == temp_volume {
+        return Ok(shortfall(
+            database_directory,
+            copy_bytes.saturating_mul(2),
+            database_free,
+        ));
+    }
+    Ok(shortfall(database_directory, copy_bytes, database_free)
+        .or_else(|| shortfall(temp_directory, copy_bytes, temp_free)))
+}
+
+pub(crate) fn reclaim_space_shortfall(
+    database: &Path,
+    live_bytes: u64,
+) -> io::Result<Option<ReclaimShortfall>> {
+    let target = database
+        .is_symlink()
+        .then(|| database_target(database))
+        .transpose()?;
+    let database = target.as_deref().unwrap_or(database);
+    let directory = database
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing database directory"))?;
+    reclaim_space_shortfall_with(directory, &sqlite_temp_directory(), live_bytes, |path| {
+        Ok((volume_id(path)?, available_bytes(path)?))
+    })
+}
+
+#[cfg(unix)]
+fn sqlite_temp_directory() -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+
+    // SQLite skips directories it cannot write to and search, in this order.
+    ["SQLITE_TMPDIR", "TMPDIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(
+            ["/var/tmp", "/usr/tmp", "/tmp"]
+                .into_iter()
+                .map(PathBuf::from),
+        )
+        .find(|path| {
+            path.is_dir()
+                && std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe {
+                    libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0
+                })
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(windows)]
+fn sqlite_temp_directory() -> PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(unix)]
+fn volume_id(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(path)?.dev())
+}
+
+#[cfg(windows)]
+fn volume_id(path: &Path) -> io::Result<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let directory = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    super::selection_lock::file_identity(&directory).map(|(volume, _)| volume)
+}
+
 pub(super) const MINIMUM: u64 = 64 * 1024 * 1024;
 
 pub(super) fn blocker(base: &Path, database: Option<&Path>) -> Option<u64> {
@@ -133,6 +231,49 @@ mod tests {
     use super::*;
 
     const REQUIRED: u64 = 67_108_864;
+
+    #[test]
+    fn reclaim_space_checks_both_sqlite_copies() {
+        let database = Path::new("database");
+        let temp = Path::new("temp");
+        // Eleven live bytes need thirteen bytes for a copy after rounding the margin up.
+        for (database_volume, temp_volume, expected) in [
+            ((1, 25), (1, 25), Some((database, 26, 25))),
+            ((1, 26), (1, 26), None),
+            ((1, 12), (2, 100), Some((database, 13, 12))),
+            ((1, 100), (2, 12), Some((temp, 13, 12))),
+            ((1, 13), (2, 13), None),
+        ] {
+            let result = reclaim_space_shortfall_with(database, temp, 11, |path| {
+                Ok(if path == database {
+                    database_volume
+                } else {
+                    temp_volume
+                })
+            })
+            .unwrap();
+            assert_eq!(
+                result,
+                expected.map(|(directory, needed, available)| ReclaimShortfall {
+                    directory: directory.to_owned(),
+                    needed,
+                    available,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_space_probes_the_real_database_and_temp_volumes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("statev2.sqlite");
+        assert!(reclaim_space_shortfall(&database, 0).unwrap().is_none());
+        let shortfall = reclaim_space_shortfall(&database, u64::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shortfall.directory, home.path());
+        assert_eq!(shortfall.needed, u64::MAX);
+    }
 
     #[test]
     fn checks_both_volumes_and_allows_exactly_the_required_bytes() {

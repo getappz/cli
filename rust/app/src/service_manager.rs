@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
 
 #[path = "service_space.rs"]
-mod space;
+pub(super) mod space;
 #[path = "service_selection_lock.rs"]
 mod selection_lock;
 #[path = "service_restore.rs"]

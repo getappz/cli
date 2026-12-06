@@ -58,7 +58,53 @@ fn main() {
             r#"]}},"parent_tool_use_id":null}}"#, "\n"), image, text));
         prompt = if resumed { "fixture continuation" } else { "fixture Claude image launch" }.into();
     }
-    assert!(prompt.starts_with("fixture ") || prompt.is_empty());
+    let automatic = prompt.starts_with("Provider context handoff.")
+        && prompt.ends_with("fixture automatic continuation");
+    let switching = prompt.ends_with("fixture switch provider");
+    let forked = prompt.ends_with("fixture fork delta") && prompt.starts_with("Provider context handoff.");
+    if forked {
+        assert_eq!(args[0], "exec");
+        assert!(prompt.contains("fixture switched model"));
+        assert!(!prompt.contains("fixture switch provider"));
+        assert!(!args.iter().any(|arg| arg == "resume"));
+    }
+    let merging = prompt.ends_with("fixture apply merge") || prompt.ends_with("fixture fail merge");
+    if switching || merging {
+        assert_eq!(args[0], "--print");
+        assert!(prompt.contains("Provider context handoff."));
+        assert!(!args.iter().any(|arg| arg == "--resume"));
+    }
+    if merging {
+        assert!(prompt.contains("Merge-back context from forked conversation."));
+        assert!(prompt.contains("fixture fork delta"));
+        if prompt.ends_with("fixture fail merge") {
+            println!(r#"{{"type":"system","subtype":"init","session_id":"12345678-1234-4abc-8123-123456789abf"}}"#);
+            std::process::exit(1);
+        }
+    }
+    let compact = prompt.starts_with("Continue this conversation from the retained history.") || automatic;
+    let replacement = "12345678-1234-4abc-8123-123456789abd";
+    if compact {
+        assert!(prompt.contains(if automatic { "fixture huge context" } else { "fixture first" }));
+        assert!(prompt.contains(if automatic { "fixture automatic continuation" } else { "fixture continuation" }));
+        assert!(!args.iter().any(|arg| arg == "resume" || arg == "--resume"));
+        if std::path::Path::new("reject-compaction").exists() {
+            if args[0] == "exec" {
+                println!(r#"{{"type":"thread.started","thread_id":"{replacement}"}}"#);
+            } else {
+                println!(r#"{{"type":"system","subtype":"init","session_id":"{replacement}"}}"#);
+            }
+            std::process::exit(1);
+        }
+    }
+    if prompt == "fixture compact continuation" {
+        assert!(args.iter().any(|arg| arg == replacement));
+    }
+    let session = if merging { "12345678-1234-4abc-8123-123456789abe" }
+        else if switching || compact || prompt == "fixture compact continuation" { replacement }
+        else { SESSION };
+    let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
+    assert!(forked || switching || merging || compact || prompt.starts_with("fixture ") || prompt.is_empty());
     assert!(std::path::Path::new("workspace").is_file());
     assert!(prompt.is_empty() || !args.iter().any(|a| a == &prompt));
     if prompt == "fixture cancellation" {
@@ -120,13 +166,13 @@ fn main() {
                 assert!(args.windows(2).any(|a| a == ["resume", SESSION]));
             }
         }
-        println!(r#"{{"type":"thread.started","thread_id":"{SESSION}"}}"#);
+        println!(r#"{{"type":"thread.started","thread_id":"{session}"}}"#);
         println!(
             r#"{{"type":"item.completed","item":{{"id":"item_0","type":"agent_message","text":"Codex response"}}}}"#
         );
         if prompt != "fixture unfinished" {
             println!(
-                r#"{{"type":"turn.completed","usage":{{"input_tokens":2,"output_tokens":2}}}}"#
+                r#"{{"type":"turn.completed","usage":{{"input_tokens":{input_tokens},"output_tokens":2}}}}"#
             );
         }
     } else {
@@ -141,12 +187,12 @@ fn main() {
         if prompt == "fixture continuation" {
             assert!(args.windows(2).any(|a| a == ["--resume", SESSION]));
         }
-        println!(r#"{{"type":"system","subtype":"init","session_id":"{SESSION}"}}"#);
+        println!(r#"{{"type":"system","subtype":"init","session_id":"{session}"}}"#);
         println!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Claude response"}}]}}}}"#
         );
         println!(
-            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Claude response","session_id":"{SESSION}"}}"#
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Claude response","session_id":"{session}","usage":{{"input_tokens":{input_tokens}}}}}"#
         );
     }
     io::stdout().flush().unwrap();

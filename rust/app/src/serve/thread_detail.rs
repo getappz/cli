@@ -355,12 +355,16 @@ fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
             "created_at, runtime_request_id",
         ),
         ("plans", "plans", "rowid"),
+        ("contextHandoffs", "context_handoffs", "updated_at, context_handoff_id"),
     ] {
         let sql = format!(
             "SELECT payload_json FROM orchestration_v2_projection_{table} WHERE thread_id=?1 ORDER BY {order}"
         );
         projection[field] = records(db, [id], &sql)?.into();
     }
+    projection["contextTransfers"] = records(db, [id],
+        "SELECT payload_json FROM orchestration_v2_projection_context_transfers
+         WHERE target_thread_id=?1 OR source_thread_id=?1 ORDER BY updated_at,context_transfer_id")?.into();
     let mut snapshot =
         json!({"kind":"snapshot","snapshotSequence":sequence,"projection":projection});
     if bounded {

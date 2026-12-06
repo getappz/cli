@@ -81,6 +81,47 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         let rows:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant' AND json_extract(payload_json,'$.text')=?2",params![tid,expected],|r|r.get(0)).unwrap();
         assert_eq!(rows,2);
         let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);
+        let compact = || {
+            let result = command(home, &bin, &["thread", "send", tid, "/compact", "--json"]);
+            serde_json::from_str::<Value>(&result).unwrap()["runId"].as_str().unwrap().to_owned()
+        };
+        let native = || db.query_row(
+            "SELECT native_session FROM native_provider_threads WHERE thread_id=?1",
+            [tid], |row| row.get::<_, String>(0),
+        ).unwrap();
+        let old_session = native();
+        let reject = cwd.join("reject-compaction");
+        fs::write(&reject, "").unwrap();
+        wait(&db, &compact(), "failed");
+        assert_eq!(native(), old_session);
+        fs::remove_file(reject).unwrap();
+        let compact_run = compact();
+        wait(&db, &compact_run, "completed");
+        assert_eq!(native(), "12345678-1234-4abc-8123-123456789abd");
+        let compacted: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='compaction'",
+            [&compact_run], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(compacted, 1);
+        let continued = command(home, &bin, &["thread", "send", tid, "fixture compact continuation", "--wait", "--json"]);
+        assert!(continued.contains(expected), "{continued}");
+
+        let start: Value = serde_json::from_str(&command(home, &bin, &[
+            "thread", "start", path, "fixture huge context", "--provider", instance, "--model",
+            "fixture-model", "--json",
+        ])).unwrap();
+        let auto_thread = start["threadId"].as_str().unwrap();
+        wait(&db, start["runId"].as_str().unwrap(), "completed");
+        let sent: Value = serde_json::from_str(&command(home, &bin, &[
+            "thread", "send", auto_thread, "fixture automatic continuation", "--json",
+        ])).unwrap();
+        let run = sent["runId"].as_str().unwrap();
+        wait(&db, run, "completed");
+        let automatic: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='compaction'",
+            [run], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(automatic, 1);
     }
     let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture cancellation","--json"])).unwrap();
     let tid=start["threadId"].as_str().unwrap();let rid=start["runId"].as_str().unwrap();wait(&db,rid,"running");
@@ -700,6 +741,70 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         assert_eq!(projection["_tag"], "Success");
         assert!(!projection["value"]["visibleTurnItems"].as_array().unwrap().iter()
             .any(|item| item["item"]["runId"] == discarded_run));
+
+        let switch = json!({"type":"thread.model-selection.set","commandId":"switch-to-claude",
+            "threadId":"browser-thread","modelSelection":{"instanceId":"claudeAgent","model":"fixture-model","options":[]}});
+        let selected = rpc("switch", "orchestration.dispatchCommand", &switch);
+        assert_eq!(selected["_tag"], "Success", "{selected}");
+        let send = |id: &str, text: &str| json!({"type":"message.dispatch",
+            "commandId":id,"threadId":"browser-thread","messageId":id,"createdBy":"user",
+            "creationSource":"web","text":text,"attachments":[],"dispatchMode":{"type":"start_immediately"}});
+        let run_for = |message: &str| db.query_row::<String, _, _>(
+            "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?1",
+            [message], |row| row.get(0)).unwrap();
+        let dispatch = rpc("switch-send", "orchestration.dispatchCommand", &send("switch-message", "fixture switch provider"));
+        assert_eq!(dispatch["_tag"], "Success", "{dispatch}");
+        let switched = run_for("switch-message");
+        wait(db, &switched, "completed");
+        let native = || db.query_row::<String, _, _>("SELECT native_session FROM native_provider_threads WHERE thread_id='browser-thread'", [], |row| row.get(0)).unwrap();
+        assert!(native().ends_with("abd"));
+
+        let fork = json!({"type":"thread.fork","commandId":"create-browser-fork",
+            "sourceThreadId":"browser-thread","targetThreadId":"browser-fork",
+            "sourcePoint":{"type":"run","runId":queued_run},"createdBy":"user","creationSource":"web"});
+        let fork_result = rpc("fork", "orchestration.dispatchCommand", &fork);
+        assert_eq!(fork_result["_tag"], "Success", "{fork_result}");
+        assert_eq!(fork_result["value"], rpc("fork-retry", "orchestration.dispatchCommand", &fork)["value"]);
+        let mut collision = fork.clone();
+        collision["commandId"] = "fork-collision".into();
+        assert_eq!(rpc("fork-collision", "orchestration.dispatchCommand", &collision)["_tag"], "Failure");
+        let pending_fork: String = db.query_row(
+            "SELECT status FROM orchestration_v2_projection_context_transfers WHERE type='fork' AND target_thread_id='browser-fork'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(pending_fork, "pending");
+        let mut follow = send("fork-message", "fixture fork delta");
+        follow["threadId"] = "browser-fork".into();
+        follow["modelSelection"] = json!({"instanceId":"codex","model":"fixture-model","options":[]});
+        let follow_result = rpc("fork-first-message", "orchestration.dispatchCommand", &follow);
+        assert_eq!(follow_result["_tag"], "Success", "{follow_result}");
+        let fork_run = run_for("fork-message");
+        wait(db, &fork_run, "completed");
+        let consumed_fork: (String, String) = db.query_row(
+            "SELECT status,target_run_id FROM orchestration_v2_projection_context_transfers WHERE type='fork' AND target_thread_id='browser-fork'",
+            [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        assert_eq!(consumed_fork, ("consumed".into(), fork_run.clone()));
+        let merge = json!({"type":"thread.merge_back","commandId":"stage-merge","sourceThreadId":"browser-fork",
+            "targetThreadId":"browser-thread","sourcePoint":{"type":"run","runId":fork_run},"createdBy":"user","creationSource":"web"});
+        let staged = rpc("merge", "orchestration.dispatchCommand", &merge);
+        assert_eq!(staged["_tag"], "Success", "{staged}");
+        assert_eq!(staged["value"], rpc("retry-merge", "orchestration.dispatchCommand", &merge)["value"]);
+        let rejected = rpc("merge-failure", "orchestration.dispatchCommand", &send("failed-merge-message", "fixture fail merge"));
+        assert_eq!(rejected["_tag"], "Success", "{rejected}");
+        wait(db, &run_for("failed-merge-message"), "failed");
+        assert!(native().ends_with("abd"));
+        let pending: String = db.query_row(
+            "SELECT status FROM orchestration_v2_projection_context_transfers WHERE type='merge_back'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(pending, "pending");
+        let dispatch = rpc("merge-send", "orchestration.dispatchCommand", &send("merge-message", "fixture apply merge"));
+        assert_eq!(dispatch["_tag"], "Success", "{dispatch}");
+        let merged = run_for("merge-message");
+        wait(db, &merged, "completed");
+        assert!(native().ends_with("abe"));
+        let consumed: String = db.query_row(
+            "SELECT status FROM orchestration_v2_projection_context_transfers WHERE type='merge_back' AND target_run_id=?1",
+            [&merged], |row| row.get(0)).unwrap();
+        assert_eq!(consumed, "consumed");
 
         let session: Value = serde_json::from_str(&agent.get(&format!("{origin}/api/auth/session"))
             .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();

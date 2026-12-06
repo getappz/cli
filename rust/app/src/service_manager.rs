@@ -1,5 +1,6 @@
 use super::{Options, Result, Status, VERSION, env_entries, hint, read};
-use crate::service_state::{Selection, guard_database, read_selection};
+use crate::service_state::{PendingUpdate, Selection, guard_database, read_selection};
+use crate::{service_trial::Control, service_update};
 use crate::service_version::{compare, is_exact};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -10,9 +11,18 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Duration;
 
 #[path = "service_space.rs"]
-mod space;
+pub(super) mod space;
 #[path = "service_selection_lock.rs"]
 mod selection_lock;
+#[path = "service_restore.rs"]
+mod restore;
+#[path = "service_node.rs"]
+mod node;
+pub(crate) use restore::{authorize_node_ownership, begin_trial, validate_trial_snapshot};
+
+const WINDOWS_SERVICE_UNIT: &str = "t3code-task.xml";
+const WINDOWS_LAUNCHER_PID: &str = "T3_BOOT_WINDOWS_LAUNCHER_PID";
+const WINDOWS_RESTART_REQUEST: &str = "runtime/.windows-restart-request";
 
 fn prepare_write(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().ok_or("Missing service directory")?;
@@ -175,41 +185,14 @@ fn command(action: &str, unit: &Path) -> Result<()> {
                 .parse::<u32>()
                 .map_err(|e| e.to_string())?;
             let domain = format!("gui/{uid}");
-            let target = format!("{domain}/com.t3tools.t3code.service");
             let ctl = Path::new("launchctl");
-            match action {
-                "install" => {
-                    let _ = call(ctl, &["bootout", &target]);
-                    call(ctl, &["enable", &target])?;
-                    call(
-                        ctl,
-                        &[
-                            "bootstrap",
-                            &domain,
-                            unit.to_str().ok_or("Invalid plist path")?,
-                        ],
-                    )
-                }
-                "maintenance-stop" => call(ctl, &["bootout", &target]),
-                "maintenance-start" => call(
-                    ctl,
-                    &[
-                        "bootstrap",
-                        &domain,
-                        unit.to_str().ok_or("Invalid plist path")?,
-                    ],
-                ),
-                "restart" => call(ctl, &["kickstart", "-k", &target]),
-                "uninstall" => call(ctl, &["bootout", &target]),
-                "reload" => Ok(()),
-                _ => unreachable!(),
-            }
+            launchd_command(action, &domain, unit, |args| call(ctl, args))
         }
         "windows" => {
             let ctl = system32("schtasks.exe");
             let name = task_name();
             match action {
-                "install" => {
+                "install" | "restart-prepare" => {
                     call(
                         &ctl,
                         &[
@@ -221,8 +204,11 @@ fn command(action: &str, unit: &Path) -> Result<()> {
                             "/F",
                         ],
                     )?;
-                    let _ = call(&ctl, &["/End", "/TN", &name]);
-                    call(&ctl, &["/Run", "/TN", &name])
+                    if action == "restart-prepare" {
+                        Ok(())
+                    } else {
+                        end_and_run_windows_task(&ctl, &name)
+                    }
                 }
                 "maintenance-stop" => {
                     call(&ctl, &["/Change", "/TN", &name, "/Disable"])?;
@@ -232,10 +218,7 @@ fn command(action: &str, unit: &Path) -> Result<()> {
                     call(&ctl, &["/Change", "/TN", &name, "/Enable"])?;
                     call(&ctl, &["/Run", "/TN", &name])
                 }
-                "restart" => {
-                    let _ = call(&ctl, &["/End", "/TN", &name]);
-                    call(&ctl, &["/Run", "/TN", &name])
-                }
+                "restart" => end_and_run_windows_task(&ctl, &name),
                 "uninstall" => {
                     let _ = call(&ctl, &["/End", "/TN", &name]);
                     call(&ctl, &["/Delete", "/TN", &name, "/F"])
@@ -246,6 +229,87 @@ fn command(action: &str, unit: &Path) -> Result<()> {
         }
         _ => Err("Background service unavailable.".into()),
     }
+}
+
+fn launchd_command(
+    action: &str,
+    domain: &str,
+    unit: &Path,
+    mut run: impl FnMut(&[&str]) -> Result<()>,
+) -> Result<()> {
+    let target = format!("{domain}/com.t3tools.t3code.service");
+    let plist = || unit.to_str().ok_or("Invalid plist path");
+    match action {
+        "install" => {
+            let _ = run(&["bootout", &target]);
+            run(&["enable", &target])?;
+            run(&["bootstrap", domain, plist()?])
+        }
+        "maintenance-stop" | "uninstall" => run(&["bootout", &target]),
+        "maintenance-start" => run(&["bootstrap", domain, plist()?]),
+        "restart" => {
+            let bootstrap = ["bootstrap", domain, plist()?];
+            // Wait for launchd to unload the old agent before reloading its plist.
+            let _ = run(&["bootout", "--wait", &target]);
+            let _ = run(&["enable", &target]);
+            let result = run(&bootstrap);
+            if result.is_err() {
+                let _ = run(&bootstrap);
+            }
+            result
+        }
+        "reload" => Ok(()),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    use super::*;
+
+    #[test]
+    fn restart_reloads_the_saved_plist_even_if_the_agent_was_unloaded() {
+        let mut calls = Vec::new();
+        let result =
+            launchd_command("restart", "gui/501", Path::new("saved agent.plist"), |args| {
+                calls.push(args.join(" "));
+                match args[0] {
+                    "bootout" | "enable" => Err("agent not loaded".into()),
+                    _ => Ok(()),
+                }
+            });
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            [
+                "bootout --wait gui/501/com.t3tools.t3code.service",
+                "enable gui/501/com.t3tools.t3code.service",
+                "bootstrap gui/501 saved agent.plist",
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_attempts_to_restore_service_after_bootstrap_failure() {
+        let mut starts = 0;
+        let result =
+            launchd_command("restart", "gui/501", Path::new("saved agent.plist"), |args| {
+                if args[0] == "bootstrap" {
+                    starts += 1;
+                    if starts == 1 {
+                        return Err("first bootstrap failed".into());
+                    }
+                }
+                Ok(())
+            });
+        assert_eq!(starts, 2);
+        assert_eq!(result, Err("first bootstrap failed".into()));
+    }
+}
+
+fn end_and_run_windows_task(scheduler: &Path, task: &str) -> Result<()> {
+    let _ = call(scheduler, &["/End", "/TN", task]);
+    call(scheduler, &["/Run", "/TN", task])
 }
 
 fn restart_systemd(queued: bool) -> Result<()> {
@@ -276,6 +340,52 @@ fn restart_systemd(queued: bool) -> Result<()> {
     result
 }
 
+fn restart_windows(base: &Path, unit: &Path) -> Result<()> {
+    use crate::ownership;
+
+    let scheduler = system32("schtasks.exe");
+    let task = task_name();
+    let xml = unit.to_str().ok_or("Invalid task path")?;
+    {
+        let _unit = selection_lock::acquire(unit).map_err(|error| error.to_string())?;
+        if let Err(error) = call(&scheduler, &["/Change", "/TN", &task, "/DISABLE"]) {
+            let absent = Command::new(&scheduler)
+                .args(["/Query", "/TN", &task, "/HRESULT"])
+                .output()
+                .is_ok_and(|out| out.status.code().map(|code| code as u32) == Some(0x80070002));
+            if !absent {
+                return Err(error);
+            }
+        }
+    }
+    // Ending the scheduled task can return before the console and launcher exit.
+    let _ = call(&scheduler, &["/End", "/TN", &task]);
+    let path = launcher_lock_path(base);
+    let start = std::time::Instant::now();
+    while path
+        .try_exists()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+    {
+        match ownership::acquire(&path, Duration::ZERO) {
+            Ok(_) => break,
+            Err(error) if !ownership::busy(&error) => {
+                return Err(format!("{}: {error}", path.display()));
+            }
+            Err(_) if start.elapsed() >= Duration::from_secs(120) => {
+                return Err("Timed out waiting for the T3 Code service launcher to stop.".into());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let run = || call(&scheduler, &["/Run", "/TN", &task]);
+    let result = call(&scheduler, &["/Create", "/XML", xml, "/TN", &task, "/F"])
+        .and_then(|()| run());
+    if result.is_err() {
+        let _ = call(&scheduler, &["/Change", "/TN", &task, "/ENABLE"]).and_then(|()| run());
+    }
+    result
+}
+
 fn validate_owner(s: &Status, unit: &Path) -> Result<()> {
     if let Some(other) = s.other() {
         return Err(format!(
@@ -294,6 +404,10 @@ fn validate_owner(s: &Status, unit: &Path) -> Result<()> {
 
 fn write_install_file(path: &Path, contents: &[u8]) -> Result<()> {
     write(path, contents)?;
+    sync_parent(path)
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
     // NTFS journals the rename. POSIX needs an explicit directory sync.
     #[cfg(unix)]
     if let Some(directory) = path.parent()
@@ -302,6 +416,8 @@ fn write_install_file(path: &Path, contents: &[u8]) -> Result<()> {
     {
         return Err(format!("{}: {error}", directory.display()));
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -430,6 +546,15 @@ pub(super) fn running(_unit: &Path) -> bool {
 pub(super) fn change(action: &str, s: &Status, opts: &Options) -> Result<()> {
     change_version(action, s, opts, None)
 }
+
+fn service_operation_lock(unit: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(unit.with_extension("t3-lock"))
+}
+
 pub(super) fn change_version(
     action: &str,
     s: &Status,
@@ -438,12 +563,7 @@ pub(super) fn change_version(
 ) -> Result<()> {
     let unit = s.unit.as_deref().ok_or("Background service unavailable.")?;
     fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(unit.with_extension("t3-lock"))
-        .map_err(|e| e.to_string())?;
+    let lock = service_operation_lock(unit).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Another service operation is in progress.")?;
     let refreshed = Status::load(opts.base.as_deref())?;
@@ -520,11 +640,30 @@ pub(super) fn change_version(
             }
         }
         "restart" => {
-            let queued = cfg!(target_os = "linux")
-                && std::env::var_os("T3_BOOT_SERVICE_UNIT").as_deref()
-                    == Some(std::ffi::OsStr::new("t3code.service"));
+            let service_unit = std::env::var_os("T3_BOOT_SERVICE_UNIT");
+            let queued = service_unit.as_deref().is_some_and(|unit| {
+                (cfg!(target_os = "linux") && unit == "t3code.service")
+                    || (cfg!(windows) && unit == WINDOWS_SERVICE_UNIT)
+            });
             if cfg!(target_os = "linux") {
                 restart_systemd(queued)?;
+            } else if cfg!(windows) {
+                if queued {
+                    command("restart-prepare", unit)?;
+                    if let Some(pid) = std::env::var(WINDOWS_LAUNCHER_PID)
+                        .ok()
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                    {
+                        write(
+                            &refreshed.base.join(WINDOWS_RESTART_REQUEST),
+                            pid.to_string().as_bytes(),
+                        )?;
+                    } else {
+                        command("restart", unit)?;
+                    }
+                } else {
+                    restart_windows(&refreshed.base, unit)?;
+                }
             } else {
                 command("restart", unit)?;
             }
@@ -622,6 +761,17 @@ fn service_command(
     } else {
         std::env::current_exe().map_err(|e| e.to_string())?
     };
+    let mut command = configured_service_command(base, binary, log, unit)?;
+    command.env(crate::service_state::LAUNCHER_ENV, "1");
+    Ok(command)
+}
+
+fn configured_service_command(
+    base: &Path,
+    binary: PathBuf,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+) -> Result<Command> {
     let mut cmd = Command::new(binary);
     let vars: std::collections::HashMap<_, _> =
         env_entries(&read(&base.join("service.env"))?.unwrap_or_default())
@@ -631,9 +781,19 @@ fn service_command(
     cmd.args(["serve", "--no-browser", "--base-dir"])
         .arg(base)
         .envs(&vars)
+        .env_remove(crate::service_trial::ENV)
+        .env_remove(service_update::ENV)
+        .env_remove(crate::service_state::LAUNCHER_ENV)
+        .env_remove(node::CONTEXT)
+        .env_remove(node::OWNER_ATTEMPT)
+        .env_remove("NODE_CHANNEL_FD")
+        .env_remove("NODE_CHANNEL_SERIALIZATION_MODE")
         .env("T3CODE_HOME", base);
     if let Some(unit) = unit {
         cmd.env("T3_BOOT_SERVICE_UNIT", unit);
+    }
+    if cfg!(windows) && unit.is_some_and(|unit| unit == WINDOWS_SERVICE_UNIT) {
+        cmd.env(WINDOWS_LAUNCHER_PID, std::process::id().to_string());
     }
     if !vars.contains_key("T3CODE_HOST")
         && std::env::var_os("T3CODE_HOST").is_none()
@@ -675,13 +835,17 @@ fn clear_restart_pending(base: &Path, marker: &Path, started: &Selection) -> Res
     Ok(())
 }
 
+fn launcher_lock_path(base: &Path) -> PathBuf {
+    base.join("runtime/service-launcher.lock")
+}
+
 #[cfg(windows)]
 async fn acquire_launcher_lock(base: &Path) -> Result<rusqlite::Connection> {
     use crate::ownership;
 
     let runtime = base.join("runtime");
     fs::create_dir_all(&runtime).map_err(|error| format!("{}: {error}", runtime.display()))?;
-    let path = runtime.join("service-launcher.lock");
+    let path = launcher_lock_path(base);
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -703,7 +867,7 @@ async fn supervise(
     log: Option<&fs::File>,
     unit: Option<&OsString>,
 ) -> Result<ExitCode> {
-    use crate::{ownership, provider_run::Tree};
+    use crate::ownership;
 
     let log_state = |line: &str| {
         let mut stderr = std::io::stderr().lock();
@@ -725,6 +889,14 @@ async fn supervise(
         _ = &mut stop => return Ok(ExitCode::SUCCESS),
         lock = acquire_launcher_lock(base) => lock?,
     };
+    let restart_request = base.join(WINDOWS_RESTART_REQUEST);
+    let accepts_restart = cfg!(windows) && unit.is_some_and(|unit| unit == WINDOWS_SERVICE_UNIT);
+    if accepts_restart {
+        // Discard a request left by an interrupted launcher before accepting new requests.
+        let _ = fs::remove_file(&restart_request);
+    }
+    let restart = wait_for_windows_restart(base, &restart_request, accepts_restart);
+    tokio::pin!(restart);
     // A low-disk retry keeps its version even if an update selects a later restart.
     let mut selection = read_selection(base)?;
     let mut recovering = true;
@@ -738,10 +910,22 @@ async fn supervise(
         }
         // Match the upstream advisory lock. A transient probe or an unwritable lock
         // must not prevent the server from trying to acquire its actual state lock.
+        let mut serving_error = None;
         if child_failure.is_none() {
-            serving = fs::create_dir_all(base.join("runtime"))
-                .ok()
-                .and_then(|()| ownership::acquire(&serving_path, Duration::from_millis(250)).ok());
+            let attempt = fs::create_dir_all(base.join("runtime"))
+                .map_err(|error| error.to_string())
+                .and_then(|()| match ownership::acquire(&serving_path, Duration::from_millis(250)) {
+                    Ok(lock) => Ok(Some(lock)),
+                    Err(error) if ownership::busy(&error) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                });
+            match attempt {
+                Ok(lock) => serving = lock,
+                Err(error) => {
+                    drop(serving.take());
+                    serving_error = Some(error);
+                }
+            }
         }
         if std::mem::take(&mut recovering)
             && let Some(started) = selection.as_ref()
@@ -750,13 +934,17 @@ async fn supervise(
             if let Err(error) = clear_restart_pending(base, &marker, started) {
                 log_state(&format!("Could not clear {}: {error}", marker.display()));
             }
+            let _ = restore::discard_terminal(base, started);
         }
-        let pending = selection.as_ref().and_then(|state| state.pending.as_ref());
-        if let Some(pending) = pending {
-            pending.check_restore_marker(base)?;
-        }
-        let database = pending.map(|pending| pending.database.as_path());
-        if let Some(available) = space::blocker(base, database) {
+        let pending = selection.as_ref().and_then(|state| state.pending.clone());
+        let database = pending.as_ref().map(|pending| pending.database.as_path());
+        let needs_snapshot = match pending.as_ref() {
+            Some(pending) => restore::failure_reason(base, pending)?.is_none(),
+            None => false,
+        };
+        if !needs_snapshot
+            && let Some(available) = space::blocker(base, database)
+        {
             drop(serving.take());
             log_state(&format!(
                 "T3 Code needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
@@ -773,24 +961,166 @@ async fn supervise(
         if let Some(error) = child_failure {
             return Err(error);
         }
-        // A trial may have migrated the database before recording its outcome.
-        guard_database(base)?;
-        let version = selection.as_ref().map(|state| state.version.as_str());
-        let mut command = service_command(base, version, log, unit)?;
-        let mut child = Tree::new(&mut command).map_err(|error| error.to_string())?;
-        let status = tokio::select! {
-            biased;
-            _ = &mut stop => {
-                #[cfg(unix)]
-                {
-                    child.terminate();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
-                }
-                return Ok(ExitCode::SUCCESS);
+        let mut activated = None;
+        if let Some(pending) = pending.as_ref() {
+            let failed = !needs_snapshot;
+            if let Some(error) = serving_error {
+                return Err(format!(
+                    "Could not lock {} for the staged update: {error}",
+                    serving_path.display()
+                ));
             }
-            status = child_exit(&mut child) => status.map_err(|error| error.to_string())?,
+            let recovery = if serving.is_none() {
+                restore::Recovery::HomeOwned
+            } else if failed {
+                restore::pending_failure(base, &state_dir, pending)?
+            } else {
+                restore::prepare_snapshot(base, &state_dir, pending)?
+            };
+            if matches!(recovery, restore::Recovery::HomeOwned) {
+                drop(serving.take());
+                if failed {
+                    log_state("Another T3 Code server owns this T3 home. Waiting to restore the database.");
+                } else {
+                    log_state("Another T3 Code server owns this T3 home. Waiting to snapshot the database.");
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => return Ok(ExitCode::SUCCESS),
+                    () = wait_for_free_home(&state_dir) => {}
+                }
+                selection = read_selection(base)?;
+                continue;
+            }
+            selection = read_selection(base)?;
+            if !failed
+                && selection.as_ref().and_then(|state| state.pending.as_ref()) == Some(pending)
+            {
+                let native = crate::install_cli::pinned_service_candidate_exists(
+                    base,
+                    &pending.target_version,
+                )?;
+                let node_binary = if native {
+                    None
+                } else {
+                    node::trial_candidate(base, &pending.target_version).map_err(|error| error.to_string())?
+                };
+                if native || node_binary.is_some() {
+                    match activate_trial(base, pending, log, unit, stop.as_mut(), node_binary).await? {
+                        TrialResult::Active(child, channel) => {
+                            selection = read_selection(base)?;
+                            activated = Some((child, channel));
+                        }
+                        TrialResult::Stopped => return Ok(ExitCode::SUCCESS),
+                        TrialResult::Retry => {
+                            drop(serving.take());
+                            selection = read_selection(base)?;
+                            continue;
+                        }
+                        TrialResult::HomeOwned => {
+                            drop(serving.take());
+                            log_state("Another T3 Code server owns this T3 home. Waiting to retry the staged update.");
+                            tokio::select! {
+                                biased;
+                                _ = &mut stop => return Ok(ExitCode::SUCCESS),
+                                () = wait_for_free_home(&state_dir) => {}
+                            }
+                            selection = read_selection(base)?;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let (mut child, mut active_channel) = if let Some(activated) = activated {
+            activated
+        } else {
+            // A trial may have migrated the database before recording its outcome.
+            guard_database(base)?;
+            if let Some(selected) = selection.as_ref()
+                && selected.update_identity.as_ref().is_some_and(|(_, status)| status == "committed")
+                && !restore::confirm_committed_selection(base, selected)?
+            {
+                drop(serving.take());
+                selection = read_selection(base)?;
+                continue;
+            }
+            let version = selection.as_ref().map(|state| state.version.as_str());
+            active_child(base, version, log, unit).await?
+        };
+        let mut handoff = None;
+        let mut native_stop = None;
+        let status = loop {
+            let message = async {
+                match (&mut active_channel, handoff) {
+                    (Some(ActiveChannel::Node(channel)), None) => channel.receive().await.map(|value| (None, value)),
+                    (Some(ActiveChannel::Native(channel)), None) => channel.receive().await.map(|(control, value)| (Some(control), value)),
+                    _ => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _operation = &mut restart => {
+                    // Keep the child job alive until Task Scheduler accepts the replacement.
+                    end_and_run_windows_task(&system32("schtasks.exe"), &task_name())?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                _ = &mut stop => {
+                    stop_active_child(&mut child, &mut active_channel, native_stop.take()).await;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                status = child_exit(&mut child) => break Some(status.map_err(|error| error.to_string())?),
+                () = async {
+                    match handoff {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    stop_active_child(&mut child, &mut active_channel, native_stop.take()).await;
+                    break None;
+                }
+                message = message => {
+                    let Ok((control, message)) = message else {
+                        active_channel = None;
+                        continue;
+                    };
+                    if message["type"] != "request-update" {
+                        continue;
+                    }
+                    let result = if serving.is_some() {
+                        stage_update_request(base, selection.as_ref(), &message)
+                    } else {
+                        Err("The launcher does not hold the service lock.".into())
+                    };
+                    if let Some(mut control) = control {
+                        let sent = tokio::time::timeout(Duration::from_secs(2), service_update::reply(&mut control, &result)).await;
+                        if result.is_ok() && sent.is_ok_and(|result| result.is_ok()) {
+                            native_stop = Some(control);
+                        }
+                    } else if let Some(ActiveChannel::Node(channel)) = &mut active_channel {
+                        let reply = match &result {
+                            Ok(id) => json!({"type": "update-accepted", "updateId": id}),
+                            Err(reason) => json!({"type": "update-rejected", "reason": reason}),
+                        };
+                        if !tokio::time::timeout(Duration::from_secs(2), channel.send(reply)).await
+                            .is_ok_and(|result| result.is_ok())
+                        {
+                            active_channel = None;
+                        }
+                    }
+                    if result.is_ok() {
+                        handoff = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                }
+            }
         };
         drop(child);
+        if handoff.is_some() {
+            drop(serving.take());
+            selection = read_selection(base)?;
+            continue;
+        }
+        let status = status.expect("active child exit without a scheduled handoff");
         if status.code() != Some(i32::from(ownership::STATE_DIR_OWNED_EXIT_CODE)) {
             let code = status
                 .code()
@@ -807,6 +1137,322 @@ async fn supervise(
         }
         log_state("The T3 home is free again. Starting the server.");
         selection = read_selection(base)?;
+    }
+}
+
+async fn stop_active_child(
+    child: &mut crate::provider_run::Tree,
+    channel: &mut Option<ActiveChannel>,
+    native_stop: Option<Control>,
+) {
+    if let Some(mut control) = native_stop {
+        let _ = tokio::time::timeout(Duration::from_secs(2), control.send("stop", json!({}))).await;
+    } else if let Some(ActiveChannel::Node(channel)) = channel {
+        let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
+    } else {
+        #[cfg(unix)]
+        child.terminate();
+        #[cfg(not(unix))]
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(child)).await;
+}
+
+fn stage_update_request(base: &Path, active: Option<&Selection>, message: &Value) -> Result<String> {
+    let active = active.ok_or("The requesting server is not the selected active version.")?;
+    let version = message["targetVersion"]
+        .as_str()
+        .filter(|version| is_exact(version))
+        .ok_or("The requested target is not an exact version.")?;
+    if !compare(version, &active.version).is_gt() {
+        return Err("Remote updates must select a newer server version.".into());
+    }
+    let database = message["dbPath"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or("The requested database path is not absolute.")?;
+    let state_path = base.join("runtime/service-state.json");
+    let _lease = selection_lock::try_acquire(&state_path)
+        .map_err(|error| error.to_string())?
+        .ok_or("Another process is changing the service selection.")?;
+    let selected = read_selection(base)?;
+    if selected.as_ref().is_some_and(|state| state.pending.is_some()) {
+        return Err("Another server update is already pending.".into());
+    }
+    if selected.as_ref() != Some(active) {
+        return Err("The requesting server is not the selected active version.".into());
+    }
+    if !crate::install_cli::pinned_service_candidate_exists(base, version)?
+        && node::trial_candidate(base, version)
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        return Err("The requested target runtime is missing, incomplete, or cannot run a trial.".into());
+    }
+    let pending = PendingUpdate {
+        id: uuid::Uuid::new_v4().to_string(),
+        database: database.to_path_buf(),
+        from_version: active.version.clone(),
+        target_version: version.into(),
+    };
+    restore::check_snapshot_capacity(base, &base.join("userdata"), &pending)?;
+    restore::publish_pending(&state_path, &pending)?;
+    Ok(pending.id)
+}
+
+enum ActiveChannel {
+    Node(node::Channel),
+    Native(service_update::Launcher),
+}
+
+enum TrialResult {
+    Active(crate::provider_run::Tree, Option<ActiveChannel>),
+    Stopped,
+    Retry,
+    HomeOwned,
+}
+
+async fn active_child(
+    base: &Path,
+    version: Option<&str>,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+) -> Result<(crate::provider_run::Tree, Option<ActiveChannel>)> {
+    if let Some(version) = version
+        && !crate::install_cli::pinned_service_candidate_exists(base, version)?
+        && let Some(binary) = node::candidate(base, version).map_err(|error| error.to_string())?
+    {
+        let mut command = configured_service_command(base, binary, log, unit)?;
+        let channel = node::Channel::attach(&mut command, base, version, None).await?;
+        let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
+        return Ok((child, Some(ActiveChannel::Node(channel))));
+    }
+    let mut command = service_command(base, version, log, unit)?;
+    let channel = service_update::Launcher::attach(&mut command).await;
+    let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
+    Ok((child, channel.map(ActiveChannel::Native)))
+}
+
+enum TrialChannel {
+    Native(tokio::net::TcpListener, crate::service_trial::Context),
+    Node(node::Channel),
+}
+
+enum PreparedChannel {
+    Native(crate::service_trial::Control),
+    Node(node::Channel),
+}
+
+async fn activate_trial(
+    base: &Path,
+    pending: &PendingUpdate,
+    log: Option<&fs::File>,
+    unit: Option<&OsString>,
+    mut stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    node_binary: Option<PathBuf>,
+) -> Result<TrialResult> {
+    use crate::{provider_run::Tree, service_trial::{Context, ENV}};
+    let node_attempt = node_binary.as_ref().map(|_| uuid::Uuid::new_v4().to_string());
+    let rollback = |status, reason: &str| {
+        if let Some(attempt) = &node_attempt
+            && !restore::node_trial_admitted(base, pending, attempt)?
+        {
+            restore::preserve_unadmitted_node_trial(base, pending, false)?;
+        }
+        let recovery = restore::rollback_trial(base, &base.join("userdata"), pending, status, reason)?;
+        Ok(match recovery {
+            restore::Recovery::Ready => TrialResult::Retry,
+            restore::Recovery::HomeOwned => TrialResult::HomeOwned,
+        })
+    };
+    let exited = |status: ExitStatus| {
+        if status.code() == Some(i32::from(crate::ownership::STATE_DIR_OWNED_EXIT_CODE)) {
+            restore::invalidate_contended_trial(base, pending)?;
+            return Ok(TrialResult::HomeOwned);
+        }
+        let code = status.code().map_or_else(|| "unknown".into(), |code| code.to_string());
+        rollback("rolled-back", &format!("candidate-exited:{code}"))
+    };
+    let mut native_updates = None;
+    let (mut command, channel) = if let Some(binary) = node_binary {
+        let mut command = configured_service_command(base, binary, log, unit)?;
+        command.env("T3CODE_RUST_OWNERSHIP", std::env::current_exe().map_err(|error| error.to_string())?)
+            .env(node::OWNER_ATTEMPT, node_attempt.as_deref().expect("Node trial attempt"));
+        let channel = node::Channel::attach(&mut command, base, &pending.target_version, Some(&pending.id)).await?;
+        if !restore::preflight_node_trial(base, pending)? {
+            restore::invalidate_contended_trial(base, pending)?;
+            return Ok(TrialResult::HomeOwned);
+        }
+        (command, TrialChannel::Node(channel))
+    } else {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await.map_err(|error| error.to_string())?;
+        let context = Context {
+            port: listener.local_addr().map_err(|error| error.to_string())?.port(),
+            token: uuid::Uuid::new_v4().to_string(),
+            update_id: pending.id.clone(),
+        };
+        let env = serde_json::to_string(&context).map_err(|error| error.to_string())?;
+        let mut command = match service_command(base, Some(&pending.target_version), log, unit) {
+            Ok(command) => command,
+            Err(_) => return rollback("failed", "candidate-start-failed"),
+        };
+        command.env(ENV, env);
+        native_updates = service_update::Launcher::attach(&mut command).await;
+        (command, TrialChannel::Native(listener, context))
+    };
+    let mut child = match Tree::new(&mut command) {
+        Ok(child) => child,
+        Err(_) => return rollback("failed", "candidate-start-failed"),
+    };
+    drop(command);
+    let prepared = async {
+        match channel {
+            TrialChannel::Native(listener, context) => wait_for_trial_ready(listener, context, &pending.target_version).await.map(PreparedChannel::Native),
+            TrialChannel::Node(mut channel) => {
+                let message = channel.receive().await?;
+                if message["type"] != "prepared" || message["updateId"] != pending.id {
+                    return Err("The Node trial reported an unexpected update".into());
+                }
+                Ok(PreparedChannel::Node(channel))
+            }
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        status = child_exit(&mut child) => {
+            let status = status.map_err(|error| error.to_string())?;
+            drop(child);
+            return exited(status);
+        }
+        ready = tokio::time::timeout(Duration::from_secs(30 * 60), prepared) => ready,
+    };
+    let mut control = match result {
+        Ok(Ok(control)) => control,
+        Ok(Err(_)) => {
+            // The control stream can close before the process reports its exit status.
+            let status = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(TrialResult::Stopped),
+                result = tokio::time::timeout(Duration::from_secs(2), child_exit(&mut child)) => result,
+            };
+            drop(child);
+            if let Ok(Ok(status)) = status {
+                return exited(status);
+            }
+            return rollback("rolled-back", "invalid-prepared");
+        }
+        Err(_) => {
+            drop(child);
+            return rollback("rolled-back", "prepared-timeout");
+        }
+    };
+    if let Some(attempt) = &node_attempt
+        && !restore::node_trial_admitted(base, pending, attempt)?
+    {
+        drop(child);
+        restore::preserve_unadmitted_node_trial(base, pending, true)?;
+        return Ok(TrialResult::Retry);
+    }
+    let state_path = base.join("runtime/service-state.json");
+    let lease = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        lease = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(lease) = selection_lock::try_acquire(&state_path)? {
+                    break Ok::<_, std::io::Error>(lease);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }) => lease.map_err(|_| "Timed out waiting to commit the staged update".to_owned())?
+            .map_err(|error| error.to_string())?,
+    };
+    if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+        drop(lease);
+        drop(child);
+        return exited(status);
+    }
+    tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        () = std::future::ready(()) => {}
+    }
+    if let Some(attempt) = &node_attempt
+        && !restore::node_trial_owner_alive(base, pending, attempt)?
+    {
+        drop(lease);
+        drop(child);
+        return rollback("rolled-back", "node-ownership-lost");
+    }
+    if !restore::commit_trial(base, pending, lease)? {
+        return Ok(TrialResult::Retry);
+    }
+    // Once the selection is durable, a lost reply restarts the committed version.
+    let reply = async {
+        match &mut control {
+            PreparedChannel::Native(control) => control.send("committed", json!({})).await,
+            PreparedChannel::Node(channel) => channel.send(json!({"type":"committed", "updateId": pending.id})).await,
+        }
+    };
+    let sent = tokio::select! {
+        biased;
+        _ = &mut stop => return Ok(TrialResult::Stopped),
+        reply = tokio::time::timeout(Duration::from_secs(5), reply) =>
+            reply.is_ok_and(|result| result.is_ok()),
+    };
+    if let Ok(Some(selected)) = read_selection(base)
+        && let Err(error) = restore::discard_terminal(base, &selected)
+    {
+        eprintln!("[service-launcher] Could not discard the trial snapshot: {error}");
+    }
+    if sent {
+        let channel = match control {
+            PreparedChannel::Node(channel) => Some(ActiveChannel::Node(channel)),
+            PreparedChannel::Native(_) => native_updates.map(ActiveChannel::Native),
+        };
+        Ok(TrialResult::Active(child, channel))
+    } else {
+        Ok(TrialResult::Retry)
+    }
+}
+
+async fn wait_for_trial_ready(
+    listener: tokio::net::TcpListener,
+    context: crate::service_trial::Context,
+    version: &str,
+) -> Result<crate::service_trial::Control> {
+    let (mut control, _) = Control::accept(&listener, &context, "hello", false).await?;
+    control.send("start", json!({})).await?;
+    let prepared = control.expect("prepared").await?;
+    if prepared["version"] != version
+        || !prepared["port"].as_u64().is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port))
+    {
+        return Err("The staged trial reported an unexpected version or port".into());
+    }
+    Ok(control)
+}
+
+async fn wait_for_windows_restart(base: &Path, request: &Path, enabled: bool) -> fs::File {
+    let (Some(base), Some(unit)) = (base.to_str(), super::unit_path().filter(|_| enabled)) else {
+        return std::future::pending().await;
+    };
+    let pid = std::process::id().to_string();
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if read(request).is_ok_and(|contents| contents.as_deref() == Some(pid.as_str()))
+            && let Ok(lock) = service_operation_lock(&unit)
+            && lock.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(request);
+            if Status::load(Some(base))
+                .is_ok_and(|status| status.owner.is_some() && status.other().is_none())
+            {
+                return lock;
+            }
+        }
     }
 }
 
@@ -1058,12 +1704,7 @@ pub(super) fn with_stopped(base: &Path, operation: impl FnOnce() -> Result<()>) 
         return operation();
     }
     let unit = s.unit.as_deref().ok_or("Missing service definition")?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(unit.with_extension("t3-lock"))
-        .map_err(|e| e.to_string())?;
+    let lock = service_operation_lock(unit).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Another service operation is in progress.")?;
     let s = Status::load(Some(base))?;

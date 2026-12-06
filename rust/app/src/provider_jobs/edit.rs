@@ -104,6 +104,8 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     if let Some(requested) = &edit.model_selection {
         update_follow_up_model(&mut selection, requested)?;
     }
+    let instance = selection["instanceId"].as_str().ok_or("Invalid saved model selection")?;
+    let (selected_provider, _) = driver(&settings(dir)?, instance)?;
     if let Some((original, claimed)) = &mut staged {
         if message["attachments"] != *original {
             return Err("Queued attachments changed while preparing the edit".into());
@@ -115,10 +117,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     if image_sizes(attachments).next().is_some() {
-        let instance = selection["instanceId"]
-            .as_str()
-            .ok_or("Invalid saved model selection")?;
-        if driver(&settings(dir)?, instance)?.0 == Provider::Claude {
+        if selected_provider == Provider::Claude {
             let (prompt, _) =
                 provider_inputs(dir, edit.thread_id, edit.text.to_owned(), attachments, None)?;
             provider_run::check_claude_image_budget(&prompt, image_sizes(attachments))?;
@@ -131,9 +130,11 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     )?;
     if edit.model_selection.is_some() {
         let payload: String = tx.query_row(
-            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.modelSelection',json(?2))
+            "UPDATE orchestration_v2_projection_runs SET provider_instance_id=?3,provider=?4,
+               payload_json=json_set(payload_json,'$.modelSelection',json(?2),'$.providerInstanceId',?3)
              WHERE run_id=?1 RETURNING payload_json",
-            params![edit.run_id, selection.to_string()], |row| row.get(0),
+            params![edit.run_id, selection.to_string(), instance,
+                if selected_provider == Provider::Claude { "claudeAgent" } else { "codex" }], |row| row.get(0),
         )?;
         projection::event(
             &tx,

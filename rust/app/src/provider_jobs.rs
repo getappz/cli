@@ -18,6 +18,9 @@ use std::{
 };
 mod control;
 mod edit;
+mod fork;
+mod handoff;
+mod merge_back;
 mod projection;
 mod worker;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,7 +95,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
             .into(),
     ))
 }
-pub(crate) use worker::start;
+pub(crate) use worker::prepare;
 pub(crate) fn submit(
     dir: &Path,
     tool: &str,
@@ -185,6 +188,15 @@ pub(crate) fn dispatch_browser_command(
     if input["type"] == "queued-run.edit" {
         return edit::dispatch(dir, input, authorized);
     }
+    if input["type"] == "thread.merge_back" {
+        return merge_back::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "thread.fork" {
+        return fork::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "thread.model-selection.set" {
+        return select_model(dir, input, authorized);
+    }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);
     }
@@ -244,20 +256,50 @@ fn valid_browser_id(id: &str) -> bool {
 }
 
 fn update_follow_up_model(selection: &mut Value, requested: &Value) -> Result<()> {
-    // shortcut: one saved session per thread, until provider handoffs and options are ported.
-    if requested["instanceId"] != selection["instanceId"]
-        || requested.get("options").is_some_and(|options| {
+    let instance = requested["instanceId"].as_str().filter(|value| valid_browser_id(value))
+        .ok_or("Invalid provider instance")?;
+    if requested.get("options").is_some_and(|options| {
             !options.is_null() && !options.as_array().is_some_and(Vec::is_empty)
                 && !options.as_object().is_some_and(serde_json::Map::is_empty)
         })
     {
-        return Err("Changing the provider instance or options on a follow-up is unavailable".into());
+        return Err("Provider model options are unavailable on the standalone server".into());
     }
     let model = requested["model"].as_str().map(str::trim)
         .filter(|model| !model.is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control))
         .ok_or("Invalid provider model")?;
     selection["model"] = model.into();
+    selection["instanceId"] = instance.into();
     Ok(())
+}
+
+fn select_model(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
+    let thread = input["threadId"].as_str().filter(|id| valid_browser_id(id)).ok_or("Invalid thread id")?;
+    let command = input["commandId"].as_str().filter(|id| valid_browser_id(id)).ok_or("Invalid command id")?;
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    let key = serde_json::to_string(&("browser.dispatch", command))?;
+    if let Some(result) = request_receipt(&tx, &key, input)? {
+        return Ok(result);
+    }
+    let mut selection = json!({});
+    update_follow_up_model(&mut selection, &input["modelSelection"])?;
+    let (provider, _) = driver(&settings(dir)?, selection["instanceId"].as_str().unwrap())?;
+    projection::select_model(&tx, thread, &selection, provider, &now())?;
+    let result = command_result(&tx, thread)?;
+    save_receipt(&tx, &key, input, &result)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn command_result(db: &Connection, thread: &str) -> Result<Value> {
+    let sequence: i64 = db.query_row(
+        "SELECT coalesce(max(sequence),0) FROM orchestration_events WHERE stream_id=?1 AND aggregate_kind='thread'",
+        [thread], |row| row.get(0))?;
+    Ok(json!({"sequence":sequence}))
 }
 
 fn request_receipt(db: &Connection, key: &str, input: &Value) -> Result<Option<Value>> {
@@ -491,7 +533,7 @@ fn prepare_submission(
         }
         (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), driver)
     } else {
-        let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN native_provider_threads n ON n.thread_id=t.thread_id JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         if rank(&mode)? > rank(ceiling)? {
             return Err("Thread mode exceeds the credential ceiling".into());
         }
@@ -499,11 +541,11 @@ fn prepare_submission(
         if let Some(requested) = browser.and_then(|browser| browser.model_selection) {
             update_follow_up_model(&mut selection, requested)?;
         } else if let Some(queued_model) = db.query_row(
-            "SELECT json_extract(selection,'$.model') FROM native_provider_jobs
+            "SELECT selection FROM native_provider_jobs
              WHERE thread_id=?1 AND state='queued' ORDER BY rowid DESC LIMIT 1",
             [target], |row| row.get::<_, String>(0),
         ).optional()? {
-            selection["model"] = queued_model.into();
+            selection = serde_json::from_str::<Value>(&queued_model)?;
         }
         let (provider, _) = driver(
             &settings,
@@ -558,12 +600,12 @@ fn submit_tx(
     if let Some(title) = &title {
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             browser.map_or("mcp", |b| b.source), &at)?;
-        tx.execute("INSERT INTO native_provider_threads(thread_id) VALUES (?1)", [&tid])?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);
     let mut out = json!({"threadId":tid,"link":link,"runId":null,"status":null});
     if let Some(text) = prompt.as_deref() {
+        tx.execute("INSERT OR IGNORE INTO native_provider_threads(thread_id) VALUES (?1)", [&tid])?;
         let status = if active { "queued" } else { "preparing" };
         let rid = id();
         let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);

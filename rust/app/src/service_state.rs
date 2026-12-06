@@ -1,6 +1,8 @@
 use crate::service_version::{compare, is_exact};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
+
+pub(crate) const LAUNCHER_ENV: &str = "T3CODE_NATIVE_SERVICE_LAUNCHER";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
@@ -9,22 +11,26 @@ pub(crate) struct Selection {
     pub pending: Option<PendingUpdate>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingUpdate {
     pub id: String,
     pub database: PathBuf,
+    pub from_version: String,
+    pub target_version: String,
 }
 
 impl PendingUpdate {
+    pub(crate) fn backup_dir(&self, base: &Path) -> PathBuf {
+        base.join("runtime/db-backup").join(&self.id)
+    }
+
+    pub(crate) fn restore_pending(&self, base: &Path) -> Result<bool, String> {
+        let marker = self.backup_dir(base).join(".restore-pending");
+        marker.try_exists().map_err(|error| format!("{}: {error}", marker.display()))
+    }
+
     pub(crate) fn check_restore_marker(&self, base: &Path) -> Result<(), String> {
-        let marker = base
-            .join("runtime/db-backup")
-            .join(&self.id)
-            .join(".restore-pending");
-        if marker
-            .try_exists()
-            .map_err(|error| format!("{}: {error}", marker.display()))?
-        {
+        if self.restore_pending(base)? {
             return Err(format!(
                 "The staged database restore for update {} must finish before the service can start.",
                 self.id,
@@ -46,6 +52,27 @@ pub(crate) fn read_selection(base: &Path) -> Result<Option<Selection>, String> {
         .as_deref()
         .map(parse)
         .transpose()
+}
+
+pub(crate) fn read_update_outcome(base: &Path, version: &str) -> Option<Value> {
+    let text = crate::service_cli::read(&base.join("runtime/service-state.json")).ok()??;
+    let state: Value = serde_json::from_str(&text).ok()?;
+    let selection = decode(&state)?;
+    if selection.version != version || selection.pending.is_some() {
+        return None;
+    }
+    let (id, status) = selection.update_identity?;
+    let update = &state["update"];
+    let mut outcome = json!({
+        "id": id,
+        "fromVersion": update["fromVersion"],
+        "targetVersion": update["targetVersion"],
+        "status": status,
+    });
+    if let Some(reason) = update.get("reason") {
+        outcome["reason"] = reason.clone();
+    }
+    Some(outcome)
 }
 
 pub(crate) fn guard_database(base: &Path) -> Result<(), String> {
@@ -109,6 +136,8 @@ fn decode(state: &Value) -> Option<Selection> {
                 selection.pending = Some(PendingUpdate {
                     id: id.to_owned(),
                     database: database.into(),
+                    from_version: from.to_owned(),
+                    target_version: to.to_owned(),
                 });
             }
             "committed" if to == version && valid_reason(update) => {}
@@ -134,6 +163,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reports_only_terminal_updates_for_the_running_version() {
+        let base = tempfile::tempdir().unwrap();
+        let runtime = base.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        for status in ["pending", "rolled-back", "failed"] {
+            let update = json!({
+                "id": "fixture", "fromVersion": "1.0.0", "targetVersion": "2.0.0",
+                "status": status, "reason": "candidate-exited",
+            });
+            let mut state = json!({"protocol": 4, "activeVersion": "1.0.0", "update": update});
+            state["update"]["dbPath"] = "private.sqlite".into();
+            std::fs::write(runtime.join("service-state.json"), state.to_string()).unwrap();
+            let expected = (status != "pending").then_some(update);
+            assert_eq!(read_update_outcome(base.path(), "1.0.0"), expected);
+            assert_eq!(read_update_outcome(base.path(), "2.0.0"), None);
+        }
+    }
+
+    #[test]
     fn reads_pending_database_from_supported_protocols() {
         for protocol in [3, 4] {
             let selection = decode(&json!({
@@ -150,7 +198,9 @@ mod tests {
                 selection.pending,
                 Some(PendingUpdate {
                     id: "test-update".into(),
-                    database: "database.sqlite".into()
+                    database: "database.sqlite".into(),
+                    from_version: "0.1.13-preview.20261205.3".into(),
+                    target_version: "0.1.13".into(),
                 }),
             );
         }

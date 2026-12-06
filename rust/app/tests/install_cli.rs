@@ -230,6 +230,7 @@ fn update_checks_archive_and_database_before_switching_launchers() {
             }
         } else {
             assert!(!o.status.success());
+            assert!(!f.image(v).exists());
             assert!(
                 String::from_utf8_lossy(&o.stderr).contains(if good_hash {
                     "synthetic preflight block"

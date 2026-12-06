@@ -1,7 +1,10 @@
 use super::*;
+use std::sync::OnceLock;
 
 const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_threads(thread_id TEXT PRIMARY KEY,native_session TEXT);
+ CREATE TABLE IF NOT EXISTS native_provider_owner(thread_id TEXT PRIMARY KEY,instance TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS native_provider_context(thread_id TEXT PRIMARY KEY,session TEXT NOT NULL,tokens INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_jobs(run_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,project_id TEXT NOT NULL,
    selection TEXT NOT NULL,mode TEXT NOT NULL,prompt TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
  CREATE INDEX IF NOT EXISTS native_provider_pending ON native_provider_jobs(state,thread_id);
@@ -9,17 +12,24 @@ const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_receipts(request_key TEXT PRIMARY KEY,args TEXT NOT NULL,result TEXT NOT NULL);";
 pub(crate) struct Workers {
     stop: Arc<AtomicBool>,
+    activation: Arc<OnceLock<()>>,
     handles: Vec<thread::JoinHandle<()>>,
+}
+impl Workers {
+    pub(crate) fn activate(&self) {
+        let _ = self.activation.set(());
+    }
 }
 impl Drop for Workers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.activate();
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
     }
 }
-pub(crate) fn start(dir: &Path) -> std::result::Result<Workers, String> {
+pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
     let mut db = open(dir).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -38,21 +48,25 @@ pub(crate) fn start(dir: &Path) -> std::result::Result<Workers, String> {
             &rid,
             "interrupted",
             Some("Server stopped while the provider was running"),
+            None,
         )
         .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     let mut workers = Workers {
         stop: Arc::new(AtomicBool::new(false)),
+        activation: Arc::new(OnceLock::new()),
         handles: vec![],
     };
     for _ in 0..2 {
         let dir = dir.to_owned();
         let stop = workers.stop.clone();
+        let activation = workers.activation.clone();
         workers.handles.push(
             thread::Builder::new()
                 .name("t3-provider-turn".into())
                 .spawn(move || {
+                    activation.wait();
                     while !stop.load(Ordering::Acquire) {
                         match take(&dir) {
                             Ok(Some((rid, tid))) => {
@@ -64,7 +78,10 @@ pub(crate) fn start(dir: &Path) -> std::result::Result<Workers, String> {
                                 } else {
                                     "failed"
                                 };
-                                let error = result.err().map(|e| e.to_string());
+                                let (compaction, error) = match result {
+                                    Ok(compaction) => (compaction, None),
+                                    Err(error) => (None, Some(error.to_string())),
+                                };
                                 // Never rerun a provider to repair a failed final database write.
                                 loop {
                                     let saved = (|| -> Result<()> {
@@ -72,7 +89,7 @@ pub(crate) fn start(dir: &Path) -> std::result::Result<Workers, String> {
                                         let tx = db.transaction_with_behavior(
                                             TransactionBehavior::Immediate,
                                         )?;
-                                        end(&tx, &rid, status, error.as_deref())?;
+                                        end(&tx, &rid, status, error.as_deref(), compaction.as_ref())?;
                                         tx.commit()?;
                                         Ok(())
                                     })();
@@ -122,9 +139,18 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     tx.commit()?;
     Ok(Some((rid, tid)))
 }
-fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<()> {
+struct Compaction {
+    result: provider_run::Completed,
+    driver: &'static str,
+    selection: Value,
+    compacted: bool,
+    show_reply: bool,
+    transfers: Vec<(Value, Value)>,
+}
+
+fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Option<Compaction>> {
     let db = open(dir)?;
-    let (raw,mode,prompt,workspace,resume):(String,String,String,String,Option<String>)=db.query_row("SELECT j.selection,j.mode,j.prompt,p.workspace_root,n.native_session FROM native_provider_jobs j JOIN native_provider_threads n ON n.thread_id=j.thread_id
+    let (raw,mode,prompt,workspace,resume):(String,String,String,String,Option<String>)=db.query_row("SELECT j.selection,j.mode,j.prompt,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),n.native_session FROM native_provider_jobs j JOIN native_provider_threads n ON n.thread_id=j.thread_id
         JOIN projection_projects p ON p.project_id=j.project_id JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
         WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL AND t.archived_at IS NULL AND t.deleted_at IS NULL",[rid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let selection: Value = serde_json::from_str(&raw)?;
@@ -132,10 +158,15 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<()> {
         return Err("Managed provider execution is unavailable".into());
     }
     let cfg = settings(dir)?;
-    let (provider, executable) = driver(
-        &cfg,
-        selection["instanceId"].as_str().ok_or("Invalid provider")?,
-    )?;
+    let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
+    let (provider, executable) = driver(&cfg, instance)?;
+    let owner: String = db.query_row(
+        "SELECT coalesce((SELECT instance FROM native_provider_owner WHERE thread_id=?1),
+          (SELECT json_extract(selection,'$.instanceId') FROM native_provider_jobs
+            WHERE thread_id=?1 AND state='completed' ORDER BY rowid DESC LIMIT 1),
+          provider_instance_id) FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [tid], |row| row.get(0))?;
+    let switching = owner != instance;
     let raw_attachments: Option<String> = db.query_row(
         "SELECT json_extract(message.payload_json,'$.attachments')
          FROM orchestration_v2_projection_runs AS run
@@ -146,11 +177,34 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<()> {
     ).optional()?.flatten();
     let attachments = raw_attachments.as_deref().map(serde_json::from_str::<Vec<Value>>)
         .transpose()?.unwrap_or_default();
+    let compact = attachments.is_empty() && prompt.trim().eq_ignore_ascii_case("/compact");
+    let merge = merge_back::pending(&db, tid)?.map(|transfer| {
+        let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
+    }).transpose()?;
+    let fork = fork::pending(&db, tid)?;
+    if (merge.is_some() || fork.is_some()) && prompt.trim_start().starts_with('/') {
+        return Err("Send an ordinary message to apply the pending handoff.".into());
+    }
+    let threshold = std::env::var("T3CODE_AUTO_COMPACT_TOKENS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(100_000);
+    let automatic = !compact
+        && !prompt.trim_start().starts_with('/')
+        && threshold > 0
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_provider_context WHERE thread_id=?1 AND session=?2 AND tokens>=?3)",
+            params![tid, resume, threshold],
+            |row| row.get::<_, bool>(0),
+        )?;
     let active = || {
         !stop.load(Ordering::Acquire) && db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id JOIN projection_projects p ON p.project_id=t.project_id
         WHERE r.run_id=?1 AND r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL)",[rid],|r|r.get::<_,bool>(0)).unwrap_or(false)
     };
-    let (prompt, images) = if attachments.is_empty() {
+    let (mut prompt, images) = if compact {
+        (handoff::prepare(&db, tid, rid)?, Vec::new())
+    } else if attachments.is_empty() {
         (prompt, Vec::new())
     } else {
         // A busy read should skip optional extraction without delaying the child deadline.
@@ -159,25 +213,73 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<()> {
         db.busy_timeout(DB_BUSY_TIMEOUT)?;
         inputs?
     };
+    let mut transfers = Vec::new();
+    if let Some(fork) = fork {
+        let mut handoff = handoff::bootstrap_context(&db, tid, rid)?
+            .ok_or("Could not prepare the pending fork handoff")?;
+        handoff["transferId"] = fork["id"].clone();
+        if let Some(provider_thread) = fork["sourcePoint"]["providerThreadId"].as_str() {
+            handoff["fromProviderThreadIds"] = json!([provider_thread]);
+        }
+        let mut context = handoff["summaryText"].as_str().ok_or("Missing fork context")?.to_owned();
+        transfers.push((fork, handoff));
+        if let Some((transfer, handoff)) = merge {
+            context.push_str("\n\n");
+            context.push_str(handoff["summaryText"].as_str().ok_or("Missing merge-back context")?);
+            transfers.push((transfer, handoff));
+        }
+        prompt = format!("{context}\n\nCurrent user request:\n{prompt}");
+    } else if !compact && (automatic || switching || merge.is_some()) {
+        let mut context = handoff::provider_context_optional(&db, tid, rid)?.unwrap_or_default();
+        if let Some((transfer, handoff)) = merge {
+            context.push_str("\n\n");
+            context.push_str(handoff["summaryText"].as_str().ok_or("Missing merge-back context")?);
+            transfers.push((transfer, handoff));
+        }
+        if !context.is_empty() {
+            prompt = format!("{context}\n\nCurrent user request:\n{prompt}");
+        }
+    } else if !compact && resume.is_none() && !prompt.trim_start().starts_with('/') {
+        if let Some(context) = handoff::bootstrap_context(&db, tid, rid)? {
+            let context = context["summaryText"].as_str().ok_or("Missing handoff context")?;
+            prompt = format!("{context}\n\nCurrent user request:\n{prompt}");
+        }
+    }
     let turn = Turn {
         provider,
         executable,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),
-        runtime_mode: mode,
+        runtime_mode: if compact { "approval-required".into() } else { mode },
         prompt,
-        resume,
+        resume: if compact || automatic || switching || !transfers.is_empty() { None } else { resume.clone() },
         images,
     };
+    if compact || automatic || switching || !transfers.is_empty() {
+        // Keep the original session until the replacement and its run commit together.
+        let result = provider_run::run(&turn, active, |_| Ok(()))?;
+        if !switching && resume.as_deref() == Some(result.session_id.as_str()) {
+            return Err("Provider returned the existing session during a portable handoff".into());
+        }
+        let driver = match provider {
+            Provider::Codex => "codex",
+            Provider::Claude => "claudeAgent",
+        };
+        return Ok(Some(Compaction { result, driver, selection, compacted: compact || automatic,
+            show_reply: !compact, transfers }));
+    }
     let mut seen = String::new();
     let result = provider_run::run(&turn, active, |event| {
         let apply = || -> Result<()> {
             match event {
                 provider_run::Event::Started(session) => {
-                    db.execute(
+                    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+                    tx.execute(
                         "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
                         params![session, tid],
                     )?;
+                    save_owner(&tx, tid, instance)?;
+                    tx.commit()?;
                 }
                 provider_run::Event::AssistantText(text) => {
                     let mut writer = open(dir)?;
@@ -203,10 +305,33 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<()> {
         save_response(&tx, tid, rid, &result.text)?;
         tx.commit()?;
     }
-    db.execute(
+    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+    tx.execute(
         "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
         params![result.session_id, tid],
     )?;
+    save_context(&tx, tid, &result)?;
+    save_owner(&tx, tid, instance)?;
+    tx.commit()?;
+    Ok(None)
+}
+
+fn save_owner(tx: &Transaction, tid: &str, instance: &str) -> Result<()> {
+    tx.execute("INSERT INTO native_provider_owner(thread_id,instance) VALUES (?1,?2)
+      ON CONFLICT(thread_id) DO UPDATE SET instance=excluded.instance", params![tid,instance])?;
+    Ok(())
+}
+
+fn save_context(tx: &Transaction, tid: &str, result: &provider_run::Completed) -> Result<()> {
+    if let Some(tokens) = result.context_tokens.and_then(|value| i64::try_from(value).ok()) {
+        tx.execute(
+            "INSERT INTO native_provider_context(thread_id,session,tokens) VALUES (?1,?2,?3)
+             ON CONFLICT(thread_id) DO UPDATE SET session=excluded.session,tokens=excluded.tokens",
+            params![tid, result.session_id, tokens],
+        )?;
+    } else {
+        tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [tid])?;
+    }
     Ok(())
 }
 fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<()> {
@@ -217,7 +342,13 @@ fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<(
     Ok(())
 }
 
-fn end(tx: &Transaction, rid: &str, status: &str, error: Option<&str>) -> Result<()> {
+fn end(
+    tx: &Transaction,
+    rid: &str,
+    status: &str,
+    error: Option<&str>,
+    compaction: Option<&Compaction>,
+) -> Result<()> {
     let at = now();
     let current: Option<String> = tx
         .query_row(
@@ -237,6 +368,31 @@ fn end(tx: &Transaction, rid: &str, status: &str, error: Option<&str>) -> Result
     )?;
     if changed != 1 || current.as_deref() != Some("running") {
         return Ok(());
+    }
+    if let Some(compaction) = compaction.filter(|_| status == "completed") {
+        let tid: String = tx.query_row(
+            "SELECT thread_id FROM native_provider_jobs WHERE run_id=?1",
+            [rid],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
+            params![compaction.result.session_id, tid],
+        )?;
+        let instance = compaction.selection["instanceId"].as_str().ok_or("Missing provider instance")?;
+        let provider = if compaction.driver == "codex" { Provider::Codex } else { Provider::Claude };
+        projection::select_model(tx, &tid, &compaction.selection, provider, &at)?;
+        save_owner(tx, &tid, instance)?;
+        if compaction.compacted {
+            projection::compacted(tx, &tid, rid, compaction.driver, &at)?;
+        }
+        save_context(tx, &tid, &compaction.result)?;
+        for (transfer, handoff) in &compaction.transfers {
+            merge_back::consume(tx, transfer.clone(), handoff.clone(), &compaction.result.session_id, instance, &at)?;
+        }
+        if compaction.show_reply && !compaction.result.text.trim().is_empty() {
+            save_response(tx, &tid, rid, &compaction.result.text)?;
+        }
     }
     projection::status(tx, rid, status, &at)?;
     if let Some(error) = error {

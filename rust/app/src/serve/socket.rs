@@ -8,6 +8,7 @@ mod subscriptions;
 pub(super) async fn upgrade(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
+    lifecycle: Arc<Value>,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -46,7 +47,7 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
             let _open = open;
-            process(authority, config, sid, socket).await
+            process(authority, config, lifecycle, sid, socket).await
         })
 }
 
@@ -189,9 +190,15 @@ impl Drop for Pending {
     }
 }
 static MODEL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: String, mut socket: WebSocket) {
+async fn process(
+    authority: Arc<auth::Authority>,
+    config: Arc<Value>,
+    lifecycle: Arc<Value>,
+    sid: String,
+    mut socket: WebSocket,
+) {
     let mut pending: Option<Pending> = None;
-    let mut streams = subscriptions::Subscriptions::default();
+    let mut streams = subscriptions::Subscriptions::new(lifecycle);
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -271,7 +278,7 @@ async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: Strin
                     });
                     continue;
                 }
-                if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "orchestration.subscribeShell" | "orchestration.subscribeThread")) {
+                if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "orchestration.subscribeShell" | "orchestration.subscribeThread")) {
                     if streams.start(id, &input) {
                         continue;
                     }

@@ -1,6 +1,8 @@
 use crate::service_version::{compare, is_exact};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
+
+pub(crate) const LAUNCHER_ENV: &str = "T3CODE_NATIVE_SERVICE_LAUNCHER";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
@@ -50,6 +52,27 @@ pub(crate) fn read_selection(base: &Path) -> Result<Option<Selection>, String> {
         .as_deref()
         .map(parse)
         .transpose()
+}
+
+pub(crate) fn read_update_outcome(base: &Path, version: &str) -> Option<Value> {
+    let text = crate::service_cli::read(&base.join("runtime/service-state.json")).ok()??;
+    let state: Value = serde_json::from_str(&text).ok()?;
+    let selection = decode(&state)?;
+    if selection.version != version || selection.pending.is_some() {
+        return None;
+    }
+    let (id, status) = selection.update_identity?;
+    let update = &state["update"];
+    let mut outcome = json!({
+        "id": id,
+        "fromVersion": update["fromVersion"],
+        "targetVersion": update["targetVersion"],
+        "status": status,
+    });
+    if let Some(reason) = update.get("reason") {
+        outcome["reason"] = reason.clone();
+    }
+    Some(outcome)
 }
 
 pub(crate) fn guard_database(base: &Path) -> Result<(), String> {
@@ -138,6 +161,25 @@ fn valid_reason(update: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reports_only_terminal_updates_for_the_running_version() {
+        let base = tempfile::tempdir().unwrap();
+        let runtime = base.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        for status in ["pending", "rolled-back", "failed"] {
+            let update = json!({
+                "id": "fixture", "fromVersion": "1.0.0", "targetVersion": "2.0.0",
+                "status": status, "reason": "candidate-exited",
+            });
+            let mut state = json!({"protocol": 4, "activeVersion": "1.0.0", "update": update});
+            state["update"]["dbPath"] = "private.sqlite".into();
+            std::fs::write(runtime.join("service-state.json"), state.to_string()).unwrap();
+            let expected = (status != "pending").then_some(update);
+            assert_eq!(read_update_outcome(base.path(), "1.0.0"), expected);
+            assert_eq!(read_update_outcome(base.path(), "2.0.0"), None);
+        }
+    }
 
     #[test]
     fn reads_pending_database_from_supported_protocols() {

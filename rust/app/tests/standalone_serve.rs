@@ -51,6 +51,21 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
     fs::write(public.join("index.html"), "<html>standalone</html>").unwrap();
     fs::write(public.join("assets/application.js"), "fixture-js").unwrap();
     let base = isolated.join("home");
+    let version = env!("CARGO_PKG_VERSION");
+    let outcome = serde_json::json!({
+        "id": "update-fixture", "fromVersion": "0.0.1",
+        "targetVersion": version, "status": "committed"
+    });
+    let runtime_dir = base.join("runtime");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let mut recorded = outcome.clone();
+    recorded["dbPath"] = "must not be published".into();
+    fs::write(
+        runtime_dir.join("service-state.json"),
+        serde_json::json!({"protocol": 4, "activeVersion": version, "update": recorded})
+            .to_string(),
+    )
+    .unwrap();
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
@@ -64,6 +79,8 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
             .env("HOME", &base)
             .env("USERPROFILE", &base)
             .env("T3CODE_ENVIRONMENT_LABEL", "Rust fixture")
+            .env("T3CODE_NATIVE_SERVICE_LAUNCHER", "1")
+            .current_dir(isolated)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         cmd
@@ -266,7 +283,7 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
         )
         .unwrap();
     assert_eq!(unrevoked, 0);
-    paired_workflow(&executable, &base, port);
+    paired_workflow(&executable, &base, port, &descriptor, &outcome);
 }
 
 fn auth_request(
@@ -295,7 +312,7 @@ fn auth_request(
         serde_json::from_str(body).unwrap_or(Value::Null),
     )
 }
-fn paired_workflow(executable: &Path, base: &Path, port: u16) {
+fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value, outcome: &Value) {
     use tungstenite::{Message, connect};
     let output = Command::new(executable)
         .args([
@@ -418,6 +435,36 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16) {
     let config_request = |id, tag| {
         Message::Text(serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":{},"headers":[]}).to_string().into())
     };
+    ws.send(config_request("lifecycle", "subscribeServerLifecycle"))
+        .unwrap();
+    let lifecycle: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(lifecycle["_tag"], "Chunk");
+    assert_eq!(lifecycle["requestId"], "lifecycle");
+    let events = lifecycle["values"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "welcome");
+    assert_eq!(events[1]["type"], "ready");
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[1]["sequence"], 2);
+    for event in events {
+        assert_eq!(event["version"], 1);
+        assert_eq!(&event["payload"]["environment"], descriptor);
+    }
+    let cwd = base.parent().unwrap();
+    assert_eq!(
+        Path::new(events[0]["payload"]["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        cwd.canonicalize().unwrap()
+    );
+    assert_eq!(events[0]["payload"]["projectName"], cwd.file_name().unwrap().to_str().unwrap());
+    chrono::DateTime::parse_from_rfc3339(events[1]["payload"]["at"].as_str().unwrap()).unwrap();
+    assert_eq!(&events[1]["payload"]["updateOutcome"], outcome);
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"lifecycle"}"#.into())).unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"lifecycle"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["requestId"], "lifecycle");
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
     let settings_path = base.join("userdata").join("settings.json");
     fs::write(&settings_path, r#"{"workflowsEnabled":true,"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
     ws.send(config_request("98", "subscribeServerConfig")).unwrap();

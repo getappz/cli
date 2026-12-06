@@ -760,7 +760,9 @@ fn service_command(
     } else {
         std::env::current_exe().map_err(|e| e.to_string())?
     };
-    configured_service_command(base, binary, log, unit)
+    let mut command = configured_service_command(base, binary, log, unit)?;
+    command.env(crate::service_state::LAUNCHER_ENV, "1");
+    Ok(command)
 }
 
 fn configured_service_command(
@@ -779,6 +781,7 @@ fn configured_service_command(
         .arg(base)
         .envs(&vars)
         .env_remove(crate::service_trial::ENV)
+        .env_remove(crate::service_state::LAUNCHER_ENV)
         .env_remove(node::CONTEXT)
         .env_remove(node::OWNER_ATTEMPT)
         .env_remove("NODE_CHANNEL_FD")

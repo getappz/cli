@@ -173,6 +173,7 @@ struct Ready {
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
+    lifecycle: Arc<Value>,
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
@@ -537,7 +538,13 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
         }
         if let Some(authority) = &ready.authority {
-            return socket::upgrade(authority.clone(), ready.rpc_config.clone(), request).await;
+            return socket::upgrade(
+                authority.clone(),
+                ready.rpc_config.clone(),
+                ready.lifecycle.clone(),
+                request,
+            )
+            .await;
         }
     }
     if ["/api", "/ws", "/oauth", "/mcp"].iter().any(|prefix| {
@@ -798,14 +805,9 @@ async fn run(config: Config) -> Result<()> {
         &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
     )?;
     tmp.as_file_mut().flush()?;
-    let ready = Ready {
-        rpc_config: Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?),
-        descriptor,
-        session,
-        client: assets(),
-        development,
-        authority,
-    };
+    let rpc_config = Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?);
+    let client = assets();
+    let cwd = env::current_dir()?;
     if let Some(trial) = trial {
         tokio::select! {
             biased;
@@ -816,6 +818,34 @@ async fn run(config: Config) -> Result<()> {
     if stop_requested.try_recv().is_ok() {
         return Ok(());
     }
+    let mut ready_payload = json!({"at": rpc_config::server_time(), "environment": descriptor});
+    // The trial must pass its commit gate before the service selection is reported.
+    if (staged || env::var_os(crate::service_state::LAUNCHER_ENV).is_some_and(|value| value == "1"))
+        && dir.file_name().is_some_and(|name| name == "userdata")
+        && let Some(outcome) = dir.parent().and_then(|base| {
+            crate::service_state::read_update_outcome(base, env!("CARGO_PKG_VERSION"))
+        })
+    {
+        ready_payload["updateOutcome"] = outcome;
+    }
+    let project = cwd
+        .file_name()
+        .map_or_else(|| "project".into(), |name| name.to_string_lossy());
+    let lifecycle = Arc::new(json!([
+        {"version": 1, "sequence": 1, "type": "welcome", "payload": {
+            "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
+        }},
+        {"version": 1, "sequence": 2, "type": "ready", "payload": ready_payload},
+    ]));
+    let ready = Ready {
+        descriptor,
+        session,
+        rpc_config,
+        lifecycle,
+        client,
+        development,
+        authority,
+    };
     tmp.persist(&state)?;
     let _published = Published(state);
     shared.set(ready).map_err(|_| "Server ready twice")?;

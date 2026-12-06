@@ -742,7 +742,10 @@ async fn run(config: Config) -> Result<()> {
     let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut stopping = Box::pin(async move {
-            shutdown().await;
+            tokio::select! {
+                () = shutdown() => {},
+                () = crate::service_update::shutdown_requested() => {},
+            }
             let _ = stop_notice.send(());
         });
         if staged {
@@ -781,6 +784,10 @@ async fn run(config: Config) -> Result<()> {
     if local_pairing {
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
+        if crate::service_update::available() {
+            descriptor["capabilities"]["serverSelfUpdate"] = "boot-service".into();
+            descriptor["capabilities"]["serverSelfUpdateProgress"] = true.into();
+        }
     }
     let provider_workers = if local_pairing {
         Some(crate::provider_jobs::prepare(&dir)?)

@@ -1,8 +1,9 @@
 use super::{Arc, Value, auth, exit, failure, json, scope_denied};
 use serde::Deserialize;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, mpsc};
 
 const MAINTAIN: &str = "environment:maintain";
+static IN_FLIGHT: Semaphore = Semaphore::const_new(1);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,9 +16,15 @@ struct Input {
 
 pub(super) struct Update {
     pub(super) id: String,
-    pub(super) task: Option<JoinHandle<Result<Value, String>>>,
+    events: mpsc::Receiver<Event>,
     streaming: bool,
     waiting_for_ack: bool,
+    finished: bool,
+}
+
+pub(super) enum Event {
+    Installing,
+    Finished(Result<Value, String>),
 }
 
 impl Update {
@@ -54,7 +61,7 @@ impl Update {
                 format!("'{version}' is not an exact t3 version."),
             ));
         }
-        if !input.stage_only {
+        if !input.stage_only && !crate::service_update::available() {
             return Err(rejected(
                 id,
                 "To activate an update, run `t3 update` on the server machine.",
@@ -63,7 +70,11 @@ impl Update {
         if busy {
             return Err(rejected(id, "A server update is already in progress."));
         }
+        let permit = IN_FLIGHT
+            .try_acquire()
+            .map_err(|_| rejected(id, "A server update is already in progress."))?;
         let version = version.to_owned();
+        let database = state_dir.join("statev2.sqlite");
         let stage = tokio::task::spawn_blocking(move || {
             crate::install_cli::prepare_service_update(
                 state_dir,
@@ -74,35 +85,68 @@ impl Update {
         .await
         .map_err(|_| rejected(id, "Could not prepare the server update."))?
         .map_err(|reason| rejected(id, reason))?;
-        let task = tokio::task::spawn_blocking(move || {
-            let version = stage()?;
-            Ok(json!({"targetVersion": version, "method": "boot-service"}))
-        });
         let streaming = request["tag"] == "server.updateServerWithProgress";
+        let (send, events) = mpsc::channel(2);
+        tokio::spawn(async move {
+            let result = async {
+                let version = tokio::task::spawn_blocking(stage)
+                    .await
+                    .map_err(|_| "Could not prepare the server update.".to_owned())??;
+                let mut result = json!({"targetVersion": version, "method": "boot-service"});
+                if !input.stage_only {
+                    if streaming {
+                        let _ = send.try_send(Event::Installing);
+                    }
+                    let id = crate::service_update::request(&version, &database).await?;
+                    result["updateId"] = id.into();
+                    // Acceptance schedules this process to stop. Prevent a second update meanwhile.
+                    permit.forget();
+                }
+                Ok(result)
+            }
+            .await;
+            let _ = send.try_send(Event::Finished(result));
+        });
         let initial =
             streaming.then(|| chunk(id, json!({"type": "progress", "stage": "downloading"})));
         Ok((
             Self {
                 id: id.into(),
-                task: Some(task),
+                events,
                 streaming,
                 waiting_for_ack: streaming,
+                finished: false,
             },
             initial,
         ))
     }
 
     pub(super) fn can_reply(&self) -> bool {
-        self.task.is_some() && !self.waiting_for_ack
+        !self.finished && !self.waiting_for_ack
+    }
+
+    pub(super) async fn next(&mut self) -> Option<Event> {
+        self.events.recv().await
     }
 
     pub(super) fn acknowledge(&mut self) -> bool {
         self.waiting_for_ack = false;
-        self.task.is_none()
+        self.finished
     }
 
-    pub(super) fn completed(&mut self, result: Result<Value, String>) -> (Value, bool) {
-        self.task = None;
+    pub(super) fn respond(&mut self, event: Option<Event>) -> (Value, bool) {
+        let result = match event {
+            Some(Event::Installing) => {
+                self.waiting_for_ack = true;
+                return (
+                    chunk(&self.id, json!({"type": "progress", "stage": "installing"})),
+                    false,
+                );
+            }
+            Some(Event::Finished(result)) => result,
+            None => Err("Could not prepare the server update.".into()),
+        };
+        self.finished = true;
         match result {
             Ok(value) if self.streaming => {
                 self.waiting_for_ack = true;

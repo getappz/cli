@@ -1,5 +1,6 @@
 use super::{Options, Result, Status, VERSION, env_entries, hint, read};
 use crate::service_state::{PendingUpdate, Selection, guard_database, read_selection};
+use crate::{service_trial::Control, service_update};
 use crate::service_version::{compare, is_exact};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -781,6 +782,7 @@ fn configured_service_command(
         .arg(base)
         .envs(&vars)
         .env_remove(crate::service_trial::ENV)
+        .env_remove(service_update::ENV)
         .env_remove(crate::service_state::LAUNCHER_ENV)
         .env_remove(node::CONTEXT)
         .env_remove(node::OWNER_ATTEMPT)
@@ -1030,7 +1032,7 @@ async fn supervise(
                 }
             }
         }
-        let (mut child, mut node_channel) = if let Some(activated) = activated {
+        let (mut child, mut active_channel) = if let Some(activated) = activated {
             activated
         } else {
             // A trial may have migrated the database before recording its outcome.
@@ -1047,10 +1049,12 @@ async fn supervise(
             active_child(base, version, log, unit).await?
         };
         let mut handoff = None;
+        let mut native_stop = None;
         let status = loop {
             let message = async {
-                match (&mut node_channel, handoff) {
-                    (Some(channel), None) => channel.receive().await,
+                match (&mut active_channel, handoff) {
+                    (Some(ActiveChannel::Node(channel)), None) => channel.receive().await.map(|value| (None, value)),
+                    (Some(ActiveChannel::Native(channel)), None) => channel.receive().await.map(|(control, value)| (Some(control), value)),
                     _ => std::future::pending().await,
                 }
             };
@@ -1062,15 +1066,7 @@ async fn supervise(
                     return Ok(ExitCode::SUCCESS);
                 }
                 _ = &mut stop => {
-                    if let Some(channel) = &mut node_channel {
-                        stop_node_child(channel, &mut child).await;
-                    } else {
-                        #[cfg(unix)]
-                        {
-                            child.terminate();
-                            let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(&mut child)).await;
-                        }
-                    }
+                    stop_active_child(&mut child, &mut active_channel, native_stop.take()).await;
                     return Ok(ExitCode::SUCCESS);
                 }
                 status = child_exit(&mut child) => break Some(status.map_err(|error| error.to_string())?),
@@ -1080,36 +1076,40 @@ async fn supervise(
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Some(channel) = &mut node_channel {
-                        stop_node_child(channel, &mut child).await;
-                    }
+                    stop_active_child(&mut child, &mut active_channel, native_stop.take()).await;
                     break None;
                 }
                 message = message => {
-                    let Ok(message) = message else {
-                        node_channel = None;
+                    let Ok((control, message)) = message else {
+                        active_channel = None;
                         continue;
                     };
                     if message["type"] != "request-update" {
                         continue;
                     }
-                    let channel = node_channel.as_mut().expect("message from Node channel");
                     let result = if serving.is_some() {
-                        stage_node_request(base, selection.as_ref(), &message)
+                        stage_update_request(base, selection.as_ref(), &message)
                     } else {
                         Err("The launcher does not hold the service lock.".into())
                     };
-                    let reply = match result {
-                        Ok(id) => {
-                            handoff = Some(tokio::time::Instant::now() + Duration::from_secs(2));
-                            json!({"type": "update-accepted", "updateId": id})
+                    if let Some(mut control) = control {
+                        let sent = tokio::time::timeout(Duration::from_secs(2), service_update::reply(&mut control, &result)).await;
+                        if result.is_ok() && sent.is_ok_and(|result| result.is_ok()) {
+                            native_stop = Some(control);
                         }
-                        Err(reason) => json!({"type": "update-rejected", "reason": reason}),
-                    };
-                    if !tokio::time::timeout(Duration::from_secs(2), channel.send(reply)).await
-                        .is_ok_and(|result| result.is_ok())
-                    {
-                        node_channel = None;
+                    } else if let Some(ActiveChannel::Node(channel)) = &mut active_channel {
+                        let reply = match &result {
+                            Ok(id) => json!({"type": "update-accepted", "updateId": id}),
+                            Err(reason) => json!({"type": "update-rejected", "reason": reason}),
+                        };
+                        if !tokio::time::timeout(Duration::from_secs(2), channel.send(reply)).await
+                            .is_ok_and(|result| result.is_ok())
+                        {
+                            active_channel = None;
+                        }
+                    }
+                    if result.is_ok() {
+                        handoff = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                     }
                 }
             }
@@ -1140,12 +1140,25 @@ async fn supervise(
     }
 }
 
-async fn stop_node_child(channel: &mut node::Channel, child: &mut crate::provider_run::Tree) {
-    let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
+async fn stop_active_child(
+    child: &mut crate::provider_run::Tree,
+    channel: &mut Option<ActiveChannel>,
+    native_stop: Option<Control>,
+) {
+    if let Some(mut control) = native_stop {
+        let _ = tokio::time::timeout(Duration::from_secs(2), control.send("stop", json!({}))).await;
+    } else if let Some(ActiveChannel::Node(channel)) = channel {
+        let _ = tokio::time::timeout(Duration::from_secs(2), channel.send(json!({"type": "stop"}))).await;
+    } else {
+        #[cfg(unix)]
+        child.terminate();
+        #[cfg(not(unix))]
+        return;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(5), child_exit(child)).await;
 }
 
-fn stage_node_request(base: &Path, active: Option<&Selection>, message: &Value) -> Result<String> {
+fn stage_update_request(base: &Path, active: Option<&Selection>, message: &Value) -> Result<String> {
     let active = active.ok_or("The requesting server is not the selected active version.")?;
     let version = message["targetVersion"]
         .as_str()
@@ -1188,8 +1201,13 @@ fn stage_node_request(base: &Path, active: Option<&Selection>, message: &Value) 
     Ok(pending.id)
 }
 
+enum ActiveChannel {
+    Node(node::Channel),
+    Native(service_update::Launcher),
+}
+
 enum TrialResult {
-    Active(crate::provider_run::Tree, Option<node::Channel>),
+    Active(crate::provider_run::Tree, Option<ActiveChannel>),
     Stopped,
     Retry,
     HomeOwned,
@@ -1200,7 +1218,7 @@ async fn active_child(
     version: Option<&str>,
     log: Option<&fs::File>,
     unit: Option<&OsString>,
-) -> Result<(crate::provider_run::Tree, Option<node::Channel>)> {
+) -> Result<(crate::provider_run::Tree, Option<ActiveChannel>)> {
     if let Some(version) = version
         && !crate::install_cli::pinned_service_candidate_exists(base, version)?
         && let Some(binary) = node::candidate(base, version).map_err(|error| error.to_string())?
@@ -1208,11 +1226,12 @@ async fn active_child(
         let mut command = configured_service_command(base, binary, log, unit)?;
         let channel = node::Channel::attach(&mut command, base, version, None).await?;
         let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
-        return Ok((child, Some(channel)));
+        return Ok((child, Some(ActiveChannel::Node(channel))));
     }
     let mut command = service_command(base, version, log, unit)?;
+    let channel = service_update::Launcher::attach(&mut command).await;
     let child = crate::provider_run::Tree::new(&mut command).map_err(|error| error.to_string())?;
-    Ok((child, None))
+    Ok((child, channel.map(ActiveChannel::Native)))
 }
 
 enum TrialChannel {
@@ -1255,6 +1274,7 @@ async fn activate_trial(
         let code = status.code().map_or_else(|| "unknown".into(), |code| code.to_string());
         rollback("rolled-back", &format!("candidate-exited:{code}"))
     };
+    let mut native_updates = None;
     let (mut command, channel) = if let Some(binary) = node_binary {
         let mut command = configured_service_command(base, binary, log, unit)?;
         command.env("T3CODE_RUST_OWNERSHIP", std::env::current_exe().map_err(|error| error.to_string())?)
@@ -1279,6 +1299,7 @@ async fn activate_trial(
             Err(_) => return rollback("failed", "candidate-start-failed"),
         };
         command.env(ENV, env);
+        native_updates = service_update::Launcher::attach(&mut command).await;
         (command, TrialChannel::Native(listener, context))
     };
     let mut child = match Tree::new(&mut command) {
@@ -1389,8 +1410,8 @@ async fn activate_trial(
     }
     if sent {
         let channel = match control {
-            PreparedChannel::Node(channel) => Some(channel),
-            PreparedChannel::Native(_) => None,
+            PreparedChannel::Node(channel) => Some(ActiveChannel::Node(channel)),
+            PreparedChannel::Native(_) => native_updates.map(ActiveChannel::Native),
         };
         Ok(TrialResult::Active(child, channel))
     } else {
@@ -1403,27 +1424,7 @@ async fn wait_for_trial_ready(
     context: crate::service_trial::Context,
     version: &str,
 ) -> Result<crate::service_trial::Control> {
-    let mut peers = tokio::task::JoinSet::new();
-    let mut control = loop {
-        tokio::select! {
-            biased;
-            result = peers.join_next(), if !peers.is_empty() => {
-                if let Some(Ok(Some(control))) = result {
-                    break control;
-                }
-            }
-            connection = listener.accept(), if peers.len() < 16 => {
-                let (stream, _) = connection.map_err(|error| error.to_string())?;
-                let mut control = crate::service_trial::Control::new(stream, context.clone());
-                peers.spawn(async move {
-                    let valid = tokio::time::timeout(Duration::from_secs(2), control.expect("hello"))
-                        .await.is_ok_and(|result| result.is_ok());
-                    valid.then_some(control)
-                });
-            }
-        }
-    };
-    drop(peers);
+    let (mut control, _) = Control::accept(&listener, &context, "hello", false).await?;
     control.send("start", json!({})).await?;
     let prepared = control.expect("prepared").await?;
     if prepared["version"] != version

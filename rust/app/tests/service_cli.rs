@@ -770,6 +770,92 @@ fn launcher_commits_a_native_trial_or_restores_the_snapshot_when_it_exits() {
 }
 
 #[test]
+fn native_server_requests_activation_and_reports_rollback_on_reconnect() {
+    use serde_json::json;
+    use tungstenite::{Message, connect};
+
+    let f = Fixture::new();
+    f.manager();
+    assert!(f.run(&["service", "install"]).status.success());
+    let target = "999.0.0";
+    f.native_candidate(target, r#"
+        if std::env::args().nth(1).as_deref() == Some("__service-preflight") {
+            println!("{{\"status\":\"ready\",\"version\":\"999.0.0\"}}");
+        } else {
+            std::process::exit(17);
+        }
+    "#);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    fs::write(f.base.join("service.env"), format!("T3CODE_PORT={port}\n")).unwrap();
+    let mut launcher = launch(&f);
+    let runtime = f.base.join("userdata/server-runtime.json");
+    let read_json = |path: &Path| -> Option<Value> {
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    };
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || runtime.is_file());
+    let old_pid = read_json(&runtime).unwrap()["pid"].clone();
+    let mut pair = f.cmd();
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        pair.env("SystemRoot", system_root);
+    }
+    let pair = pair.args(["pair", "--scope", "orchestration:read", "--scope", "environment:maintain"])
+        .output().unwrap();
+    assert!(pair.status.success(), "{}", String::from_utf8_lossy(&pair.stderr));
+    let text = String::from_utf8(pair.stdout).unwrap();
+    let credential = text.lines().find_map(|line| line.strip_prefix("Token: ")).unwrap();
+    let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let origin = format!("http://127.0.0.1:{port}");
+    let listening = || http.get(&format!("{origin}/.well-known/t3/environment")).call().is_ok();
+    await_launch(&f, &mut launcher, listening);
+    let authenticated = http.post(&format!("{origin}/api/auth/browser-session"))
+        .set("Content-Type", "application/json")
+        .send_string(&json!({"credential": credential}).to_string()).unwrap();
+    let cookie = authenticated.header("Set-Cookie").unwrap().split(';').next().unwrap();
+    let open = || {
+        let ticket: Value = serde_json::from_str(&http.post(&format!("{origin}/api/auth/websocket-ticket/rpc"))
+            .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();
+        let (mut socket, _) = connect(format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}",
+            ticket["ticket"].as_str().unwrap())).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        }
+        socket
+    };
+
+    let mut ws = open();
+    ws.send(Message::Text(json!({"_tag":"Request", "id":"update", "tag":"server.updateServerWithProgress",
+        "headers":[], "payload":{"targetVersion":target}}).to_string().into())).unwrap();
+    for stage in ["downloading", "installing"] {
+        let message: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(message["values"][0], json!({"type":"progress", "stage":stage}), "{message}");
+        ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"update"}"#.into())).unwrap();
+    }
+    let complete: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(complete["values"][0]["type"], "complete");
+    let result = &complete["values"][0]["result"];
+    assert_eq!(result["targetVersion"], target);
+    let id = result["updateId"].as_str().unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"update"}"#.into())).unwrap();
+    let finished: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(finished["exit"]["_tag"], "Success");
+    drop(ws);
+
+    let selection = f.base.join("runtime/service-state.json");
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
+        read_json(&selection).is_some_and(|state| state["update"]["status"] == "rolled-back")
+            && read_json(&runtime).is_some_and(|state| state["pid"] != old_pid)
+            && listening()
+    });
+    let mut ws = open();
+    ws.send(Message::Text(r#"{"_tag":"Request","id":"ready","tag":"subscribeServerLifecycle","headers":[],"payload":{}}"#.into())).unwrap();
+    let lifecycle: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(lifecycle["values"][1]["payload"]["updateOutcome"], json!({
+        "id": id, "fromVersion": env!("CARGO_PKG_VERSION"), "targetVersion": target,
+        "status": "rolled-back", "reason": "candidate-exited:17"
+    }));
+}
+
+#[test]
 fn launcher_applies_an_update_requested_by_the_active_node_server() {
     let Ok(node) = Command::new("node").args(["-p", "process.execPath"]).output() else {
         return;

@@ -219,10 +219,9 @@ async fn process(
                 }
                 continue;
             }
-            outcome=async{updating.as_mut().unwrap().task.as_mut().unwrap().await},
+            outcome=async{updating.as_mut().unwrap().next().await},
                 if updating.as_ref().is_some_and(update::Update::can_reply)=>{
-                let result=outcome.unwrap_or_else(|_| Err("Could not prepare the server update.".into()));
-                let (reply, finished)=updating.as_mut().unwrap().completed(result);
+                let (reply, finished)=updating.as_mut().unwrap().respond(outcome);
                 if finished { updating = None; }
                 if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
                 continue;
@@ -249,7 +248,7 @@ async fn process(
                     p.canceled.store(true, std::sync::atomic::Ordering::Release);
                 }
                 if updating.as_ref().is_some_and(|update| input["requestId"] == update.id) {
-                    // Dropping a blocking task handle detaches the already accepted staging operation.
+                    // Dropping the subscription leaves the accepted update running.
                     let update = updating.take().unwrap();
                     let reply = json!({"_tag":"Exit","requestId":update.id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
                     if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}

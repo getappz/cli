@@ -252,7 +252,7 @@ impl Layout {
             fs::create_dir_all(dir)?;
             let temp = NamedTempFile::new_in(dir)?;
             fs::copy(env::current_exe()?, temp.path())?;
-            release::persist_durably(temp, &target)?;
+            release::persist_durably(temp.into_temp_path(), &target)?;
         }
         Ok(target)
     }
@@ -378,6 +378,39 @@ pub(crate) fn pin_service_binary(base: &Path) -> std::result::Result<PathBuf, St
     Layout::new(base.to_str())
         .and_then(|s| s.pin_current())
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn prepare_service_update(
+    state_dir: PathBuf,
+    version: String,
+    target_migration: Option<i64>,
+) -> std::result::Result<impl FnOnce() -> std::result::Result<String, String> + Send, String> {
+    let base = state_dir
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or("Invalid T3 home path")?;
+    let layout = Layout::new(Some(base)).map_err(|error| error.to_string())?;
+    let database = state_dir.join("statev2.sqlite");
+    let (source, require_published) = release::stage_source(&database, &version, target_migration)
+        .map_err(|error| error.to_string())?;
+    let lock = layout.lock().map_err(|error| error.to_string())?;
+    Ok(move || {
+        let _lock = lock;
+        release::download(&layout, &version, &source, None, require_published, &database)
+            .map_err(|error| error.to_string())?;
+        Ok(version)
+    })
+}
+pub(crate) fn pinned_service_candidate_exists(
+    base: &Path,
+    v: &str,
+) -> std::result::Result<bool, String> {
+    if checked_version(v).is_err() {
+        return Ok(false);
+    }
+    let base = base.to_str().ok_or("Invalid T3 home path")?;
+    (|| -> Result<bool> { real_image(&Layout::new(Some(base))?.image(v)?, v) })()
+        .map_err(|error| error.to_string())
 }
 pub(crate) fn pinned_service_binary(base: &Path, v: &str) -> std::result::Result<PathBuf, String> {
     (|| -> Result<PathBuf> {

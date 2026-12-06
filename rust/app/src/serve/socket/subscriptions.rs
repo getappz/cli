@@ -12,6 +12,7 @@ enum Kind {
     },
     Counts,
     Config,
+    Lifecycle,
     Shell {
         completion: bool,
     },
@@ -28,15 +29,25 @@ struct Subscription {
     previous: Option<Arc<Value>>,
 }
 
-#[derive(Default)]
 pub(super) struct Subscriptions {
     feed: WorkflowFeed,
     shell: shell::Feed,
     threads: thread_detail::Feed,
     active: BTreeMap<String, Subscription>,
+    lifecycle: Arc<Value>,
 }
 
 impl Subscriptions {
+    pub(super) fn new(lifecycle: Arc<Value>) -> Self {
+        Self {
+            feed: WorkflowFeed::default(),
+            shell: shell::Feed::default(),
+            threads: thread_detail::Feed::default(),
+            active: BTreeMap::new(),
+            lifecycle,
+        }
+    }
+
     pub(super) fn contains(&self, id: &str) -> bool {
         self.active.contains_key(id)
     }
@@ -54,6 +65,7 @@ impl Subscriptions {
         let kind = match input["tag"].as_str() {
             Some("workflows.counts") => Kind::Counts,
             Some("subscribeServerConfig") => Kind::Config,
+            Some("subscribeServerLifecycle") => Kind::Lifecycle,
             Some("orchestration.subscribeShell") => Kind::Shell {
                 completion: input["payload"]["requestCompletionMarker"] == true,
             },
@@ -134,6 +146,7 @@ impl Subscriptions {
                 Kind::Runs { .. } => runs = true,
                 Kind::Counts => counts = true,
                 Kind::Config => settings = true,
+                Kind::Lifecycle => {}
                 Kind::Shell { .. } => wants_shell = true,
                 Kind::Thread { after_sequence, .. } => {
                     if let Some(thread) = &stream.thread {
@@ -208,7 +221,7 @@ impl Subscriptions {
                     Ok(details) => details.get(*id).is_some_and(Option::is_none),
                     Err(()) => true,
                 },
-                Kind::Config => false,
+                Kind::Config | Kind::Lifecycle => false,
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -226,6 +239,7 @@ impl Subscriptions {
             }
         }
         let values = values.unwrap_or([None, None]);
+        let lifecycle = Some(self.lifecycle.clone());
         let snapshot = snapshot.unwrap_or_default();
         let mut details = details.unwrap_or_default();
         for (id, stream) in self
@@ -241,6 +255,7 @@ impl Subscriptions {
                 Kind::Runs { .. } => &values[0],
                 Kind::Counts => &values[1],
                 Kind::Config => &settings,
+                Kind::Lifecycle => &lifecycle,
                 Kind::Shell { .. } => &snapshot,
                 Kind::Thread { .. } => &thread_snapshot,
             };
@@ -257,7 +272,10 @@ impl Subscriptions {
             let caught_up = initial
                 && matches!(stream.kind, Kind::Thread { after_sequence: Some(sequence), .. }
                     if value["snapshotSequence"].as_u64() == Some(sequence));
-            let mut items = replay.unwrap_or_default();
+            let mut items = match stream.kind {
+                Kind::Lifecycle => value.as_array().cloned().unwrap_or_default(),
+                _ => replay.unwrap_or_default(),
+            };
             if !caught_up && items.is_empty() {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),

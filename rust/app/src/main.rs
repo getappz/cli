@@ -27,6 +27,8 @@ mod serve;
 mod serve_port;
 mod service_cli;
 mod service_state;
+mod service_trial;
+mod service_update;
 mod service_version;
 mod session_authority;
 mod sqlite_checkpoint;
@@ -42,6 +44,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    service_update::load_context();
     let argv: Vec<OsString> = std::env::args_os().collect();
     if let [command, path, extension] = &argv[1..]
         && command == "__document-text"

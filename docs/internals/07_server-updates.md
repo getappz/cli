@@ -4,8 +4,10 @@
 
 A [stable launcher](../../apps/server/src/serviceLauncher.ts) owns the runtime selected by systemd,
 launchd, or Task Scheduler and is the only runtime writer of durable service state. Server children
-request updates over inherited IPC and never rewrite their service definition. Foreground CLI
-processes do not self-update.
+request updates through their launcher and never rewrite the service definition. Node inherits an
+IPC channel. The standalone Rust launcher passes a per-child credential for its loopback channel,
+which the child removes from its environment before starting subprocesses. Foreground CLI processes
+do not self-update.
 
 Remote updates replace only the server child, not the launcher, so every existing background service
 lags behind after a launcher-protocol bump. Keep new server runtimes compatible with the previous

@@ -13,6 +13,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, OnceLock},
@@ -173,10 +174,12 @@ struct Ready {
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
+    lifecycle: Arc<Value>,
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
 }
+mod trial;
 type Shared = Arc<OnceLock<Ready>>;
 
 fn rejection(request: &Request) -> Response {
@@ -542,7 +545,13 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
         }
         if let Some(authority) = &ready.authority {
-            return socket::upgrade(authority.clone(), ready.rpc_config.clone(), request).await;
+            return socket::upgrade(
+                authority.clone(),
+                ready.rpc_config.clone(),
+                ready.lifecycle.clone(),
+                request,
+            )
+            .await;
         }
     }
     if ["/api", "/ws", "/oauth", "/mcp"].iter().any(|prefix| {
@@ -670,7 +679,7 @@ pub(crate) fn ownership(dir: &Path) -> Result<Connection> {
 }
 
 #[derive(Debug)]
-struct StateDirOwned(PathBuf);
+pub(crate) struct StateDirOwned(PathBuf);
 
 impl std::fmt::Display for StateDirOwned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -703,7 +712,9 @@ pub(crate) async fn shutdown() {
 async fn run(config: Config) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
-    if dir.file_name().is_some_and(|name| name == "userdata")
+    let trial = trial::Trial::open(&dir).await?;
+    if trial.is_none()
+        && dir.file_name().is_some_and(|name| name == "userdata")
         && let Some(base) = dir.parent()
     {
         crate::service_state::guard_database(base)?;
@@ -712,6 +723,11 @@ async fn run(config: Config) -> Result<()> {
         return Err(StateDirOwned(dir).into());
     }
     let host = config.host.trim_start_matches('[').trim_end_matches(']');
+    let host = match host.trim_end_matches('.') {
+        name if name.eq_ignore_ascii_case("localhost") => "127.0.0.1",
+        wildcard @ ("0.0.0.0" | "::") => wildcard,
+        _ => host,
+    };
     let requested = config.port.unwrap_or(3773);
     let listener = match tokio::net::TcpListener::bind((host, requested)).await {
         Err(e) if config.port.is_none() && e.kind() == io::ErrorKind::AddrInUse => {
@@ -720,11 +736,16 @@ async fn run(config: Config) -> Result<()> {
         result => result?,
     };
     let address = listener.local_addr()?;
-    let origin = if address.ip().is_unspecified() {
-        format!("http://127.0.0.1:{}", address.port())
-    } else {
-        format!("http://{address}")
-    };
+    let mut local_address = address;
+    // Keep the startup URL on the listener's address family, even with IPv6-only sockets.
+    if address.ip().is_unspecified() {
+        local_address.set_ip(if address.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        });
+    }
+    let origin = format!("http://{local_address}");
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
@@ -733,9 +754,30 @@ async fn run(config: Config) -> Result<()> {
     } else {
         app
     };
+    let staged = trial.is_some();
+    let (allow_http, http_allowed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
+    let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
+        let mut stopping = Box::pin(async move {
+            tokio::select! {
+                () = shutdown() => {},
+                () = crate::service_update::shutdown_requested() => {},
+            }
+            let _ = stop_notice.send(());
+        });
+        if staged {
+            let accepted = tokio::select! {
+                biased;
+                () = &mut stopping => return Ok(()),
+                allowed = http_allowed => match allowed {
+                    Ok(accepted) => accepted,
+                    Err(_) => return Ok(()),
+                },
+            };
+            let _ = accepted.send(());
+        }
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown())
+            .with_graceful_shutdown(stopping)
             .await
     });
     let data = dir.clone();
@@ -759,9 +801,13 @@ async fn run(config: Config) -> Result<()> {
     if local_pairing {
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
+        if crate::service_update::available() {
+            descriptor["capabilities"]["serverSelfUpdate"] = "boot-service".into();
+            descriptor["capabilities"]["serverSelfUpdateProgress"] = true.into();
+        }
     }
-    let _provider_workers = if local_pairing {
-        Some(crate::provider_jobs::start(&dir)?)
+    let provider_workers = if local_pairing {
+        Some(crate::provider_jobs::prepare(&dir)?)
     } else {
         None
     };
@@ -783,18 +829,67 @@ async fn run(config: Config) -> Result<()> {
         &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
     )?;
     tmp.as_file_mut().flush()?;
-    shared
-        .set(Ready {
-            rpc_config: Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?),
-            descriptor,
-            session,
-            client: assets(),
-            development,
-            authority,
+    let rpc_config = Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?);
+    let client = assets();
+    let cwd = env::current_dir()?;
+    if let Some(trial) = trial {
+        tokio::select! {
+            biased;
+            _ = &mut stop_requested => return Ok(()),
+            result = trial.wait_for_commit(address.port()) => result?,
+        }
+    }
+    if stop_requested.try_recv().is_ok() {
+        return Ok(());
+    }
+    let mut ready_payload = json!({"at": rpc_config::server_time(), "environment": descriptor});
+    // The trial must pass its commit gate before the service selection is reported.
+    if (staged || env::var_os(crate::service_state::LAUNCHER_ENV).is_some_and(|value| value == "1"))
+        && dir.file_name().is_some_and(|name| name == "userdata")
+        && let Some(outcome) = dir.parent().and_then(|base| {
+            crate::service_state::read_update_outcome(base, env!("CARGO_PKG_VERSION"))
         })
-        .map_err(|_| "Server ready twice")?;
+    {
+        ready_payload["updateOutcome"] = outcome;
+    }
+    let project = cwd
+        .file_name()
+        .map_or_else(|| "project".into(), |name| name.to_string_lossy());
+    let lifecycle = Arc::new(json!([
+        {"version": 1, "sequence": 1, "type": "welcome", "payload": {
+            "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
+        }},
+        {"version": 1, "sequence": 2, "type": "ready", "payload": ready_payload},
+    ]));
+    let ready = Ready {
+        descriptor,
+        session,
+        rpc_config,
+        lifecycle,
+        client,
+        development,
+        authority,
+    };
     tmp.persist(&state)?;
     let _published = Published(state);
+    shared.set(ready).map_err(|_| "Server ready twice")?;
+    if staged {
+        let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
+        if allow_http.send(accepted).is_err() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = &mut stop_requested => return Ok(()),
+            started = wait_for_http => if started.is_err() { return Ok(()); }
+        }
+    }
+    if stop_requested.try_recv().is_ok() {
+        return Ok(());
+    }
+    if let Some(workers) = &provider_workers {
+        workers.activate();
+    }
     println!("T3 Code listening at {origin}");
     if config.browser {
         let target = if local_pairing {

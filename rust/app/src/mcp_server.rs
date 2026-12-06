@@ -361,7 +361,7 @@ impl WorkflowFeed {
         };
         if runs && self.runs.as_ref().is_none_or(|(seen, _)| *seen != version) {
             let value = match &db {
-                Some(db) => json!({"workflows":[],"runs":list_workflow_runs(db, &json!({}))?["runs"],
+                Some(db) => json!({"workflows":[],"runs":query_workflow_runs(db, None, None, None, None, true)?["runs"],
                                     "questions":workflow_questions(db, None, None)?["questions"]}),
                 None => json!({"workflows":[],"runs":[],"questions":[]}),
             };
@@ -443,7 +443,7 @@ fn list_workflow_runs(db: &Connection, args: &Value) -> Result<Value, String> {
     }
     let tag = filter("tag")?;
     let subject = filter("subject")?;
-    query_workflow_runs(db, status, tag, subject, None)
+    query_workflow_runs(db, status, tag, subject, None, false)
 }
 
 fn query_workflow_runs(
@@ -452,12 +452,18 @@ fn query_workflow_runs(
     tag: Option<&str>,
     subject: Option<&str>,
     identity: Option<(&str, &str)>,
+    preview: bool,
 ) -> Result<Value, String> {
     let (kind, key) = identity.unzip();
-    let mut query = db.prepare(
+    let result = if preview {
+        "COALESCE((SELECT preview_json FROM workflow_run_result_previews p WHERE p.run_id = r.run_id), r.result_json)"
+    } else {
+        "r.result_json"
+    };
+    let mut query = db.prepare(&format!(
         "WITH filtered AS NOT MATERIALIZED (
             SELECT r.rowid AS ordinal, run_id, workflow, version, title, status, detail,
-                result_json, pauses, parent_run_id, parent_wait, started_at, updated_at,
+                {result} AS result_json, pauses, parent_run_id, parent_wait, started_at, updated_at,
                 ended_at, tags_json, subject_json,
                 status = 'skipped' AND parent_run_id IS NULL AS skipped
             FROM workflow_runs r
@@ -481,13 +487,13 @@ fn query_workflow_runs(
                                            WHERE request_json IS NOT NULL AND signalled_at IS NULL)
         )
         ORDER BY started_at DESC, ordinal DESC"
-    ).map_err(|e| e.to_string())?;
+    )).map_err(|e| e.to_string())?;
     let mut rows = query
         .query(params![status, tag, subject, kind, key])
         .map_err(|e| e.to_string())?;
     let mut runs = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        runs.push(workflow_summary(row)?);
+        runs.push(workflow_summary(row, preview)?);
     }
     Ok(json!({"runs": runs}))
 }
@@ -504,7 +510,7 @@ pub(crate) fn workflows_about(dir: &Path, input: &Value) -> Result<Value, String
         .or_else(|| pull_request.as_deref().map(|key| ("pullRequest", key)));
     let db = workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut matches = query_workflow_runs(&tx, None, None, Some(subject), identity)?;
+    let mut matches = query_workflow_runs(&tx, None, None, Some(subject), identity, false)?;
     let run_ids: Vec<_> = matches["runs"].as_array().unwrap().iter().map(|r| &r["runId"]).collect();
     let mut questions = workflow_questions(&tx, None, Some(&json!(run_ids).to_string()))?;
     matches["questions"] = questions["questions"].take();
@@ -587,23 +593,80 @@ fn canonical_repository_path(repository: &str) -> String {
     }).collect::<Vec<_>>().join("/")
 }
 
-fn workflow_summary(row: &rusqlite::Row<'_>) -> Result<Value, String> {
+fn listed_line(text: &str, kept: usize) -> String {
+    let whitespace = |c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}');
+    let line = text
+        .trim_matches(whitespace)
+        .split(['\r', '\n'])
+        .next()
+        .unwrap()
+        .trim_matches(whitespace);
+    if line.encode_utf16().take(kept + 1).count() <= kept {
+        return line.to_owned();
+    }
+    let mut remaining = kept - 1;
+    for (index, ch) in line.char_indices() {
+        let Some(next) = remaining.checked_sub(ch.len_utf16()) else {
+            return format!("{}…", &line[..index]);
+        };
+        remaining = next;
+    }
+    unreachable!("the line exceeds the preview limit")
+}
+
+fn shorten_workflow_result(result: Value) -> Value {
+    const LINE: usize = 300;
+    match result {
+        Value::String(text) => json!(listed_line(&text, LINE)),
+        Value::Array(_) => json!(listed_line(&result.to_string(), LINE)),
+        Value::Object(ref object) if !object.is_empty() => {
+            // JavaScript enumerates array-index keys first, then the other keys in insertion order.
+            let (label, value) = object
+                .iter()
+                .min_by_key(|(label, _)| {
+                    label.parse::<u32>().ok()
+                        .filter(|n| n.to_string() == **label)
+                        .unwrap_or(u32::MAX)
+                })
+                .unwrap();
+            let text = match value {
+                Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                value => std::borrow::Cow::Owned(value.to_string()),
+            };
+            let room = LINE.saturating_sub(label.encode_utf16().count() + 2);
+            if room == 0 || label.contains(['\r', '\n']) {
+                json!(listed_line(&format!("{label}: {text}"), LINE))
+            } else {
+                json!({label: listed_line(&text, room)})
+            }
+        }
+        value => value,
+    }
+}
+
+fn workflow_summary(row: &rusqlite::Row<'_>, preview: bool) -> Result<Value, String> {
     let text = |field| row.get::<_, Option<String>>(field).map_err(|e| e.to_string());
     let number = |field| row.get::<_, i64>(field).map_err(|e| e.to_string());
-    let decode = |field| -> Result<Value, String> {
-        text(field)?
-            .as_deref()
+    let decode_json = |raw: Option<&str>| -> Result<Value, String> {
+        raw
             .map(serde_json::from_str)
             .transpose()
             .map(|value| value.unwrap_or(Value::Null))
             .map_err(|e| e.to_string())
     };
+    let decode = |field| decode_json(text(field)?.as_deref());
+    let result_json = text("result_json")?;
+    let mut result = decode_json(result_json.as_deref())?;
+    if preview && result_json.is_some_and(|raw| raw.len() > 2_000) {
+        // shortcut: legacy previews live in the feed snapshot until the native engine can cache them on write.
+        result = shorten_workflow_result(result);
+    }
     let ended_at = text("ended_at")?;
     // shortcut: unfinished runs are retired until this server can load workflow definitions.
     let mut run = json!({
         "runId": text("run_id")?, "workflow": text("workflow")?, "version": number("version")?,
         "title": text("title")?, "status": text("status")?, "detail": text("detail")?,
-        "result": decode("result_json")?, "pauses": number("pauses")?,
+        "result": result, "pauses": number("pauses")?,
         "retired": ended_at.is_none(), "resumesAt": null,
         "parentRunId": text("parent_run_id")?, "parentStep": text("parent_wait")?,
         "startedAt": text("started_at")?, "updatedAt": text("updated_at")?, "endedAt": ended_at,
@@ -631,7 +694,7 @@ pub(crate) fn workflow_run_detail(dir: &Path, id: &str) -> Result<Value, String>
         let mut rows = query.query([id]).map_err(|e| e.to_string())?;
         let row = rows.next().map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Workflow run {id} was not found."))?;
-        workflow_summary(row)?
+        workflow_summary(row, false)?
     };
     let query_json = |sql| -> Result<Vec<Value>, String> {
         let mut query = tx.prepare(sql).map_err(|e| e.to_string())?;
@@ -688,7 +751,7 @@ pub(crate) fn workflow_run_detail(dir: &Path, id: &str) -> Result<Value, String>
         let mut rows = query.query([id]).map_err(|e| e.to_string())?;
         let mut children = Vec::new();
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            children.push(workflow_summary(row)?);
+            children.push(workflow_summary(row, false)?);
         }
         children
     };
@@ -753,6 +816,37 @@ mod workflow_tests {
         assert_eq!(listed.len(), 502);
         let completed = list_workflow_runs(&db, &json!({"status":"completed"})).unwrap();
         assert_eq!(ids(&completed["runs"]).len(), 500);
+    }
+
+    #[test]
+    fn workflow_feed_previews_large_results_and_reuses_cached_previews() {
+        let (dir, db) = state();
+        add(&db, "legacy", "completed", None, "2026-01-01");
+        add(&db, "cached", "completed", None, "2026-01-02");
+        add(&db, "small", "completed", None, "2025-12-31");
+        let large = json!({"summary": format!("  {}😀x\n{}", "x".repeat(289), "y".repeat(2_000)), "other": true});
+        db.execute(
+            "UPDATE workflow_runs SET result_json = ?1, subject_url = 'https://example.com' WHERE run_id != 'small'",
+            [large.to_string()],
+        ).unwrap();
+        let small = json!("é".repeat(999));
+        db.execute("UPDATE workflow_runs SET result_json = ?1 WHERE run_id = 'small'", [small.to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO workflow_run_result_previews (run_id, preview_json) VALUES ('cached', ?1)",
+            [json!("already cached").to_string()],
+        ).unwrap();
+
+        let [feed, _] = WorkflowFeed::default().read(dir.path(), true, false).unwrap();
+        let feed = feed.unwrap();
+        assert_eq!(feed["runs"][0]["result"], "already cached");
+        assert_eq!(feed["runs"][1]["result"], json!({"summary": format!("{}…", "x".repeat(289))}));
+        assert_eq!(feed["runs"][2]["result"], small);
+        assert_eq!(list_workflow_runs(&db, &json!({})).unwrap()["runs"][0]["result"], large);
+        assert_eq!(workflow_run_detail(dir.path(), "legacy").unwrap()["run"]["result"], large);
+        assert_eq!(
+            workflows_about(dir.path(), &json!({"subject": "https://example.com"})).unwrap()["runs"][0]["result"],
+            large,
+        );
     }
 
     #[test]

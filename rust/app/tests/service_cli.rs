@@ -1031,9 +1031,11 @@ setInterval(() => {}, 1000);
     fs::write(&selection, state.to_string()).unwrap();
     let release_owner = runtime.join("release-owner");
     fs::write(&release_owner, "ready").unwrap();
+    let backup = runtime.join("db-backup/node-trial");
     let mut abandoned = launch(&f);
     await_launch_within(&f, &mut abandoned, Duration::from_secs(60), || {
         fs::read_to_string(&selection).is_ok_and(|value| value.contains("node-ownership-lost"))
+            && !backup.exists()
     });
     assert!(!record.exists());
     drop(abandoned);
@@ -1042,7 +1044,6 @@ setInterval(() => {}, 1000);
     fs::write(&selection, state.to_string()).unwrap();
     let writer = runtime.join("competing-writer");
     fs::write(&writer, "ready").unwrap();
-    let backup = runtime.join("db-backup/node-trial");
     let mut refused = launch(&f);
     await_launch_within(&f, &mut refused, Duration::from_secs(60), || {
         fs::read_to_string(&writer).is_ok_and(|value| value == "refused") && !backup.exists()

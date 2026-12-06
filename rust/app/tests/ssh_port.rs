@@ -206,6 +206,50 @@ fn wait_ready_distinguishes_readiness_from_refusal() {
 }
 
 #[test]
+fn wait_ready_retries_a_success_response_with_an_interrupted_body() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let responder = std::thread::spawn(move || {
+        for body in ["7\r\npartial\r\n", "0\r\n\r\n"] {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "readiness probe did not connect");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    let result = helper("wait-ready")
+        .args([&port.to_string(), "2000", "500"])
+        .output()
+        .unwrap();
+    responder.join().unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
 fn caps_update_wait_and_ignores_invalid_markers() {
     use std::time::{SystemTime, UNIX_EPOCH};
 

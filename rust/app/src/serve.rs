@@ -13,6 +13,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Write},
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, OnceLock},
@@ -716,6 +717,11 @@ async fn run(config: Config) -> Result<()> {
         return Err(StateDirOwned(dir).into());
     }
     let host = config.host.trim_start_matches('[').trim_end_matches(']');
+    let host = match host.trim_end_matches('.') {
+        name if name.eq_ignore_ascii_case("localhost") => "127.0.0.1",
+        wildcard @ ("0.0.0.0" | "::") => wildcard,
+        _ => host,
+    };
     let requested = config.port.unwrap_or(3773);
     let listener = match tokio::net::TcpListener::bind((host, requested)).await {
         Err(e) if config.port.is_none() && e.kind() == io::ErrorKind::AddrInUse => {
@@ -724,11 +730,16 @@ async fn run(config: Config) -> Result<()> {
         result => result?,
     };
     let address = listener.local_addr()?;
-    let origin = if address.ip().is_unspecified() {
-        format!("http://127.0.0.1:{}", address.port())
-    } else {
-        format!("http://{address}")
-    };
+    let mut local_address = address;
+    // Keep the startup URL on the listener's address family, even with IPv6-only sockets.
+    if address.ip().is_unspecified() {
+        local_address.set_ip(if address.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        });
+    }
+    let origin = format!("http://{local_address}");
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());

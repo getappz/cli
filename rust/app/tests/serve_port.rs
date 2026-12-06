@@ -155,7 +155,7 @@ fn serve_accepts_node_cli_port_and_path_syntax() {
     let port = reserved.local_addr().unwrap().port();
     drop(reserved);
     let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
-        .args(["serve", "--host", "127.0.0.1", "--port"])
+        .args(["serve", "--host", "LOCALHOST.", "--port"])
         .arg(format!("{port}.0"))
         .args([
             "--base-dir",
@@ -238,4 +238,54 @@ fn serve_accepts_node_cli_port_and_path_syntax() {
     );
     assert!(matches!(excluded, Err(ureq::Error::Status(404, _))));
     assert!(matches!(mcp, Err(ureq::Error::Status(403, _))));
+}
+
+#[test]
+fn serve_announces_ipv6_loopback_for_an_ipv6_wildcard() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::{Ipv6Addr, TcpListener},
+        process::Stdio,
+    };
+
+    let Ok(reserved) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+        return;
+    };
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
+        .args([
+            "serve",
+            "--no-browser",
+            "--port",
+            &port.to_string(),
+            "--base-dir",
+        ])
+        .arg(temp.path())
+        .env("T3CODE_HOST", "[::]")
+        .env_remove("VITE_DEV_SERVER_URL")
+        .env("PATH", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    let read = BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready);
+    let runtime = std::fs::read(temp.path().join("userdata/server-runtime.json"));
+    let origin = format!("http://[::1]:{port}");
+    let reachable = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .get(&format!("{origin}/.well-known/t3/environment"))
+        .call();
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(read.unwrap() > 0);
+    assert!(ready.contains(&origin), "{ready}");
+    let runtime: serde_json::Value = serde_json::from_slice(&runtime.unwrap()).unwrap();
+    assert_eq!(runtime["origin"], origin);
+    assert!(reachable.is_ok(), "{reachable:?}");
 }

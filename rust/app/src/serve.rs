@@ -740,7 +740,11 @@ async fn run(config: Config) -> Result<()> {
     });
     let data = dir.clone();
     let (id, head) =
-        tokio::task::spawn_blocking(move || bootstrap(&data).map_err(|e| e.to_string())).await??;
+        tokio::task::spawn_blocking(move || {
+            crate::migrations::replace_stale(&data);
+            bootstrap(&data).map_err(|e| e.to_string())
+        })
+        .await??;
     let remote = !address.ip().is_loopback();
     let identity = if remote {
         id.as_str()

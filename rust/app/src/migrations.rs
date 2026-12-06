@@ -6,6 +6,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
+mod legacy_copy;
+pub(crate) use legacy_copy::replace_stale;
 mod pull_requests;
 pub(crate) use pull_requests::canonical_repository_key;
 mod search;

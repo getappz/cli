@@ -163,14 +163,14 @@ fn worker_preserves_existing_columns_and_continues_after_an_unsupported_request(
 }
 
 #[test]
-fn runs_all_130_migrations_and_rechecks_current_history_without_node() {
+fn runs_all_133_migrations_and_rechecks_current_history_without_node() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.sqlite");
     let start = || {
         let result = Command::new(env!("CARGO_BIN_EXE_t3"))
             .arg("__migrate-database")
             .arg(&path)
-            .args(["130", "setup"])
+            .args(["133", "setup"])
             .env("PATH", "")
             .output()
             .unwrap();
@@ -186,16 +186,84 @@ fn runs_all_130_migrations_and_rechecks_current_history_without_node() {
             .collect::<Vec<_>>()
     };
     let frames = start();
-    assert_eq!(frames.len(), 132);
+    assert_eq!(frames.len(), 135);
     assert_eq!(frames[0]["type"], "started");
-    for (index, frame) in frames[1..131].iter().enumerate() {
+    for (index, frame) in frames[1..134].iter().enumerate() {
         assert_eq!(frame["id"], index + 1);
         assert_eq!(frame["current"], index + 1);
-        assert_eq!(frame["total"], 130);
+        assert_eq!(frame["total"], 133);
     }
-    assert_eq!(frames[131]["executed"].as_array().unwrap().len(), 130);
+    assert_eq!(frames[134]["executed"].as_array().unwrap().len(), 133);
     assert_eq!(
         start(),
         [json!({"type":"complete","executed":[],"divergent":[]})]
     );
+}
+
+#[test]
+fn current_migrations_strip_unserved_images_from_projections_and_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    let migrate = |through: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+            .arg("__migrate-database")
+            .arg(&path)
+            .args([through, "setup"])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    migrate("130");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_orch_command_receipts_sequence ON orchestration_command_receipts(result_sequence)").unwrap();
+    let data = "A".repeat(128);
+    let image =
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}});
+    let item = json!({"type":"dynamic_tool","viewedImagePath":"/repo/shot.png","output":{"content":[image]}});
+    let served = json!({"type":"dynamic_tool","output":[image]});
+    for ordinal in 1..=201 {
+        let id = format!("{ordinal:03}");
+        let item = if ordinal == 2 { &served } else { &item };
+        let payload = item.to_string();
+        db.execute("INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, 'thread', ?2, 'dynamic_tool', 'completed', '2026-12-01T00:00:00Z', ?3)", rusqlite::params![id, ordinal, payload]).unwrap();
+        db.execute("INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?1, 'thread', 'thread', ?2, 'turn-item.updated', '2026-12-01T00:00:00Z', 'provider', ?3, '{}', 2)", rusqlite::params![id, ordinal, payload]).unwrap();
+    }
+    drop(db);
+    migrate("133");
+    let db = Connection::open(&path).unwrap();
+    assert!(
+        db.prepare("SELECT preview_json FROM workflow_run_result_previews")
+            .is_ok()
+    );
+    assert!(
+        !db.prepare(
+            "SELECT 1 FROM sqlite_master WHERE name = 'idx_orch_command_receipts_sequence'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap()
+    );
+    let load = |sql: &str, id: &str| -> Value {
+        let payload: String = db.query_row(sql, [id], |r| r.get(0)).unwrap();
+        serde_json::from_str(&payload).unwrap()
+    };
+    let projection =
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1";
+    let event = "SELECT payload_json FROM orchestration_events WHERE event_id = ?1";
+    let row = load(projection, "001");
+    assert_eq!(
+        row["output"]["content"][0]["source"],
+        json!({"type":"base64","media_type":"image/png","sizeBytes":96})
+    );
+    assert_eq!(load(event, "001"), row);
+    assert_eq!(load(projection, "201"), row);
+    assert_eq!(load(event, "201"), row);
+    assert_eq!(load(projection, "002"), served);
+    assert_eq!(load(event, "002"), served);
 }

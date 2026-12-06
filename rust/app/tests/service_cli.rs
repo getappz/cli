@@ -952,11 +952,11 @@ const base = process.env.T3CODE_HOME;
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 assert.equal(context.protocol, 3);
 assert.equal(context.childVersion, '2.0.0');
-assert.equal(context.update.id, 'node-trial');
+assert.equal(context.update.id, context.update.status === 'rolled-back' ? 'failed-rust-trial' : 'node-trial');
 const publish = () => {
   const selected = JSON.parse(fs.readFileSync(path.join(base, 'runtime/service-state.json'), 'utf8'));
   assert.equal(selected.activeVersion, '2.0.0');
-  assert.equal(selected.update.status, 'committed');
+  assert.equal(selected.update.status, context.update.status === 'pending' ? 'committed' : context.update.status);
   fs.writeFileSync(path.join(base, 'userdata/server-runtime.json'), context.update.status);
 };
 if (context.update.status === 'pending') {
@@ -1010,6 +1010,21 @@ setInterval(() => {}, 1000);
     await_launch_within(&f, &mut restarted, Duration::from_secs(60), || record.is_file());
     assert_eq!(fs::read_to_string(&record).unwrap(), "committed");
     drop(restarted);
+    fs::remove_file(&record).unwrap();
+    f.native_candidate("999.0.0", "std::process::exit(17);");
+    fs::write(&selection, serde_json::json!({
+        "protocol": 4, "activeVersion": "2.0.0",
+        "update": { "id": "failed-rust-trial", "status": "pending", "dbPath": database,
+                    "fromVersion": "2.0.0", "targetVersion": "999.0.0" },
+    }).to_string()).unwrap();
+    let mut fallback = launch(&f);
+    await_launch_within(&f, &mut fallback, Duration::from_secs(60), || {
+        fs::read_to_string(&record).ok().as_deref() == Some("rolled-back")
+    });
+    let restored: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    assert_eq!(restored["activeVersion"], "2.0.0");
+    assert_eq!(restored["update"]["reason"], "candidate-exited:17");
+    drop(fallback);
     fs::remove_file(&record).unwrap();
     fs::write(&companion, "fixture ownership helper").unwrap();
 
@@ -1691,4 +1706,68 @@ fn protect_stages_user_dropins_with_a_fake_privileged_manager() {
         String::from_utf8_lossy(&undo.stderr)
     );
     assert!(!dropin.exists());
+}
+
+#[test]
+#[ignore = "requires the published Node release directory in T3_TEST_NODE_RELEASE"]
+fn launcher_falls_back_to_packaged_node_http_server() {
+    let release = std::env::var_os("T3_TEST_NODE_RELEASE").expect("Set T3_TEST_NODE_RELEASE");
+    let release = Path::new(&release);
+    let marker = fs::read_to_string(release.join(".install-complete")).unwrap();
+    let version = marker.trim();
+    assert!(version.starts_with("0.") && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte)));
+    fn stage(source: &Path, target: &Path) {
+        fs::create_dir_all(target).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let destination = target.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                stage(&entry.path(), &destination);
+            } else {
+                fs::copy(entry.path(), destination).unwrap();
+            }
+        }
+    }
+    let f = Fixture::new();
+    let candidate = f.base.join("runtime/versions").join(version);
+    stage(release, &candidate);
+    let userdata = f.base.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    let database = userdata.join("statev2.sqlite");
+    rusqlite::Connection::open(&database).unwrap().execute_batch("PRAGMA user_version=0").unwrap();
+    f.native_candidate("999.0.0", "std::process::exit(17);");
+    let selection = f.base.join("runtime/service-state.json");
+    fs::write(&selection, serde_json::json!({
+        "protocol": 4, "activeVersion": version,
+        "update": { "id": "actual-node-fallback", "status": "pending", "dbPath": database,
+                    "fromVersion": version, "targetVersion": "999.0.0" },
+    }).to_string()).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    fs::write(f.base.join("service.env"), format!("T3CODE_PORT={port}\n")).unwrap();
+    let mut launcher = launch(&f);
+    let url = format!("http://127.0.0.1:{port}/.well-known/t3/environment");
+    let http = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || http.get(&url).call().is_ok());
+    let response: Value = serde_json::from_str(&http.get(&url).call().unwrap().into_string().unwrap()).unwrap();
+    assert!(response.is_object(), "{response}");
+    let selected: Value = serde_json::from_slice(&fs::read(selection).unwrap()).unwrap();
+    assert_eq!(selected["activeVersion"], version);
+    assert_eq!(selected["update"]["status"], "rolled-back");
+    assert_eq!(selected["update"]["reason"], "candidate-exited:17");
+    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    let pair = Command::new(candidate.join(executable))
+        .args(["pair", "--scope", "orchestration:read", "--base-dir"])
+        .arg(&f.base).output().unwrap();
+    assert!(pair.status.success(), "Node pairing command failed");
+    let output = String::from_utf8(pair.stdout).unwrap();
+    let credential = output.lines().find_map(|line| line.strip_prefix("Token: ")).expect("Node pairing produced no token");
+    let origin = format!("http://127.0.0.1:{port}");
+    let authenticated = http.post(&format!("{origin}/api/auth/browser-session"))
+        .set("Content-Type", "application/json")
+        .send_string(&serde_json::json!({"credential":credential}).to_string())
+        .expect("Node HTTP server did not redeem its pairing token");
+    let cookie = authenticated.header("Set-Cookie").unwrap().split(';').next().unwrap();
+    let session = http.get(&format!("{origin}/api/auth/session")).set("Cookie", cookie).call().unwrap();
+    let session: Value = serde_json::from_str(&session.into_string().unwrap()).unwrap();
+    assert!(session["sessionId"].as_str().is_some());
 }

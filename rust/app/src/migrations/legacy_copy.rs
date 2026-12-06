@@ -80,6 +80,25 @@ fn has_ids_beyond(
         .any(|id| !known.contains(id)))
 }
 
+// `t3 project` archives, renames and deletes imported projects in place.
+fn has_edited_projects(source: &Connection, copy: &Connection) -> rusqlite::Result<bool> {
+    let query =
+        "SELECT CAST(project_id AS TEXT), COALESCE(CAST(updated_at AS TEXT), '') FROM projection_projects";
+    let original: HashMap<String, String> = source
+        .prepare(query)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = copy.prepare(query)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let (id, updated): (String, String) = (row.get(0)?, row.get(1)?);
+        if original.get(&id).is_some_and(|old| updated > *old) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // A re-copy would restore V1's open row, letting a device revoked in V2 connect again.
 fn has_revocations(source: &Connection, copy: &Connection) -> rusqlite::Result<bool> {
     for (table, id, closed) in [
@@ -125,6 +144,7 @@ fn has_v2_work(source: &Connection, copy: &Connection) -> rusqlite::Result<bool>
             "SELECT 1 FROM orchestration_v2_projection_messages AS v2 WHERE NOT EXISTS (SELECT 1 FROM projection_thread_messages AS v1 WHERE v1.message_id = v2.message_id) LIMIT 1",
         )?))
         || has_ids_beyond(copy, source, "projection_projects", "project_id")?
+        || has_edited_projects(source, copy)?
         || has_ids_beyond(copy, source, "scheduled_tasks", "task_id")?
         || has_revocations(source, copy)?)
 }
@@ -153,22 +173,26 @@ fn recopy(dir: &Path, source: &Path, destination: &Path) -> Result<bool> {
     let mut to = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     to.busy_timeout(Duration::from_millis(250))?;
     let backup = Backup::new(&from, &mut to)?;
-    if backup.step(1)? == StepResult::More {
-        if inspect(source, destination)? != Copy::Stale {
-            return Ok(false);
-        }
-        let stale = dir.join("statev2.sqlite.stale");
-        for suffix in ["", "-wal", "-shm"] {
-            let mut name = stale.clone().into_os_string();
-            name.push(suffix);
-            match fs::remove_file(&name) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        open(destination)?.execute("VACUUM INTO ?1", [stale.to_str().ok_or("Invalid path")?])?;
-        backup.run_to_completion(1000, Duration::ZERO, None)?;
+    match backup.step(1)? {
+        StepResult::More => {}
+        StepResult::Done => return Ok(true),
+        _ => return Err("The V2 database is busy".into()),
     }
+    if inspect(source, destination)? != Copy::Stale {
+        return Ok(false);
+    }
+    // Written beside the old backup and renamed over it, so a failed copy never costs the old one.
+    let (stale, pending) = (
+        dir.join("statev2.sqlite.stale"),
+        dir.join("statev2.sqlite.stale.new"),
+    );
+    match fs::remove_file(&pending) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    open(destination)?.execute("VACUUM INTO ?1", [pending.to_str().ok_or("Invalid path")?])?;
+    fs::rename(&pending, &stale)?;
+    backup.run_to_completion(1000, Duration::ZERO, None)?;
     Ok(true)
 }
 
@@ -297,6 +321,44 @@ mod tests {
             .unwrap();
         add(&v1, "b", "2026-01-02T00:00:00.000Z");
         replace_stale(dir.path());
+        assert_eq!(copied(dir.path()), ["a"]);
+        assert!(!dir.path().join("statev2.sqlite.stale").exists());
+    }
+
+    #[test]
+    fn keeps_a_copy_where_an_imported_project_was_edited_in_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = legacy(dir.path());
+        add(&v1, "a", "2026-01-01T00:00:00.000Z");
+        crate::serve::bootstrap(dir.path()).unwrap();
+        Connection::open(dir.path().join("statev2.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE projection_projects SET deleted_at = '2026-01-03T00:00:00.000Z', updated_at = '2026-01-03T00:00:00.000Z' WHERE project_id = 'a'",
+                [],
+            )
+            .unwrap();
+        add(&v1, "b", "2026-01-02T00:00:00.000Z");
+        replace_stale(dir.path());
+        assert_eq!(copied(dir.path()), ["a"]);
+        assert!(!dir.path().join("statev2.sqlite.stale").exists());
+    }
+
+    #[test]
+    fn does_not_report_a_copy_it_could_not_make_while_the_database_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = legacy(dir.path());
+        add(&v1, "a", "2026-01-01T00:00:00.000Z");
+        crate::serve::bootstrap(dir.path()).unwrap();
+        add(&v1, "b", "2026-01-02T00:00:00.000Z");
+        let writer = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (source, destination) = (
+            dir.path().join("state.sqlite"),
+            dir.path().join("statev2.sqlite"),
+        );
+        assert!(recopy(dir.path(), &source, &destination).is_err());
+        writer.execute_batch("COMMIT").unwrap();
         assert_eq!(copied(dir.path()), ["a"]);
         assert!(!dir.path().join("statev2.sqlite.stale").exists());
     }

@@ -106,3 +106,16 @@ File databases run migration scheduling, 127 schema migrations, reader and write
 The CLI baseline covers version aliases, help precedence, and serve argument validation. The HTTP corpus covers environment discovery, the anonymous session, a rejected WebSocket ticket request, a missing API route with no web build configured, browser preflights, and the MCP Origin policy. Its fixtures normalize dynamic identifiers. Authenticated WebSocket ping/pong and `server.getConfig` passed against both Node and the Rust relay. Transport tests confirm bytes reach the backend before an upload ends and reach the client before a chunked response ends. Extend coverage to additional RPC methods, application event streams, seeded SQLite migrations, and provider fixtures as the corresponding services move to Rust. The web, desktop, and mobile client ports follow the server and CLI milestone.
 
 The authenticated smoke checks `peerLinks.names` against a fresh SQLite database and expects `{ links: [] }` through both server paths.
+
+### Provider switching and merge-back checkpoint
+
+Run the original Node provider recordings and the standalone Rust browser-dispatch fixture from the repository root:
+
+```powershell
+pnpm --filter t3 test src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts src/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts
+cargo test --locked --manifest-path rust/app/Cargo.toml --test provider_threads -- --test-threads=1
+```
+
+The original [merge-back recording](../apps/server/src/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts) runs two sibling forks for each provider and checks that the original native thread survives both consumed transfers. The [Rust fixture](app/tests/provider_threads.rs) switches from Codex to Claude, forks through browser dispatch, and confirms that a rejected merge turn preserves the target's previous session and pending transfer. A successful retry consumes the transfer and records a new native session.
+
+The Rust worker opens a fresh provider session for merge-back. Matching the Node recording requires retaining the target session and testing both sibling transfers with the same provider fixtures. Coverage also remains open for the transfer's committed state after a provider turn starts and then fails, and for the exact WebSocket receipt and event sequence against Node.

@@ -66,6 +66,9 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
             .to_string(),
     )
     .unwrap();
+    let pinned = runtime_dir.join("standalone").join(version);
+    fs::create_dir_all(&pinned).unwrap();
+    fs::hard_link(&executable, pinned.join(executable.file_name().unwrap())).unwrap();
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
@@ -321,6 +324,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
             "orchestration:read",
             "--scope",
             "settings:write",
+            "--scope",
+            "environment:maintain",
             "--base-dir",
         ])
         .arg(base)
@@ -365,7 +370,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     );
     assert_eq!(
         session["permissions"],
-        serde_json::json!(["orchestration:read", "settings:write"])
+        serde_json::json!(["orchestration:read", "settings:write", "environment:maintain"])
     );
     let ticket = |aud: &str| {
         let (status, _, body) = auth_request(
@@ -465,6 +470,41 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["requestId"], "lifecycle");
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    let version = env!("CARGO_PKG_VERSION");
+    let state = base.join("runtime/service-state.json");
+    let before = fs::read(&state).unwrap();
+    let update_request = |id, tag, target, stage_only| {
+        Message::Text(serde_json::json!({
+            "_tag": "Request", "id": id, "tag": tag, "headers": [],
+            "payload": {"targetVersion": target, "stageOnly": stage_only},
+        }).to_string().into())
+    };
+    ws.send(update_request("update-invalid", "server.updateServer", "latest", true)).unwrap();
+    let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(rejected["exit"]["cause"][0]["error"], serde_json::json!({
+        "_tag": "ServerSelfUpdateError", "reason": "'latest' is not an exact t3 version.",
+    }));
+    let staged = serde_json::json!({"targetVersion": version, "method": "boot-service"});
+    ws.send(update_request("update-stage", "server.updateServer", version, true)).unwrap();
+    let result: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(result["exit"]["value"], staged);
+    ws.send(update_request("update-progress", "server.updateServerWithProgress", version, true)).unwrap();
+    for expected in [
+        serde_json::json!({"type": "progress", "stage": "downloading"}),
+        serde_json::json!({"type": "complete", "result": staged}),
+    ] {
+        let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(frame["requestId"], "update-progress");
+        assert_eq!(frame["_tag"], "Chunk");
+        assert_eq!(frame["values"], serde_json::json!([expected]));
+        ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"update-progress"}"#.into())).unwrap();
+    }
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["_tag"], "Success");
+    ws.send(update_request("update-activate", "server.updateServer", version, false)).unwrap();
+    let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSelfUpdateError");
+    assert_eq!(fs::read(state).unwrap(), before);
     let settings_path = base.join("userdata").join("settings.json");
     fs::write(&settings_path, r#"{"workflowsEnabled":true,"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
     ws.send(config_request("98", "subscribeServerConfig")).unwrap();
@@ -905,6 +945,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(denied["exit"]["_tag"], "Failure");
     assert!(provider.accept().is_err());
+    for tag in ["server.updateServer", "server.updateServerWithProgress"] {
+        ws.send(update_request("update-denied", tag, version, true)).unwrap();
+        let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(denied["requestId"], "update-denied");
+        assert_eq!(denied["exit"]["cause"][0]["error"]["requiredScope"], "environment:maintain");
+    }
     db.execute(
         "UPDATE auth_sessions SET scopes='[\"settings:write\"]' WHERE session_id=?1",
         [session["sessionId"].as_str().unwrap()],

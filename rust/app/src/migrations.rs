@@ -118,6 +118,59 @@ fn compiles_every_ported_migration() {
     assert_eq!(ids, (1..=130).collect::<Vec<_>>());
 }
 
+#[cfg(test)]
+#[test]
+fn migration_95_flags_large_payloads_without_journaling_them_all_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.sqlite");
+    Connection::open(&file)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=WAL")
+        .unwrap();
+    let mut db = writer(&file).unwrap();
+    for &(id, name, batch) in BATCHES.iter().filter(|entry| entry.0 < 95) {
+        assert!(apply_batch(&mut db, id, name, batch).unwrap());
+    }
+    // 1,200 rows cross the 500-row page size; 40 of them are 1 MB payloads.
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1199)
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+         SELECT 'item-' || i, 'thread', i,
+                CASE WHEN i % 10 = 9 THEN 'command_execution' ELSE 'dynamic_tool' END,
+                'completed', '2026-01-01T00:00:00Z',
+                CASE WHEN i % 10 = 0 THEN '{\"output\":\"htmlRender\"}'
+                     WHEN i % 30 = 1 THEN '{\"output\":\"sentMessage' || hex(zeroblob(500000)) || '\"}'
+                     ELSE '{\"output\":\"plain\"}' END
+         FROM n;",
+    )
+    .unwrap();
+    let (_, _, batch) = *BATCHES.iter().find(|entry| entry.0 == 95).unwrap();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    unsafe { rusqlite::ffi::sqlite3_memory_highwater(1) };
+    execute_steps(&tx, 95, batch).unwrap();
+    let peak = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };
+    tx.commit().unwrap();
+    let flagged: i64 = db
+        .query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE inline_work_output = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let unflagged_matches: i64 = db
+        .query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_turn_items
+             WHERE inline_work_output = 0 AND type = 'dynamic_tool' AND payload_json LIKE '%sentMessage%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unflagged_matches, 0);
+    assert_eq!(flagged, 120 + 40);
+    eprintln!("PEAK {peak}"); assert!(peak < 20_000_000, "peak SQLite memory was {peak} bytes");
+}
+
 fn writer(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     configure(&db)?;
@@ -179,6 +232,38 @@ fn apply_batch(
     Ok(true)
 }
 
+// A bulk UPDATE journals every row it rewrites, payload overflow pages included, until the
+// statement ends, and temp_store = MEMORY keeps that copy in RAM. Update one row per statement.
+fn inline_work_output(tx: &rusqlite::Transaction<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    const PAGE: i64 = 500;
+    let mut after = 0_i64;
+    loop {
+        let rows = tx
+            .prepare(
+                "SELECT rowid FROM orchestration_v2_projection_turn_items
+                 WHERE rowid > ?1 AND type = 'dynamic_tool' AND (
+                   payload_json LIKE '%htmlRender%' OR payload_json LIKE '%t3McpApp%'
+                   OR payload_json LIKE '%\"viewedImagePath\"%'
+                   OR payload_json LIKE '%\"toolName\":\"%delegate_task\"%'
+                   OR payload_json LIKE '%\"toolName\":\"%send_to_user\"%'
+                   OR payload_json LIKE '%sentMessage%')
+                 ORDER BY rowid LIMIT ?2",
+            )?
+            .query_map([after, PAGE], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut update = tx.prepare_cached(
+            "UPDATE orchestration_v2_projection_turn_items SET inline_work_output = 1 WHERE rowid = ?1",
+        )?;
+        for row in &rows {
+            update.execute([row])?;
+        }
+        match rows.last() {
+            Some(&last) if rows.len() as i64 == PAGE => after = last,
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn execute_steps(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
@@ -189,6 +274,7 @@ fn execute_steps(
         match step {
             Step::Custom(50 | 64) => pull_requests::apply(tx, id)?,
             Step::Custom(66) => settlements::apply(tx)?,
+            Step::Custom(95) => inline_work_output(tx)?,
             Step::Custom(55) => v2::apply(tx)?,
             Step::Custom(69 | 74 | 81 | 130) => search::apply(tx, id)?,
             Step::Custom(_) => return Err("Unknown custom migration".into()),

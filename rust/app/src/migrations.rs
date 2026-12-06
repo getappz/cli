@@ -168,7 +168,7 @@ fn migration_95_flags_large_payloads_without_journaling_them_all_at_once() {
         .unwrap();
     assert_eq!(unflagged_matches, 0);
     assert_eq!(flagged, 120 + 40);
-    eprintln!("PEAK {peak}"); assert!(peak < 20_000_000, "peak SQLite memory was {peak} bytes");
+    assert!(peak < 20_000_000, "peak SQLite memory was {peak} bytes");
 }
 
 fn writer(path: &Path) -> rusqlite::Result<Connection> {

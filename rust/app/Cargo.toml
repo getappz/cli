@@ -36,6 +36,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 chromiumoxide = { version = "=0.9.1", default-features = false }
 futures-util = "0.3"
 tokio-tungstenite = "0.29"
+chrono-tz = "0.10.4"
 designflare-format = { path = "../vendor/designflare/crates/format" }
 designflare-tokens = { path = "../vendor/designflare/crates/tokens" }
 percent-encoding = "2"
@@ -49,6 +50,7 @@ uuid = { version = "1", features = ["v4"] }
 unicode-segmentation = "1"
 url = "2"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

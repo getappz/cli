@@ -31,6 +31,7 @@ mod rpc_config;
 mod shell;
 mod socket;
 mod thread_detail;
+mod usage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OPERATE_SCOPE: &str = "orchestration:operate";

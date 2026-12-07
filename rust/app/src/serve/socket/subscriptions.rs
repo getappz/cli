@@ -174,7 +174,9 @@ impl Subscriptions {
             } else {
                 Ok([None, None])
             };
-            let settings = settings.then(|| Arc::new(rpc_config::settings(a.dir())));
+            let settings = settings.then(|| {
+                Arc::new(rpc_config::state(a.dir(), a.has_scope(&sid, "diagnostics:read")))
+            });
             let snapshot = wants_shell
                 .then(|| shell.read(a.dir()).map_err(|_| ()))
                 .transpose();

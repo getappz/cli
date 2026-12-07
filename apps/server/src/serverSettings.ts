@@ -61,6 +61,11 @@ import {
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
+import {
+  vaultDefinition,
+  vaultProviderId,
+  withVaultProvider,
+} from "@t3tools/secret-provider-definitions/registry";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
   readSecretFieldValues,
@@ -161,6 +166,7 @@ const normalizeServerSettings = (
 
 export interface SettingsClient {
   readonly secretReferences: boolean;
+  readonly vaultSettings?: boolean;
   readonly httpUsageLimitSources?: boolean;
 }
 
@@ -181,7 +187,10 @@ export function redactServerSettingsForClient(
       );
   return redactMcpServerSecrets({
     ...shaped,
-    secretProviders: withoutUnknownSecretProviderConfigs(shaped),
+    secretProviders:
+      client.vaultSettings === true && client.secretReferences
+        ? withVaultProvider(withoutUnknownSecretProviderConfigs(shaped))
+        : withoutUnknownSecretProviderConfigs(shaped),
     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.
     usageLimitSources: client.httpUsageLimitSources
       ? shaped.usageLimitSources
@@ -212,7 +221,8 @@ function withoutUnknownSecretProviderConfigs(
 ): ServerSettings["secretProviders"] {
   return Object.fromEntries(
     Object.entries(settings.secretProviders).map(([id, entry]) => {
-      if (secretProviderConfigGuards.has(entry.kind)) return [id, entry];
+      if (entry.kind !== vaultDefinition.kind && secretProviderConfigGuards.has(entry.kind))
+        return [id, entry];
       const { config: _config, ...envelope } = entry;
       return [id, envelope];
     }),
@@ -274,12 +284,23 @@ const secretProviderConfigGuards = new Map(
 
 // Rejects a kind this server has not loaded rather than storing a config it cannot check.
 function ensureSecretProviderWritesAllowed(
+  current: ServerSettings,
   patch: ServerSettingsPatch,
   settingsPath: string,
 ): Effect.Effect<void, ServerSettingsError> {
   for (const [id, entry] of Object.entries(patch.secretProviders ?? {})) {
+    if (id === vaultProviderId && !Object.hasOwn(current.secretProviders, id)) {
+      return Effect.fail(
+        new ServerSettingsError({
+          settingsPath,
+          operation: "normalize",
+          cause: "Manage the built-in vault in Settings → Secrets.",
+        }),
+      );
+    }
     if (entry === null) continue;
-    const isConfig = secretProviderConfigGuards.get(entry.kind);
+    const isConfig =
+      entry.kind === vaultDefinition.kind ? undefined : secretProviderConfigGuards.get(entry.kind);
     const problem =
       isConfig === undefined
         ? `Unsupported secret provider kind: ${entry.kind}.`
@@ -1685,14 +1706,14 @@ const make = Effect.gen(function* () {
     getSettings: getMaterializedSettings,
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
-        ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
+        ensureSecretProviderWritesAllowed(current, patch, settingsPath).pipe(
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
-          yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+          yield* ensureSecretProviderWritesAllowed(current, patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);

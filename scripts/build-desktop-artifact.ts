@@ -1094,6 +1094,7 @@ export const WSL_RUNTIME_EXTRA_RESOURCES = [
   WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE,
 ] as const;
 export const DESKTOP_EXTRA_RESOURCES = [
+  { from: "apps/desktop/prod-resources/vault", to: "vault" },
   {
     from: "apps/desktop/prod-resources/cursor-sdk",
     to: "node_modules/@cursor",
@@ -2442,6 +2443,58 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
   if (input.platform !== "win") {
     yield* fs.chmod(destinationPath, 0o755);
   }
+});
+
+export const stageVault = Effect.fn("stageVault")(function* (input: {
+  readonly repoRoot: string;
+  readonly destination: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+  readonly verbose: boolean;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const crateDir = path.join(input.repoRoot, "native/vault");
+  const targetDir = path.join(crateDir, "target");
+  const name = input.platform === "win" ? "t3-vault.exe" : "t3-vault";
+  const binaries: string[] = [];
+  for (const target of resolveResourceMonitorRustTargets(input.platform, input.arch)) {
+    const spawn = yield* resolveSpawnCommand("cargo", [
+      "build",
+      "--locked",
+      "--release",
+      "--manifest-path",
+      path.join(crateDir, "Cargo.toml"),
+      "--target",
+      target,
+      "--target-dir",
+      targetDir,
+    ]);
+    yield* runCommand(
+      ChildProcess.make(spawn.command, spawn.args, {
+        cwd: input.repoRoot,
+        shell: spawn.shell,
+      }),
+      { label: "cargo build T3 Code Vault", verbose: input.verbose },
+    );
+    binaries.push(path.join(targetDir, target, "release", name));
+  }
+  yield* fs.makeDirectory(input.destination, { recursive: true });
+  yield* fs.copyFile(
+    path.join(input.repoRoot, "rust/vendor/appz-vault/LICENSE"),
+    path.join(input.destination, "LICENSE-appz-vault"),
+  );
+  const output = path.join(input.destination, name);
+  if (binaries.length === 1) {
+    yield* fs.copyFile(binaries[0]!, output);
+  } else {
+    yield* runCommand(ChildProcess.make("lipo", ["-create", ...binaries, "-output", output]), {
+      label: "lipo T3 Code Vault universal binary",
+      verbose: input.verbose,
+    });
+  }
+  if (input.platform !== "win") yield* fs.chmod(output, 0o755);
+  return output;
 });
 
 export const stageBrowserSecret = Effect.fn("stageBrowserSecret")(function* (input: {
@@ -3867,6 +3920,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform !== "win") {
     yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
   }
+  yield* stageVault({
+    repoRoot,
+    destination: path.join(stageResourcesDir, "vault"),
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });
   yield* stageResourceMonitor({
     repoRoot,
     stageResourcesDir,

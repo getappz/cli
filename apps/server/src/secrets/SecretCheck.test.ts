@@ -253,6 +253,32 @@ it.layer(layerTest)("SecretCheck", (it) => {
     }),
   );
 
+  it.effect(
+    "an explicit vault change retires consumers of a deleted secret and leaves others live",
+    () =>
+      Effect.gen(function* () {
+        const vault = new Map<string, Array<string | undefined>>([
+          [wanted.reference, ["wanted-key"]],
+          [other.reference, ["other-key"]],
+        ]);
+        const server = yield* setup(vault);
+        assert.isDefined(yield* server.registry.getInstance(dependent));
+        const unrelatedBefore = yield* server.registry.getInstance(unrelated);
+        const readsBefore = server.reads.length;
+
+        vault.delete(wanted.reference);
+        assert.deepStrictEqual(yield* server.mutator.applySecret(wanted), [dependent]);
+
+        assert.isUndefined(yield* server.registry.getInstance(dependent));
+        assert.deepStrictEqual(
+          (yield* server.registry.listUnavailable).map((entry) => entry.instanceId),
+          [dependent],
+        );
+        assert.strictEqual(yield* server.registry.getInstance(unrelated), unrelatedBefore);
+        assert.deepStrictEqual(server.reads.slice(readsBefore), [wanted.reference]);
+      }),
+  );
+
   it.effect("a failed check keeps the value the server already holds", () =>
     Effect.gen(function* () {
       const vault = new Map<string, Array<string | undefined>>([

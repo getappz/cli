@@ -27,6 +27,7 @@ import {
   resolveFffNativeDependencies,
   resolveResourceMonitorRustTargets,
   STAGE_INSTALL_ARGS,
+  stageVault,
 } from "./build-desktop-artifact.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
@@ -437,6 +438,7 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
         entry.endsWith("t3-resource-monitor") ||
+        entry === "t3-vault" ||
         entry === HTTP_FRONTEND_NAME ||
         entry === NATIVE_RUNTIME_NAME,
     )
@@ -669,7 +671,14 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* Effect.log(`[cli-archive] Staging ${stem}...`);
   yield* fs.copyFile(builtExecutable, executablePath);
   yield* fs.copyFile(builtHttpFrontend, httpFrontendPath);
-  const stagedAddons: string[] = [];
+  const vaultExecutablePath = yield* stageVault({
+    repoRoot,
+    destination: contentDir,
+    platform: input.platform,
+    arch: input.arch,
+    verbose: false,
+  });
+  const stagedAddons: string[] = [vaultExecutablePath];
   const crates = legacyFrontend
     ? ["websocket-ticket-rs"]
     : ["websocket-ticket-rs", "asset-byte-range-rs", "gitpatchpath-rs", "imagemime-rs"];

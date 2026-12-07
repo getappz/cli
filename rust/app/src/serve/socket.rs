@@ -191,6 +191,22 @@ impl Drop for Pending {
     }
 }
 static MODEL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+fn request_key(id: &Value) -> Option<String> {
+    // The socket accepts both Effect's numeric IDs and older string IDs.
+    (id.is_number() || id.is_string()).then(|| id.to_string())
+}
+
+fn reply_frame(mut reply: Value) -> Message {
+    if let Some(id) = reply.get_mut("requestId")
+        && let Some(original) = id
+            .as_str()
+            .and_then(|key| serde_json::from_str::<Value>(key).ok())
+    {
+        *id = original;
+    }
+    Message::Text(reply.to_string().into())
+}
+
 async fn process(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
@@ -215,7 +231,7 @@ async fn process(
                 let active=pending.take().unwrap();
                 if !active.canceled.load(std::sync::atomic::Ordering::Acquire) {
                     let reply=exit(&active.id,outcome.ok().flatten());
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
+                    if socket.send(reply_frame(reply)).await.is_err(){break}
                 }
                 continue;
             }
@@ -223,7 +239,7 @@ async fn process(
                 if updating.as_ref().is_some_and(update::Update::can_reply)=>{
                 let (reply, finished)=updating.as_mut().unwrap().respond(outcome);
                 if finished { updating = None; }
-                if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
+                if socket.send(reply_frame(reply)).await.is_err(){break}
                 continue;
             }
             message=socket.recv()=>message
@@ -239,39 +255,41 @@ async fn process(
         let output = match input["_tag"].as_str() {
             Some("Ping") => json!({"_tag":"Pong"}),
             Some("Interrupt") => {
-                if let Some(reply) = input["requestId"].as_str().and_then(|id| streams.interrupt(id)) {
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                let key = request_key(&input["requestId"]);
+                if let Some(reply) = key.as_deref().and_then(|id| streams.interrupt(id)) {
+                    if socket.send(reply_frame(reply)).await.is_err() {break}
                 }
                 if let Some(p) = &pending
-                    && input["requestId"] == p.id
+                    && key.as_ref() == Some(&p.id)
                 {
                     p.canceled.store(true, std::sync::atomic::Ordering::Release);
                 }
-                if updating.as_ref().is_some_and(|update| input["requestId"] == update.id) {
+                if updating.as_ref().is_some_and(|update| key.as_ref() == Some(&update.id)) {
                     // Dropping the subscription leaves the accepted update running.
                     let update = updating.take().unwrap();
                     let reply = json!({"_tag":"Exit","requestId":update.id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                    if socket.send(reply_frame(reply)).await.is_err() {break}
                 }
                 continue;
             }
             Some("Ack") => {
-                if let Some(id) = input["requestId"].as_str() {
+                if let Some(id) = request_key(&input["requestId"]).as_deref() {
                     streams.ack(id);
                     if let Some(update) = &mut updating
                         && update.id == id && update.acknowledge()
                     {
                         updating = None;
                         let reply = exit(id, Some(Value::Null));
-                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                        if socket.send(reply_frame(reply)).await.is_err() {break}
                     }
                 }
                 continue;
             }
             Some("Request") => {
-                let Some(id) = input["id"].as_str() else {
+                let Some(key) = request_key(&input["id"]) else {
                     break;
                 };
+                let id = key.as_str();
                 if streams.contains(id) || pending.as_ref().is_some_and(|p| p.id == id)
                     || updating.as_ref().is_some_and(|update| update.id == id)
                 {
@@ -443,11 +461,7 @@ async fn process(
             }
             _ => break,
         };
-        if socket
-            .send(Message::Text(output.to_string().into()))
-            .await
-            .is_err()
-        {
+        if socket.send(reply_frame(output)).await.is_err() {
             break;
         }
     }

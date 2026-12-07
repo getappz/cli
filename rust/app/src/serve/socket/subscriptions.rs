@@ -1,5 +1,5 @@
 use super::{
-    Arc, Message, READ_SCOPE, Value, WebSocket, auth, exit, json, missing_thread, read_denied,
+    Arc, READ_SCOPE, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
     rpc_config, shell, thread_detail, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
@@ -200,11 +200,7 @@ impl Subscriptions {
                     } else {
                         exit(&id, None)
                     };
-                    if socket
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
+                    if socket.send(reply_frame(reply)).await.is_err() {
                         return false;
                     }
                 }
@@ -230,11 +226,7 @@ impl Subscriptions {
                 Some(thread) => missing_thread(&id, &thread.id),
                 None => exit(&id, None),
             };
-            if socket
-                .send(Message::Text(reply.to_string().into()))
-                .await
-                .is_err()
-            {
+            if socket.send(reply_frame(reply)).await.is_err() {
                 return false;
             }
         }
@@ -299,11 +291,7 @@ impl Subscriptions {
             }
             if !items.is_empty() {
                 let frame = json!({"_tag":"Chunk","requestId":id,"values":items});
-                if socket
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .is_err()
-                {
+                if socket.send(reply_frame(frame)).await.is_err() {
                     return false;
                 }
                 stream.waiting_for_ack = true;

@@ -39,9 +39,30 @@ the Obscura page.
 Obscura blocks private and loopback destinations by default. Set
 `T3_OBSCURA_ALLOW_PRIVATE_NETWORK=1` when testing your own local site.
 
-The current Tauri app needs Node.js at runtime for the bundled server and
+The default server path needs Node.js at runtime for the bundled server and
 Playwright. Obscura and Chromiumoxide execute browser commands from Rust,
 while the bundled server still handles MCP authentication and tab ownership.
+
+### Windows standalone Rust server
+
+With the web assets already built, build both executables from the repository root.
+
+```powershell
+cargo build --locked --manifest-path rust/app/Cargo.toml --bin t3
+cargo build --locked --manifest-path apps/desktop-tauri/Cargo.toml --bin t3-desktop-tauri
+$env:T3CODE_TAURI_RUST_SERVER = (Resolve-Path rust/app/target/debug/t3.exe).Path
+& apps/desktop-tauri/target/debug/t3-desktop-tauri.exe
+```
+
+This launch mode starts the standalone Rust server on loopback and stores its
+data in the `rust-desktop` subdirectory of the Tauri home. It has no Node
+fallback. For a portable build, put the prebuilt web client in a `client`
+directory beside the standalone `t3.exe`.
+
+The desktop can load projects and threads in this mode. Start provider turns
+with the Rust CLI using the same state directory. The standalone server
+doesn't yet expose a provider catalog for the desktop composer or support
+Preview automation. Provider executables have their own runtime requirements.
 
 ## Dev
 

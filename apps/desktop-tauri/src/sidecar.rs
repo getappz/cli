@@ -365,6 +365,10 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
             runtime.bearer_token.is_some()
         ),
     );
+    Some(register(app, child, runtime))
+}
+
+fn register(app: &AppHandle, child: Child, runtime: ServerRuntime) -> ServerRuntime {
     let state = app.state::<DesktopState>();
     if let Ok(mut guard) = state.sidecar.lock() {
         *guard = Some(child);
@@ -372,13 +376,141 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
     if let Ok(mut guard) = state.server.lock() {
         *guard = Some(runtime.clone());
     }
-    Some(runtime)
+    runtime
+}
+
+#[cfg(windows)]
+fn native_port(ready: &Value, pid: u32) -> Option<u16> {
+    let port = u16::try_from(ready["port"].as_u64()?).ok()?;
+    (port != 0
+        && ready["pid"] == pid
+        && ready["host"] == "127.0.0.1"
+        && ready["origin"] == format!("http://127.0.0.1:{port}")
+        && ready["nativeLocalPairing"] == true)
+        .then_some(port)
+}
+
+#[cfg(windows)]
+fn start_native(
+    app: &AppHandle,
+    home: &std::path::Path,
+    executable: &std::path::Path,
+) -> Result<ServerRuntime, Box<dyn std::error::Error>> {
+    use std::{os::windows::process::CommandExt, time::Instant};
+
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err("T3CODE_TAURI_RUST_SERVER must name an absolute path to t3.exe".into());
+    }
+    let home = home.join("rust-desktop");
+    std::fs::create_dir_all(&home)?;
+    let command = || {
+        let mut command = Command::new(executable);
+        command.env("T3CODE_HOME", &home);
+        command.env_remove("VITE_DEV_SERVER_URL");
+        command.creation_flags(0x08000000);
+        command.stdin(Stdio::null());
+        command
+    };
+    let port = TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port()
+        .to_string();
+    let mut child = command()
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--no-browser",
+        ])
+        .stdout(File::create(home.join("tauri-server.log"))?)
+        .stderr(File::create(home.join("tauri-server.err"))?)
+        .spawn()?;
+
+    let mut initialize = || -> Result<ServerRuntime, Box<dyn std::error::Error>> {
+        let path = home.join("userdata/server-runtime.json");
+        let deadline = Instant::now() + READINESS_TIMEOUT;
+        let (port, environment_id) = loop {
+            if child.try_wait()?.is_some() {
+                return Err("The standalone Rust server exited during startup".into());
+            }
+            if let Some(port) = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|ready| native_port(&ready, child.id()))
+                && let Some((200, body)) =
+                    http_request(port, "GET", "/.well-known/t3/environment", None, None)
+                && let Ok(descriptor) = serde_json::from_str::<Value>(&body)
+                && let Some(id) = descriptor["environmentId"].as_str()
+            {
+                break (port, id.to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err("Timed out waiting for the standalone Rust server".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+
+        let output = command()
+            .args([
+                "auth",
+                "session",
+                "issue",
+                "--label",
+                "T3 Code Desktop",
+                "--token-only",
+            ])
+            .stderr(Stdio::null())
+            .output()?;
+        let token = String::from_utf8(output.stdout)?;
+        let token = token.trim();
+        if !output.status.success() || token.is_empty() || token.chars().any(char::is_whitespace) {
+            return Err("The standalone Rust server could not issue a desktop session".into());
+        }
+        Ok(ServerRuntime {
+            port,
+            http_base_url: format!("http://127.0.0.1:{port}/"),
+            ws_base_url: format!("ws://127.0.0.1:{port}"),
+            bootstrap_token: String::new(),
+            bearer_token: Some(token.to_owned()),
+            preview_relay: false,
+            environment_id: Some(environment_id),
+        })
+    };
+    match initialize() {
+        Ok(runtime) => {
+            sidecar_debug(
+                &home,
+                &format!("standalone Rust server ready port={}", runtime.port),
+            );
+            Ok(register(app, child, runtime))
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
 }
 
 pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> {
     if env::var_os("T3CODE_TAURI_NO_SIDECAR").is_some() {
         sidecar_debug(home, "skipped: T3CODE_TAURI_NO_SIDECAR set");
         return None;
+    }
+    #[cfg(windows)]
+    if let Some(executable) = env::var_os("T3CODE_TAURI_RUST_SERVER") {
+        return match start_native(app, home, std::path::Path::new(&executable)) {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                sidecar_debug(
+                    home,
+                    &format!("standalone Rust server startup failed: {error}"),
+                );
+                None
+            }
+        };
     }
     for attempt in 0..3 {
         if let Some(runtime) = start_blocking_once(app, home) {
@@ -415,4 +547,20 @@ pub fn sidecar_stop(state: tauri::State<'_, DesktopState>) -> String {
 #[tauri::command]
 pub fn sidecar_status(state: tauri::State<'_, DesktopState>) -> Option<ServerRuntime> {
     state.server.lock().expect("server lock").clone()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_accepts_the_owned_loopback_runtime() {
+        let ready = json!({"pid":41,"host":"127.0.0.1","port":43210,
+            "origin":"http://127.0.0.1:43210","nativeLocalPairing":true});
+        assert_eq!(native_port(&ready, 41), Some(43210));
+        assert_eq!(native_port(&ready, 42), None);
+        let mut other = ready;
+        other["origin"] = json!("http://localhost:43210");
+        assert_eq!(native_port(&other, 41), None);
+    }
 }

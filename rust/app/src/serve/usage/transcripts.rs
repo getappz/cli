@@ -1,0 +1,651 @@
+use super::{Window, timestamp};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+pub(super) struct Record {
+    pub timestamp: i64,
+    pub session: String,
+    pub model: String,
+    pub key: Option<String>,
+    pub tokens: [u64; 5],
+    pub one_hour: u64,
+    pub cost: Option<f64>,
+    pub fast: bool,
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn tokens(value: &Value) -> u64 {
+    value
+        .as_f64()
+        .filter(|n| *n >= 0.0 && *n <= 9_007_199_254_740_991.0)
+        .map(|n| n as u64)
+        .unwrap_or_default()
+}
+
+fn claude(row: &Value) -> Vec<Record> {
+    let message = &row["message"];
+    let usage = &message["usage"];
+    let Some(timestamp) = timestamp(&row["timestamp"]) else {
+        return Vec::new();
+    };
+    let model = text(&message["model"]);
+    if row["type"] != "assistant"
+        || !usage.is_object()
+        || model.trim().is_empty()
+        || model == "<synthetic>"
+    {
+        return Vec::new();
+    }
+    let key = (message["id"].is_string() || row["requestId"].is_string())
+        .then(|| format!("{}:{}", text(&message["id"]), text(&row["requestId"])));
+    let record = |model: &str, usage: &Value, key, cost| Record {
+        timestamp,
+        session: text(&row["sessionId"]).to_owned(),
+        model: model.trim().to_owned(),
+        key,
+        tokens: [
+            tokens(&usage["input_tokens"]),
+            tokens(&usage["cache_read_input_tokens"]),
+            tokens(&usage["cache_creation_input_tokens"]),
+            tokens(&usage["output_tokens"]),
+            0,
+        ],
+        one_hour: tokens(&usage["cache_creation"]["ephemeral_1h_input_tokens"]),
+        cost,
+        fast: usage["speed"] == "fast" || row["message"]["usage"]["speed"] == "fast",
+    };
+    let mut records = vec![record(model, usage, key.clone(), row["costUSD"].as_f64())];
+    for (index, advisor) in usage["iterations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let model = text(&advisor["model"]);
+        if advisor["type"] == "advisor_message"
+            && !model.trim().is_empty()
+            && model != "<synthetic>"
+        {
+            records.push(record(
+                model,
+                advisor,
+                key.as_ref().map(|id| format!("{id}:advisor:{index}")),
+                None,
+            ));
+        }
+    }
+    records
+}
+
+fn pi(row: &Value, session: &mut String) -> Option<Record> {
+    let nonblank = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    let source = match row["type"].as_str()? {
+        "session" => {
+            if nonblank(&row["id"]) {
+                *session = text(&row["id"]).to_owned();
+            }
+            return None;
+        }
+        "message"
+            if matches!(
+                row["message"]["role"].as_str(),
+                Some("assistant" | "toolResult")
+            ) =>
+        {
+            &row["message"]
+        }
+        "usage" | "compaction" | "branch_summary" => row,
+        _ => return None,
+    };
+    let id = row["id"].as_str().filter(|id| !id.is_empty())?;
+    let timestamp = timestamp(&row["timestamp"])?;
+    let usage = &source["usage"];
+    if !usage.is_object() {
+        return None;
+    }
+    let model = if row["type"] == "usage" || source["role"] == "assistant" {
+        let provider = source["provider"].as_str().filter(|p| !p.is_empty())?;
+        let model = source["model"].as_str().filter(|m| !m.is_empty())?;
+        format!(
+            "{provider}/{}",
+            source["responseModel"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(model)
+        )
+    } else {
+        "Tools/summaries".to_owned()
+    };
+    let output = tokens(&usage["output"]);
+    let tokens = [
+        tokens(&usage["input"]),
+        tokens(&usage["cacheRead"]),
+        tokens(&usage["cacheWrite"]),
+        output,
+        output.min(tokens(&usage["reasoning"])),
+    ];
+    let cost = usage["cost"]["total"].as_f64().filter(|n| *n > 0.0);
+    if tokens == [0; 5] && cost.is_none() {
+        return None;
+    }
+    Some(Record {
+        timestamp,
+        session: session.clone(),
+        key: Some(serde_json::json!([id, row["timestamp"], model]).to_string()),
+        model,
+        tokens,
+        one_hour: 0,
+        cost,
+        fast: false,
+    })
+}
+
+fn muse(row: &Value) -> Option<Record> {
+    let payload = &row["payload"];
+    let event = &payload["event"];
+    let stream = &row["stream"];
+    let session = stream["id"].as_str().filter(|id| !id.is_empty())?;
+    let id = row["id"].as_str().filter(|id| !id.is_empty())?;
+    let model = event["model"]
+        .as_str()
+        .or_else(|| event["model"]["model_id"].as_str())
+        .filter(|model| !model.is_empty())?;
+    let usage = &event["usage"];
+    let version = row["payload_schema_version"].as_i64();
+    if row["schema_version"] != 1
+        || row["record_type"] != "event"
+        || row["payload_type"] != "runtime.session"
+        || !matches!(version, Some(1 | 3))
+        || stream["kind"] != "session"
+        || !matches!(
+            event["kind"].as_str(),
+            Some("model_completed" | "automated_review_completed")
+        )
+        || !usage.is_object()
+    {
+        return None;
+    }
+    let recorded_at = row["recorded_at"]
+        .as_u64()
+        .filter(|at| *at <= 9_007_199_254_740_991)?;
+    let source = match payload.get("source_run_record_id") {
+        Some(value) => value.as_str().filter(|id| !id.is_empty())?,
+        None => id,
+    };
+    let input = tokens(&usage["input_tokens"]);
+    let cached = input.min(tokens(
+        ["cache_read_tokens", "cached_input_tokens", "cached_tokens"]
+            .into_iter()
+            .map(|name| &usage[name])
+            .find(|value| !value.is_null())
+            .unwrap_or(&Value::Null),
+    ));
+    let written = (input - cached).min(tokens(&usage["cache_write_tokens"]));
+    let output = tokens(&usage["output_tokens"]);
+    if input == 0 && output == 0 {
+        return None;
+    }
+    Some(Record {
+        timestamp: (recorded_at / 1_000) as i64,
+        session: session.to_owned(),
+        model: model.to_owned(),
+        key: Some(source.to_owned()),
+        tokens: [
+            input - cached - written,
+            cached,
+            written,
+            output,
+            output.min(tokens(&usage["reasoning_tokens"])),
+        ],
+        one_hour: 0,
+        cost: None,
+        fast: false,
+    })
+}
+
+#[derive(Default)]
+struct Codex {
+    session: Option<String>,
+    model: String,
+    last: Option<[u64; 6]>,
+    cumulative: Option<[u64; 6]>,
+    fork_anchor: Option<i64>,
+    ledger: bool,
+    fast: bool,
+}
+
+fn codex_tokens(value: &Value) -> Option<[u64; 6]> {
+    let get = |key: &str| {
+        value[key]
+            .as_f64()
+            .filter(|n| *n >= 0.0 && *n <= 9_007_199_254_740_991.0 && n.fract() == 0.0)
+            .map(|n| n as u64)
+    };
+    let input = get("input_tokens")?;
+    let output = get("output_tokens")?;
+    let optional = |key: &str, fallback| {
+        if value.get(key).is_none() {
+            Some(fallback)
+        } else {
+            get(key)
+        }
+    };
+    let read = optional("cached_input_tokens", 0)?;
+    let write = optional("cache_write_input_tokens", 0)?;
+    let reason = optional("reasoning_output_tokens", 0)?;
+    let total = optional("total_tokens", input + output)?;
+    (read + write <= input && reason <= output)
+        .then_some([input, read, write, output, reason, total])
+}
+
+impl Codex {
+    fn read(&mut self, row: &Value) -> Result<Option<Record>, i64> {
+        let payload = &row["payload"];
+        let at = timestamp(&row["timestamp"]);
+        match row["type"].as_str() {
+            Some("session_meta") if self.session.is_none() => {
+                self.session = Some(
+                    payload["id"]
+                        .as_str()
+                        .unwrap_or_else(|| text(&payload["session_id"]))
+                        .to_owned(),
+                );
+                if payload["forked_from_id"].is_string() || payload["forked_from"].is_string() {
+                    self.fork_anchor = at;
+                }
+                return Ok(None);
+            }
+            Some("turn_context") => {
+                if let Some(model) = payload["model"].as_str() {
+                    self.model = model.trim().to_owned();
+                }
+                self.ledger = false;
+                return Ok(None);
+            }
+            _ => {}
+        }
+        if let Some(tier) = payload["thread_settings"]["service_tier"].as_str() {
+            self.fast = matches!(tier, "priority" | "fast");
+        }
+        let Some(at) = at.filter(|_| !self.model.is_empty()) else {
+            return Ok(None);
+        };
+        let mut key = None;
+        let last = if row["type"] == "token_usage_record" {
+            if self.fork_anchor.is_some_and(|anchor| at < anchor) {
+                return Ok(None);
+            }
+            let Some(response) = payload["response_id"].as_str().filter(|id| !id.is_empty()) else {
+                return Ok(None);
+            };
+            let Some(last) = codex_tokens(&payload["usage"]) else {
+                return Ok(None);
+            };
+            key = Some(
+                serde_json::json!([self.session.as_deref().unwrap_or_default(), response])
+                    .to_string(),
+            );
+            self.ledger = true;
+            self.cumulative = self
+                .cumulative
+                .map(|previous| std::array::from_fn(|i| previous[i].saturating_add(last[i])))
+                .or(Some(last));
+            last
+        } else if payload["type"] == "token_count" && payload["info"].is_object() {
+            let info = &payload["info"];
+            let cumulative = codex_tokens(&info["total_token_usage"]);
+            let previous = self.cumulative;
+            if cumulative.is_some() {
+                self.cumulative = cumulative;
+            }
+            if self.ledger || self.fork_anchor.is_some_and(|anchor| at < anchor) {
+                return Ok(None);
+            }
+            let last = codex_tokens(&info["last_token_usage"]).ok_or(at)?;
+            if cumulative.is_none() && !info["total_token_usage"].is_null() {
+                return Err(at);
+            }
+            if last[0] + last[3] == 0 {
+                self.last = None;
+                return Ok(None);
+            }
+            if cumulative.is_some_and(|total| Some(total) == previous)
+                || (cumulative.is_none() && self.last == Some(last))
+            {
+                return Ok(None);
+            }
+            if last[5] != last[0] + last[3] {
+                return Err(at);
+            }
+            if let Some(total) = cumulative {
+                let baseline = previous.unwrap_or_default();
+                let rewind = (0..6).any(|i| total[i] < baseline[i]);
+                if total != last
+                    && !(0..6).all(|i| {
+                        if rewind || previous.is_none() {
+                            total[i] >= last[i]
+                        } else {
+                            total[i] - baseline[i] == last[i]
+                        }
+                    })
+                {
+                    return Err(at);
+                }
+            } else {
+                self.cumulative = Some(std::array::from_fn(|i| {
+                    previous.unwrap_or_default()[i].saturating_add(last[i])
+                }));
+            }
+            self.last = Some(last);
+            last
+        } else {
+            return Ok(None);
+        };
+        let [input, read, write, output, reasoning, _] = last;
+        Ok(Some(Record {
+            timestamp: at,
+            session: self.session.clone().unwrap_or_default(),
+            model: self.model.clone(),
+            key,
+            tokens: [input - read - write, read, write, output, reasoning],
+            one_hour: 0,
+            cost: None,
+            fast: self.fast,
+        }))
+    }
+}
+
+pub(super) struct Scan {
+    pub records: Vec<Record>,
+    pub status: &'static str,
+    pub message: Option<String>,
+    pub scanned: usize,
+    pub skipped: usize,
+    pub malformed: usize,
+}
+
+pub(super) fn merge_muse_copies(scans: &mut [(PathBuf, Scan)], keep: impl Fn(&Record) -> bool) {
+    let mut keyed = HashMap::<String, (usize, usize)>::new();
+    for source in 0..scans.len() {
+        let (earlier, current) = scans.split_at_mut(source);
+        let records = &mut current[0].1.records;
+        let mut merged: Vec<Record> = Vec::with_capacity(records.len());
+        for record in std::mem::take(records).into_iter().filter(&keep) {
+            let key = record
+                .key
+                .as_ref()
+                .expect("Muse records have an inference ID");
+            if let Some(&(held_source, index)) = keyed.get(key) {
+                let held = if held_source == source {
+                    &mut merged[index]
+                } else {
+                    &mut earlier[held_source].1.records[index]
+                };
+                held.tokens = std::array::from_fn(|i| held.tokens[i].max(record.tokens[i]));
+            } else {
+                keyed.insert(key.clone(), (source, merged.len()));
+                merged.push(record);
+            }
+        }
+        *records = merged;
+    }
+}
+
+pub(super) fn scan(provider: &str, root: &Path, since: i64, window: &Window<'_>) -> Scan {
+    let markers: &[&[u8]] = match provider {
+        "claude" => &[b"\"usage\""],
+        "pi" => &[b"\"usage\"", b"\"session\""],
+        "muse" => &[b"\"model_completed\"", b"\"automated_review_completed\""],
+        _ => &[
+            b"\"session_meta\"",
+            b"\"turn_context\"",
+            b"\"token_count\"",
+            b"\"token_usage_record\"",
+            b"\"thread_settings\"",
+        ],
+    };
+    let mut scan = Scan {
+        records: Vec::new(),
+        status: "ok",
+        message: None,
+        scanned: 0,
+        skipped: 0,
+        malformed: 0,
+    };
+    let mut keyed = BTreeMap::<String, usize>::new();
+    let mut copied = HashSet::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                scan.status = if dir == root && error.kind() == io::ErrorKind::NotFound {
+                    "missing"
+                } else {
+                    "partial"
+                };
+                scan.message = Some(if scan.status == "missing" {
+                    "No transcript directory on this environment.".into()
+                } else {
+                    "Some transcript paths could not be read.".into()
+                });
+                continue;
+            }
+        };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let nested = pending.len();
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() && !kind.is_symlink() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if entry
+                        .metadata()
+                        .is_ok_and(|meta| meta.file_attributes() & 0x400 != 0)
+                    {
+                        continue;
+                    }
+                }
+                pending.push(path);
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if provider == "muse" && name != "session.jsonl" {
+                continue;
+            }
+            let compressed = name.ends_with(".jsonl.zst");
+            if !kind.is_file() || !(compressed || name.ends_with(".jsonl")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            if mtime.is_some_and(|time| (time.as_millis() as i64) < since) {
+                continue;
+            }
+            let read = (|| -> io::Result<Box<dyn BufRead>> {
+                let file = File::open(&path)?;
+                if compressed {
+                    let mut stream = zstd::stream::read::Decoder::new(file)?;
+                    stream.window_log_max(27)?;
+                    Ok(Box::new(BufReader::new(stream)))
+                } else {
+                    Ok(Box::new(BufReader::new(file)))
+                }
+            })();
+            let Ok(mut read) = read else {
+                scan.status = "partial";
+                continue;
+            };
+            let mut codex = Codex::default();
+            let mut pi_session = String::new();
+            let mut line = Vec::new();
+            let mut found = false;
+            let mut malformed = false;
+            let mut occurrences = BTreeMap::new();
+            loop {
+                line.clear();
+                // Cap memory for invalid or unexpectedly large transcript lines.
+                const MAX_LINE: u64 = 16 * 1024 * 1024;
+                match read.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(n) if n as u64 == MAX_LINE && line.last() != Some(&b'\n') => {
+                        loop {
+                            line.clear();
+                            let read_more =
+                                read.by_ref().take(MAX_LINE).read_until(b'\n', &mut line);
+                            if !matches!(read_more, Ok(n) if n as u64 == MAX_LINE && line.last() != Some(&b'\n'))
+                            {
+                                break;
+                            }
+                        }
+                        scan.status = "partial";
+                        continue;
+                    }
+                    Err(_) => {
+                        scan.status = "partial";
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+                if !markers
+                    .iter()
+                    .any(|marker| line.windows(marker.len()).any(|bytes| bytes == *marker))
+                {
+                    continue;
+                }
+                let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                let records = match provider {
+                    "claude" => claude(&row),
+                    "pi" => pi(&row, &mut pi_session).into_iter().collect(),
+                    "muse" => muse(&row).into_iter().collect(),
+                    _ => match codex.read(&row) {
+                        Ok(record) => record.into_iter().collect(),
+                        Err(at) => {
+                            if window.bucket(at).is_some() {
+                                scan.malformed += 1;
+                                malformed = true;
+                            }
+                            continue;
+                        }
+                    },
+                };
+                for record in records {
+                    if record.key.is_none() && window.bucket(record.timestamp).is_none() {
+                        continue;
+                    }
+                    found = true;
+                    if provider == "muse" {
+                        scan.records.push(record);
+                        continue;
+                    }
+                    if let Some(key) = &record.key {
+                        if let Some(&index) = keyed.get(key) {
+                            let held = &mut scan.records[index];
+                            held.tokens =
+                                std::array::from_fn(|i| held.tokens[i].max(record.tokens[i]));
+                            held.one_hour = held.one_hour.max(record.one_hour);
+                            held.cost = match (held.cost, record.cost) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                            continue;
+                        }
+                        keyed.insert(key.clone(), scan.records.len());
+                    } else if provider == "codex" && !record.session.is_empty() {
+                        let signature = (
+                            record.session.clone(),
+                            record.timestamp,
+                            record.model.clone(),
+                            record.tokens,
+                        );
+                        let number = occurrences.entry(signature.clone()).or_insert(0);
+                        *number += 1;
+                        if !copied.insert((signature, *number)) {
+                            continue;
+                        }
+                    }
+                    scan.records.push(record);
+                }
+            }
+            scan.scanned += usize::from(found);
+            scan.skipped += usize::from(malformed && !found);
+        }
+        if provider == "muse" {
+            pending[nested..].reverse();
+        }
+    }
+    if scan.malformed > 0 {
+        scan.status = "partial";
+        let warning = format!(
+            "{} malformed usage {} skipped.",
+            scan.malformed,
+            if scan.malformed == 1 {
+                "record"
+            } else {
+                "records"
+            }
+        );
+        scan.message = Some(
+            scan.message
+                .map_or_else(|| warning.clone(), |message| format!("{message} {warning}")),
+        );
+    }
+    scan
+}
+
+#[cfg(unix)]
+pub(super) fn volume_id(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .ok()
+        .map(|meta| format!("{}:{}", meta.dev() as f64, meta.ino() as f64))
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub(super) fn volume_id(path: &Path) -> String {
+    use std::{
+        mem::MaybeUninit,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    else {
+        return String::new();
+    };
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // The handle is live, and Windows initializes the structure on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return String::new();
+    }
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    format!("{}:{}", info.dwVolumeSerialNumber, index as f64)
+}

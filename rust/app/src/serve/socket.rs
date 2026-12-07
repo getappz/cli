@@ -91,10 +91,15 @@ fn read_denied(id: &RpcId) -> Value {
 }
 
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
+    let legacy_scope = match scope {
+        "diagnostics:read" => READ_SCOPE,
+        "providers:manage" => OPERATE_SCOPE,
+        _ => scope,
+    };
     failure(id, json!({
         "_tag":"EnvironmentAuthorizationError",
         "message":format!("The authenticated token is missing required scope: {scope}."),
-        "requiredScope":scope, "requiredPermission":scope
+        "requiredScope":legacy_scope, "requiredPermission":scope
     }))
 }
 
@@ -424,6 +429,63 @@ async fn process(
                     } else {
                         exit(id, None)
                     }
+                } else if input["tag"] == "server.refreshProviders" && input["payload"]["limitsOnly"] == true {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
+                    tokio::task::spawn_blocking(move || {
+                        let permitted = || a.has_scope(&session, READ_SCOPE);
+                        if !permitted() { return read_denied(&request_id); }
+                        super::usage::refresh_codex_limits(a.dir(), instance.as_deref(), permitted);
+                        if !permitted() { return read_denied(&request_id); }
+                        exit(&request_id, Some(json!({"providers":[]})))
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.updateSettings" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let consent = super::usage::is_consent_request(&payload);
+                        let scope = if consent { "providers:manage" } else { "settings:write" };
+                        let authorized = || a.has_scope(&session, scope);
+                        if !authorized() { return scope_denied(&request_id, scope); }
+                        let result = if consent {
+                            super::usage::save_consent(a.dir(), &payload["providerInstanceMutation"], authorized)
+                        } else {
+                            rpc_config::save_settings(a.dir(), &payload, authorized)
+                        };
+                        if !authorized() { return scope_denied(&request_id, scope); }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if matches!(input["tag"].as_str(), Some("server.getUsageSummary" | "server.refreshUsageRates")) && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let refresh = input["tag"] == "server.refreshUsageRates";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        const SCOPE: &str = "diagnostics:read";
+                        if !a.has_scope(&session, SCOPE) {
+                            return scope_denied(&request_id, SCOPE);
+                        }
+                        let result = if refresh {
+                            Ok(super::usage::refresh_rates(a.dir()))
+                        } else {
+                            super::usage::summary(a.dir(), &payload)
+                        };
+                        if !a.has_scope(&session, SCOPE) {
+                            return scope_denied(&request_id, SCOPE);
+                        }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -434,7 +496,7 @@ async fn process(
                         let value = match tag.as_str() {
                             "server.probe" => json!({"serverTime":rpc_config::server_time()}),
                             "orchestration.getArchivedShellSnapshot" => shell::snapshot(a.dir(), true).map_err(|_| ())?,
-                            _ => rpc_config::snapshot(&base, rpc_config::settings(a.dir())),
+                            _ => rpc_config::snapshot(&base, rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"))),
                         };
                         Ok(a.has_scope(&session, READ_SCOPE).then_some(value))
                     }).await;

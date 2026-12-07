@@ -107,6 +107,19 @@ The CLI baseline covers version aliases, help precedence, and serve argument val
 
 The authenticated smoke checks `peerLinks.names` against a fresh SQLite database and expects `{ links: [] }` through both server paths.
 
+### Usage RPC parity
+
+`usage_parity.mjs` drives the authenticated WebSocket used by the clients. Each run starts a CLI with temporary settings, synthetic transcripts, and a cached price table. The Codex Limits and Muse cases supply fixture provider executables. The harness normalizes clocks, temporary paths, and filesystem IDs and checks the native fallback log.
+
+```powershell
+cargo build --locked --manifest-path rust/app/Cargo.toml
+node rust/app/tests/usage_parity.mjs --compare rust/app/target/debug/t3.exe daily hourly invalid-window rates consent grant scope pi limits muse
+```
+
+For Rust Anything, give `app record` the same harness with a JSONL argument case for each scenario, such as `{"name":"hourly","args":["hourly"]}`. Use a scratch case directory and pass an absolute path to the harness. Run `app replay --build` with the harness followed by `--native` and an absolute path to `t3`.
+
+The original nine fixtures matched on Windows across the Rust Anything replays. The Muse recording also matched, including normal and automated-review usage, copies across configured homes, and priced totals. Rust reads Claude, Codex, Pi, and Muse history. Muse discovery requires a native executable and uses the read-only MSP handshake. `chrono-tz` supplies the requested IANA time zone across platforms, and `zstd` reads compressed transcripts. The Node scan cache, advanced rate tiers, additional providers, managed provider limits, and quota reset workflows still need Rust ports.
+
 ### Provider switching and merge-back checkpoint
 
 Run the original Node provider recordings and the standalone Rust browser-dispatch fixture from the repository root:

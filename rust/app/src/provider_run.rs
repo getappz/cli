@@ -10,7 +10,7 @@ use std::{
 };
 mod claude_input;
 mod codex_fork;
-pub(crate) use codex_fork::{fork_codex, rewind_codex};
+pub(crate) use codex_fork::{codex_limits, fork_codex, rewind_codex};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 #[cfg(windows)]
 mod windows;
@@ -273,6 +273,10 @@ impl Tree {
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
     }
 
     #[cfg(unix)]

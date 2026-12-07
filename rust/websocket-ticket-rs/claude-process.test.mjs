@@ -325,7 +325,10 @@ test(
       if (process.env.T3CODE_RUST_CLAUDE_WATCHDOG) {
         const children = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
         const [watcher] = children.trim().split(/\s+/);
-        assert.equal(await realpath(`/proc/${watcher}/exe`), await realpath(process.env.T3CODE_RUST_CLAUDE_WATCHDOG));
+        assert.equal(
+          await realpath(`/proc/${watcher}/exe`),
+          await realpath(process.env.T3CODE_RUST_CLAUDE_WATCHDOG),
+        );
       }
       const dead = once(owner, "exit");
       owner.kill("SIGKILL");

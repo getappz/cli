@@ -88,7 +88,12 @@ import {
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
-import { claudeGroupArgs, readClaudeLinuxProcessTable, spawnClaudeUnixProcess, spawnClaudeWindowsProcess } from "../../provider/claudeProcess.ts";
+import {
+  claudeGroupArgs,
+  readClaudeLinuxProcessTable,
+  spawnClaudeUnixProcess,
+  spawnClaudeWindowsProcess,
+} from "../../provider/claudeProcess.ts";
 import { recordRustFallback } from "../../rustAddon.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
@@ -449,16 +454,12 @@ export function spawnClaudeProcessGroup(
     if (onExit) native.once("exit", onExit);
     return native;
   }
-  const child = spawn(
-    "/bin/sh",
-    claudeGroupArgs(options),
-    {
-      env: options.env,
-      signal: options.signal,
-      stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
-      detached: true,
-    },
-  );
+  const child = spawn("/bin/sh", claudeGroupArgs(options), {
+    env: options.env,
+    signal: options.signal,
+    stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+    detached: true,
+  });
   let forget: (() => void) | undefined;
   // Always drained, so a chatty CLI never blocks on a full stderr pipe.
   child.stderr?.setEncoding("utf8").on("data", onStderr).once("close", onStderrClose);
@@ -1703,28 +1704,29 @@ export const layerQueryRunner: Layer.Layer<
     // Both readers use epoch seconds so a sidecar restart preserves tracked orphans.
     const readProcessTable =
       platform === "linux" && readClaudeLinuxProcessTable
-        ? Effect.tryPromise({ try: readClaudeLinuxProcessTable, catch: () => "procfs unavailable" as const }).pipe(
-            Effect.catch(() => psProcessTable),
-          )
+        ? Effect.tryPromise({
+            try: readClaudeLinuxProcessTable,
+            catch: () => "procfs unavailable" as const,
+          }).pipe(Effect.catch(() => psProcessTable))
         : nativeTable === undefined
-        ? psProcessTable
-        : nativeTable.pipe(
-            Effect.flatMap((rows) => {
-              const table: ClaudeProcessRow[] = [];
-              for (const { pid, ppid, pgid, startTimeMicros } of rows) {
-                if (pgid === undefined || startTimeMicros === undefined) return psProcessTable;
-                table.push({
-                  pid,
-                  ppid,
-                  pgid,
-                  startTimeSeconds: Math.floor(startTimeMicros / 1_000_000),
-                  startTimeMicros,
-                });
-              }
-              return table.length === 0 ? psProcessTable : Effect.succeed(table);
-            }),
-            Effect.catch(() => psProcessTable),
-          );
+          ? psProcessTable
+          : nativeTable.pipe(
+              Effect.flatMap((rows) => {
+                const table: ClaudeProcessRow[] = [];
+                for (const { pid, ppid, pgid, startTimeMicros } of rows) {
+                  if (pgid === undefined || startTimeMicros === undefined) return psProcessTable;
+                  table.push({
+                    pid,
+                    ppid,
+                    pgid,
+                    startTimeSeconds: Math.floor(startTimeMicros / 1_000_000),
+                    startTimeMicros,
+                  });
+                }
+                return table.length === 0 ? psProcessTable : Effect.succeed(table);
+              }),
+              Effect.catch(() => psProcessTable),
+            );
     // Without an agent scope, a job that left the CLI's group escapes the group kill and is
     // re-parented once the CLI exits. So the CLI's tree is recorded while it runs, and what is
     // still the same process (pid and start time) is stopped after it exits.

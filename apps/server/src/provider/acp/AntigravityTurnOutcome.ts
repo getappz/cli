@@ -98,20 +98,21 @@ class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLo
 const sessionLogError = (cause: unknown) => new AntigravitySessionLogError({ cause });
 
 const readSteps = <A, E>(file: string, read: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
-  readProviderDatabase(file, 100, (sql) => Effect.gen(function* () {
-    const found = yield* sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'`;
-    return found.length ? yield* read(sql) : undefined;
-  })).pipe(Effect.mapError(sessionLogError));
+  readProviderDatabase(file, 100, (sql) =>
+    Effect.gen(function* () {
+      const found = yield* sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'`;
+      return found.length ? yield* read(sql) : undefined;
+    }),
+  ).pipe(Effect.mapError(sessionLogError));
 
 const lastStepIndex = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
-  const [row] = yield* sql<{idx: number | null}>`SELECT max(idx) AS idx FROM steps`;
+  const [row] = yield* sql<{ idx: number | null }>`SELECT max(idx) AS idx FROM steps`;
   const index = row?.idx;
   return typeof index === "number" ? index : -1;
 });
 
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
-const lastStepAfter =
-  (index: number, turnStartIndex: number) =>
+const lastStepAfter = (index: number, turnStartIndex: number) =>
   Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
     const status = yield* sql`SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'`;
     const [row] = yield* sql<{ type: number; status: number | null; payload: Uint8Array | null }>`
@@ -119,7 +120,8 @@ const lastStepAfter =
              substr(step_payload, 1, ${MAX_ERROR_PAYLOAD_BYTES}) AS payload
       FROM steps WHERE idx > ${index} ORDER BY idx DESC LIMIT 1`;
     if (typeof row?.type !== "number") return undefined;
-    const model = yield* sql`SELECT 1 FROM steps WHERE idx > ${turnStartIndex} AND step_type = ${PLANNER_RESPONSE_STEP_TYPE} LIMIT 1`;
+    const model =
+      yield* sql`SELECT 1 FROM steps WHERE idx > ${turnStartIndex} AND step_type = ${PLANNER_RESPONSE_STEP_TYPE} LIMIT 1`;
     return {
       type: row.type,
       status: typeof row.status === "number" ? row.status : null,

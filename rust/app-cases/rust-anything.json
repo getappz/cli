@@ -1,10 +1,7 @@
 {
   "schema": "rust-anything/app-cases@1",
   "name": "t3-migration-baseline",
-  "run": [
-    "node",
-    "apps/server/src/bin.ts"
-  ],
+  "run": ["node", "apps/server/src/bin.ts"],
   "timeout_secs": 35,
   "recorded": [
     "version",

@@ -85,7 +85,9 @@ function captureProject(subject, argv) {
     NodeAssert.default.equal(setup.status, 0, JSON.stringify(setup));
   }
   if (process.env.T3_PROJECT_PARITY_ARCHIVED === "1") {
-    using db = new NodeSqlite.DatabaseSync(NodePath.join(env.T3CODE_HOME, "userdata/statev2.sqlite"));
+    using db = new NodeSqlite.DatabaseSync(
+      NodePath.join(env.T3CODE_HOME, "userdata/statev2.sqlite"),
+    );
     NodeAssert.default.equal(
       db.prepare("UPDATE projection_projects SET archived_at = updated_at").run().changes,
       1,

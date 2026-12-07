@@ -19,6 +19,33 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
         return Err("The attached worktree is missing or is not a Git checkout root.".into());
     }
     let git = |args: &[&str]| checkpoint::git(cwd).args(args).output();
+    let states = [
+        "rebase-apply",
+        "rebase-merge",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+        "BISECT_START",
+    ];
+    let mut args = vec!["rev-parse"];
+    for state in states {
+        args.extend(["--git-path", state]);
+    }
+    let paths = git(&args)?;
+    let paths_text = stdout(&paths);
+    if !paths.status.success() || paths_text.lines().count() != states.len() {
+        return Err("Could not check for an in-progress Git operation.".into());
+    }
+    for (state, path) in states.into_iter().zip(paths_text.lines()) {
+        if cwd.join(path).try_exists()? {
+            return Err(if state.starts_with("rebase-") {
+                "A rebase is in progress. Resolve conflicts and run git rebase --continue, or run git rebase --abort before retrying."
+            } else {
+                "A Git operation is in progress. Finish or abort it before retrying."
+            }.into());
+        }
+    }
     let head = git(&["symbolic-ref", "--quiet", "HEAD"])?;
     if !head.status.success() {
         return Err(
@@ -128,31 +155,7 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
     if is_ancestor(&target, "HEAD")? {
         return Ok(());
     }
-    if !is_ancestor("HEAD", &target)? {
-        return Err(format!(
-            "The worktree has diverged from {base}. Integrate the latest base before retrying."
-        )
-        .into());
-    }
-    for state in [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-apply",
-        "rebase-merge",
-        "sequencer",
-        "BISECT_START",
-    ] {
-        let path = git(&["rev-parse", "--git-path", state])?;
-        if !path.status.success() {
-            return Err("Could not check for an in-progress Git operation.".into());
-        }
-        if cwd.join(stdout(&path)).try_exists()? {
-            return Err(
-                "A Git operation is in progress. Finish or abort it before retrying.".into(),
-            );
-        }
-    }
+    let fast_forward = is_ancestor("HEAD", &target)?;
     let status = git(&[
         "status",
         "--porcelain",
@@ -167,26 +170,111 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
             "The worktree has uncommitted or untracked changes. Save them before retrying.".into(),
         );
     }
+    if !fast_forward {
+        if !git(&["merge-base", "HEAD", &target])?.status.success() {
+            return Err(format!("Could not find a common ancestor with {base}. Integrate the base manually before retrying.").into());
+        }
+        check_ignored_rebase_paths(cwd, &target)?;
+    }
     let current_head = git(&["symbolic-ref", "--quiet", "HEAD"])?;
     if !current_head.status.success() || stdout(&current_head) != head {
         return Err(
             "The checked-out branch changed during the freshness check. Retry the turn.".into(),
         );
     }
-    let merged = git(&[
-        "merge",
-        "--ff-only",
-        "--no-autostash",
-        "--no-overwrite-ignore",
-        &target,
-    ])?;
-    if !merged.status.success() {
-        let detail = String::from_utf8_lossy(&merged.stderr);
+    let (action, result) = if fast_forward {
+        (
+            "fast-forward",
+            git(&[
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                &target,
+            ])?,
+        )
+    } else {
+        let result = checkpoint::git(cwd)
+            .env("GIT_EDITOR", "true")
+            .args([
+                "rebase",
+                "--rebase-merges",
+                "--no-fork-point",
+                "--no-autostash",
+                "--no-autosquash",
+                "--no-update-refs",
+                "--no-rerere-autoupdate",
+                &target,
+            ])
+            .output()?;
+        if !result.status.success() {
+            let unmerged = git(&["ls-files", "--unmerged", "-z"])?;
+            if unmerged.status.success() && !unmerged.stdout.is_empty() {
+                return Err(format!("The rebase has conflicts against {base}. Resolve and stage the conflicts, then run git rebase --continue. To restore the original branch, run git rebase --abort.").into());
+            }
+        }
+        ("rebase", result)
+    };
+    if !result.status.success() {
+        let detail = String::from_utf8_lossy(&result.stderr);
         return Err(format!(
-            "Could not fast-forward to {base}. {}",
+            "Could not {action} onto {base}. {}",
             detail.trim().chars().take(500).collect::<String>()
         )
         .into());
+    }
+    Ok(())
+}
+
+fn check_ignored_rebase_paths(cwd: &Path, target: &str) -> Result<()> {
+    // Git rebase may overwrite ignored files while checking out the base or replaying commits.
+    let ignored = checkpoint::git(cwd)
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()?;
+    if !ignored.status.success() {
+        return Err("Could not check for ignored files before rebasing.".into());
+    }
+    if ignored.stdout.is_empty() {
+        return Ok(());
+    }
+    let changed = checkpoint::git(cwd)
+        .args([
+            "log",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "--full-history",
+            "-m",
+            "-z",
+            &format!("{target}...HEAD"),
+            "--",
+        ])
+        .output()?;
+    if !changed.status.success() {
+        return Err("Could not check which paths the rebase may change.".into());
+    }
+    let changed = String::from_utf8_lossy(&changed.stdout).to_lowercase();
+    let changed: std::collections::BTreeSet<_> = changed.split_terminator('\0').collect();
+    for path in String::from_utf8_lossy(&ignored.stdout).split_terminator('\0') {
+        let normalized = path.trim_end_matches('/').to_lowercase();
+        let prefix = format!("{normalized}/");
+        if changed.contains(normalized.as_str())
+            || normalized
+                .match_indices('/')
+                .any(|(index, _)| changed.contains(&normalized[..index]))
+            || changed
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|entry| entry.starts_with(&prefix))
+        {
+            return Err(format!("The rebase could overwrite the ignored path {path:?}. Move it out of the worktree before retrying.").into());
+        }
     }
     Ok(())
 }
@@ -220,6 +308,8 @@ mod tests {
         git(remote, &["init", "-b", "main"]);
         git(remote, &["commit", "--allow-empty", "-m", "base"]);
         git(local, &["clone", remote.to_str().unwrap(), "."]);
+        git(local, &["config", "user.name", "Test"]);
+        git(local, &["config", "user.email", "test@example.com"]);
         let worktree = local.join("thread");
         git(
             local,
@@ -274,7 +364,9 @@ mod tests {
             fs::read_to_string(worktree.join("merged.txt")).unwrap(),
             "latest merged content"
         );
-        git(&worktree, &["commit", "--allow-empty", "-m", "thread work"]);
+        fs::write(worktree.join("thread.txt"), "thread work").unwrap();
+        git(&worktree, &["add", "thread.txt"]);
+        git(&worktree, &["commit", "-m", "thread work"]);
         git(
             &worktree,
             &["config", "--unset", "branch.thread.t3-merge-base-ref"],
@@ -285,15 +377,67 @@ mod tests {
         );
         ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false)).unwrap();
 
-        git(remote, &["commit", "--allow-empty", "-m", "another merge"]);
+        let exclude = worktree.join(git(&worktree, &["rev-parse", "--git-path", "info/exclude"]));
+        fs::write(exclude, "/local-cache\n").unwrap();
+        fs::write(worktree.join("local-cache"), "important ignored data").unwrap();
+        fs::write(remote.join("local-cache"), "upstream content").unwrap();
+        git(remote, &["add", "local-cache"]);
+        git(remote, &["commit", "-m", "another merge"]);
         let thread_tip = git(&worktree, &["rev-parse", "HEAD"]);
         assert!(
             ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
-                .contains("diverged")
+                .contains("could overwrite the ignored path")
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("local-cache")).unwrap(),
+            "important ignored data"
         );
         assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), thread_tip);
+        fs::remove_file(worktree.join("local-cache")).unwrap();
+        git(&worktree, &["branch", "keep-original", &thread_tip]);
+        git(&worktree, &["config", "rebase.updateRefs", "true"]);
+        ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false)).unwrap();
+        let rebased = git(&worktree, &["rev-parse", "HEAD"]);
+        assert_ne!(rebased, thread_tip);
+        assert_eq!(git(&worktree, &["rev-parse", "keep-original"]), thread_tip);
+        assert_eq!(
+            git(&worktree, &["rev-parse", "HEAD^"]),
+            git(remote, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("thread.txt")).unwrap(),
+            "thread work"
+        );
+
+        for (cwd, content) in [
+            (worktree.as_path(), "thread edit"),
+            (remote, "upstream edit"),
+        ] {
+            fs::write(cwd.join("merged.txt"), content).unwrap();
+            git(cwd, &["commit", "-am", content]);
+        }
+        let before_conflict = git(&worktree, &["rev-parse", "thread"]);
+        assert!(
+            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+                .unwrap_err()
+                .to_string()
+                .contains("rebase has conflicts")
+        );
+        assert_eq!(git(&worktree, &["rev-parse", "thread"]), before_conflict);
+        assert_eq!(
+            git(&worktree, &["diff", "--name-only", "--diff-filter=U"]),
+            "merged.txt"
+        );
+        assert!(
+            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+                .unwrap_err()
+                .to_string()
+                .contains("rebase is in progress")
+        );
+        git(&worktree, &["rebase", "--abort"]);
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), before_conflict);
 
         git(&worktree, &["remote", "set-url", "origin", "./missing"]);
         assert!(

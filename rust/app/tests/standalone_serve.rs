@@ -551,6 +551,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         "payload":{"patch":patch},
     }).to_string().into());
     ws.send(settings_patch("settings-save", serde_json::json!({
+        "addProjectBaseDirectory":"  ~/workspace  ",
         "workflowsEnabled":false,
         "usageHistoryRetentionDays":30,
         "usageModelAliases":{"old":null,"new":"model"},
@@ -563,6 +564,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert!(!saved.to_string().contains("fixture-secret"));
     let written = fs::read(&settings_path).unwrap();
     let on_disk: Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(saved["exit"]["value"]["addProjectBaseDirectory"], "~/workspace");
+    assert_eq!(on_disk["addProjectBaseDirectory"], "~/workspace");
     assert_eq!(on_disk["workflowsEnabled"], false);
     assert_eq!(on_disk["usageHistoryRetentionDays"], 30);
     assert_eq!(on_disk["usageModelAliases"], serde_json::json!({"keep":"other","new":"model"}));
@@ -571,6 +574,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     ws.send(Message::Text(r#"{"_tag":"Ack","requestId":98}"#.into())).unwrap();
     let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(update["requestId"], 98);
+    assert_eq!(update["values"][0]["config"]["settings"]["addProjectBaseDirectory"], "~/workspace");
     assert_eq!(update["values"][0]["config"]["settings"]["workflowsEnabled"], false);
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":98}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
@@ -582,6 +586,17 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSettingsError");
     assert_eq!(fs::read(&settings_path).unwrap(), written);
+    ws.send(settings_patch("settings-invalid-path", serde_json::json!({
+        "workflowsEnabled":true, "addProjectBaseDirectory":42,
+    }))).unwrap();
+    let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSettingsError");
+    assert_eq!(fs::read(&settings_path).unwrap(), written);
+    ws.send(settings_patch("settings-reset", serde_json::json!({
+        "addProjectBaseDirectory":"",
+    }))).unwrap();
+    let reset: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(reset["exit"]["value"]["addProjectBaseDirectory"], "", "{reset}");
     fs::write(settings_path, r#"{"workflowsEnabled":true}"#).unwrap();
     let shell_db = rusqlite::Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
     let at = "2026-12-05T01:02:03.000Z";

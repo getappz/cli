@@ -468,6 +468,7 @@ async fn process(
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
+                    let base = config.clone();
                     let payload = input["payload"].clone();
                     tokio::task::spawn_blocking(move || {
                         let consent = super::usage::is_consent_request(&payload);
@@ -480,8 +481,10 @@ async fn process(
                             rpc_config::save_settings(a.dir(), &payload, authorized)
                         };
                         if !authorized() { return scope_denied(&request_id, scope); }
+                        // As in getConfig, the reply carries the custom models of the catalog.
+                        let state = |settings| json!({"settings":settings,"providers":[]});
                         match result {
-                            Ok(value) => exit(&request_id, Some(value)),
+                            Ok(settings) => exit(&request_id, Some(rpc_config::snapshot(&base, state(settings))["settings"].take())),
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))

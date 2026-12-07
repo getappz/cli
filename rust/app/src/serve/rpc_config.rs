@@ -30,22 +30,25 @@ pub(super) fn base(
 }
 
 pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
-    let saved = fs::read_to_string(dir.join("settings.json"))
+    let mut saved = fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|text| crate::theme_cli::parse_settings(&text))
-        .unwrap_or_default();
+        .unwrap_or_else(|| json!({}));
+    let _ = crate::project_scripts::apply_policy(&mut saved);
     let settings = client_settings(&saved);
     let providers = super::usage::client_providers(dir, &saved, &settings, diagnostics);
     json!({"settings":settings,"providers":providers})
 }
 
 pub(super) fn client_settings(saved: &Value) -> Value {
-    // Expose usage settings without forwarding provider config or credentials.
+    // Send only allowlisted settings to clients so saved secrets and provider config stay on disk.
     let mut settings = json!({
         "workflowsEnabled": saved["workflowsEnabled"].as_bool().unwrap_or(false),
         "linkedEnvironmentsEnabled": saved["linkedEnvironmentsEnabled"].as_bool().unwrap_or(false),
+        "addProjectBaseDirectory": saved["addProjectBaseDirectory"].as_str().unwrap_or_default().trim(),
         "providerInstances": super::usage::client_instances(saved),
     });
+    crate::project_scripts::expose(saved, &mut settings);
     for key in [
         "usageHistoryRetentionDays",
         "usagePriceOverrides",
@@ -119,8 +122,12 @@ pub(super) fn save_settings(
         return Ok(state(dir, false)["settings"].take());
     };
     edit_settings(dir, first_key, authorized, |settings| {
-        for (key, value) in patch {
+        // An older client may send both maps. Apply its canonical entry last.
+        for (key, value) in patch.iter().filter(|(key, _)| *key != "projectSettingsOverrides") {
             match key.as_str() {
+                "addProjectBaseDirectory" => {
+                    settings[key] = value.as_str().ok_or_else(error)?.trim().into();
+                }
                 "workflowsEnabled" | "linkedEnvironmentsEnabled" if value.is_boolean() => {
                     settings[key] = value.clone();
                 }
@@ -163,9 +170,15 @@ pub(super) fn save_settings(
                         }
                     }
                 }
+                "defaultProjectScripts" | "projectScriptOverrides" => {
+                    crate::project_scripts::patch(settings, key, value).ok_or_else(error)?;
+                }
                 // shortcut: only settings the standalone server already reads are writable.
                 _ => return Err(error()),
             }
+        }
+        if let Some(value) = patch.get("projectSettingsOverrides") {
+            crate::project_scripts::patch(settings, "projectSettingsOverrides", value).ok_or_else(error)?;
         }
         Ok(())
     })

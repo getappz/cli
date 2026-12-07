@@ -659,10 +659,18 @@ fn stopping_a_codex_turn_ends_its_open_work(){
 }
 
 fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
+    scoped_rpc(home, bin, &[scope])
+}
+
+fn scoped_rpc(home:&Path,bin:&Path,scopes:&[&str])->impl FnMut(&str,&Value)->Value + use<>{
     use tungstenite::{Message,connect,stream::MaybeTlsStream};
     let runtime:Value=serde_json::from_slice(&fs::read(home.join("userdata/server-runtime.json")).unwrap()).unwrap();
     let origin=format!("http://127.0.0.1:{}",runtime["port"]);
-    let pairing=command(home,bin,&["pair","--scope",scope]);
+    let mut args = vec!["pair"];
+    for scope in scopes {
+        args.extend(["--scope", scope]);
+    }
+    let pairing=command(home,bin,&args);
     let credential=pairing.lines().find_map(|line|line.strip_prefix("Token: ")).unwrap().to_owned();
     let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
     let redeemed=agent.post(&format!("{origin}/api/auth/browser-session")).set("Content-Type","application/json")
@@ -678,6 +686,82 @@ fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
         let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         response["exit"].clone()
     }
+}
+
+#[test]
+fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("empty-path");
+    let root = home.join("project");
+    let worktree = home.join("thread worktree");
+    for dir in [&bin, &root, &worktree] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(root.join("project-marker"), "").unwrap();
+    fs::write(worktree.join("worktree-marker"), "").unwrap();
+    command(home, &bin, &["project", "add", root.to_str().unwrap()]);
+    let _server = server(home, &bin);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let project: String = db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    probe.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    let script = |message: &str| if cfg!(windows) {
+        format!(r#"if ((Test-Path worktree-marker) -and (Test-Path "$env:T3CODE_PROJECT_ROOT/project-marker") -and ((Get-Location).Path -eq $env:T3CODE_WORKTREE_PATH)) {{
+            $client = [Net.Sockets.UdpClient]::new()
+            $bytes = [Text.Encoding]::ASCII.GetBytes('{message}')
+            [void]$client.Send($bytes, $bytes.Length, '127.0.0.1', {port})
+            $client.Dispose()
+        }}"#)
+    } else {
+        format!(r#"/bin/bash -c 'test -f worktree-marker && test -f "$T3CODE_PROJECT_ROOT/project-marker" && test "$PWD" -ef "$T3CODE_WORKTREE_PATH" && printf {message} >/dev/udp/127.0.0.1/{port}'"#)
+    };
+    let scripts = json!([{"id":"cleanup","name":"Cleanup","command":script("OK"),
+        "icon":"configure","runOnWorktreeCreate":false,"runOnSettle":true}]);
+    let mut rpc = scoped_rpc(home, &bin, &["orchestration:read", "orchestration:operate", "settings:write"]);
+    let saved = rpc("server.updateSettings", &json!({"patch":{
+        "projectSettingsOverrides":{ &project: {"defaultProjectScripts":scripts} }
+    }}));
+    assert_eq!(saved["_tag"], "Success", "{}", saved["cause"]);
+    assert_eq!(saved["value"]["projectSettingsOverrides"][&project]["defaultProjectScripts"], scripts);
+    let launched = rpc("orchestration.launchThread", &json!({
+        "commandId":"cleanup-launch","threadId":"cleanup-thread","projectId":project,
+        "title":"Cleanup thread","modelSelection":{"instanceId":"codex","model":"fixture-model"},
+        "workspaceStrategy":{"type":"root"},"runtimeMode":"approval-required","interactionMode":"default"
+    }));
+    assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
+    db.execute("UPDATE orchestration_v2_projection_threads
+        SET payload_json=json_set(payload_json,'$.worktreePath',?1) WHERE thread_id='cleanup-thread'", [worktree.to_str().unwrap()]).unwrap();
+    let request = json!({"type":"thread.settle","commandId":"cleanup-settle","threadId":"cleanup-thread"});
+    let settled = rpc("orchestration.dispatchCommand", &request);
+    assert_eq!(settled["_tag"], "Success", "{}", settled["cause"]);
+    assert_eq!(rpc("orchestration.dispatchCommand", &request), settled);
+    let mut bytes = [0; 32];
+    let size = probe.recv(&mut bytes).expect("the Rust server should run the project settle script");
+    assert_eq!(&bytes[..size], b"OK");
+
+    let mut defaults = scripts.clone();
+    defaults[0]["command"] = script("NEW").into();
+    let reset = rpc("server.updateSettings", &json!({"patch":{
+        "defaultProjectScripts":defaults, "projectSettingsOverrides":{ &project: null }
+    }}));
+    assert_eq!(reset["_tag"], "Success", "{}", reset["cause"]);
+    assert!(reset["value"]["projectSettingsOverrides"].get(&project).is_none());
+
+    let reopened = rpc("orchestration.dispatchCommand", &json!({
+        "type":"thread.unsettle","commandId":"cleanup-reopen","threadId":"cleanup-thread","reason":"user"
+    }));
+    assert_eq!(reopened["_tag"], "Success", "{}", reopened["cause"]);
+    let mut request = request;
+    request["commandId"] = "cleanup-settle-again".into();
+    let resettled = rpc("orchestration.dispatchCommand", &request);
+    assert_eq!(resettled["_tag"], "Success", "{}", resettled["cause"]);
+    let size = probe.recv(&mut bytes).expect("a new settlement should run the inherited script");
+    assert_eq!(&bytes[..size], b"NEW");
+    assert_eq!(fs::read_dir(home.join("userdata/logs/settle-scripts")).unwrap().count(), 2);
 }
 
 /// A turn that moves the conversation to a fresh session (automatic compaction, a provider switch
@@ -859,6 +943,35 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
              WHERE thread_id='browser-thread' AND role='assistant'", [], |row| row.get(0),
         ).unwrap();
         assert_eq!(response, "Codex response");
+        let settle = json!({"type":"thread.settle","commandId":"browser-settle","threadId":"browser-thread"});
+        let mut stale = settle.clone();
+        stale["commandId"] = "browser-settle-stale".into();
+        stale["expectedLatestRunId"] = "different-run".into();
+        let rejected = rpc("settle-stale", "orchestration.dispatchCommand", &stale);
+        assert_eq!(rejected["cause"][0]["error"]["message"], "The thread received another run before settlement");
+        let settled = rpc("settle", "orchestration.dispatchCommand", &settle);
+        assert_eq!(settled["_tag"], "Success", "{}", settled["cause"]);
+        assert_eq!(settled, rpc("settle-retry", "orchestration.dispatchCommand", &settle));
+        let read_thread = || {
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id='browser-thread'",
+                [], |row| row.get(0),
+            ).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        assert_eq!(read_thread()["settledOverride"], "settled");
+        assert!(read_thread()["settledAt"].is_string());
+        let event: String = db.query_row(
+            "SELECT event_type FROM orchestration_events WHERE sequence=?1",
+            [settled["value"]["sequence"].as_i64().unwrap()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(event, "thread.settled");
+        let unsettled = rpc("unsettle", "orchestration.dispatchCommand", &json!({
+            "type":"thread.unsettle","commandId":"browser-unsettle","threadId":"browser-thread","reason":"user"
+        }));
+        assert_eq!(unsettled["_tag"], "Success", "{}", unsettled["cause"]);
+        assert_eq!(read_thread()["settledOverride"], "active");
+        assert!(read_thread()["settledAt"].is_null());
         let sent = rpc("4", "orchestration.dispatchCommand", &browser_follow_up);
         assert_eq!(sent["_tag"], "Success", "{}", sent["cause"]);
         assert!(sent["value"]["sequence"].as_i64().unwrap() > result["sequence"].as_i64().unwrap());

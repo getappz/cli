@@ -447,6 +447,27 @@ async fn process(
                     } else {
                         exit(id, None)
                     }
+                } else if input["tag"] == "server.updateSettings" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let base = config.clone();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        const SCOPE: &str = "settings:write";
+                        let authorized = || a.has_scope(&session, SCOPE);
+                        if !authorized() {
+                            return scope_denied(&request_id, SCOPE);
+                        }
+                        let result = rpc_config::save_settings(a.dir(), &payload, authorized);
+                        if !authorized() {
+                            return scope_denied(&request_id, SCOPE);
+                        }
+                        match result {
+                            Ok(settings) => exit(&request_id, Some(rpc_config::snapshot(&base, settings)["settings"].take())),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
                     let a = authority.clone();
                     let session = sid.clone();

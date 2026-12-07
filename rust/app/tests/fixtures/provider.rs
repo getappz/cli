@@ -167,8 +167,23 @@ fn main() {
             }
         }
         println!(r#"{{"type":"thread.started","thread_id":"{session}"}}"#);
+        if prompt == "fixture tool progress" {
+            // `codex exec --json` 0.13x item events, paused mid-turn until the test releases them.
+            println!(r#"{{"type":"turn.started"}}"#);
+            println!(r#"{{"type":"item.completed","item":{{"id":"item_0","type":"reasoning","text":"**Checking files**"}}}}"#);
+            println!(r#"{{"type":"item.started","item":{{"id":"item_1","type":"command_execution","command":"bash -lc ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}}}"#);
+            io::stdout().flush().unwrap();
+            while !std::path::Path::new("release-tool").exists() {
+                thread::sleep(Duration::from_millis(30));
+            }
+            println!(r#"{{"type":"item.completed","item":{{"id":"item_1","type":"command_execution","command":"bash -lc ls","aggregated_output":"workspace\n","exit_code":0,"status":"completed"}}}}"#);
+            println!(r#"{{"type":"item.completed","item":{{"id":"item_2","type":"file_change","changes":[{{"path":"src/lib.rs","kind":"update"}}],"status":"completed"}}}}"#);
+            println!(r#"{{"type":"item.completed","item":{{"id":"item_3","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{{"q":"x"}},"result":{{"content":[]}},"error":null,"status":"completed"}}}}"#);
+            println!(r#"{{"type":"item.completed","item":{{"id":"item_4","type":"web_search","query":"rust sqlite"}}}}"#);
+            println!(r#"{{"type":"item.completed","item":{{"id":"item_5","type":"todo_list","items":[{{"text":"Read","completed":true}},{{"text":"Write","completed":false}}]}}}}"#);
+        }
         println!(
-            r#"{{"type":"item.completed","item":{{"id":"item_0","type":"agent_message","text":"Codex response"}}}}"#
+            r#"{{"type":"item.completed","item":{{"id":"item_9","type":"agent_message","text":"Codex response"}}}}"#
         );
         if prompt != "fixture unfinished" {
             println!(

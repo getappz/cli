@@ -211,6 +211,64 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
         at,
     )
 }
+/// Ends a run that a previous server left unfinished, as Node's provider runtime recovery does at
+/// startup: the run and its unfinished nodes and items are cancelled and a notice explains why.
+pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
+    let tid: String =
+        tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
+    super::provider_turn::end(tx, rid, "cancelled", at)?;
+    status(tx, rid, "cancelled", at)?;
+    let rows = |sql: &str| -> Result<Vec<(String, String)>> {
+        Ok(tx.prepare(sql)?.query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    };
+    for (node, raw) in rows("SELECT node_id,payload_json FROM orchestration_v2_projection_nodes
+        WHERE run_id=?1 AND status IN ('pending','running','waiting')")? {
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        payload["status"] = "cancelled".into();
+        payload["completedAt"] = at.into();
+        tx.execute("UPDATE orchestration_v2_projection_nodes SET status='cancelled',completed_at=?2,payload_json=?3 WHERE node_id=?1",
+            params![node, at, payload.to_string()])?;
+        event(tx, &tid, Some(rid), "node.updated", &payload, at)?;
+    }
+    // Requests that wait on the user, and steers the provider never read, outlive the run.
+    for (item, raw) in rows("SELECT turn_item_id,payload_json FROM orchestration_v2_projection_turn_items
+        WHERE run_id=?1 AND status IN ('pending','running','waiting')
+          AND type NOT IN ('link_request','feedback_request','handoff_request')
+          AND NOT (type='user_message' AND status='pending'
+            AND json_extract(payload_json,'$.inputIntent') IN ('steer','promoted_queued_to_steer'))")? {
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        if payload["type"] == "secret_request" && payload["secretStatus"] == "pending" {
+            payload["secretStatus"] = "cancelled".into();
+        } else if payload.get("streaming").is_some() {
+            payload["streaming"] = false.into();
+        }
+        payload["status"] = "cancelled".into();
+        payload["completedAt"] = at.into();
+        payload["updatedAt"] = at.into();
+        tx.execute("UPDATE orchestration_v2_projection_turn_items SET status='cancelled',updated_at=?2,payload_json=?3 WHERE turn_item_id=?1",
+            params![item, at, payload.to_string()])?;
+        event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)?;
+    }
+    for (mid, raw) in rows("SELECT message_id,payload_json FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1")? {
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        payload["streaming"] = false.into();
+        payload["updatedAt"] = at.into();
+        tx.execute("UPDATE orchestration_v2_projection_messages SET streaming=0,updated_at=?2,payload_json=?3 WHERE message_id=?1",
+            params![mid, at, payload.to_string()])?;
+        event(tx, &tid, Some(rid), "message.updated", &payload, at)?;
+    }
+    let ordinal: i64 = tx.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1", [&tid], |r| r.get(0))?;
+    let (item, node) = (id(), format!("node:{rid}"));
+    let payload = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":null,"providerTurnId":null,
+        "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Server restarted",
+        "startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice",
+        "message":"Cancelled because the server restarted before the provider work completed."});
+    tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+        VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)", params![item, tid, rid, node, ordinal, at, payload.to_string()])?;
+    event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)
+}
+
 pub(super) fn message(
     tx: &Transaction,
     tid: &str,

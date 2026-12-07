@@ -15,7 +15,7 @@ pub(super) fn base(
         "auth": auth,
         "cwd": env::current_dir()?,
         "keybindingsConfigPath": dir.join("keybindings.json"),
-        // Placeholders that keep the field order; `snapshot` fills both from `state`.
+        // Placeholders that keep the field order; `snapshot` fills them from `state`.
         "keybindings": [],
         "issues": [],
         "providers": if providers_enabled { crate::provider_jobs::catalog(dir, &server_time()) } else { Vec::new() },
@@ -39,7 +39,8 @@ pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
     let settings = client_settings(&saved);
     let providers = super::usage::client_providers(dir, &saved, &settings, diagnostics);
     let (keybindings, issues) = super::keybindings::load(dir);
-    json!({"settings":settings,"providers":providers,"keybindings":keybindings,"issues":issues})
+    json!({"settings":settings,"providers":providers,"keybindings":keybindings,"issues":issues,
+        "editors":super::editors::config()})
 }
 
 pub(super) fn client_settings(saved: &Value) -> Value {
@@ -209,6 +210,17 @@ pub(super) fn server_time() -> String {
 
 pub(super) fn snapshot(base: &Value, mut state: Value) -> Value {
     let mut config = base.clone();
+    // `availableEditors` is followed by the file-manager reveal fields when there are any.
+    if let (Some(fields), Some(entries)) = (state["editors"].as_object(), base.as_object()) {
+        config = Value::Object(entries.iter().fold(serde_json::Map::new(), |mut map, (key, value)| {
+            if key == "availableEditors" {
+                map.extend(fields.clone());
+            } else {
+                map.insert(key.clone(), value.clone());
+            }
+            map
+        }));
+    }
     let mut providers = base["providers"].as_array().cloned().unwrap_or_default();
     let mut settings = state["settings"].take();
     for provider in &providers {

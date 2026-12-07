@@ -24,6 +24,7 @@ const scenarios = [
   "muse",
   "providers",
   "keybindings",
+  "editors",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -107,9 +108,62 @@ try {
       config: { binaryPath: process.execPath, customModels: ["fixture-codex"] },
     };
   }
-  if (scenario === "keybindings") {
+  // Environment the editors scenario gives both servers, so only the fixtures can be found.
+  const editorEnv = { set: {}, unset: [] };
+  if (scenario === "editors") {
+    const windows = process.platform === "win32";
+    const bin = NodePath.join(base, "bin");
+    const home = NodePath.join(base, "home");
+    const local = NodePath.join(base, "local");
+    const toolbox = windows
+      ? NodePath.join(local, "JetBrains", "Toolbox", "scripts")
+      : process.platform === "darwin"
+        ? NodePath.join(home, "Library", "Application Support", "JetBrains", "Toolbox", "scripts")
+        : NodePath.join(home, ".local", "share", "JetBrains", "Toolbox", "scripts");
+    const install = async (dir, name, output) => {
+      await NodeFSP.mkdir(dir, { recursive: true });
+      // Zed only counts when `--version` starts with "Zed"; elsewhere nothing is run.
+      const file = NodePath.join(dir, windows ? `${name}.cmd` : name);
+      await NodeFSP.writeFile(
+        file,
+        windows ? "@echo off\r\n" : `#!/bin/sh\n${output ? `echo '${output}'` : ""}\n`,
+      );
+      await NodeFSP.chmod(file, 0o755);
+    };
+    await install(bin, "code");
+    await install(bin, "zed", "Zed 0.200.0");
+    // Toolbox keeps `webstorm` for one install and numbers the next install's `goland`.
+    await install(toolbox, "webstorm");
+    await install(toolbox, "goland1");
+    if (process.platform === "darwin") await install(bin, "open");
+    if (process.platform === "linux") {
+      await install(bin, "xdg-open");
+      await install(bin, "xdg-mime", "org.fixture.desktop");
+    }
+    const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT ?? String.raw`C:\Windows`;
+    editorEnv.set = {
+      PATH: windows ? [bin, systemRoot, NodePath.join(systemRoot, "System32")].join(";") : bin,
+      HOME: home,
+      LOCALAPPDATA: local,
+      ProgramFiles: NodePath.join(base, "programs"),
+      "ProgramFiles(x86)": NodePath.join(base, "programs-x86"),
+      ProgramW6432: NodePath.join(base, "programs"),
+      ...(process.platform === "linux" ? { DISPLAY: ":99" } : {}),
+    };
+    editorEnv.unset = [
+      "XDG_DATA_HOME",
+      "WAYLAND_DISPLAY",
+      "WSL_DISTRO_NAME",
+      "WSL_INTEROP",
+      "SSH_CONNECTION",
+      "SSH_TTY",
+      "container",
+      ...(process.platform === "linux" ? [] : ["DISPLAY"]),
+    ];
+  }
+  if (scenario === "keybindings" || (scenario === "editors" && !native)) {
     if (!native) {
-      // The Rust crate embeds Node's keybinding defaults and issue messages.
+      // The Rust crate embeds Node's keybinding defaults, issue messages and editor definitions.
       NodeChildProcess.execFileSync(
         process.execPath,
         [
@@ -329,7 +383,11 @@ try {
   };
   for (const key of Object.keys(env)) {
     if (key.startsWith("T3CODE_RUST_")) delete env[key];
+    // Windows spells PATH any way; a copy of its environment keeps every spelling.
+    if (/^path$/i.test(key) && editorEnv.set.PATH) delete env[key];
   }
+  for (const key of editorEnv.unset) delete env[key];
+  Object.assign(env, editorEnv.set);
   const flags = [
     "serve",
     "--host",
@@ -502,6 +560,23 @@ try {
     NodeAssert.default.ok(keybindings.some((rule) => rule.command === "script.build.run"));
     NodeAssert.default.equal(issues.length, 5, JSON.stringify(issues));
     exit = { _tag: "Success", value: { keybindings, issues } };
+  } else if (scenario === "editors") {
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));
+    const { availableEditors, shellRevealInFileManager, shellRevealInFileManagerKind } =
+      config.value;
+    for (const editor of ["vscode", "zed", "webstorm", "goland", "file-manager"]) {
+      NodeAssert.default.ok(availableEditors.includes(editor), JSON.stringify(availableEditors));
+    }
+    NodeAssert.default.equal(shellRevealInFileManager, true);
+    // Node puts the reveal fields right after the editors; Rust must keep that order.
+    const order = Object.keys(config.value).filter((key) =>
+      /^(availableEditors|shellReveal)/.test(key),
+    );
+    exit = {
+      _tag: "Success",
+      value: { availableEditors, shellRevealInFileManager, shellRevealInFileManagerKind, order },
+    };
   } else if (scenario === "providers") {
     const config = await rpc("server.getConfig", {});
     NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));

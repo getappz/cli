@@ -25,6 +25,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod development;
+mod editors;
 mod keybindings;
 mod models;
 pub(crate) mod preview;

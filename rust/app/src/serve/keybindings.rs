@@ -12,7 +12,7 @@ use std::{fs, path::Path, sync::LazyLock};
 const MAX_RULES: usize = 256;
 const MAX_WHEN_DEPTH: usize = 64;
 
-static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
+pub(super) static DEFAULTS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../data/config-defaults.json")).expect("config defaults")
 });
 

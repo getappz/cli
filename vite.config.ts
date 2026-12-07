@@ -408,6 +408,11 @@ export default defineConfig({
         rules: { "t3code/no-global-process-runtime": "off" },
       },
       {
+        // The Node-vs-Rust parity script fakes each host's editors and file manager for real servers.
+        files: ["rust/app/tests/usage_parity.mjs"],
+        rules: { "t3code/no-global-process-runtime": "off" },
+      },
+      {
         // Migration fixtures run real Rust subprocesses and loopback sockets under node:test.
         // Their host guards and readiness deadlines use the runtime clock.
         files: [

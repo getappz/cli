@@ -689,13 +689,16 @@ jobs:
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           # A job may skip only when `changes` said every gate it represents was
           # not needed. Gates are keyed by job name, except merged Build and the
           # macOS lint.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
-            | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
+            # Mobile native analysis runs only upstream, where its runner exists.
+            | {build: ["build", "typecheck", "desktop_launch"],
+               mobile_native_static_analysis: (if env.REPOSITORY == "pingdotgg/t3code" then ["mobile_native"] else [] end)} as $renamed
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"

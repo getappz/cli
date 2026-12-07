@@ -985,15 +985,21 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   );
   const [mcpSignInOpen, setMcpSignInOpen] = useState(false);
   const signInNotice = row.projectedItem.item;
-  const mcpSignedIn = useAtomValue(
-    signInNotice.type === "system_notice" && signInNotice.mcpSignIn !== undefined
+  const recentMcpSignIn = useAtomValue(
+    signInNotice.type === "system_notice" &&
+      signInNotice.mcpSignIn !== undefined &&
+      signInNotice.providerThreadId !== null
       ? threadEnvironment.mcpSignedInAtom(props.environmentId, {
           threadId: signInNotice.threadId,
+          providerThreadId: signInNotice.providerThreadId,
           server: signInNotice.mcpSignIn.server,
           noticeAt: DateTime.toEpochMillis(signInNotice.updatedAt),
         })
       : NOT_SIGNED_IN,
   );
+  const mcpSignedIn =
+    recentMcpSignIn ||
+    (signInNotice.type === "system_notice" && signInNotice.mcpSignIn?.signedIn === true);
   const streamsOutput =
     useCommandOutputStreaming(props.environmentId) &&
     row.projectedItem.item.type === "command_execution";

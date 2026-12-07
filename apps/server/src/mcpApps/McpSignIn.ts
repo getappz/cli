@@ -1,10 +1,12 @@
 import {
   ProviderMcpSignInError,
+  type OrchestrationV2DomainEvent,
   type ProviderMcpSignInCompleteInput,
   type ProviderMcpSignInCompleteResult,
   type ProviderMcpSignInStartInput,
   type ProviderMcpSignInStartResult,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 
@@ -37,6 +40,8 @@ const isSignInError = Schema.is(ProviderMcpSignInError);
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const eventSink = yield* EventSink.EventSinkV2;
+  const ids = yield* IdAllocator.IdAllocatorV2;
 
   const fail = (server: string, detail: string) => new ProviderMcpSignInError({ server, detail });
   const stopped = (server: string) =>
@@ -72,6 +77,42 @@ const make = Effect.gen(function* () {
             cause: Predicate.hasProperty(cause, "_tag") ? cause._tag : "unknown",
           }).pipe(Effect.andThen(Effect.fail(fail(input.server, detail))));
 
+  const recordSignIn = Effect.fn("McpSignIn.recordSignIn")(function* (
+    input: ProviderMcpSignInStartInput,
+  ) {
+    const signedInAt = yield* DateTime.now;
+    const { turnItems } = yield* threadManagement.getThreadRecords(input.threadId, ["turnItems"], {
+      turnItemTypes: ["system_notice"],
+    });
+    const events: OrchestrationV2DomainEvent[] = [];
+    for (const item of turnItems) {
+      if (
+        item.type !== "system_notice" ||
+        item.providerThreadId !== input.providerThreadId ||
+        item.mcpSignIn?.server !== input.server ||
+        item.mcpSignIn.signedIn ||
+        DateTime.isGreaterThan(item.updatedAt, signedInAt)
+      ) {
+        continue;
+      }
+      events.push({
+        id: yield* ids.allocate.event({ threadId: input.threadId }),
+        type: "turn-item.updated",
+        threadId: input.threadId,
+        ...(item.runId === null ? {} : { runId: item.runId }),
+        ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+        occurredAt: signedInAt,
+        payload: {
+          ...item,
+          updatedAt: signedInAt,
+          mcpSignIn: { ...item.mcpSignIn, signedIn: true },
+        },
+      });
+    }
+    if (events.length > 0) yield* eventSink.write({ events });
+    return DateTime.formatIso(signedInAt);
+  });
+
   const start = Effect.fn("McpSignIn.start")(
     function* (input: ProviderMcpSignInStartInput) {
       const { providerThread, mcpSignIn } = yield* resolve(input);
@@ -81,7 +122,7 @@ const make = Effect.gen(function* () {
       });
       return {
         authorizationUrl,
-        signedInAt: authorizationUrl === null ? DateTime.formatIso(yield* DateTime.now) : null,
+        signedInAt: authorizationUrl === null ? yield* recordSignIn(input) : null,
       };
     },
     (effect, input) =>
@@ -98,7 +139,7 @@ const make = Effect.gen(function* () {
         server: input.server,
         callbackUrl: input.callbackUrl,
       });
-      return { signedInAt: DateTime.formatIso(yield* DateTime.now) };
+      return { signedInAt: yield* recordSignIn(input) };
     },
     (effect, input) =>
       effect.pipe(

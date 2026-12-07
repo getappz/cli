@@ -525,6 +525,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         providerThreadId={payload.providerThreadId}
         server={payload.mcpSignIn.server}
         noticeAt={DateTime.toEpochMillis(payload.updatedAt)}
+        recordedSignIn={payload.mcpSignIn.signedIn === true}
       />
     ) : null;
   const skill =

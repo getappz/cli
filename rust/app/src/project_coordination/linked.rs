@@ -106,6 +106,10 @@ enum Command {
     ReviewStatus {
         dispatch_id: String,
     },
+    Transcript {
+        dispatch_id: String,
+        offset: u32,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -218,10 +222,14 @@ pub(super) fn grants(side: &Connection, project: &str) -> Result<Vec<String>> {
     internal(rows.collect())
 }
 
+pub(crate) fn is_transcript(input: &Value) -> bool {
+    input["operation"] == "linkedThread"
+}
+
 pub(crate) fn handles(input: &Value) -> bool {
     match input["operation"].as_str() {
         Some("launch") => !input["linkedHost"].is_null(),
-        Some("reconcileLinked") => true,
+        Some("reconcileLinked" | "linkedThread") => true,
         _ => false,
     }
 }
@@ -275,19 +283,23 @@ pub(crate) fn home(dir: &Path, input: Value) -> Result<Value> {
             )?;
             (task_id, dispatch_id, peer.project_request(&request)?)
         }
-        Operation::ReconcileLinked { task_id } => {
-            check_project(&open_main(dir)?, &project)?;
-            if !internal(store_path(dir).try_exists())? {
-                return Err(StatusCode::NOT_FOUND);
+        Operation::LinkedThread { task_id, offset } => {
+            let (_, worker) = recorded_worker(dir, &project, &task_id)?;
+            let peer = ProjectPeer::resolve(dir, &worker.target.environment_id)?;
+            let reply = peer.project_request(&PeerRequest {
+                target: worker.target,
+                command: Command::Transcript {
+                    dispatch_id: worker.dispatch_id.clone(),
+                    offset,
+                },
+            })?;
+            if reply["threadId"] != worker.dispatch_id {
+                return Err(StatusCode::BAD_GATEWAY);
             }
-            let db = open_store(dir, true)?;
-            let state = load_state(&db, &project)?;
-            let worker = state
-                .tasks
-                .into_iter()
-                .find(|task| task.id == task_id)
-                .and_then(|task| task.linked_worker)
-                .ok_or(StatusCode::NOT_FOUND)?;
+            return Ok(reply);
+        }
+        Operation::ReconcileLinked { task_id } => {
+            let (db, worker) = recorded_worker(dir, &project, &task_id)?;
             let dispatch_id = worker.dispatch_id;
             let peer = ProjectPeer::resolve(dir, &worker.target.environment_id)?;
             let mut request = PeerRequest {
@@ -338,6 +350,21 @@ pub(crate) fn home(dir: &Path, input: Value) -> Result<Value> {
     }
     cache_result(dir, &project, &task_id, &worker)?;
     internal(serde_json::to_value(worker))
+}
+
+fn recorded_worker(dir: &Path, project: &str, task_id: &str) -> Result<(Connection, Worker)> {
+    check_project(&open_main(dir)?, project)?;
+    if !internal(store_path(dir).try_exists())? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let db = open_store(dir, true)?;
+    let worker = load_state(&db, project)?
+        .tasks
+        .into_iter()
+        .find(|task| task.id == task_id)
+        .and_then(|task| task.linked_worker)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((db, worker))
 }
 
 fn reserve(
@@ -513,7 +540,8 @@ pub(crate) fn peer(dir: &Path, principal: &McpPrincipal, payload: Value) -> Resu
         }
         Command::Launch { dispatch_id, .. }
         | Command::Status { dispatch_id }
-        | Command::ReviewStatus { dispatch_id } => {
+        | Command::ReviewStatus { dispatch_id }
+        | Command::Transcript { dispatch_id, .. } => {
             if !Uuid::parse_str(dispatch_id)
                 .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == *dispatch_id)
             {
@@ -571,11 +599,51 @@ pub(crate) fn peer(dir: &Path, principal: &McpPrincipal, payload: Value) -> Resu
         .as_str()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut result = result(&main, project, id, run_id)?;
+    if let Command::Transcript { offset, .. } = request.command {
+        return transcript(&main, &result, offset);
+    }
     if matches!(request.command, Command::ReviewStatus { .. }) {
         result.review = Some(review::snapshot(&main, id)?.for_peer());
     }
     internal(main.commit())?;
     internal(serde_json::to_value(result))
+}
+
+fn transcript(main: &Connection, worker: &WorkerResult, offset: u32) -> Result<Value> {
+    const PAGE_SIZE: u32 = 3;
+    let title: String = internal(main.query_row(
+        "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [&worker.thread_id],
+        |row| row.get(0),
+    ))?;
+    let mut query = internal(main.prepare(
+        "SELECT role, substr(json_extract(payload_json,'$.text'),1,16385)
+         FROM orchestration_v2_projection_messages
+         WHERE thread_id=?1 AND run_id=?2 AND role IN ('user','assistant')
+         ORDER BY rowid DESC LIMIT ?3 OFFSET ?4",
+    ))?;
+    let rows = internal(query.query_map(
+        params![worker.thread_id, worker.run_id, PAGE_SIZE + 1, offset],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())),
+    ))?;
+    let mut messages = Vec::new();
+    let mut older = None;
+    for row in rows {
+        if messages.len() == PAGE_SIZE as usize {
+            older = offset.checked_add(PAGE_SIZE);
+            break;
+        }
+        let (role, text) = internal(row)?;
+        // shortcut: exceptionally long messages are clipped to fit the 64 KiB peer reply, until chunked messages are supported.
+        let truncated = internal(serde_json::to_string(&text))?.len() > 16 * 1024;
+        let content = if truncated { dispatch::bounded(&text, 2048) } else { &text };
+        messages.push(json!({"role":role,"text":content,"truncated":truncated}));
+    }
+    messages.reverse();
+    Ok(json!({
+        "threadId":worker.thread_id, "title":dispatch::bounded(&title, 160),
+        "status":worker.status, "messages":messages, "olderOffset":older,
+    }))
 }
 
 fn validate_provider(dir: &Path, selection: &Selection) -> Result<()> {

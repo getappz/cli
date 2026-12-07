@@ -81,6 +81,11 @@ enum Operation {
     ReconcileLinked {
         task_id: String,
     },
+    LinkedThread {
+        task_id: String,
+        #[serde(default)]
+        offset: u32,
+    },
     AddReference {
         source_thread_id: String,
         attachment_id: String,
@@ -194,6 +199,7 @@ fn decode(mut input: Value) -> Result<(String, Option<u64>, Operation)> {
     let read = matches!(
         operation,
         Operation::Overview | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
+            | Operation::LinkedThread { .. }
     );
     let expected = match (read, expected) {
         (true, None) => None,
@@ -382,7 +388,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
         Operation::Overview | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
             unreachable!()
         }
-        Operation::Launch { .. } | Operation::ReconcileLinked { .. } => {
+        Operation::Launch { .. } | Operation::ReconcileLinked { .. } | Operation::LinkedThread { .. } => {
             return Err(StatusCode::BAD_REQUEST);
         }
         Operation::AuthorizeLinked {
@@ -566,7 +572,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
             Ok(_owner) => {
                 if matches!(
                     request["operation"].as_str(),
-                    Some("send" | "launch" | "reconcileLinked" | "referenceLink")
+                    Some("send" | "launch" | "reconcileLinked" | "referenceLink" | "linkedThread")
                 ) {
                     return Err("Start the Rust T3 server to dispatch project work.".into());
                 }
@@ -579,7 +585,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
                     .map_err(|status| format!("Project coordination failed ({status}).").into())
             }
             Err(error) if error.is::<crate::serve::StateDirOwned>() => {
-                let scope = if is_overview(&request) || is_reference_link(&request) {
+                let scope = if is_overview(&request) || is_reference_link(&request) || linked::is_transcript(&request) {
                     "orchestration:read"
                 } else {
                     "orchestration:operate"

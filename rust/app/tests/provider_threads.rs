@@ -1400,6 +1400,15 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     let result = coord(&home, &source_project, reconcile.clone(), None);
     assert_eq!(result["status"], "completed");
     assert_eq!(result["output"], "Linked fixture result");
+    let open_thread = json!({"operation":"linkedThread","taskId":task});
+    let transcript = coord(&home, &source_project, open_thread.clone(), None);
+    assert_eq!(transcript["threadId"], worker["threadId"]);
+    assert_eq!(transcript["messages"][0]["role"], "user");
+    assert!(transcript["messages"][0]["text"].as_str().unwrap().ends_with("fixture linked worker task"));
+    assert_eq!(transcript["messages"][1]["role"], "assistant");
+    assert_eq!(transcript["messages"][1]["text"], "Linked fixture result");
+    assert!(transcript["olderOffset"].is_null());
+    coord(&home, &source_project, json!({"operation":"linkedThread","taskId":linked_thread}), Some("404"));
     let overview = coord(&home, &source_project, json!({"operation":"overview"}), None);
     assert_eq!(overview["tasks"][0]["status"], "completed");
     assert_eq!(overview["tasks"][0]["threadId"], worker["threadId"]);
@@ -1436,4 +1445,5 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     revoke["allowed"] = json!(false);
     coord(&target, &target_project, revoke, None);
     coord(&home, &source_project, reconcile, Some("403"));
+    coord(&home, &source_project, open_thread, Some("403"));
 }

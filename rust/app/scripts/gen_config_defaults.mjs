@@ -265,7 +265,13 @@ const files = {
     defaultKeybindings: DEFAULT_KEYBINDINGS,
     defaultResolvedKeybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     commands: STATIC_KEYBINDING_COMMANDS,
-    editors: EDITORS.map(({ id, commands }) => ({ id, commands })),
+    // Availability discovery needs the labels (app bundle names) and the launch style (JetBrains).
+    editors: EDITORS.map(({ id, label, commands, launchStyle }) => ({
+      id,
+      label,
+      commands,
+      launchStyle,
+    })),
     providers,
   },
   // The merged list is the retained defaults followed by `custom`, so a fixture keeps the custom

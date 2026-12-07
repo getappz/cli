@@ -1,4 +1,9 @@
-import { CommandId, type ModelSelection, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  type ModelSelection,
+  type ProviderThreadId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -219,18 +224,21 @@ export function createThreadEnvironmentAtoms<R, E>(
       }),
   });
 
-  // The environment's time of the last sign-in to a server in a thread, until the app reloads.
+  type McpSignInTarget = {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly server: string;
+  };
+  // Reflect the RPC result while the notice update is in transit or the server is older.
   const mcpSignedInAtFamily = Atom.family((_key: string) =>
     Atom.make<number | null>(null).pipe(Atom.keepAlive),
   );
-  const mcpSignInKey = (
-    environmentId: EnvironmentId,
-    input: { readonly threadId: ThreadId; readonly server: string },
-  ) => JSON.stringify([environmentId, input.threadId, input.server]);
+  const mcpSignInKey = (environmentId: EnvironmentId, input: McpSignInTarget) =>
+    JSON.stringify([environmentId, input.threadId, input.providerThreadId, input.server]);
   const markMcpSignedIn = (
     registry: AtomRegistry.AtomRegistry,
     environmentId: EnvironmentId,
-    input: { readonly threadId: ThreadId; readonly server: string },
+    input: McpSignInTarget,
     signedInAt: string,
   ) =>
     registry.update(mcpSignedInAtFamily(mcpSignInKey(environmentId, input)), (current) =>
@@ -247,7 +255,7 @@ export function createThreadEnvironmentAtoms<R, E>(
   /** Whether a sign-in notice, by its environment time, came before the server was signed in. */
   const mcpSignedInAtom = (
     environmentId: EnvironmentId,
-    input: { readonly threadId: ThreadId; readonly server: string; readonly noticeAt: number },
+    input: McpSignInTarget & { readonly noticeAt: number },
   ) =>
     mcpNoticeSignedInFamily(JSON.stringify([mcpSignInKey(environmentId, input), input.noticeAt]));
   const withShellReceipt =

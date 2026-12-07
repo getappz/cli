@@ -3,6 +3,7 @@ import {
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
+  clientRpcRequiredScopes,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
   DEFAULT_SERVER_SETTINGS,
@@ -42,6 +43,15 @@ import * as RpcAuthorization from "./RpcAuthorization.ts";
 describe("RPC authorization scopes", () => {
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
+  });
+
+  it("lets the vault status query use server authorization and keeps writes client-guarded", () => {
+    const method = WS_METHODS.serverManageVault;
+    expect(clientRpcRequiredScopes(method, { action: "status" })).toEqual([]);
+    expect(requiredScopeForRpcMethod(method)).toBe(AuthProvidersManageScope);
+    expect(clientRpcRequiredScopes(method, { action: "remove", name: "test-key" })).toEqual([
+      AuthProvidersManageScope,
+    ]);
   });
 
   it("keeps webhook delivery logs, which hold request bodies, behind operate scope", () => {

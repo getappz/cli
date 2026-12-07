@@ -134,3 +134,26 @@ export const SecretSourceCheckResult = Schema.Union([
   Schema.TaggedStruct("Failed", { detail: Schema.String }),
 ]);
 export type SecretSourceCheckResult = typeof SecretSourceCheckResult.Type;
+
+const VaultName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9._-]{1,128}$/));
+const VaultPassphrase = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024));
+
+export const VaultOperation = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("status") }),
+  Schema.Struct({ action: Schema.Literal("create"), passphrase: VaultPassphrase }),
+  Schema.Struct({ action: Schema.Literal("unlock"), passphrase: VaultPassphrase }),
+  Schema.Struct({
+    action: Schema.Literal("set"),
+    name: VaultName,
+    value: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(16_384)),
+  }),
+  Schema.Struct({ action: Schema.Literal("remove"), name: VaultName }),
+]);
+export type VaultOperation = typeof VaultOperation.Type;
+
+export const VaultStatus = Schema.Union([
+  Schema.Struct({ status: Schema.Literals(["missing", "locked", "unavailable"]) }),
+  Schema.Struct({ status: Schema.Literal("ready"), names: Schema.Array(VaultName) }),
+  Schema.Struct({ status: Schema.Literal("error"), message: Schema.String }),
+]);
+export type VaultStatus = typeof VaultStatus.Type;

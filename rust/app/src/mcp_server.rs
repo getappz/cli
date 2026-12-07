@@ -66,7 +66,7 @@ fn tool_schema(name: &str) -> Value {
         }
         "t3_thread_launch"|"t3_thread_send"=>{
             let key=if name=="t3_thread_launch"{"projectId"}else{"threadId"};
-            props[key]=string.clone();props["message"]=string.clone();
+            props[key]=string.clone();props["message"]=string.clone();props["design"]=json!({"type":"boolean"});
             props["clientRequestId"]=string.clone();props["outputSchema"]=json!({"type":"object"});
             if name=="t3_thread_launch"{props["title"]=string.clone();props["modelSelection"]=json!({"type":"object"});props["workspaceStrategy"]=json!({"type":"object"});props["generateTitle"]=json!({"type":"boolean"});}
             else{props["mode"]=string.clone();}

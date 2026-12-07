@@ -1,0 +1,17 @@
+[package]
+name = "designflare-format"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Designflare design-token output formats: Tailwind, shadcn, DTCG, Markdown, terminal and conformance reports."
+license = "MIT"
+publish.workspace = true
+
+[dependencies]
+designflare-color = { path = "../color" }
+designflare-model = { path = "../model" }
+designflare-tokens = { path = "../tokens" }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }

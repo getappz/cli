@@ -2146,6 +2146,16 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:check-otlp-endpoint",
       tag: WS_METHODS.serverCheckOtlpEndpoint,
     }),
+    vaultStatus: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:vault-status",
+      idleTtlMs: 0,
+      execute: (_input: Record<string, never>) =>
+        requestGuarded(WS_METHODS.serverManageVault, { action: "status" }),
+    }),
+    manageVault: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:manage-vault",
+      tag: WS_METHODS.serverManageVault,
+    }),
     checkSecretSource: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:check-secret-source",
       tag: WS_METHODS.serverCheckSecretSource,

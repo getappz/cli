@@ -106,19 +106,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
             _ => return Err(format!("Standalone serve does not support {raw}").into()),
         }
     }
-    let explicit_base = base.as_ref().is_some_and(|path| !path.to_string_lossy().trim().is_empty());
-    let base = match base {
-        Some(base) if !base.to_string_lossy().trim().is_empty() => match base.to_str() {
-            Some(base) => crate::policy_cli::expand(base.trim()),
-            None => PathBuf::from(base),
-        },
-        _ => PathBuf::from(
-            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .ok_or("Missing home directory")?,
-        )
-        .join(".t3"),
-    };
-    let base = std::path::absolute(base)?;
+    let state_dir = state_directory(base, dev_url.is_some())?;
     if let Some(cwd) = cwd {
         let cwd = cwd.to_str().map(normalize_cwd).unwrap_or(cwd);
         if !cwd.as_os_str().is_empty() {
@@ -127,12 +115,36 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         }
     }
     Ok(Config {
-        state_dir: base.join(if dev_url.is_some() && !explicit_base { "dev" } else { "userdata" }),
+        state_dir,
         host,
         port,
         browser: root && !no_browser,
         dev_url,
     })
+}
+
+pub(crate) fn skills_state_dir(base: Option<OsString>) -> Result<PathBuf> {
+    state_directory(
+        base.or_else(|| env::var_os("T3CODE_HOME")),
+        env::var_os("VITE_DEV_SERVER_URL").is_some(),
+    )
+}
+
+fn state_directory(base: Option<OsString>, development: bool) -> Result<PathBuf> {
+    let base = base.filter(|path| !path.to_string_lossy().trim().is_empty());
+    let state = if development && base.is_none() { "dev" } else { "userdata" };
+    let base = match base {
+        Some(base) => match base.to_str() {
+            Some(base) => crate::policy_cli::expand(base.trim()),
+            None => PathBuf::from(base),
+        },
+        None => PathBuf::from(
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok_or("Missing home directory")?,
+        )
+        .join(".t3"),
+    };
+    Ok(std::path::absolute(base)?.join(state))
 }
 
 fn boolean_literal(value: &str) -> Option<bool> {
@@ -259,6 +271,9 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         if local && read && path.starts_with(attachments::VIEW_PREFIX) {
             return attachments::view(authority.clone(), request).await;
         }
+        if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
+            return attachments::reference_view(authority.clone(), request).await;
+        }
         if local && path.starts_with("/oauth/mcp/") && request.method() == Method::POST {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
@@ -322,7 +337,12 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         }
         if local
             && request.method() == Method::POST
-            && (path == "/api/projects/mutate" || crate::auth_cli::access_path(path))
+            && (path == "/api/projects/mutate"
+                || path == "/api/design/turn"
+                || path == crate::design::PATH
+                || path == crate::project_coordination::PATH
+                || path == crate::project_coordination::linked::PATH
+                || crate::auth_cli::access_path(path))
         {
             let path = path.to_owned();
             let deny = rejection(&request);
@@ -352,11 +372,44 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                 return StatusCode::FORBIDDEN.into_response();
             }
             let a = authority.clone();
+            if path == crate::design::PATH || path == "/api/design/turn" {
+                let turn = path == "/api/design/turn";
+                return match tokio::task::spawn_blocking(move || a.design_request(&token, &payload, turn)).await {
+                    Ok(Ok(value)) => Json(value).into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
+                    Ok(Err((status, message))) => (status, Json(json!({"error":message}))).into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
+            if path == crate::project_coordination::PATH {
+                return match tokio::task::spawn_blocking(move || {
+                    let mut blockers = Vec::new();
+                    a.coordinate_project(&token, payload, &mut blockers)
+                        .map_err(|status| (status, blockers))
+                })
+                .await
+                {
+                    Ok(Ok(value)) => Json(value).into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
+                    Ok(Err((StatusCode::FAILED_DEPENDENCY, blockers))) if !blockers.is_empty() => (
+                        StatusCode::FAILED_DEPENDENCY,
+                        Json(json!({
+                            "error": "Complete the task prerequisites before launching.",
+                            "blockedBy": blockers,
+                        })),
+                    ).into_response(),
+                    Ok(Err((status, _))) => status.into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             return match tokio::task::spawn_blocking(move || {
-                if path == "/api/projects/mutate" {
-                    a.mutate_project(&token, &payload)
-                } else {
-                    a.manage_access(&token, &path, &payload)
+                match path.as_str() {
+                    "/api/projects/mutate" => a.mutate_project(&token, &payload),
+                    crate::project_coordination::linked::PATH => {
+                        let principal = a.mcp_principal(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+                        crate::project_coordination::linked::peer(a.dir(), &principal, payload)
+                    }
+                    _ => a.manage_access(&token, &path, &payload),
                 }
             })
             .await
@@ -820,6 +873,7 @@ async fn run(config: Config) -> Result<()> {
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
     if local_pairing {
+        descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
@@ -928,7 +982,14 @@ async fn run(config: Config) -> Result<()> {
         };
         open_browser(&target);
     }
-    server.await??;
+    if local_pairing {
+        tokio::select! {
+            result = server => result??,
+            () = crate::project_coordination::schedule::run(&dir) => {}
+        }
+    } else {
+        server.await??;
+    }
     Ok(())
 }
 
@@ -963,8 +1024,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
-    let result =
-        config(args, root).and_then(|config| tokio::runtime::Runtime::new()?.block_on(run(config)));
+    let result = config(args, root)
+        .and_then(|config| tokio::runtime::Runtime::new()?.block_on(run_with_owner(config)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -975,6 +1036,23 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+async fn run_with_owner(config: Config) -> Result<()> {
+    if env::var("T3CODE_TAURI_OWNER_PIPE").as_deref() != Ok("1") {
+        return run(config).await;
+    }
+    let (closed, owner_closed) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("desktop-owner-pipe".into()).spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = closed.send(());
+    })?;
+    // The OS closes the desktop's pipe even when the desktop is force-terminated.
+    tokio::select! {
+        biased;
+        _ = owner_closed => Ok(()),
+        result = run(config) => result,
     }
 }
 

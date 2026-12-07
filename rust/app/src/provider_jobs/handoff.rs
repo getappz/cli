@@ -316,13 +316,14 @@ pub(super) fn prepare(db: &Connection, thread: &str, run: &str) -> Result<String
 }
 
 pub(super) fn bootstrap_context(db: &Connection, thread: &str, run: &str) -> Result<Option<Value>> {
-    let (has_native_history, has_importable_history): (bool, bool) = db.query_row(
+    let (has_native_history, has_importable_history, rewound): (bool, bool, bool) = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE thread_id=?1 AND state='completed'),
                 EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id=?1
                   AND json_extract(r.payload_json,'$.startedAt') IS NOT NULL
-                  AND NOT EXISTS(SELECT 1 FROM native_provider_jobs j WHERE j.run_id=r.run_id))",
-        [thread], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    if has_native_history {
+                  AND NOT EXISTS(SELECT 1 FROM native_provider_jobs j WHERE j.run_id=r.run_id)),
+                EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='rolled_back')",
+        [thread], |row| Ok((row.get(0)?, row.get(1)?,row.get(2)?)))?;
+    if has_native_history && !rewound {
         return Ok(None);
     }
     let raw: String = db.query_row(
@@ -332,7 +333,7 @@ pub(super) fn bootstrap_context(db: &Connection, thread: &str, run: &str) -> Res
     )?;
     let metadata: Value = serde_json::from_str(&raw)?;
     let fork = &metadata["forkedFrom"];
-    if !has_importable_history
+    if !has_importable_history && !rewound
         && fork.is_null()
         && metadata["historyOrigin"] != "v1_import"
         && metadata["lineage"]["sideChat"] != true

@@ -5,7 +5,10 @@ import {
   type SecretProviderId,
   type SecretProviderKind,
 } from "@t3tools/contracts";
-import { builtInSecretProviderDefinitions } from "@t3tools/secret-provider-definitions/registry";
+import {
+  builtInSecretProviderDefinitions,
+  vaultProviderId,
+} from "@t3tools/secret-provider-definitions/registry";
 import { invalidSecretReferenceText } from "@t3tools/client-runtime/secret-request";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { useAtomValue } from "@effect/atom-react";
@@ -98,7 +101,15 @@ export function SecretSourceSelect(props: {
         title={title}
       >
         <SelectValue>
-          <SourceIcon icon={value === null ? TypeIcon : known ? OnePasswordIcon : KeyRoundIcon} />
+          <SourceIcon
+            icon={
+              value === null
+                ? TypeIcon
+                : known && value !== vaultProviderId
+                  ? OnePasswordIcon
+                  : KeyRoundIcon
+            }
+          />
         </SelectValue>
       </SelectTrigger>
       <SelectPopup align="start" alignItemWithTrigger={false}>
@@ -110,7 +121,10 @@ export function SecretSourceSelect(props: {
         </SelectItem>
         {sources.map((source) => (
           <SelectItem key={source.id} value={source.id}>
-            <SourceLabel icon={OnePasswordIcon} label={source.label} />
+            <SourceLabel
+              icon={source.id === vaultProviderId ? KeyRoundIcon : OnePasswordIcon}
+              label={source.label}
+            />
           </SelectItem>
         ))}
         {known ? null : (

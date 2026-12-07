@@ -15,11 +15,12 @@ export interface ProviderInstanceRegistryMutatorShape {
   readonly rebuild: (instanceIds: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<void>;
   /**
    * Rebuilds the instances that read `reference` with `value`, keeping the other secrets a live
-   * instance holds, and returns them. A parked instance reads its other secrets from the resolver.
+   * instance holds, and returns them. An omitted value rereads that reference and parks
+   * its consumers if it is missing. A parked instance reads its other secrets from the resolver.
    */
   readonly applySecret: (
     reference: SecretReference,
-    value: string,
+    value?: string,
   ) => Effect.Effect<ReadonlyArray<ProviderInstanceId>>;
 }
 

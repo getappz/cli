@@ -1,5 +1,5 @@
 use super::{
-    Arc, READ_SCOPE, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
+    Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
     rpc_config, shell, thread_detail, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
@@ -33,7 +33,7 @@ pub(super) struct Subscriptions {
     feed: WorkflowFeed,
     shell: shell::Feed,
     threads: thread_detail::Feed,
-    active: BTreeMap<String, Subscription>,
+    active: BTreeMap<RpcId, Subscription>,
     lifecycle: Arc<Value>,
 }
 
@@ -48,11 +48,11 @@ impl Subscriptions {
         }
     }
 
-    pub(super) fn contains(&self, id: &str) -> bool {
+    pub(super) fn contains(&self, id: &RpcId) -> bool {
         self.active.contains_key(id)
     }
 
-    pub(super) fn start(&mut self, id: &str, input: &Value) -> bool {
+    pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
         if self.active.len() >= 8 || !input["payload"].is_object() {
             return false;
         }
@@ -92,7 +92,7 @@ impl Subscriptions {
             _ => Kind::Runs { changes },
         };
         self.active.insert(
-            id.into(),
+            id.clone(),
             Subscription {
                 kind,
                 thread,
@@ -103,13 +103,13 @@ impl Subscriptions {
         true
     }
 
-    pub(super) fn ack(&mut self, id: &str) {
+    pub(super) fn ack(&mut self, id: &RpcId) {
         if let Some(stream) = self.active.get_mut(id) {
             stream.waiting_for_ack = false;
         }
     }
 
-    pub(super) fn interrupt(&mut self, id: &str) -> Option<Value> {
+    pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
         self.active.remove(id)?;
         Some(
             json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}}),

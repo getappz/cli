@@ -25,6 +25,225 @@ fn server(home:&Path,bin:&Path)->Server{
     }
 }
 
+#[test]
+fn original_turn_resumes_after_resolving_a_rebase_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin = home.join("bin");
+    let remote = temp.path().join("remote");
+    let repo = temp.path().join("repo");
+    let worktree = temp.path().join("thread");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git").current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "core.editor=true"])
+            .args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&remote, &["init", "-b", "main"]);
+    fs::write(remote.join("workspace"), "original\n").unwrap();
+    git(&remote, &["add", "workspace"]);
+    git(&remote, &["commit", "-m", "base"]);
+    git(temp.path(), &["clone", remote.to_str().unwrap(), repo.to_str().unwrap()]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["worktree", "add", "-b", "thread", worktree.to_str().unwrap(), "main"]);
+    git(&worktree, &["config", "branch.thread.t3-merge-base-ref", "refs/remotes/origin/main"]);
+    let provider = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    assert!(Command::new("rustc").args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
+        .arg("-o").arg(&provider).status().unwrap().success());
+    let path = std::env::join_paths(std::iter::once(bin.clone())
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let search = Path::new(&path);
+    command(&home, search, &["project", "add", repo.to_str().unwrap()]);
+    fs::write(home.join("userdata/settings.json"), json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{"codex":{"config":{"binaryPath":provider}}}
+    }).to_string()).unwrap();
+    let mut running_server = Some(server(&home, search));
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let first: Value = serde_json::from_str(&command(&home, search, &[
+        "thread", "start", repo.to_str().unwrap(), "fixture first", "--provider", "codex", "--model", "fixture-model", "--json",
+    ])).unwrap();
+    let tid = first["threadId"].as_str().unwrap();
+    wait(&db, first["runId"].as_str().unwrap(), "completed");
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.worktreePath',?2,'$.branch','thread')
+         WHERE thread_id=?1", params![tid, worktree.to_str().unwrap()]
+    ).unwrap();
+    design_worktree_turns(&home, search, &db, &repo, &worktree, tid, first["projectId"].as_str().unwrap());
+    for scenario in ["live", "restart", "abort"] {
+        for (cwd, side) in [(&worktree, "thread"), (&remote, "upstream")] {
+            let edit = format!("{side} edit for {scenario}");
+            fs::write(cwd.join("workspace"), &edit).unwrap();
+            git(cwd, &["commit", "-am", &edit]);
+        }
+        let submitted: Value = serde_json::from_str(&command(&home, search, &[
+            "thread", "send", tid, "fixture continuation", "--json",
+        ])).unwrap();
+        let rid = submitted["runId"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let (state, reason): (String, Option<String>) = db.query_row(
+                "SELECT state,error FROM native_provider_jobs WHERE run_id=?1",
+                [rid], |row| Ok((row.get(0)?, row.get(1)?))
+            ).unwrap();
+            if state == "queued" && reason.as_deref().is_some_and(|text| text.contains("resume automatically")) {
+                break;
+            }
+            assert!(state != "failed" && Instant::now() < deadline, "{scenario}: {state}: {reason:?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(git(&worktree, &["diff", "--name-only", "--diff-filter=U"]), "workspace");
+        if scenario == "restart" {
+            drop(running_server.take());
+        }
+        if scenario == "abort" {
+            let enqueue = || {
+                let response: Value = serde_json::from_str(&command(&home, search, &[
+                    "thread", "send", tid, "fixture continuation", "--json",
+                ])).unwrap();
+                response["runId"].as_str().unwrap().to_owned()
+            };
+            let queued = enqueue();
+            git(&worktree, &["rebase", "--abort"]);
+            wait(&db, rid, "interrupted");
+            let assert_held = |run_id: &str| {
+                let state: (String, Option<bool>) = db.query_row(
+                    "SELECT status,json_extract(payload_json,'$.queueHeld')
+                     FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                    [run_id], |row| Ok((row.get(0)?, row.get(1)?))
+                ).unwrap();
+                assert_eq!(state, ("queued".into(), Some(true)));
+            };
+            assert_held(&queued);
+            let later = enqueue();
+            assert_held(&later);
+            assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+
+            // Integrate the base while the queue is held, then send the composer's Resume command.
+            git(&worktree, &["rebase", "-X", "theirs", "FETCH_HEAD"]);
+            resume_rebase_test_queue(&home, search, tid, rid);
+            wait(&db, &queued, "completed");
+            wait(&db, &later, "completed");
+            wait(&db, rid, "interrupted");
+            let starts = db.prepare(
+                "SELECT json_extract(payload_json,'$.id') FROM orchestration_events
+                 WHERE stream_id=?1 AND event_type='run.updated'
+                   AND json_extract(payload_json,'$.status')='running'
+                   AND json_extract(payload_json,'$.id') IN (?2,?3)
+                 ORDER BY sequence"
+            ).unwrap().query_map(params![tid, queued, later], |row| row.get::<_, String>(0))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(starts, [queued, later]);
+            let replayed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id='resume-marker')",
+                [], |row| row.get(0)
+            ).unwrap();
+            assert!(!replayed);
+        } else {
+            fs::write(worktree.join("workspace"), "resolved\n").unwrap();
+            git(&worktree, &["add", "workspace"]);
+            git(&worktree, &["rebase", "--continue"]);
+            if running_server.is_none() {
+                running_server = Some(server(&home, search));
+            }
+            wait(&db, rid, "completed");
+        }
+        let replies: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='assistant'",
+            [rid], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(replies, i64::from(scenario != "abort"));
+    }
+}
+
+fn design_worktree_turns(home: &Path, search: &Path, db: &Connection, repo: &Path, worktree: &Path, tid: &str, project: &str) {
+    let select = |path| { command(home, search, &["design", "select", path, "--project", project]); };
+    let send = |text, design| {
+        let mut args = vec!["thread", "send", tid, text, "--json"];
+        if design { args.push("--design"); }
+        let response: Value = serde_json::from_str(&command(home, search, &args)).unwrap();
+        response["runId"].as_str().unwrap().to_owned()
+    };
+    fs::write(repo.join("DESIGN.md"), "ROOT-RULE").unwrap();
+    select("DESIGN.md");
+    let start: Value = serde_json::from_str(&command(home, search, &[
+        "thread", "start", project, "fixture design ROOT-RULE", "--provider", "codex",
+        "--model", "fixture-model", "--design", "--json",
+    ])).unwrap();
+    wait(db, start["runId"].as_str().unwrap(), "completed");
+    let marker = home.join("design-provider-ran");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ROOT-RULE");
+    fs::write(worktree.join("DESIGN.md"), "WORKTREE-RULE").unwrap();
+    wait(db, &send("fixture design WORKTREE-RULE", true), "completed");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "WORKTREE-RULE");
+    wait(db, &send("fixture continuation", false), "completed");
+    let gate = send("fixture design gate", false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !home.join("design-gate-ready").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(30));
+    }
+    let queued = send("fixture design UPDATED-RULE", true);
+    fs::write(worktree.join("DESIGN.md"), "UPDATED-RULE").unwrap();
+    fs::write(repo.join("other.md"), "WRONG-RULE").unwrap();
+    select("other.md");
+    fs::write(home.join("design-gate-open"), "").unwrap();
+    wait(db, &gate, "completed");
+    wait(db, &queued, "completed");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "UPDATED-RULE");
+    let recorded: String = db.query_row("SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='user'", [&queued], |r| r.get(0)).unwrap();
+    assert_eq!(recorded, "fixture design UPDATED-RULE");
+    let missing = send("fixture design MISSING-RULE", true);
+    wait(db, &missing, "failed");
+    let error: String = db.query_row("SELECT error FROM native_provider_jobs WHERE run_id=?1", [&missing], |r| r.get(0)).unwrap();
+    assert!(error.contains("other.md"), "{error}");
+    assert!(!home.join("unexpected-design-provider").exists());
+    fs::remove_file(worktree.join("DESIGN.md")).unwrap();
+}
+
+fn resume_rebase_test_queue(home: &Path, search: &Path, thread: &str, stopped_run: &str) {
+    use tungstenite::{Message, connect, stream::MaybeTlsStream};
+
+    let runtime: Value = serde_json::from_slice(
+        &fs::read(home.join("userdata/server-runtime.json")).unwrap(),
+    ).unwrap();
+    let port = runtime["port"].as_u64().unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let token = command(home, search, &["pair", "--scope", "orchestration:read", "--scope", "orchestration:operate"]);
+    let credential = token.lines().find_map(|line| line.strip_prefix("Token: ")).unwrap();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let redeemed = agent.post(&format!("{origin}/api/auth/browser-session"))
+        .set("Content-Type", "application/json")
+        .send_string(&json!({"credential":credential}).to_string()).unwrap();
+    let cookie = redeemed.header("Set-Cookie").unwrap().split(';').next().unwrap();
+    let ticket: Value = serde_json::from_str(&agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc"))
+        .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();
+    let (mut ws, _) = connect(format!(
+        "ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}",
+        ticket["ticket"].as_str().unwrap()
+    )).unwrap();
+    if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    }
+    ws.send(Message::Text(json!({
+        "_tag":"Request", "id":"resume-after-abort", "tag":"orchestration.dispatchCommand",
+        "payload":{"type":"message.dispatch", "commandId":"resume-after-abort", "threadId":thread,
+            "messageId":"resume-marker", "createdBy":"user", "creationSource":"web",
+            "text":"Continue from where you left off.", "attachments":[],
+            "manualContinuationOfRunId":stopped_run, "dispatchMode":{"type":"start_immediately"}},
+        "headers":[]
+    }).to_string().into())).unwrap();
+    let response: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(response["exit"]["_tag"], "Success", "{response}");
+}
+
 fn text_pdf() -> Vec<u8> {
     let stream = "BT /F1 14 Tf 72 720 Td (T3 document sidecar fixture) Tj ET\n";
     let objects = [
@@ -82,7 +301,7 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         assert_eq!(rows,2);
         let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);
         let compact = || {
-            let result = command(home, &bin, &["thread", "send", tid, "/compact", "--json"]);
+            let result = command(home, &bin, &["thread", "send", tid, "/compact", "--design", "--json"]);
             serde_json::from_str::<Value>(&result).unwrap()["runId"].as_str().unwrap().to_owned()
         };
         let native = || db.query_row(
@@ -130,6 +349,128 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
     drop(first_server);
     let _replacement=server(home,&bin);
     wait(&db,rid,"interrupted");wait(&db,queued["runId"].as_str().unwrap(),"completed");
+}
+
+#[test]
+fn native_turns_expose_the_same_skill_library_on_launch_and_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("T3 state with spaces");
+    let bin = home.join("bin");
+    let cwd = home.join("project");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("workspace"), "test").unwrap();
+    let codex = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    let claude = bin.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+    assert!(Command::new("rustc").args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
+        .arg("-o").arg(&codex).status().unwrap().success());
+    fs::copy(&codex, claude).unwrap();
+    command(&home, &bin, &["project", "add", cwd.to_str().unwrap()]);
+    fs::write(home.join("userdata/settings.json"),
+        json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let bundle = temp.path().join("Provider fixture source");
+    fs::create_dir_all(bundle.join("references")).unwrap();
+    fs::write(bundle.join("SKILL.md"),
+        "---\nname: provider-fixture\ndescription: Locate an MCP fixture.\n---\nRead the bundled reference.\n",
+    ).unwrap();
+    fs::write(bundle.join("references/check value.txt"), "fixture-reference-value").unwrap();
+    command(&home, &bin, &["skills", "add", bundle.to_str().unwrap()]);
+    let _server = server(&home, &bin);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let inspect = |run: &Value, provider: &str, prompt: &str, resumed: bool| {
+        let rid = run["runId"].as_str().unwrap();
+        wait(&db, rid, "completed");
+        let stored: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+             WHERE run_id=?1 AND role='user'", [rid], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, prompt);
+        let args_path = cwd.join("provider-args");
+        let args = fs::read_to_string(&args_path).unwrap();
+        fs::remove_file(args_path).unwrap();
+        let argv: Vec<_> = args.lines().collect();
+        let is_codex = provider == "codex";
+        let resume_flag = if is_codex { "resume" } else { "--resume" };
+        assert_eq!(argv.windows(2).any(|pair| pair == [
+            resume_flag, "12345678-1234-4abc-8123-123456789abc",
+        ]), resumed);
+        let config = if is_codex {
+            let mut servers = json!({});
+            for pair in argv.windows(2).filter(|pair| pair[0] == "-c") {
+                if let Some((key, value)) = pair[1].strip_prefix("mcp_servers.")
+                    .and_then(|arg| arg.split_once('='))
+                {
+                    let (server, field) = key.split_once('.').unwrap();
+                    servers[server][field] = serde_json::from_str::<Value>(value).unwrap();
+                }
+            }
+            servers
+        } else {
+            let mut configurations = argv.windows(2).filter(|pair| pair[0] == "--mcp-config");
+            let config: Value = serde_json::from_str(configurations.next().unwrap()[1]).unwrap();
+            assert!(configurations.next().is_none());
+            let tools = argv.iter().position(|arg| *arg == "--allowedTools").unwrap();
+            assert_eq!(argv[tools + 1..], [
+                "mcp__t3_skills__t3_skill_list",
+                "mcp__t3_skills__t3_skill_load",
+                "mcp__t3_skills__t3_skill_read_file",
+            ]);
+            config["mcpServers"].clone()
+        };
+        assert_eq!(config["t3_delivered_files"]["args"][0], "__deliver-files-mcp");
+        assert_eq!(config["t3_delivered_files"]["args"][2], rid);
+        assert_eq!(config["t3_skills"]["args"][0], "__skills-mcp", "{config}");
+        assert_eq!(Path::new(config["t3_skills"]["args"][1].as_str().unwrap()), home.join("userdata"));
+        let server = &config["t3_skills"];
+        let mut child = Command::new(server["command"].as_str().unwrap())
+            .args(server["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()))
+            .current_dir(&cwd)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            for (index, (method, params)) in [
+                ("initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},
+                    "clientInfo":{"name":"provider-fixture","version":"1"}})),
+                ("tools/call", json!({"name":"t3_skill_list","arguments":{"query":"fixture"}})),
+                ("tools/call", json!({"name":"t3_skill_load","arguments":{"name":"provider-fixture"}})),
+                ("tools/call", json!({"name":"t3_skill_read_file","arguments":{
+                    "name":"provider-fixture","path":"references/check value.txt"}})),
+            ].into_iter().enumerate() {
+                writeln!(input, "{}", json!({"jsonrpc":"2.0","id":index,"method":method,"params":params})).unwrap();
+                if index == 0 {
+                    writeln!(input, "{}", json!({"jsonrpc":"2.0","method":"notifications/initialized"})).unwrap();
+                }
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "skill MCP exited with {}", output.status);
+        let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert!(replies[0]["result"]["instructions"].as_str().unwrap().contains("t3_skill_list"));
+        assert_eq!(replies[1]["result"]["structuredContent"]["skills"][0]["name"], "provider-fixture");
+        assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("Read the bundled reference."));
+        assert_eq!(replies[3]["result"]["content"][0]["text"], "fixture-reference-value");
+    };
+    for provider in ["codex", "claudeAgent"] {
+        let prompt = "fixture skill launch";
+        let start: Value = serde_json::from_str(&command(&home, &bin, &[
+            "thread", "start", cwd.to_str().unwrap(), prompt, "--provider", provider,
+            "--model", "fixture-model", "--json",
+        ])).unwrap();
+        inspect(&start, provider, prompt, false);
+        let prompt = "fixture skill resume";
+        let sent: Value = serde_json::from_str(&command(&home, &bin, &[
+            "thread", "send", start["threadId"].as_str().unwrap(), prompt, "--json",
+        ])).unwrap();
+        inspect(&sent, provider, prompt, true);
+    }
+    for path in [home.join(".codex/skills"), home.join(".claude/skills"),
+        cwd.join(".agents/skills"), cwd.join(".claude/skills")] {
+        assert!(!path.exists(), "unexpected provider skill directory {}", path.display());
+    }
 }
 
 #[test]
@@ -845,4 +1186,352 @@ fn wait(db:&Connection,rid:&str,expected:&str){
         assert!(state!="failed" && Instant::now()<end,"job {rid}: {state}: {reason:?}");
         thread::sleep(Duration::from_millis(60));
     }
+}
+
+#[test]
+fn project_coordinator_dispatches_once_and_switches_with_saved_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let cwd = home.join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    let fixture = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    assert!(Command::new("rustc").args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
+        .arg("-o").arg(&fixture).status().unwrap().success());
+    fs::copy(&fixture, bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git").current_dir(&cwd).args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(cwd.join("workspace"), "test").unwrap();
+    git(&["add", "workspace"]);
+    git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "Initial"]);
+    command(home, &bin, &["project", "add", cwd.to_str().unwrap()]);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let project: String = db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+    let coord = |mut input: Value, ok: bool| {
+        input["projectId"] = json!(project);
+        let mut child = cli(home, &bin)
+            .args(["project", "coordinate"])
+            .env("PATH", std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.success(), ok, "{input}: {result:?}");
+        if ok { serde_json::from_slice(&result.stdout).unwrap() } else { Value::Null }
+    };
+    coord(json!({"operation":"instructions","expectedRevision":0,"text":"Keep tests local"}), true);
+    let start = || {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let mut server = Server(cli(home, &bin).env("PATH", path).args(["serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--no-browser"]).stdout(Stdio::null()).spawn().unwrap());
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(bytes) = fs::read(home.join("userdata/server-runtime.json"))
+                && serde_json::from_slice::<Value>(&bytes).unwrap()["pid"] == server.0.id() {
+                return server;
+            }
+            assert!(Instant::now() < end && server.0.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let server = start();
+    let claude = coord(json!({"operation":"send","expectedRevision":1,"idempotencyKey":"claude-first","providerInstanceId":"claudeAgent","model":"fixture-model","text":"fixture propose a task"}), true);
+    wait(&db, claude["runId"].as_str().unwrap(), "completed");
+    let decision = coord(json!({"operation":"remember","expectedRevision":2,"sourceThreadId":claude["threadId"],"text":"Inspect the worktree"}), true);
+    assert_eq!(decision["decisions"][0]["text"], "Inspect the worktree");
+    let state = coord(json!({"operation":"createTask","expectedRevision":3,"text":"fixture approved worker task"}), true);
+    let task = &state["tasks"][0]["id"];
+    coord(json!({"operation":"launch","expectedRevision":4,"idempotencyKey":"unsupported","taskId":task,"providerInstanceId":"unavailable","model":"fixture-model"}), false);
+    let launch = json!({"operation":"launch","expectedRevision":4,"idempotencyKey":"approved-worker","taskId":task,"providerInstanceId":"codex","model":"fixture-model"});
+    db.execute_batch("CREATE TRIGGER interrupt_project_enqueue BEFORE INSERT ON native_provider_jobs
+        BEGIN SELECT RAISE(ABORT, 'fixture interruption after worktree creation'); END;").unwrap();
+    coord(launch.clone(), false);
+    let worktrees = home.join("userdata/project-worktrees");
+    let reserved_path = fs::read_dir(&worktrees).unwrap().next().unwrap().unwrap().path();
+    assert!(reserved_path.join("workspace").is_file());
+    db.execute_batch("DROP TRIGGER interrupt_project_enqueue").unwrap();
+    drop(server);
+    let server = start();
+    let worker = coord(launch.clone(), true);
+    wait(&db, worker["runId"].as_str().unwrap(), "completed");
+    drop(server);
+    let _server = start();
+    assert_eq!(coord(launch, true), worker);
+    let cwd_for_worker: String = db.query_row("SELECT json_extract(payload_json,'$.worktreePath') FROM orchestration_v2_projection_threads WHERE thread_id=?1", [worker["threadId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert_ne!(Path::new(&cwd_for_worker), cwd);
+    assert_eq!(fs::canonicalize(&cwd_for_worker).unwrap(), fs::canonicalize(reserved_path).unwrap());
+    assert_eq!(fs::read_dir(worktrees).unwrap().count(), 1);
+    assert!(Path::new(&cwd_for_worker).join("workspace").is_file());
+    let overview = coord(json!({"operation":"overview"}), true);
+    assert_eq!(overview["tasks"][0]["status"], "completed");
+    assert_eq!(overview["tasks"][0]["threadId"], worker["threadId"]);
+    let switched = coord(json!({"operation":"send","expectedRevision":5,"idempotencyKey":"codex-switch","providerInstanceId":"codex","model":"fixture-model","text":"fixture review the result"}), true);
+    assert_ne!(claude["threadId"], switched["threadId"]);
+    wait(&db, switched["runId"].as_str().unwrap(), "completed");
+    let prompt: String = db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1", [switched["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    for part in ["Keep tests local", "Inspect the worktree", "approved worker task"] {
+        assert!(prompt.contains(part), "{prompt}");
+    }
+    let jobs: i64 = db.query_row("SELECT count(*) FROM native_provider_jobs WHERE thread_id=?1", [worker["threadId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert_eq!(jobs, 1);
+    let inbox = || coord(json!({"operation":"inbox"}), true);
+    let pending = inbox();
+    assert_eq!(pending["items"][0]["taskId"], *task);
+    assert_eq!(pending["items"][0]["threadId"], worker["threadId"]);
+    assert_eq!(pending["items"][0]["runId"], worker["runId"]);
+    assert!(pending["items"][0]["output"].is_string());
+    coord(json!({"operation":"reviewTask","expectedRevision":pending["revision"],"taskId":task,
+        "runId":"stale-run","outcome":"accept"}), false);
+    let returned = coord(json!({"operation":"reviewTask","expectedRevision":pending["revision"],"taskId":task,
+        "runId":worker["runId"],"outcome":"requestChanges","feedback":"Cover the retry edge case"}), true);
+    assert_eq!(inbox()["items"], json!([]));
+    let follow_up = coord(json!({"operation":"send","expectedRevision":returned["revision"],"idempotencyKey":"worker-follow-up","taskId":task,"providerInstanceId":"codex","model":"fixture-model","text":"fixture approved worker follow-up"}), true);
+    assert_eq!(follow_up["threadId"], worker["threadId"]);
+    wait(&db, follow_up["runId"].as_str().unwrap(), "completed");
+    let follow_up_prompt: String = db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1", [follow_up["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert!(follow_up_prompt.contains("Cover the retry edge case"));
+    let revised = inbox();
+    assert_eq!(revised["items"][0]["runId"], follow_up["runId"]);
+    let accepted = coord(json!({"operation":"reviewTask","expectedRevision":revised["revision"],"taskId":task,
+        "runId":follow_up["runId"],"outcome":"accept"}), true);
+    assert_eq!(accepted["tasks"][0]["status"], "completed");
+    assert_eq!(inbox()["items"], json!([]));
+}
+
+#[test]
+fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let target = temp.path().join("target");
+    let bin = temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fixture = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    assert!(Command::new("rustc")
+        .args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/linked_worker.rs"))
+        .arg("-o").arg(&fixture).status().unwrap().success());
+    fs::copy(&fixture, bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let make_project = |base: &Path, name: &str| {
+        let cwd = base.join(name);
+        fs::create_dir_all(&cwd).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git").current_dir(&cwd).args(args).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(cwd.join("workspace"), name).unwrap();
+        git(&["add", "workspace"]);
+        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "Initial"]);
+        command(base, &bin, &["project", "add", cwd.to_str().unwrap()]);
+        let db = Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
+        db.query_row("SELECT project_id FROM projection_projects WHERE title=?1", [name],
+            |row| row.get::<_, String>(0)).unwrap()
+    };
+    let source_project = make_project(&home, "source");
+    let target_project = make_project(&target, "target-workspace");
+    let other = make_project(&target, "unrelated-workspace");
+    for base in [&home, &target] {
+        fs::write(base.join("userdata/settings.json"), r#"{"linkedEnvironmentsEnabled":true}"#).unwrap();
+    }
+    let port = || TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let (home_port, target_port) = (port(), port());
+    let start = |base: &Path, port: u16| {
+        let mut server = Server(cli(base, &bin).env("PATH", &path)
+            .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--no-browser"])
+            .stdout(Stdio::null()).spawn().unwrap());
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if fs::read(base.join("userdata/server-runtime.json")).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|state| state["pid"] == server.0.id())
+            {
+                return server;
+            }
+            assert!(Instant::now() < end && server.0.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let coord = |base: &Path, project: &str, mut input: Value, expected_error: Option<&str>| {
+        input["projectId"] = json!(project);
+        let mut child = cli(base, &bin).args(["project", "coordinate"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        if let Some(error) = expected_error {
+            assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains(error),
+                "{input}: {output:?}");
+            Value::Null
+        } else {
+            assert!(output.status.success(), "{input}: {output:?}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+    };
+    let a = start(&home, home_port);
+    let b = start(&target, target_port);
+    let approval: Value = serde_json::from_str(&command(&target, &bin,
+        &["auth", "pairing", "create", "--json", "--scope", "orchestration:read", "--scope", "orchestration:operate"])).unwrap();
+    command(&home, &bin, &["environment", "link", &format!("http://127.0.0.1:{target_port}"),
+        "--pairing-code", approval["credential"].as_str().unwrap(), "--access", "approval-required"]);
+    let linked: Value = serde_json::from_str(&command(&home, &bin, &["environment", "list", "--json"])).unwrap();
+    let environment = &linked[0]["environmentId"];
+    let target_db = Connection::open(target.join("userdata/statev2.sqlite")).unwrap();
+    target_db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let uid: String = target_db.query_row(
+        "SELECT session_id FROM auth_sessions WHERE subject='mcp-client' AND revoked_at IS NULL",
+        [], |row| row.get(0)).unwrap();
+    coord(&home, &source_project, json!({"operation":"instructions","expectedRevision":0,
+        "text":format!("home-only instruction {}never-forwarded", "x".repeat(4096))}), None);
+    let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":1,
+        "text":"fixture linked worker task"}), None);
+    let task = &state["tasks"][0]["id"];
+    let mut launch = json!({"operation":"launch","expectedRevision":2,"idempotencyKey":"linked-worker",
+        "taskId":task,"providerInstanceId":"codex","model":"fixture-model",
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":false}});
+    coord(&home, &source_project, launch.clone(), Some("403"));
+    launch["linkedHost"]["forwardContext"] = json!(true);
+    coord(&home, &source_project, launch.clone(), Some("403"));
+    let authorization = json!({"operation":"authorizeLinked","expectedRevision":0,
+        "peerSessionId":uid,"allowed":true});
+    coord(&target, &target_project, authorization.clone(), None);
+    let mut wrong = launch.clone();
+    wrong["linkedHost"]["projectId"] = json!(&other);
+    coord(&home, &source_project, wrong, Some("403"));
+    target_db.execute("UPDATE projection_projects SET archived_at='2026-12-07T00:00:00.000Z' WHERE project_id=?1",
+        [&target_project]).unwrap();
+    coord(&home, &source_project, launch.clone(), Some("404"));
+    target_db.execute("UPDATE projection_projects SET archived_at=NULL WHERE project_id=?1",
+        [&target_project]).unwrap();
+    assert!(!target.join("userdata/project-worktrees").exists());
+
+    let backlog = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":2,
+        "text":"Approve linked worker prerequisites"}), None);
+    let prerequisite = &backlog["tasks"][1]["id"];
+    coord(&home, &source_project, json!({"operation":"updateTask","expectedRevision":3,
+        "taskId":task,"dependencyIds":[prerequisite]}), None);
+    launch["expectedRevision"] = json!(4);
+    coord(&home, &source_project, launch.clone(), Some("(424)"));
+    assert!(!target.join("userdata/project-worktrees").exists());
+    coord(&home, &source_project, json!({"operation":"updateTask","expectedRevision":4,
+        "taskId":prerequisite,"status":"completed"}), None);
+    launch["expectedRevision"] = json!(5);
+
+    target_db.execute_batch("CREATE TRIGGER interrupt_linked_enqueue BEFORE INSERT ON native_provider_jobs
+        BEGIN SELECT RAISE(ABORT, 'fixture interruption after worktree creation'); END;").unwrap();
+    coord(&home, &source_project, launch.clone(), Some("422"));
+    let worktrees = target.join("userdata/project-worktrees");
+    let reserved = fs::read_dir(&worktrees).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(reserved.join("workspace")).unwrap(), "target-workspace");
+    target_db.execute_batch("DROP TRIGGER interrupt_linked_enqueue").unwrap();
+    drop(a);
+    drop(b);
+    let _a = start(&home, home_port);
+    let _b = start(&target, target_port);
+    let reconcile = json!({"operation":"reconcileLinked","taskId":task});
+    let worker = coord(&home, &source_project, reconcile.clone(), None);
+    wait(&target_db, worker["runId"].as_str().unwrap(), "completed");
+    let replay = coord(&home, &source_project, launch.clone(), None);
+    assert_eq!(worker["runId"], replay["runId"]);
+    assert_eq!(worker["threadId"], replay["threadId"]);
+    launch["model"] = json!("different-model");
+    coord(&home, &source_project, launch, Some("409"));
+    let linked_thread = worker["threadId"].as_str().unwrap();
+    target_db.execute("UPDATE orchestration_v2_projection_threads
+        SET payload_json=json_set(payload_json,'$.pullRequests',json(?1)) WHERE thread_id=?2",
+        [r#"[{"url":"https://github.com/example/project/pull/1"}]"#, linked_thread]).unwrap();
+    target_db.execute("INSERT INTO orchestration_v2_projection_runtime_requests
+        (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+        VALUES ('linked-review',?1,'review-node','approval','pending','2026-12-07','{}')",
+        [linked_thread]).unwrap();
+    let result = coord(&home, &source_project, reconcile.clone(), None);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["output"], "Linked fixture result");
+    let open_thread = json!({"operation":"linkedThread","taskId":task});
+    let transcript = coord(&home, &source_project, open_thread.clone(), None);
+    assert_eq!(transcript["threadId"], worker["threadId"]);
+    assert_eq!(transcript["messages"][0]["role"], "user");
+    assert!(transcript["messages"][0]["text"].as_str().unwrap().ends_with("fixture linked worker task"));
+    assert_eq!(transcript["messages"][1]["role"], "assistant");
+    assert_eq!(transcript["messages"][1]["text"], "Linked fixture result");
+    assert!(transcript["olderOffset"].is_null());
+    coord(&home, &source_project, json!({"operation":"linkedThread","taskId":linked_thread}), Some("404"));
+    let overview = coord(&home, &source_project, json!({"operation":"overview"}), None);
+    assert_eq!(overview["tasks"][0]["status"], "completed");
+    assert_eq!(overview["tasks"][0]["taskStatus"], "running");
+    assert_eq!(overview["tasks"][0]["threadId"], worker["threadId"]);
+    assert_eq!(overview["tasks"][0]["pendingReview"]["kind"], "approval");
+    assert_eq!(overview["tasks"][0]["pullRequests"][0]["url"], "https://github.com/example/project/pull/1");
+    assert_eq!(overview["tasks"][0]["linkedWorker"]["environmentId"], *environment);
+    assert!(overview["tasks"][0]["threadLink"].as_str().unwrap().contains(environment.as_str().unwrap()));
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    assert_eq!(inbox["items"][0]["taskId"], *task);
+    assert_eq!(inbox["items"][0]["runId"], worker["runId"]);
+    assert_eq!(inbox["items"][0]["threadLink"], overview["tasks"][0]["threadLink"]);
+    assert_eq!(inbox["items"][0]["output"], "Linked fixture result");
+    assert_eq!(inbox["items"][0]["pullRequests"], overview["tasks"][0]["pullRequests"]);
+    let (prompt, destination, mode): (String, String, String) = target_db.query_row(
+        "SELECT j.prompt,t.project_id,json_extract(t.payload_json,'$.runtimeMode')
+        FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t USING(thread_id)",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+    assert_eq!(destination, target_project);
+    assert_eq!(mode, "approval-required");
+    assert!(prompt.contains("home-only instruction") && prompt.contains("fixture linked worker task"));
+    assert!(!prompt.contains("never-forwarded"));
+    assert_eq!(fs::read_dir(worktrees).unwrap().count(), 1);
+    assert_eq!(target_db.query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert!(!home.join("userdata/project-worktrees").exists());
+    assert!(coord(&target, &target_project, json!({"operation":"overview"}), None)["tasks"]
+        .as_array().unwrap().is_empty());
+    assert!(coord(&target, &other, json!({"operation":"overview"}), None)["tasks"]
+        .as_array().unwrap().is_empty());
+    let task_text = "fixture linked Claude task";
+    let task_text = format!("{}{task_text}", "x".repeat(16 * 1024 - task_text.len()));
+    let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":overview["revision"],
+        "text":task_text,"dependencyIds":[task]}), None);
+    let claude_task = &state["tasks"].as_array().unwrap().last().unwrap()["id"];
+    let mut next_launch = json!({"operation":"launch","expectedRevision":state["revision"],
+        "idempotencyKey":"linked-claude","taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}});
+    coord(&home, &source_project, next_launch.clone(), Some("(424)"));
+    let accepted = coord(&home, &source_project, json!({"operation":"reviewTask",
+        "expectedRevision":state["revision"],"taskId":task,"runId":worker["runId"],"outcome":"accept"}), None);
+    next_launch["expectedRevision"] = accepted["revision"].clone();
+    let claude = coord(&home, &source_project, next_launch, None);
+    wait(&target_db, claude["runId"].as_str().unwrap(), "completed");
+    let claude = coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
+    assert_eq!(claude["output"], "Linked Claude result");
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    let returned = coord(&home, &source_project, json!({"operation":"reviewTask",
+        "expectedRevision":inbox["revision"],"taskId":claude_task,"runId":claude["runId"],
+        "outcome":"requestChanges","feedback":"Recheck the linked output"}), None);
+    assert_eq!(coord(&home, &source_project, json!({"operation":"inbox"}), None)["items"], json!([]));
+    let revision = coord(&home, &source_project, json!({"operation":"launch",
+        "expectedRevision":returned["revision"],"idempotencyKey":"linked-revision",
+        "taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}}), None);
+    assert_ne!(revision["runId"], claude["runId"]);
+    let revision_prompt: String = target_db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1",
+        [revision["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert!(revision_prompt.contains("Recheck the linked output"));
+    assert!(revision_prompt.contains(claude["threadId"].as_str().unwrap()));
+    wait(&target_db, revision["runId"].as_str().unwrap(), "completed");
+    coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    assert_eq!(inbox["items"][0]["runId"], revision["runId"]);
+    coord(&home, &source_project, json!({"operation":"reviewTask","expectedRevision":inbox["revision"],
+        "taskId":claude_task,"runId":revision["runId"],"outcome":"accept"}), None);
+    assert_eq!(coord(&home, &source_project, json!({"operation":"inbox"}), None)["items"], json!([]));
+    let mut revoke = authorization;
+    revoke["expectedRevision"] = json!(1);
+    revoke["allowed"] = json!(false);
+    coord(&target, &target_project, revoke, None);
+    coord(&home, &source_project, reconcile, Some("403"));
+    coord(&home, &source_project, open_thread, Some("403"));
 }

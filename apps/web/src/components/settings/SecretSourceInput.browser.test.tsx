@@ -1,4 +1,5 @@
 import { SecretProviderId, SecretProviderKind } from "@t3tools/contracts";
+import { vaultDefinition, vaultProviderId } from "@t3tools/secret-provider-definitions/registry";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -21,6 +22,30 @@ async function commitReference(screen: Screen, value: string) {
 }
 
 describe("SecretSourceInput", () => {
+  it("selects the built-in vault and saves a named secret reference", async () => {
+    const onSecretChange = vi.fn();
+    await using screen = await render(
+      <SecretSourceInput
+        aria-label="API key"
+        value=""
+        sources={[
+          { id: vaultProviderId, kind: vaultDefinition.kind, label: vaultDefinition.label },
+          ...sources,
+        ]}
+        onCommit={() => {}}
+        onSecretChange={onSecretChange}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("combobox", { name: "API key source" }));
+    await userEvent.click(screen.getByRole("option", { name: "T3 Code Vault" }));
+    await commitReference(screen, "vault://deployment-token");
+    expect(onSecretChange).toHaveBeenCalledExactlyOnceWith({
+      provider: vaultProviderId,
+      reference: "vault://deployment-token",
+    });
+  });
+
   it("moves a reference to another provider only once one is committed for it", async () => {
     const onSecretChange = vi.fn();
     const onValidityChange = vi.fn();

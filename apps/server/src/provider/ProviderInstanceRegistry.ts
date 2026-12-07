@@ -660,8 +660,12 @@ export const makeProviderInstanceRegistry = Effect.fn(
   const reloadWhere = Effect.fn("ProviderInstanceRegistry.reloadWhere")(
     function* (
       select: (rawInstanceId: string, entry: ProviderInstanceConfig) => boolean,
-      checked?: CheckedSecret,
+      update?: { readonly reference: SecretReference; readonly value: string | undefined },
     ) {
+      const resolver = yield* SecretResolver.SecretResolver;
+      if (update !== undefined && update.value === undefined) {
+        yield* resolver.invalidate([update.reference]);
+      }
       const configMap = yield* Ref.get(configMapRef);
       const targets = yield* Effect.filter(Object.entries(configMap), ([rawInstanceId, entry]) =>
         select(rawInstanceId, entry) && secretReferencesOf(driversById, entry).length > 0
@@ -669,18 +673,30 @@ export const makeProviderInstanceRegistry = Effect.fn(
           : Effect.succeed(false),
       );
       if (targets.length === 0) return [];
-      if (checked === undefined) {
-        const resolver = yield* SecretResolver.SecretResolver;
+      if (update === undefined) {
         const references = targets.flatMap(([, entry]) => secretReferencesOf(driversById, entry));
         yield* resolver.invalidate(references);
         yield* resolver.read(references);
       }
+      const value =
+        update === undefined
+          ? undefined
+          : (update.value ?? (yield* resolver.read([update.reference]))[0]);
+      const checked =
+        update === undefined || value === undefined
+          ? undefined
+          : { reference: update.reference, value };
       const live = yield* Ref.get(entries);
       const rebuild = new Set<ProviderInstanceId>();
       const carried = new Map<ProviderInstanceId, InstanceSecrets>();
       for (const [rawInstanceId, entry] of targets) {
         const instanceId = ProviderInstanceId.make(rawInstanceId);
         const current = live.get(instanceId);
+        if (update !== undefined && checked === undefined) {
+          // The output of a deliberate store mutation takes precedence over a previously read value.
+          rebuild.add(instanceId);
+          continue;
+        }
         if (current === undefined) {
           rebuild.add(instanceId);
           if (checked !== undefined) {

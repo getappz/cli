@@ -128,6 +128,11 @@ import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ServerConfig from "./config.ts";
+import { findVaultExecutable, manageVault } from "./secrets/BuiltInVault.ts";
+import {
+  vaultProviderId,
+  vaultReferencePrefix,
+} from "@t3tools/secret-provider-definitions/registry";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -1622,6 +1627,11 @@ export const layerWsRpc = (
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const hostEnvironment = yield* HostProcess.Environment;
       const secretResolver = yield* SecretResolver.SecretResolver;
+      const vaultExecutable = yield* findVaultExecutable;
+      const vaultSettingsClient = {
+        ...settingsClient,
+        vaultSettings: vaultExecutable !== undefined,
+      };
       const peerLinks = yield* PeerLinks.PeerLinks;
       const readPeerNames = () =>
         hostEnvironment.RUST_ANYTHING_UNIT_PEER_LINK_NAMES === "original"
@@ -1951,7 +1961,7 @@ export const layerWsRpc = (
           : commandProviders;
         const settings = ServerSettings.redactServerSettingsForClient(
           currentSettings,
-          settingsClient,
+          vaultSettingsClient,
         );
         const discovery = yield* resolveOpenDiscoveryForConfig({
           editors: options.deferOpenDiscovery
@@ -2021,10 +2031,11 @@ export const layerWsRpc = (
           threadFind: true,
           threadFindProgressive: true,
           secretProviderSettings: true,
+          vaultSettings: vaultExecutable !== undefined,
           secretReferences: true,
           secretRequestReferences: true,
           featureFlags: {
-            secretProviders: featureFlags.secretProviders,
+            secretProviders: vaultExecutable !== undefined || featureFlags.secretProviders,
             tanstackSource: featureFlags.tanstackSource,
           },
           ...Option.match(scratchWorkspaceRoot, {
@@ -2988,7 +2999,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>
-            ServerSettings.redactServerSettingsForClient(settings, settingsClient),
+            ServerSettings.redactServerSettingsForClient(settings, vaultSettingsClient),
           ),
         [WS_METHODS.serverUpdateSettings]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
@@ -3002,9 +3013,26 @@ export const layerWsRpc = (
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(nextPatch)
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
-            return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
+            return ServerSettings.redactServerSettingsForClient(settings, vaultSettingsClient);
           }),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
+        [WS_METHODS.serverManageVault]: Effect.fnUntraced(function* (input) {
+          const status = yield* manageVault(vaultExecutable, config.stateDir, input);
+          if (status.status === "ready" && input.action !== "status") {
+            const names =
+              input.action === "set" || input.action === "remove" ? [input.name] : status.names;
+            yield* Effect.forEach(
+              names,
+              (name) =>
+                providerRegistry.applySecretAndRefresh({
+                  provider: vaultProviderId,
+                  reference: vaultReferencePrefix + name,
+                }),
+              { discard: true },
+            );
+          }
+          return status;
+        }),
         [WS_METHODS.serverCheckSecretSource]: (input) => secretCheck.check(input.source),
         [WS_METHODS.serverGetTraceDiagnostics]: (_input) =>
           TraceDiagnostics.readTraceDiagnostics({
@@ -3836,7 +3864,7 @@ export const layerWsRpc = (
                   : Stream.empty;
               const settingsUpdates = settingsChanges.pipe(
                 Stream.map((settings) =>
-                  ServerSettings.redactServerSettingsForClient(settings, settingsClient),
+                  ServerSettings.redactServerSettingsForClient(settings, vaultSettingsClient),
                 ),
                 Stream.map((settings) => ({
                   version: 1 as const,

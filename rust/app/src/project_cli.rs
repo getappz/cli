@@ -518,9 +518,20 @@ pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result
     };
     run().map_err(|e| e.to_string())
 }
+pub(crate) fn exists(db: &Connection, project_id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL)",
+        [project_id],
+        |row| row.get(0),
+    )
+}
+
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "project" {
         return None;
+    }
+    if args.get(1).is_some_and(|arg| arg == "coordinate") {
+        return Some(crate::project_coordination::dispatch(&args[2..]));
     }
     let run = || -> Result<String> {
         let (base, m) = decode(&args[1..])?;
@@ -555,7 +566,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         let planned = plan(&db, &m)?;
         if let Some(request) = planned.request {
             if let Some(s) = live {
-                post(&s.origin, &s.token, &request)?
+                post(&s.origin, &s.token, "/api/projects/mutate", &request)?;
             } else {
                 mutate_request(&dir, &request)?;
             }
@@ -573,7 +584,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         }
     })
 }
-fn post(origin: &str, token: &str, req: &Value) -> Result<()> {
+pub(crate) fn post(origin: &str, token: &str, path: &str, req: &Value) -> Result<ureq::Response> {
     let mut url = url::Url::parse(origin)?;
     if url.scheme() != "http"
         || !url
@@ -583,10 +594,10 @@ fn post(origin: &str, token: &str, req: &Value) -> Result<()> {
     {
         return Err("Invalid local server address.".into());
     }
-    url.set_path("/api/projects/mutate");
+    url.set_path(path);
     let client = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(if path == crate::project_coordination::PATH { 60 } else { 15 }))
         .build();
     match client
         .post(url.as_str())
@@ -594,7 +605,7 @@ fn post(origin: &str, token: &str, req: &Value) -> Result<()> {
         .set("Content-Type", "application/json")
         .send_bytes(&serde_json::to_vec(req)?)
     {
-        Ok(response) if response.status() == 200 => Ok(()),
+        Ok(response) if response.status() == 200 => Ok(response),
         Err(ureq::Error::Status(code, response)) => Err(format!(
             "Local server rejected project mutation ({code}): {}",
             response.into_string()?

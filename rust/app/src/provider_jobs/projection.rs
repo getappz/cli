@@ -26,9 +26,11 @@ pub(super) fn create_thread(
     driver: &str,
     mode: &str,
     source:&str,
+    worktree: Option<(&Path, &str)>,
     at: &str,
 ) -> Result<()> {
-    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":null,"worktreePath":null,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let (path, branch) = worktree.unzip();
+    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
     insert_thread(tx, &thread, driver, at)
 }
 
@@ -151,7 +153,16 @@ pub(super) fn create_run(
 ) -> Result<()> {
     let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_runs WHERE thread_id=?1",[tid],|r|r.get(0))?;
     let root = format!("node:{rid}");
-    let run = json!({"id":rid,"threadId":tid,"ordinal":ordinal,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"providerThreadId":null,"userMessageId":msg,"rootNodeId":root,"activeAttemptId":null,"status":status,"requestedAt":at,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null});
+    let mut run = json!({"id":rid,"threadId":tid,"ordinal":ordinal,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"providerThreadId":null,"userMessageId":msg,"rootNodeId":root,"activeAttemptId":null,"status":status,"requestedAt":at,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null});
+    if status == "queued" && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+         JOIN native_provider_jobs j USING(run_id)
+         WHERE r.thread_id=?1 AND r.status='queued' AND j.state='queued'
+           AND json_extract(r.payload_json,'$.queueHeld')=1)",
+        [tid], |row| row.get::<_, bool>(0),
+    )? {
+        run["queueHeld"] = Value::Bool(true);
+    }
     tx.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![rid,tid,ordinal,driver,selection["instanceId"].as_str(),status,at,run.to_string()])?;
     event(tx, tid, Some(rid), "run.created", &run, at)?;
     node(tx, tid, rid, "pending", None, None, at)
@@ -189,6 +200,9 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
         )?;
         payload["ordinal"] = ordinal.into();
         payload["startedAt"] = at.into();
+    } else if status == "queued" {
+        payload["startedAt"] = Value::Null;
+        payload["completedAt"] = Value::Null;
     } else if status != "preparing" {
         payload["completedAt"] = at.into();
     }
@@ -205,11 +219,20 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
         tx,
         &tid,
         rid,
-        status,
+        if status == "queued" { "pending" } else { status },
         payload["startedAt"].as_str(),
         end,
         at,
     )
+}
+
+pub(super) fn rollback_run(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
+    let (thread, raw): (String, String) = tx.query_row(
+        "UPDATE orchestration_v2_projection_runs SET status='rolled_back',
+             payload_json=json_set(payload_json,'$.status','rolled_back')
+         WHERE run_id=?1 RETURNING thread_id,payload_json",
+        [rid], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)
 }
 pub(super) fn message(
     tx: &Transaction,

@@ -174,6 +174,10 @@ const NO_SOURCES: ReadonlyArray<SecretRequestSource> = [];
 // Secret provider packages author this text in English; the same English, translatable here.
 const INVALID_REFERENCE_MESSAGES: ReadonlyMap<string, string | Msg> = new Map([
   [
+    "Use a vault reference like vault://example-token.",
+    msg`Use a vault reference like ${{ example: "vault://example-token" }}.`,
+  ],
+  [
     "Use a 1Password reference like op://vault/item/field.",
     msg`Use a 1Password reference like ${{ example: "op://vault/item/field" }}.`,
   ],

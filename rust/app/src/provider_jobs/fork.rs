@@ -220,3 +220,61 @@ pub(super) fn pending(db: &Connection, target: &str) -> Result<Option<Value>> {
         [target], |row| row.get(0)).optional()?;
     Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
 }
+
+pub(super) struct NativeSource {
+    pub session: String,
+    pub cursor: Option<String>,
+}
+
+pub(super) fn native_source(
+    db: &Connection,
+    transfer: &Value,
+    target: &str,
+    instance: &str,
+) -> Result<Option<NativeSource>> {
+    let source = db.query_row(
+        "SELECT CASE WHEN owner.instance=?3 AND NOT EXISTS (
+             SELECT 1 FROM orchestration_v2_projection_runs later
+             WHERE later.thread_id=r.thread_id AND later.ordinal>r.ordinal
+               AND json_extract(later.payload_json,'$.startedAt') IS NOT NULL
+           ) THEN n.native_session END, boundary.session, boundary.cursor
+         FROM orchestration_v2_projection_runs r
+         LEFT JOIN native_provider_threads n ON n.thread_id=r.thread_id
+         LEFT JOIN native_provider_owner owner ON owner.thread_id=r.thread_id
+         LEFT JOIN native_provider_boundaries boundary ON boundary.run_id=r.run_id
+         JOIN orchestration_v2_projection_threads target ON target.thread_id=?4
+         JOIN orchestration_v2_projection_threads source ON source.thread_id=r.thread_id
+         WHERE r.thread_id=?1 AND r.run_id=?2 AND r.status='completed'
+           AND r.provider_instance_id=?3 AND source.project_id=target.project_id
+           AND json_extract(source.payload_json,'$.worktreePath') IS json_extract(target.payload_json,'$.worktreePath')
+           AND coalesce(json_extract(target.payload_json,'$.lineage.sideChat'),0)=0",
+        params![transfer["sourceThreadId"].as_str(),transfer["sourcePoint"]["runId"].as_str(),instance,target],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?))).optional()?;
+    let Some((head, session, cursor)) = source else {
+        return Ok(None);
+    };
+    // A recorded cursor remains exact if the source starts another turn after this read.
+    Ok(session.zip(cursor).map(|(session, cursor)| NativeSource {
+        session,
+        cursor: Some(cursor),
+    }).or_else(|| head.map(|session| NativeSource { session, cursor: None })))
+}
+
+pub(super) fn consume_native(
+    tx: &Transaction,
+    mut transfer: Value,
+    run: &str,
+    session: &str,
+    instance: &str,
+    driver: &str,
+    at: &str,
+) -> Result<()> {
+    transfer["targetProviderInstanceId"] = instance.into();
+    transfer["targetRunId"] = run.into();
+    transfer["status"] = "consumed".into();
+    transfer["resolution"] = json!({"strategy":"native_fork","providerThreadRef":{"driver":driver,"nativeId":session,"strength":"strong"}});
+    transfer["error"] = Value::Null;
+    transfer["consumedAt"] = at.into();
+    merge_back::save(tx, &mut transfer, at, "context-transfer.updated")
+}

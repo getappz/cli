@@ -1,3 +1,4 @@
+import { vaultDefinition } from "@t3tools/secret-provider-definitions/registry";
 import {
   SecretProviderId,
   SecretProviderKind,
@@ -19,11 +20,13 @@ const decodeSecretProviderId = Schema.decodeOption(SecretProviderId);
 const decodeOnePasswordConfig = Schema.decodeUnknownOption(OnePasswordSecretProviderConfig);
 
 export type ClassifiedSecretProvider =
+  | { readonly kind: "t3_vault" }
   | { readonly kind: "one_password"; readonly account: OnePasswordAccount }
   | { readonly kind: "unsupported" };
 
 /** Unknown kinds and configs that no longer decode are shown read-only; removal stays available. */
 export function classifySecretProvider(provider: SecretProviderConfig): ClassifiedSecretProvider {
+  if (provider.kind === vaultDefinition.kind) return { kind: "t3_vault" };
   if (provider.kind !== "one_password") return { kind: "unsupported" };
   const decoded = decodeOnePasswordConfig(provider.config);
   return decoded._tag === "Some"

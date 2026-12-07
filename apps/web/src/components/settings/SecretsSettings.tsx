@@ -1,5 +1,7 @@
 import type { EnvironmentId, SecretProviderConfig, SecretProviderId } from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
+import { vaultProviderId } from "@t3tools/secret-provider-definitions/registry";
+import { VaultSettings } from "./VaultSettings.tsx";
 import { useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 
@@ -98,7 +100,11 @@ function EnvironmentSecretProviders({
   const [dialog, setDialog] = useState<
     null | { readonly mode: "add" } | { readonly mode: "edit"; readonly id: SecretProviderId }
   >(null);
-  const entries = Object.entries(providers) as Array<[SecretProviderId, SecretProviderConfig]>;
+  const entries = (
+    Object.entries(providers) as Array<[SecretProviderId, SecretProviderConfig]>
+  ).filter(
+    ([id, config]) => id !== vaultProviderId || classifySecretProvider(config).kind !== "t3_vault",
+  );
   const editingConfig = dialog?.mode === "edit" ? providers[dialog.id] : undefined;
   const editing =
     dialog?.mode === "edit" && editingConfig !== undefined
@@ -106,6 +112,9 @@ function EnvironmentSecretProviders({
       : undefined;
   return (
     <>
+      {environment.serverConfig?.vaultSettings === true && !readOnly ? (
+        <VaultSettings environmentId={environmentId} />
+      ) : null}
       <SettingsSection
         {...setting("secret-providers")}
         headerAction={

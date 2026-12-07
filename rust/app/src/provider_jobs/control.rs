@@ -42,7 +42,33 @@ enum Command<'a> {
 }
 
 pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
-    let command = Command::deserialize(input)?;
+    dispatch_command(dir, input, Command::deserialize(input)?, None, authorized)
+}
+
+pub(super) fn resume_after_rebase_abort(
+    dir: &Path,
+    input: &Value,
+    command_id: &str,
+    thread_id: &str,
+    stopped_run: &str,
+    authorized: impl Fn() -> bool,
+) -> Result<Value> {
+    dispatch_command(
+        dir,
+        input,
+        Command::Resume { command_id, thread_id },
+        Some(stopped_run),
+        authorized,
+    )
+}
+
+fn dispatch_command(
+    dir: &Path,
+    input: &Value,
+    command: Command<'_>,
+    stopped_rebase: Option<&str>,
+    authorized: impl Fn() -> bool,
+) -> Result<Value> {
     let (command_id, thread_id) = match command {
         Command::Interrupt {
             command_id,
@@ -110,23 +136,41 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             }
             // Running jobs keep their slot until the worker has reaped the provider process.
             tx.execute("UPDATE native_provider_jobs SET state='interrupted' WHERE run_id=?1 AND state='queued'", [run_id])?;
+            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
             projection::status(&tx, run_id, "interrupted", &at)?;
             hold_queue.then_some(true)
         }
-        Command::Resume { .. } => Some(false),
+        Command::Resume { .. } => {
+            // Composer Resume can target the interrupted turn. Release its queue without replaying it.
+            if let Some(run_id) = stopped_rebase {
+                let stopped: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_provider_jobs
+                     WHERE thread_id=?1 AND run_id=?2 AND state='interrupted' AND error=?3)",
+                    params![thread_id, run_id, worker::REBASE_ABORT_NOTICE],
+                    |row| row.get(0),
+                )?;
+                if !stopped {
+                    return Err("Only the queue can be resumed after an aborted rebase.".into());
+                }
+            }
+            Some(false)
+        }
         Command::Start { run_id, .. } => {
             let can_start: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_provider_jobs AS job
                  JOIN orchestration_v2_projection_runs AS run ON run.run_id=job.run_id
                  WHERE job.run_id=?1 AND job.thread_id=?2 AND run.thread_id=?2
                    AND job.state='queued' AND run.status='queued'
+                   AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits
+                       JOIN native_provider_jobs AS waiting USING(run_id)
+                       WHERE waiting.thread_id=?2 AND waiting.state='queued')
                    AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
                        WHERE thread_id=?2 AND status IN ('preparing','starting','running','waiting')))",
                 params![run_id, thread_id], |row| row.get(0),
             )?;
             if !can_start {
                 return Err(
-                    "A queued message can only be sent now while its thread is stopped".into(),
+                    "A queued message can only be sent now while its thread is stopped and no rebase is pending".into(),
                 );
             }
             Some(false)
@@ -142,6 +186,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             if changed != 1 {
                 return Err("Run is not queued in this thread".into());
             }
+            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
             projection::status(&tx, run_id, "cancelled", &at)?;
             None
         }
@@ -155,7 +200,16 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         }
     };
     if let Some(hold) = hold {
-        let updates = tx.prepare(
+        set_queue_held(&tx, thread_id, hold, &at)?;
+    }
+    if let Command::Start { run_id, .. } = command {
+        projection::status(&tx, run_id, "preparing", &at)?;
+    }
+    commit(tx, thread_id, &key, input)
+}
+
+pub(super) fn set_queue_held(tx: &Transaction, thread_id: &str, hold: bool, at: &str) -> Result<()> {
+    let updates = tx.prepare(
             "UPDATE orchestration_v2_projection_runs AS run
              SET payload_json=json_set(payload_json,'$.queueHeld',json(?2))
              WHERE thread_id=?1 AND status='queued'
@@ -164,21 +218,17 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
              RETURNING run_id,payload_json",
         )?.query_map(params![thread_id, if hold { "true" } else { "false" }, hold], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (run_id, payload) in updates {
-            projection::event(
-                &tx,
-                thread_id,
-                Some(&run_id),
-                "run.updated",
-                &serde_json::from_str(&payload)?,
-                &at,
-            )?;
-        }
+    for (run_id, payload) in updates {
+        projection::event(
+            tx,
+            thread_id,
+            Some(&run_id),
+            "run.updated",
+            &serde_json::from_str(&payload)?,
+            at,
+        )?;
     }
-    if let Command::Start { run_id, .. } = command {
-        projection::status(&tx, run_id, "preparing", &at)?;
-    }
-    commit(tx, thread_id, &key, input)
+    Ok(())
 }
 
 pub(super) fn commit(tx: Transaction, thread_id: &str, key: &str, input: &Value) -> Result<Value> {

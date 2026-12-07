@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -6,9 +6,11 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod claude_input;
+mod codex_fork;
+pub(crate) use codex_fork::{fork_codex, rewind_codex};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 #[cfg(windows)]
 mod windows;
@@ -28,9 +30,12 @@ pub(crate) struct Turn {
     pub runtime_mode: String,
     pub prompt: String,
     pub resume: Option<String>,
+    pub fork_session: bool,
+    pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
     pub delivery_scope: Option<(PathBuf, String)>,
     pub preview: Option<crate::serve::preview::Credential>,
+    pub skill_state_dir: Option<PathBuf>,
 }
 pub(crate) enum Event {
     Started(String),
@@ -38,12 +43,14 @@ pub(crate) enum Event {
 }
 pub(crate) struct Completed {
     pub session_id: String,
+    pub cursor: Option<String>,
     pub text: String,
     pub context_tokens: Option<u64>,
 }
 /// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
     The next message starts a new session without the earlier conversation.";
+pub(crate) const FORK_CURSOR_UNAVAILABLE: &str = "Claude cannot open the selected native message";
 
 pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     let candidate = if name.is_absolute() {
@@ -121,6 +128,23 @@ impl Turn {
         {
             return Err("Invalid provider model".into());
         }
+        let mut mcp_servers = Map::new();
+        if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
+            let exe = env::current_exe().map_err(|error| error.to_string())?;
+            if let Some((dir, run)) = &self.delivery_scope {
+                mcp_servers.insert("t3_delivered_files".into(), json!({
+                    "command": exe,
+                    "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
+                }));
+            }
+            if let Some(dir) = &self.skill_state_dir {
+                let dir = std::path::absolute(dir).map_err(|error| error.to_string())?;
+                mcp_servers.insert("t3_skills".into(), json!({
+                    "command": exe,
+                    "args": ["__skills-mcp", &dir.to_string_lossy()],
+                }));
+            }
+        }
         let mut image_dir = None;
         match self.provider {
             Provider::Codex => {
@@ -141,10 +165,9 @@ impl Turn {
                     cmd.args(["resume", id]);
                 }
                 cmd.args(["--json", "--skip-git-repo-check"]);
-                if let Some((dir, run)) = &self.delivery_scope {
-                    let exe = env::current_exe().map_err(|e| e.to_string())?;
-                    cmd.arg("-c").arg(format!("mcp_servers.t3_delivered_files.command={}", serde_json::json!(exe)))
-                        .arg("-c").arg(format!("mcp_servers.t3_delivered_files.args={}", serde_json::json!(["__deliver-files-mcp", &dir.to_string_lossy(), run])));
+                for (name, config) in &mcp_servers {
+                    cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
+                        .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
                 }
                 if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
@@ -193,23 +216,33 @@ impl Turn {
                 ]);
                 if let Some(id) = &self.resume {
                     cmd.args(["--resume", id]);
+                    if self.fork_session {
+                        cmd.arg("--fork-session");
+                    }
+                    if let Some(cursor) = &self.resume_cursor {
+                        if uuid::Uuid::parse_str(cursor).is_err() {
+                            return Err(FORK_CURSOR_UNAVAILABLE.into());
+                        }
+                        cmd.args(["--resume-session-at", cursor]);
+                    }
                 }
                 if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
-                }
-                let mut mcp_servers = serde_json::Map::new();
-                if let Some((dir, run)) = &self.delivery_scope {
-                    let exe = env::current_exe().map_err(|e| e.to_string())?;
-                    mcp_servers.insert("t3_delivered_files".into(), serde_json::json!({
-                        "command":exe, "args":["__deliver-files-mcp", &dir.to_string_lossy(), run]
-                    }));
                 }
                 if let Some(preview) = &self.preview {
                     mcp_servers.insert("t3-preview".into(), preview.claude_server(&mut cmd));
                 }
                 if !mcp_servers.is_empty() {
-                    cmd.arg("--mcp-config")
-                        .arg(serde_json::json!({"mcpServers":mcp_servers}).to_string());
+                    cmd.arg("--mcp-config").arg(json!({"mcpServers": mcp_servers}).to_string());
+                }
+                if self.skill_state_dir.is_some() {
+                    // Print mode has no approval prompt for read-only skill tools.
+                    cmd.args([
+                        "--allowedTools",
+                        "mcp__t3_skills__t3_skill_list",
+                        "mcp__t3_skills__t3_skill_load",
+                        "mcp__t3_skills__t3_skill_read_file",
+                    ]);
                 }
             }
         }
@@ -275,6 +308,8 @@ const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const MAX_LINE: usize = 1024 * 1024;
 struct Transcript {
     session: Option<String>,
+    started: bool,
+    cursor: Option<String>,
     messages: Vec<String>,
     final_text: Option<String>,
     complete: bool,
@@ -320,7 +355,17 @@ impl Transcript {
                 return Err("Provider returned a different session".into());
             }
             self.session = Some(id.into());
+            self.started = true;
             emit(&Event::Started(id.into()))?;
+        }
+        if provider == Provider::Claude
+            && kind == "assistant"
+            && row["parent_tool_use_id"].is_null()
+            && self.session.as_deref().is_some_and(|session| row["session_id"] == session)
+        {
+            self.cursor = row["uuid"].as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                .map(str::to_owned);
         }
         let text = match (provider, kind) {
             (Provider::Codex, "item.completed") if row["item"]["type"] == "agent_message" => {
@@ -343,6 +388,12 @@ impl Transcript {
             (Provider::Codex, "turn.completed") => self.complete = true,
             (Provider::Codex, "turn.failed") => return Err("Codex reported a failed turn".into()),
             (Provider::Claude, "result") => {
+                if !self.started && row["errors"].as_array().is_some_and(|errors| {
+                    errors.iter().filter_map(Value::as_str)
+                        .any(|e| e.starts_with("No message found with message.uuid of:"))
+                }) {
+                    return Err(FORK_CURSOR_UNAVAILABLE.into());
+                }
                 if row["errors"].as_array().is_some_and(|errors| {
                     errors.iter().filter_map(Value::as_str)
                         .any(|e| e.starts_with("No conversation found with session ID:"))
@@ -383,6 +434,8 @@ pub(crate) fn run(
     if !active() {
         return Err("Provider turn canceled".into());
     }
+    let epoch_seconds = || SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs());
+    let started_at = epoch_seconds();
     let mut tree = Tree::new(&mut cmd).map_err(|e| format!("Could not start provider: {e}"))?;
     let mut stdin = tree.child.stdin.take().unwrap();
     let stdout = tree.child.stdout.take().unwrap();
@@ -390,7 +443,16 @@ pub(crate) fn run(
     thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
+    let (stderr_result, stderr_rx) = mpsc::channel();
+    let historical_resume = turn.resume_cursor.is_some();
     thread::spawn(move || {
+        if historical_resume {
+            let mut prefix = Vec::new();
+            let _ = (&mut stderr).take(4096).read_to_end(&mut prefix);
+            let has_unknown_option = String::from_utf8_lossy(&prefix).lines()
+                .any(|line| line.contains("unknown option") && line.contains("--resume-session-at"));
+            let _ = stderr_result.send(has_unknown_option);
+        }
         let _ = io::copy(&mut stderr, &mut io::sink());
     });
     let (tx, rx) = mpsc::sync_channel(8);
@@ -417,7 +479,9 @@ pub(crate) fn run(
     });
     let mut total = 0;
     let mut state = Transcript {
-        session: turn.resume.clone(),
+        session: if turn.fork_session { None } else { turn.resume.clone() },
+        started: false,
+        cursor: None,
         messages: vec![],
         final_text: None,
         complete: false,
@@ -435,6 +499,11 @@ pub(crate) fn run(
         if closed {
             if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
                 if !status.success() {
+                    if historical_resume && !state.started
+                        && stderr_rx.recv_timeout(Duration::from_millis(100)) == Ok(true)
+                    {
+                        return Err(FORK_CURSOR_UNAVAILABLE.into());
+                    }
                     return Err(format!("Provider exited with {status}"));
                 }
                 break;
@@ -463,11 +532,20 @@ pub(crate) fn run(
     if !state.complete {
         return Err("Provider exited before completing the turn".into());
     }
+    let session_id = state.session.ok_or("Missing native session id")?;
+    let cursor = match turn.provider {
+        Provider::Claude => state.cursor,
+        Provider::Codex => started_at.zip(epoch_seconds()).zip(state.messages.last())
+            .and_then(|((started, finished), reply)| {
+                codex_fork::exec_cursor(turn, &session_id, reply, started, finished, active)
+            }),
+    };
     let text = state
         .final_text
         .unwrap_or_else(|| state.messages.join("\n\n"));
     Ok(Completed {
-        session_id: state.session.ok_or("Missing native session id")?,
+        session_id,
+        cursor,
         text,
         context_tokens: state.context_tokens,
     })
@@ -476,6 +554,34 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_cursor_uses_the_last_root_assistant_message() {
+        let session = "8d0dafab-45d3-45eb-abef-41b9e55d5ff9";
+        let cursor = "68baa075-b7d4-4689-866b-96bd51e570c3";
+        let mut state = Transcript {
+            session: Some(session.into()),
+            started: true,
+            cursor: None,
+            messages: Vec::new(),
+            final_text: None,
+            complete: false,
+            context_tokens: None,
+        };
+        for (uuid, parent_tool) in [
+            ("757295f0-9a23-4d4a-85f1-f12587f5ae0e", None),
+            (cursor, None),
+            ("a500df3a-adfc-4636-8341-062d033a8bcc", Some("tool")),
+        ] {
+            let row = serde_json::json!({
+                "type":"assistant", "uuid":uuid, "session_id":session,
+                "parent_tool_use_id":parent_tool, "message":{"id":"msg_not_the_cursor"}
+            });
+            state.record(Provider::Claude, row, &mut |_| Ok(())).unwrap();
+        }
+        assert_eq!(state.cursor.as_deref(), Some(cursor));
+    }
+
     #[test]
     fn real_process_start_resume_errors_and_process_tree_cancellation() {
         let dir = tempfile::tempdir().unwrap();
@@ -502,8 +608,11 @@ mod tests {
             runtime_mode: "approval-required".into(),
             prompt: "fixture first".into(),
             resume: None,
-            images: Vec::new(),
+            fork_session: false,
             delivery_scope: None,
+            skill_state_dir: None,
+            resume_cursor: None,
+            images: Vec::new(),
             preview: None,
         };
         for (provider, expected) in [

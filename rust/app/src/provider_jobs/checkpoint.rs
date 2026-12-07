@@ -1,0 +1,418 @@
+use super::*;
+use std::process::Command;
+
+pub(super) fn git(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    command
+}
+
+fn run(command: &mut Command) -> Result<Vec<u8>> {
+    let output = command.output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Git checkpoint operation failed: {}",
+            detail.trim().chars().take(500).collect::<String>()
+        )
+        .into());
+    }
+    Ok(output.stdout)
+}
+
+pub(super) fn root(cwd: &Path) -> Result<Option<PathBuf>> {
+    let output = match git(cwd).args(["rev-parse", "--show-toplevel"]).output() {
+        Ok(output) if output.status.success() => output,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let root = fs::canonicalize(String::from_utf8(output.stdout)?.trim())?;
+    Ok((fs::canonicalize(cwd)? == root).then_some(root))
+}
+
+fn snapshot(root: &Path) -> Result<String> {
+    let temp = tempfile::tempdir()?;
+    let index = temp.path().join("index");
+    let original = String::from_utf8(run(git(root).args(["rev-parse", "--git-path", "index"]))?)?;
+    let original = root.join(original.trim());
+    if original.is_file() {
+        fs::copy(original, &index)?;
+    }
+    let private_git = || {
+        let mut command = git(root);
+        command.env("GIT_INDEX_FILE", &index);
+        command
+    };
+    run(private_git().args(["-c", "core.splitIndex=false", "add", "-A", "--", "."]))?;
+    let tree = String::from_utf8(run(private_git().arg("write-tree"))?)?;
+    Ok(tree.trim().to_owned())
+}
+
+fn retain(root: &Path, name: &str, tree: &str) -> Result<()> {
+    run(git(root).args(["update-ref", name, tree]))?;
+    Ok(())
+}
+
+fn prepare_restore(root: &Path, reference: &str) -> Result<Option<tempfile::TempDir>> {
+    let target = String::from_utf8(run(git(root).args([
+        "rev-parse",
+        "--verify",
+        &format!("{reference}^{{tree}}"),
+    ]))?)?;
+    let current = snapshot(root)?;
+    let target = target.trim();
+    if current == target {
+        return Ok(None);
+    }
+    // Keep a recoverable copy even if Git or the server stops during application.
+    let backup = format!("refs/t3/orchestration-v2/restore-backups/{}", id());
+    retain(root, &backup, &current)?;
+    let temp = tempfile::tempdir()?;
+    let diff = temp.path().join("restore.patch");
+    let output = format!("--output={}", diff.display());
+    run(git(root).args([
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        &output,
+        &current,
+        target,
+        "--",
+    ]))?;
+    let files = run(git(root).args(["diff", "--raw", "--no-renames", &current, target, "--"]))?;
+    if String::from_utf8_lossy(&files).lines().any(|line| {
+        line.split_ascii_whitespace()
+            .take(2)
+            .any(|mode| mode.trim_start_matches(':') == "160000")
+    }) {
+        return Err("Restoring a submodule checkout requires the Node backend.".into());
+    }
+    run(git(root).args(["apply", "--check", "--"]).arg(&diff))?;
+    Ok(Some(temp))
+}
+
+fn require_isolated_worktree(tx: &Transaction, thread: &str, root: &Path) -> Result<()> {
+    let git_dir = run(git(root).args(["rev-parse", "--absolute-git-dir"]))?;
+    let common_dir =
+        run(git(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
+    let shared = || "File restore requires an isolated worktree. Rewind without restoring files if the workspace is shared.";
+    if git_dir == common_dir {
+        return Err(shared().into());
+    }
+    let mut query = tx.prepare(
+        "SELECT coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root)
+         FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+         WHERE t.thread_id<>?1 AND t.deleted_at IS NULL AND p.deleted_at IS NULL",
+    )?;
+    let paths = query.query_map([thread], |row| row.get::<_, String>(0))?;
+    for other in paths {
+        let other = PathBuf::from(other?);
+        match fs::canonicalize(&other) {
+            Ok(other) if root.starts_with(&other) || other.starts_with(root) => {
+                return Err(shared().into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct Capture {
+    root: PathBuf,
+    reference: String,
+}
+
+pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
+    let db = open(dir)?;
+    let workspace: String = db.query_row(
+        "SELECT coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root)
+         FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
+         JOIN projection_projects p ON p.project_id=j.project_id WHERE j.run_id=?1",
+        [rid], |row| row.get(0))?;
+    let Some(root) = root(Path::new(&workspace))? else {
+        return Ok(None);
+    };
+    if uuid::Uuid::parse_str(rid).is_err() {
+        return Err("Invalid native checkpoint run identifier".into());
+    }
+    let reference = format!("refs/t3/orchestration-v2/checkpoints/rust/{rid}");
+    let tree = snapshot(&root)?;
+    let commit = String::from_utf8(run(git(&root).args([
+        "-c",
+        "user.name=T3 Code",
+        "-c",
+        "user.email=checkpoint@t3.local",
+        "-c",
+        "commit.gpgsign=false",
+        "commit-tree",
+        &tree,
+        "-m",
+        "T3 Code checkpoint",
+    ]))?)?;
+    retain(&root, &reference, commit.trim())?;
+    Ok(Some(Capture { root, reference }))
+}
+
+pub(super) fn record_boundary(tx: &Transaction, rid: &str, turn: &provider_run::Completed) -> Result<()> {
+    if let Some(cursor) = &turn.cursor {
+        tx.execute(
+            "INSERT INTO native_provider_boundaries(run_id,session,cursor) VALUES (?1,?2,?3)",
+            params![rid, turn.session_id, cursor],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn record(tx: &Transaction, rid: &str, capture: &Capture, at: &str) -> Result<()> {
+    let (tid, ordinal): (String, i64) = tx.query_row(
+        "SELECT thread_id,ordinal FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [rid],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let scope = format!("rust-checkpoint-scope:{tid}");
+    let node = format!("node:{rid}");
+    let scope_value = json!({"id":scope,"threadId":tid,"runId":null,"nodeId":node,"parentScopeId":null,
+        "providerThreadId":null,"kind":"root_run","ordinalWithinParent":0,"advancesAppRunCount":true,
+        "cwd":capture.root,"createdAt":at});
+    let created = tx.execute(
+        "INSERT OR IGNORE INTO orchestration_v2_projection_checkpoint_scopes
+         (scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
+         VALUES (?1,?2,?3,'root_run',0,1,?4,?5)", params![scope,tid,node,at,scope_value.to_string()])?;
+    if created > 0 {
+        projection::event(
+            tx,
+            &tid,
+            Some(rid),
+            "checkpoint-scope.created",
+            &scope_value,
+            at,
+        )?;
+    }
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT c.checkpoint_id FROM orchestration_v2_projection_checkpoints c
+         JOIN orchestration_v2_projection_runs r ON r.run_id=c.run_id
+         WHERE c.scope_id=?1 AND c.app_run_ordinal<?2 AND c.status='ready' AND r.status='completed'
+         ORDER BY c.app_run_ordinal DESC LIMIT 1",
+            params![scope, ordinal],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let checkpoint = format!("rust-checkpoint:{rid}");
+    let payload = json!({"id":checkpoint,"threadId":tid,"scopeId":scope,"runId":rid,"nodeId":node,
+        "parentCheckpointId":previous,"ordinalWithinScope":ordinal,"appRunOrdinal":ordinal,
+        "ref":capture.reference,"status":"ready","files":[],"capturedAt":at});
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_checkpoints
+         (checkpoint_id,thread_id,scope_id,run_id,node_id,parent_checkpoint_id,ordinal_within_scope,
+          app_run_ordinal,status,captured_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?7,'ready',?8,?9)",
+        params![
+            checkpoint,
+            tid,
+            scope,
+            rid,
+            node,
+            previous,
+            ordinal,
+            at,
+            payload.to_string()
+        ],
+    )?;
+    tx.execute("UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.checkpointId',?2)
+        WHERE run_id=?1",params![rid,checkpoint])?;
+    projection::event(tx, &tid, Some(rid), "checkpoint.captured", &payload, at)?;
+    let position: i64 = tx.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
+        [&tid], |row| row.get(0))?;
+    let item = format!("item:{checkpoint}");
+    let turn_item = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":null,
+        "providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":position,"status":"completed",
+        "title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"checkpoint",
+        "scopeId":scope,"checkpointId":checkpoint,"files":[]});
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items
+         (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,'checkpoint','completed',?6,?7)",
+        params![item, tid, rid, node, position, at, turn_item.to_string()],
+    )?;
+    projection::event(tx, &tid, Some(rid), "turn-item.updated", &turn_item, at)
+}
+
+pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
+    let field = |name: &str| {
+        input[name]
+            .as_str()
+            .filter(|value| valid_browser_id(value))
+            .ok_or("Invalid checkpoint command")
+    };
+    let (thread, scope, checkpoint, command) = (
+        field("threadId")?,
+        field("scopeId")?,
+        field("checkpointId")?,
+        field("commandId")?,
+    );
+    let restore_files = match input.get("restoreFiles") {
+        Some(value) => value.as_bool().ok_or("Invalid restoreFiles option")?,
+        None => true,
+    };
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    let key = serde_json::to_string(&("browser.dispatch", command))?;
+    if let Some(result) = request_receipt(&tx, &key, input)? {
+        return Ok(result);
+    }
+    let (project,workspace,captured,reference,ordinal,run_id): (String,String,String,String,i64,Option<String>) = tx.query_row(
+        "SELECT t.project_id,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
+                json_extract(s.payload_json,'$.cwd'),json_extract(c.payload_json,'$.ref'),c.app_run_ordinal,c.run_id
+         FROM orchestration_v2_projection_checkpoints c
+         JOIN orchestration_v2_projection_checkpoint_scopes s ON s.scope_id=c.scope_id AND s.thread_id=c.thread_id
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=c.thread_id
+         JOIN projection_projects p ON p.project_id=t.project_id
+         WHERE c.thread_id=?1 AND c.scope_id=?2 AND c.checkpoint_id=?3 AND c.status='ready'
+           AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.run_id=c.run_id AND r.status='rolled_back')
+           AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL",
+        params![thread,scope,checkpoint], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))
+        .optional()?.ok_or("Checkpoint is not available for this thread")?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE project_id=?1 AND state IN ('queued','running'))",
+        [&project], |row| row.get::<_,bool>(0))? {
+        return Err("Finish active project runs and clear their queues before restoring a checkpoint.".into());
+    }
+    let files = if restore_files {
+        let root =
+            root(Path::new(&workspace))?.ok_or("Checkpoint workspace is no longer a Git root")?;
+        if root != fs::canonicalize(captured)?
+            || !reference.starts_with("refs/t3/orchestration-v2/checkpoints/")
+            || git(&root)
+                .args(["check-ref-format", &reference])
+                .status()?
+                .success()
+                == false
+        {
+            return Err("Checkpoint workspace or reference changed".into());
+        }
+        require_isolated_worktree(&tx, thread, &root)?;
+        prepare_restore(&root, &reference)?.map(|patch| (root, patch))
+    } else {
+        None
+    };
+    let at = now();
+    let mut query = tx.prepare(
+        "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND ordinal>?2
+         AND status IN ('completed','failed','interrupted','cancelled') ORDER BY ordinal",
+    )?;
+    let newer = query
+        .query_map(params![thread, ordinal], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    let codex_rewound = !newer.is_empty()
+        && rewind_conversation(&tx, dir, thread, Path::new(&workspace), run_id.as_deref())?;
+    let mut restore_error = None;
+    if let Some((root, patch)) = files {
+        if let Err(error) = run(
+            git(&root).args(["apply", "--binary", "--"]).arg(patch.path().join("restore.patch")),
+        ) {
+            if !codex_rewound {
+                return Err(error);
+            }
+            restore_error = Some(error);
+        }
+    }
+    for rid in &newer {
+        projection::rollback_run(&tx, rid, &at)?;
+    }
+    if let Some(error) = restore_error {
+        // Codex already discarded those turns. Keep the projection aligned and allow retrying files.
+        tx.commit()?;
+        return Err(format!("Conversation rolled back; files could not be restored: {error}").into());
+    }
+    let result = command_result(&tx, thread)?;
+    save_receipt(&tx, &key, input, &result)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn rewind_conversation(
+    tx: &Transaction,
+    dir: &Path,
+    thread: &str,
+    workspace: &Path,
+    run: Option<&str>,
+) -> Result<bool> {
+    let boundary: Option<(String, String, String)> = tx.query_row(
+        "SELECT b.session,b.cursor,owner.instance
+         FROM native_provider_boundaries b
+         JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
+         JOIN native_provider_threads n ON n.thread_id=r.thread_id AND n.native_session=b.session
+         JOIN native_provider_owner owner ON owner.thread_id=n.thread_id AND owner.instance=r.provider_instance_id
+         WHERE r.thread_id=?1 AND b.run_id=?2",
+        params![thread, run],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [thread])?;
+    tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [thread])?;
+    if let Some((session, cursor, instance)) = boundary {
+        let (provider, executable) = driver(&settings(dir)?, &instance)?;
+        match provider {
+            Provider::Codex => {
+                if crate::policy_cli::installed_policy()?.is_some() {
+                    return Err("Managed provider execution is unavailable".into());
+                }
+                provider_run::rewind_codex(&executable, workspace, &session, &cursor)?;
+                return Ok(true);
+            }
+            Provider::Claude => {
+                // Claude retains the transcript and opens a new branch on the next same-session resume.
+                tx.execute(
+                    "INSERT INTO native_provider_resume_cursors(thread_id,session,cursor) VALUES (?1,?2,?3)",
+                    params![thread, session, cursor],
+                )?;
+            }
+        }
+    } else {
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_a_checkpoint_and_preserves_staging_and_ignored_files() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        run(git(path).arg("init")).unwrap();
+        fs::write(path.join(".gitignore"), "ignored\n").unwrap();
+        fs::write(path.join("marker"), "first\n").unwrap();
+        let saved = snapshot(path).unwrap();
+        let reference = "refs/t3/orchestration-v2/checkpoints/rust/test";
+        retain(path, reference, &saved).unwrap();
+        fs::write(path.join("marker"), "second\n").unwrap();
+        run(git(path).args(["add", "marker"])).unwrap();
+        let index = run(git(path).args(["ls-files", "--stage"])).unwrap();
+        fs::write(path.join("added"), "new\n").unwrap();
+        fs::write(path.join("ignored"), "keep\n").unwrap();
+        let patch = prepare_restore(path, reference).unwrap().unwrap();
+        run(git(path).args(["apply", "--binary", "--"]).arg(patch.path().join("restore.patch"))).unwrap();
+        assert_eq!(fs::read_to_string(path.join("marker")).unwrap(), "first\n");
+        assert!(!path.join("added").exists());
+        assert_eq!(fs::read_to_string(path.join("ignored")).unwrap(), "keep\n");
+        assert_eq!(run(git(path).args(["ls-files", "--stage"])).unwrap(), index);
+    }
+}

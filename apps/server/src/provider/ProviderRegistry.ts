@@ -84,10 +84,10 @@ export class ProviderRegistry extends Context.Service<
      */
     readonly rebuildMissingAndRefresh: Effect.Effect<ReadonlyArray<ServerProvider>>;
 
-    /** Rebuilds and refreshes only the instances that read a secret, with the value the caller just read. */
+    /** Updates only instances using a reference. Without a supplied value, reads it again. */
     readonly applySecretAndRefresh: (
       reference: SecretReference,
-      value: string,
+      value?: string,
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     /** Only refreshed instances can verify an update; the published list still includes every row. */
@@ -959,7 +959,7 @@ export const layer = Layer.effect(
 
     const applySecretAndRefresh = Effect.fn("applySecretAndRefresh")(function* (
       reference: SecretReference,
-      value: string,
+      value?: string,
     ) {
       const instanceIds = yield* instanceRegistryMutator.applySecret(reference, value);
       yield* Effect.forEach(instanceIds, refreshInstance, { discard: true });
@@ -1571,7 +1571,7 @@ export const layer = Layer.effect(
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
         Effect.catchCause(recoverRefreshFailure),
       ),
-      applySecretAndRefresh: (reference: SecretReference, value: string) =>
+      applySecretAndRefresh: (reference: SecretReference, value?: string) =>
         applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshWorkspaceSnapshot: (input) =>
         refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),

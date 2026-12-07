@@ -6,6 +6,26 @@ use axum::extract::{
 mod subscriptions;
 mod update;
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[serde(untagged)]
+enum RpcId {
+    Text(String),
+    Unsigned(u64),
+    Signed(i64),
+}
+
+impl RpcId {
+    fn parse(value: &Value) -> Option<Self> {
+        if let Some(text) = value.as_str() {
+            Some(Self::Text(text.to_owned()))
+        } else if let Some(number) = value.as_u64() {
+            Some(Self::Unsigned(number))
+        } else {
+            value.as_i64().map(Self::Signed)
+        }
+    }
+}
+
 pub(super) async fn upgrade(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
@@ -52,7 +72,7 @@ pub(super) async fn upgrade(
         })
 }
 
-fn exit(id: &str, result: Option<Value>) -> Value {
+fn exit(id: &RpcId, result: Option<Value>) -> Value {
     let exit = match result {
         Some(v) => json!({"_tag":"Success","value":v}),
         None => {
@@ -62,15 +82,15 @@ fn exit(id: &str, result: Option<Value>) -> Value {
     json!({"_tag":"Exit","requestId":id,"exit":exit})
 }
 
-fn failure(id: &str, error: Value) -> Value {
+fn failure(id: &RpcId, error: Value) -> Value {
     json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]}})
 }
 
-fn read_denied(id: &str) -> Value {
+fn read_denied(id: &RpcId) -> Value {
     scope_denied(id, READ_SCOPE)
 }
 
-fn scope_denied(id: &str, scope: &str) -> Value {
+fn scope_denied(id: &RpcId, scope: &str) -> Value {
     failure(id, json!({
         "_tag":"EnvironmentAuthorizationError",
         "message":format!("The authenticated token is missing required scope: {scope}."),
@@ -78,7 +98,7 @@ fn scope_denied(id: &str, scope: &str) -> Value {
     }))
 }
 
-fn missing_thread(id: &str, thread_id: &str) -> Value {
+fn missing_thread(id: &RpcId, thread_id: &str) -> Value {
     failure(id, json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread_id,
         "message":format!("Failed to load orchestration V2 thread {thread_id}")}))
 }
@@ -87,7 +107,7 @@ fn thread_id(input: &Value) -> Option<&str> {
     input["payload"]["threadId"].as_str().filter(|id| !id.is_empty() && *id == id.trim())
 }
 
-fn launch_thread(authority: &auth::Authority, session: &str, id: &str, payload: &Value) -> Value {
+fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
     for scope in [OPERATE_SCOPE, READ_SCOPE] {
         if !authority.has_scope(session, scope) {
             return scope_denied(id, scope);
@@ -126,7 +146,7 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &str, payload: 
     }
 }
 
-fn dispatch_command(authority: &auth::Authority, session: &str, id: &str, payload: &Value) -> Value {
+fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
@@ -148,7 +168,7 @@ fn dispatch_command(authority: &auth::Authority, session: &str, id: &str, payloa
     }
 }
 
-fn workflow_read(authority: &auth::Authority, sid: &str, id: &str, input: &Value) -> Value {
+fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Value) -> Value {
     if !authority.has_scope(sid, READ_SCOPE) {
         return read_denied(id);
     }
@@ -180,7 +200,7 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &str, input: &Value
     }
 }
 struct Pending {
-    id: String,
+    id: RpcId,
     canceled: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<Option<Value>>,
 }
@@ -191,19 +211,7 @@ impl Drop for Pending {
     }
 }
 static MODEL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-fn request_key(id: &Value) -> Option<String> {
-    // The socket accepts both Effect's numeric IDs and older string IDs.
-    (id.is_number() || id.is_string()).then(|| id.to_string())
-}
-
-fn reply_frame(mut reply: Value) -> Message {
-    if let Some(id) = reply.get_mut("requestId")
-        && let Some(original) = id
-            .as_str()
-            .and_then(|key| serde_json::from_str::<Value>(key).ok())
-    {
-        *id = original;
-    }
+fn reply_frame(reply: Value) -> Message {
     Message::Text(reply.to_string().into())
 }
 
@@ -255,16 +263,18 @@ async fn process(
         let output = match input["_tag"].as_str() {
             Some("Ping") => json!({"_tag":"Pong"}),
             Some("Interrupt") => {
-                let key = request_key(&input["requestId"]);
-                if let Some(reply) = key.as_deref().and_then(|id| streams.interrupt(id)) {
-                    if socket.send(reply_frame(reply)).await.is_err() {break}
+                let Some(id) = RpcId::parse(&input["requestId"]) else {
+                    continue;
+                };
+                if let Some(reply) = streams.interrupt(&id) {
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
                 }
                 if let Some(p) = &pending
-                    && key.as_ref() == Some(&p.id)
+                    && p.id == id
                 {
                     p.canceled.store(true, std::sync::atomic::Ordering::Release);
                 }
-                if updating.as_ref().is_some_and(|update| key.as_ref() == Some(&update.id)) {
+                if updating.as_ref().is_some_and(|update| update.id == id) {
                     // Dropping the subscription leaves the accepted update running.
                     let update = updating.take().unwrap();
                     let reply = json!({"_tag":"Exit","requestId":update.id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
@@ -273,25 +283,25 @@ async fn process(
                 continue;
             }
             Some("Ack") => {
-                if let Some(id) = request_key(&input["requestId"]).as_deref() {
-                    streams.ack(id);
+                if let Some(id) = RpcId::parse(&input["requestId"]) {
+                    streams.ack(&id);
                     if let Some(update) = &mut updating
                         && update.id == id && update.acknowledge()
                     {
                         updating = None;
-                        let reply = exit(id, Some(Value::Null));
-                        if socket.send(reply_frame(reply)).await.is_err() {break}
+                        let reply = exit(&id, Some(Value::Null));
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
                     }
                 }
                 continue;
             }
             Some("Request") => {
-                let Some(key) = request_key(&input["id"]) else {
+                let Some(id) = RpcId::parse(&input["id"]) else {
                     break;
                 };
-                let id = key.as_str();
-                if streams.contains(id) || pending.as_ref().is_some_and(|p| p.id == id)
-                    || updating.as_ref().is_some_and(|update| update.id == id)
+                let id = &id;
+                if streams.contains(id) || pending.as_ref().is_some_and(|p| &p.id == id)
+                    || updating.as_ref().is_some_and(|update| &update.id == id)
                 {
                     break;
                 }
@@ -314,7 +324,7 @@ async fn process(
                         permitted().then_some(value)
                     });
                     pending = Some(Pending {
-                        id: id.into(),
+                        id: id.clone(),
                         canceled,
                         task,
                     });

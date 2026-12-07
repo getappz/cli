@@ -10,7 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 const PAGE_ITEMS: usize = 75;
 const LOCAL_ITEMS: &str = "FROM orchestration_v2_projection_turn_items i
-    WHERE i.thread_id=?1 AND i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','reasoning')";
+    WHERE i.thread_id=?1 AND i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','reasoning','checkpoint')";
 const VISIBLE_RUN: &str = "AND NOT EXISTS (
     SELECT 1 FROM orchestration_v2_projection_runs r
     WHERE r.run_id=i.run_id AND r.thread_id=i.thread_id
@@ -218,12 +218,12 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    pub(super) fn read(
+    pub(super) fn read<K: Clone + Ord>(
         &mut self,
         dir: &Path,
         active: &BTreeSet<Selection>,
-        requested: &BTreeMap<String, (Selection, Option<u64>)>,
-    ) -> Result<BTreeMap<String, Option<Update>>> {
+        requested: &BTreeMap<K, (Selection, Option<u64>)>,
+    ) -> Result<BTreeMap<K, Option<Update>>> {
         self.snapshots.retain(|id, _| active.contains(id));
         if requested.is_empty() {
             return Ok(BTreeMap::new());
@@ -356,6 +356,8 @@ fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
         ),
         ("plans", "plans", "rowid"),
         ("contextHandoffs", "context_handoffs", "updated_at, context_handoff_id"),
+        ("checkpointScopes", "checkpoint_scopes", "created_at, scope_id"),
+        ("checkpoints", "checkpoints", "captured_at, checkpoint_id"),
     ] {
         let sql = format!(
             "SELECT payload_json FROM orchestration_v2_projection_{table} WHERE thread_id=?1 ORDER BY {order}"

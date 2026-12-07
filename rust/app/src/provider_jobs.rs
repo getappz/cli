@@ -18,6 +18,7 @@ use std::{
 };
 mod catalog;
 mod control;
+mod checkpoint;
 mod edit;
 mod fork;
 mod handoff;
@@ -27,6 +28,7 @@ mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
+mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Nothing was created, so the client may retry with a new thread id.
@@ -122,6 +124,7 @@ struct BrowserIds<'a> {
     command_id: &'a str,
     input: &'a Value,
     title_seed: Option<&'a str>,
+    worktree: Option<(&'a Path, &'a str)>,
 }
 
 pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
@@ -141,6 +144,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         runtime_mode: String,
         interaction_mode: String,
         workspace_strategy: Value,
+        design: Option<bool>,
         initial_message: Option<Message>,
     }
 
@@ -171,6 +175,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         command_id: &launch.command_id,
         input,
         title_seed: None,
+        worktree: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
         .into_iter()
@@ -182,7 +187,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
     }
     let args = json!({"projectId":launch.project_id,"title":launch.title,
         "modelSelection":launch.model_selection,"runtimeMode":launch.runtime_mode,
-        "interactionMode":launch.interaction_mode,"message":message.map(|message| &message.text)});
+        "interactionMode":launch.interaction_mode,"design":launch.design,"message":message.map(|message| &message.text)});
     submit_browser(dir, "t3_thread_launch", &args, &browser, authorized)
 }
 
@@ -199,6 +204,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if input["type"] == "thread.fork" {
         return fork::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "checkpoint.rollback" {
+        return checkpoint::rollback(dir, input, authorized);
     }
     if input["type"] == "thread.model-selection.set" {
         return select_model(dir, input, authorized);
@@ -220,8 +228,10 @@ pub(crate) fn dispatch_browser_command(
         attachments: Vec<Value>,
         title_seed: Option<String>,
         model_selection: Option<Value>,
+        design: Option<bool>,
         delivery_intent: Option<String>,
         dispatch_mode: Value,
+        manual_continuation_of_run_id: Option<String>,
     }
 
     let command: Dispatch = serde_json::from_value(input.clone())?;
@@ -250,6 +260,14 @@ pub(crate) fn dispatch_browser_command(
     } else {
         return Err("Only starting a turn or queueing a message is supported".into());
     };
+    if let Some(stopped_run) = &command.manual_continuation_of_run_id {
+        if mode != "auto" || !command.attachments.is_empty() {
+            return Err("Resume the queue without attachments after an aborted rebase.".into());
+        }
+        return control::resume_after_rebase_abort(
+            dir, input, &command.command_id, &command.thread_id, stopped_run, authorized,
+        );
+    }
     let browser = BrowserIds {
         thread: None,
         message: Some(&command.message_id),
@@ -259,9 +277,104 @@ pub(crate) fn dispatch_browser_command(
         command_id: &command.command_id,
         input,
         title_seed: command.title_seed.as_deref().map(str::trim).filter(|seed| !seed.is_empty()),
+        worktree: None,
     };
-    let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode});
+    let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode,"design":command.design});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
+}
+
+pub(crate) fn project_submission(
+    tx: &Transaction, dir: &Path, args: &Value, key: &str, thread: &str,
+    launch: bool, workspace: Option<(&Path, &str, &str)>,
+) -> Result<Value> {
+    let tool = if launch { "t3_thread_launch" } else { "t3_thread_send" };
+    let browser = BrowserIds {
+        thread: launch.then_some(thread),
+        message: None,
+        attachments: &[],
+        model_selection: None,
+        source: "mcp",
+        command_id: key,
+        input: args,
+        title_seed: None,
+        worktree: workspace.map(|(path, branch, _)| (path, branch)),
+    };
+    let scopes = ["orchestration:operate".into()];
+    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser))? {
+        PreparedSubmission::Replay(result) => return Ok(result),
+        PreparedSubmission::New(_) => (),
+    }
+    if let Some((path, branch, base)) = workspace {
+        let root: String = tx.query_row("SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [args["projectId"].as_str()], |row| row.get(0))?;
+        create_project_worktree(Path::new(&root), path, branch, base)?;
+    }
+    submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
+        &mut ClaimedAttachments::default())
+}
+
+pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
+    let (_, executable) = driver(&settings(dir)?, instance)?;
+    provider_run::binary(&executable)?;
+    Ok(())
+}
+
+pub(crate) fn project_launch_receipt(db: &Connection, key: &str, args: &Value) -> Result<Option<Value>> {
+    request_receipt(db, &browser_request_key(true, key)?, args)
+}
+
+pub(crate) fn project_worktree_base(root: &Path) -> Result<String> {
+    checkpoint::root(root)?.ok_or("Project workspace must be a Git checkout root")?;
+    git_project_value(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+fn git_project_value(root: &Path, args: &[&str]) -> Result<String> {
+    let output = checkpoint::git(root).args(args).output()?;
+    if !output.status.success() {
+        return Err("Could not resolve the project worktree".into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn create_project_worktree(root: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    if !path.try_exists()? {
+        fs::create_dir_all(path.parent().ok_or("Missing worktree parent")?)?;
+        let mut checkout = checkpoint::git(root);
+        checkout
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-track", "-b", branch])
+            .arg(path).arg(base);
+        let mut checkout = provider_run::Tree::new(&mut checkout)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(status) = checkout.try_wait()? {
+                if !status.success() {
+                    return Err("Could not create the project worker worktree".into());
+                }
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Project worker worktree creation timed out".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let common = |cwd: &Path| -> Result<PathBuf> {
+        Ok(fs::canonicalize(git_project_value(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?)?)
+    };
+    if common(root)? != common(path)?
+        || git_project_value(path, &["symbolic-ref", "--short", "HEAD"])? != branch
+        || git_project_value(path, &["rev-parse", "HEAD"])? != base
+        || !git_project_value(path, &["status", "--porcelain", "--untracked-files=no"])?.is_empty()
+    {
+        return Err("Project worker worktree does not match its launch intent".into());
+    }
+    let pinned_base = format!("branch.{branch}.t3-project-base");
+    git_project_value(path, &["config", "--local", &pinned_base, base])?;
+    Ok(())
 }
 
 fn valid_browser_id(id: &str) -> bool {
@@ -325,6 +438,11 @@ fn request_receipt(db: &Connection, key: &str, input: &Value) -> Result<Option<V
         return Err("Client request id was reused with different arguments".into());
     }
     Ok(Some(serde_json::from_str(&result)?))
+}
+
+fn browser_request_key(launch: bool, command_id: &str) -> Result<String> {
+    let operation = if launch { "browser.launch" } else { "browser.dispatch" };
+    Ok(serde_json::to_string(&(operation, command_id))?)
 }
 
 fn save_receipt(tx: &Transaction, key: &str, input: &Value, result: &Value) -> Result<()> {
@@ -422,7 +540,7 @@ fn prepare_submission(
         if v.is_null() {
             continue;
         }
-        let supported = matches!(k.as_str(), "message" | "clientRequestId" | "environmentId")
+        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId")
             || (launch
                 && matches!(
                     k.as_str(),
@@ -437,6 +555,9 @@ fn prepare_submission(
         if !supported {
             return Err(format!("Standalone provider execution does not support {k}").into());
         }
+    }
+    if !args["design"].is_null() && !args["design"].is_boolean() {
+        return Err("design must be a boolean".into());
     }
     if args["environmentId"].as_str().is_some_and(|s| {
         s != "local"
@@ -480,8 +601,7 @@ fn prepare_submission(
         .ok_or("Missing project or thread id")?;
     let receipt_input = browser.map_or(args, |browser| browser.input);
     let request_key = if let Some(browser) = browser {
-        let operation = if launch { "browser.launch" } else { "browser.dispatch" };
-        Some(serde_json::to_string(&(operation, browser.command_id))?)
+        Some(browser_request_key(launch, browser.command_id)?)
     } else {
         args["clientRequestId"]
             .as_str()
@@ -612,7 +732,7 @@ fn submit_tx(
     let at = now();
     if let Some(title) = &title {
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
-            browser.map_or("mcp", |b| b.source), &at)?;
+            browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.worktree), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);
@@ -635,6 +755,12 @@ fn submit_tx(
         projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
         projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,text])?;
+        if args["design"] == true && !text.trim_start().starts_with('/') {
+            let selected = crate::design::selection(dir, &project)?
+                .ok_or("Select a design system for this project before sending a design turn.")?;
+            tx.execute("INSERT INTO native_provider_design(run_id,selection) VALUES (?1,?2)",
+                params![rid, serde_json::to_string(&selected)?])?;
+        }
         out["runId"] = rid.into();
         out["status"] = status.into();
         if title.is_none() {

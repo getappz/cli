@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../server/dist/": null,
+      "../../rust/app/target/release/t3.exe": "standalone-rust/t3.exe",
+      "../web/dist/": "standalone-rust/client/"
+    }
+  }
+}

@@ -5,12 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod replay;
+mod wire;
+use wire::items as wire_items;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const PAGE_ITEMS: usize = 75;
 const LOCAL_ITEMS: &str = "FROM orchestration_v2_projection_turn_items i
-    WHERE i.thread_id=?1 AND i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','reasoning','checkpoint')";
+    WHERE i.thread_id=?1 AND i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','reasoning','checkpoint',
+      'command_execution','file_change','dynamic_tool','web_search','todo_list','file_search')";
 const VISIBLE_RUN: &str = "AND NOT EXISTS (
     SELECT 1 FROM orchestration_v2_projection_runs r
     WHERE r.run_id=i.run_id AND r.thread_id=i.thread_id
@@ -134,12 +137,13 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
             "SELECT {ITEM_PAYLOAD} {LOCAL_ITEMS}
          AND (i.ordinal, i.turn_item_id) <= (?3, ?2)
          AND (?4 OR i.turn_item_id <> ?2)
-         AND (NOT ?5 OR i.type <> 'reasoning') {VISIBLE_RUN}
+         AND (NOT ?5 OR i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','checkpoint')) {VISIBLE_RUN}
          ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT ?6"
         ),
     )
     .map_err(|_| internal)?;
     tx.commit().map_err(|_| internal)?;
+    let items = wire_items(items);
     let rows: Vec<_> = items
         .iter()
         .rev()
@@ -188,6 +192,11 @@ fn recent_page(rows: &[Value], id: &str, sequence: u64) -> (Vec<Value>, Option<S
         })
         .collect();
     (items, cursor)
+}
+
+/// `orchestration.getTurnItem`.
+pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
+    wire::get(&shell::open(dir)?, thread, item)
 }
 
 pub(super) fn snapshot(dir: &Path, id: &str, bounded: bool) -> Result<Option<Value>> {
@@ -309,6 +318,7 @@ fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
                       ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT ?2"
             ),
         )?;
+        let newest = wire_items(newest);
         let rows: Vec<_> = newest
             .iter()
             .rev()
@@ -392,6 +402,7 @@ fn full_timeline(
         [id],
         &format!("SELECT {ITEM_PAYLOAD} {LOCAL_ITEMS} ORDER BY i.ordinal, i.turn_item_id"),
     )?;
+    let items = wire_items(items);
     let hidden_runs: BTreeSet<_> = runs
         .iter()
         .filter(|r| {

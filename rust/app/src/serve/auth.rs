@@ -736,10 +736,11 @@ impl Authority {
         &self,
         token: &str,
         payload: Value,
+        blockers: &mut Vec<String>,
     ) -> std::result::Result<Value, StatusCode> {
         let mut db = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let reference = crate::project_coordination::is_reference_link(&payload);
-        let read = reference || crate::project_coordination::is_overview(&payload)
+        let read = reference || crate::project_coordination::is_summary(&payload)
             || crate::project_coordination::linked::is_transcript(&payload);
         let linked = crate::project_coordination::linked::handles(&payload);
         let behavior = if read || linked {
@@ -759,9 +760,9 @@ impl Authority {
         }
         if linked {
             tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            return crate::project_coordination::linked::home(self.dir(), payload);
+            return crate::project_coordination::linked::home(self.dir(), payload, blockers);
         }
-        let result = crate::project_coordination::apply(self.dir(), &tx, payload)?;
+        let result = crate::project_coordination::apply(self.dir(), &tx, payload, blockers)?;
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if reference {
             let claims = self.verify(token, "session").map_err(|_| StatusCode::UNAUTHORIZED)?;

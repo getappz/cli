@@ -26,6 +26,7 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 mod development;
 mod models;
+pub(crate) mod preview;
 mod rpc_config;
 mod shell;
 mod socket;
@@ -191,6 +192,7 @@ struct Ready {
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
+    preview: Option<Arc<preview::Preview>>,
 }
 mod trial;
 type Shared = Arc<OnceLock<Ready>>;
@@ -285,6 +287,12 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             else {
                 return rejection(&request);
             };
+            if token.starts_with(preview::TOKEN_PREFIX) {
+                if !headers.contains_key(header::ORIGIN) && let Some(preview) = &ready.preview {
+                    return preview.handle(&token, request).await;
+                }
+                return rejection(&request);
+            }
             let a = authority.clone();
             let Ok(Some(mut principal)) =
                 tokio::task::spawn_blocking(move || a.mcp_principal(&token).ok()).await
@@ -374,10 +382,30 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
+            if path == crate::project_coordination::PATH {
+                return match tokio::task::spawn_blocking(move || {
+                    let mut blockers = Vec::new();
+                    a.coordinate_project(&token, payload, &mut blockers)
+                        .map_err(|status| (status, blockers))
+                })
+                .await
+                {
+                    Ok(Ok(value)) => Json(value).into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
+                    Ok(Err((StatusCode::FAILED_DEPENDENCY, blockers))) if !blockers.is_empty() => (
+                        StatusCode::FAILED_DEPENDENCY,
+                        Json(json!({
+                            "error": "Complete the task prerequisites before launching.",
+                            "blockedBy": blockers,
+                        })),
+                    ).into_response(),
+                    Ok(Err((status, _))) => status.into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             return match tokio::task::spawn_blocking(move || {
                 match path.as_str() {
                     "/api/projects/mutate" => a.mutate_project(&token, &payload),
-                    crate::project_coordination::PATH => a.coordinate_project(&token, payload),
                     crate::project_coordination::linked::PATH => {
                         let principal = a.mcp_principal(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
                         crate::project_coordination::linked::peer(a.dir(), &principal, payload)
@@ -812,6 +840,7 @@ async fn run(config: Config) -> Result<()> {
             tokio::select! {
                 () = shutdown() => {},
                 () = crate::service_update::shutdown_requested() => {},
+                () = crate::launcher_watch::lost() => {},
             }
             let _ = stop_notice.send(());
         });
@@ -861,8 +890,15 @@ async fn run(config: Config) -> Result<()> {
             descriptor["capabilities"]["serverSelfUpdateProgress"] = true.into();
         }
     }
+    let preview = if local_pairing {
+        preview::Preview::configured(&dir, &origin)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
     let provider_workers = if local_pairing {
-        Some(crate::provider_jobs::prepare(&dir)?)
+        Some(crate::provider_jobs::prepare(&dir, preview.clone())?)
     } else {
         None
     };
@@ -884,7 +920,7 @@ async fn run(config: Config) -> Result<()> {
         &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
     )?;
     tmp.as_file_mut().flush()?;
-    let rpc_config = Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"])?);
+    let rpc_config = Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"], local_pairing)?);
     let client = assets();
     let cwd = env::current_dir()?;
     if let Some(trial) = trial {
@@ -924,6 +960,7 @@ async fn run(config: Config) -> Result<()> {
         client,
         development,
         authority,
+        preview,
     };
     tmp.persist(&state)?;
     let _published = Published(state);

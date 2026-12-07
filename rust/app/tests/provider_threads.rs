@@ -137,7 +137,8 @@ fn original_turn_resumes_after_resolving_a_rebase_conflict() {
                  WHERE stream_id=?1 AND event_type='run.updated'
                    AND json_extract(payload_json,'$.status')='running'
                    AND json_extract(payload_json,'$.id') IN (?2,?3)
-                 ORDER BY sequence"
+                 -- A run reports running again once its provider attempt starts; count each start once.
+                 GROUP BY json_extract(payload_json,'$.id') ORDER BY min(sequence)"
             ).unwrap().query_map(params![tid, queued, later], |row| row.get::<_, String>(0))
                 .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
             assert_eq!(starts, [queued, later]);
@@ -402,7 +403,8 @@ fn native_turns_expose_the_same_skill_library_on_launch_and_resume() {
                 if let Some((key, value)) = pair[1].strip_prefix("mcp_servers.")
                     .and_then(|arg| arg.split_once('='))
                 {
-                    let (server, field) = key.split_once('.').unwrap();
+                    // Whole-table servers (`mcp_servers.t3-preview={...}`, used by Preview) are not skills.
+                    let Some((server, field)) = key.split_once('.') else { continue };
                     servers[server][field] = serde_json::from_str::<Value>(value).unwrap();
                 }
             }
@@ -493,6 +495,307 @@ fn claude_session_that_cannot_be_resumed_is_not_asked_for_again(){
     wait(&db,&send("fixture lost session"),"completed");
     let error:String=db.query_row("SELECT error FROM native_provider_jobs WHERE run_id=?1",[&lost],|r|r.get(0)).unwrap();
     assert!(error.contains("starts a new session without the earlier conversation"),"{error}");
+}
+
+#[test]
+fn restart_cancels_runs_left_running_by_another_server(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let first=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture first","--json"])).unwrap();
+    let rid=start["runId"].as_str().unwrap();wait(&db,rid,"completed");
+    drop(first);
+    // The old Node server owned this run, so the Rust server has no job for it.
+    // Node names the root node `node:run:<id>:root`, and the run may wait on an approval.
+    let item=json!({"id":"item:node-command","type":"command_execution","status":"running"}).to_string();
+    let request=json!({"id":"request:node","kind":"approval","status":"pending","responseCapability":{"type":"live"}}).to_string();
+    db.execute_batch(&format!(
+        "UPDATE orchestration_v2_projection_runs SET status='running',completed_at=NULL,
+           payload_json=json_set(payload_json,'$.status','running','$.completedAt',NULL,'$.rootNodeId','node:run:{rid}:root','$.providerThreadId','provider-thread:node')
+           WHERE run_id='{rid}';
+         UPDATE orchestration_v2_projection_nodes SET status='running',completed_at=NULL,node_id='node:run:{rid}:root',root_node_id='node:run:{rid}:root',
+           payload_json=json_set(payload_json,'$.id','node:run:{rid}:root','$.rootNodeId','node:run:{rid}:root') WHERE run_id='{rid}';
+         INSERT INTO orchestration_v2_projection_runtime_requests(runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+           SELECT 'request:node',thread_id,'node:run:{rid}:root','approval','pending',requested_at,'{request}'
+           FROM orchestration_v2_projection_runs WHERE run_id='{rid}';
+         INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+           SELECT 'item:node-command',thread_id,run_id,'node:'||run_id,1000,'command_execution','running',requested_at,'{item}'
+           FROM orchestration_v2_projection_runs WHERE run_id='{rid}';
+         DELETE FROM native_provider_jobs WHERE run_id='{rid}';")).unwrap();
+    let _second=server(home,&bin);
+    let end=Instant::now()+Duration::from_secs(20);
+    let status=||db.query_row("SELECT status,json_extract(payload_json,'$.status'),completed_at IS NOT NULL FROM orchestration_v2_projection_runs WHERE run_id=?1",[rid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).unwrap();
+    while status().0=="running"{assert!(Instant::now()<end,"run stayed running");thread::sleep(Duration::from_millis(60));}
+    assert_eq!(status(),("cancelled".into(),"cancelled".into(),true));
+    let nodes:Vec<(String,String)>=db.prepare("SELECT node_id,status FROM orchestration_v2_projection_nodes WHERE run_id=?1").unwrap()
+        .query_map([rid],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(nodes,vec![(format!("node:run:{rid}:root"),"cancelled".into())],"no second root node");
+    let request:(String,String)=db.query_row("SELECT status,payload_json FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id='request:node'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let payload:Value=serde_json::from_str(&request.1).unwrap();
+    assert_eq!((request.0.as_str(),payload["status"].as_str(),payload["responseCapability"]["type"].as_str()),("expired",Some("expired"),Some("not_resumable")),"{payload}");
+    let item:(String,String)=db.query_row("SELECT status,json_extract(payload_json,'$.status') FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item:node-command'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(item,("cancelled".into(),"cancelled".into()));
+    let notice:String=db.query_row("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='system_notice'",[rid],|r|r.get(0)).unwrap();
+    let notice:Value=serde_json::from_str(&notice).unwrap();
+    assert_eq!(notice["title"],"Server restarted","{notice}");
+    assert_eq!((notice["nodeId"].as_str(),notice["providerThreadId"].as_str()),(Some(format!("node:run:{rid}:root").as_str()),Some("provider-thread:node")),"{notice}");
+    assert_eq!(notice["message"],"Cancelled because the server restarted before the provider work completed.","{notice}");
+    let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE json_extract(metadata_json,'$.runId')=?1 AND event_type='run.updated' AND json_extract(payload_json,'$.status')='cancelled'",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(events,1,"subscribers learn the run ended");
+}
+
+/// The Node server projects each Codex item as it arrives, on a provider turn of the run's active
+/// attempt; without that turn the web client keeps showing "Starting Codex".
+#[test]
+fn codex_items_reach_the_thread_while_the_turn_runs(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture tool progress","--json"])).unwrap();
+    let rid=start["runId"].as_str().unwrap();
+    let item=|kind:&str|->Option<Value>{db.query_row("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type=?2 ORDER BY ordinal DESC LIMIT 1",params![rid,kind],|r|r.get::<_,String>(0)).ok().map(|raw|serde_json::from_str(&raw).unwrap())};
+    let end=Instant::now()+Duration::from_secs(20);
+    while item("command_execution").is_none(){assert!(Instant::now()<end,"no command item while Codex works");thread::sleep(Duration::from_millis(60));}
+    // What the client reads to stop showing "Starting Codex".
+    let run:Value=serde_json::from_str(&db.query_row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",[rid],|r|r.get::<_,String>(0)).unwrap()).unwrap();
+    let attempt=run["activeAttemptId"].as_str().expect("run has an active attempt").to_owned();
+    let (attempt_status,attempt_thread):(String,String)=db.query_row("SELECT status,provider_thread_id FROM orchestration_v2_projection_run_attempts WHERE attempt_id=?1",[&attempt],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(attempt_status,"running");
+    assert_eq!(run["providerThreadId"],attempt_thread.as_str());
+    let column:String=db.query_row("SELECT provider_thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(column,attempt_thread,"a reloaded snapshot keeps the provider thread");
+    let (turn,turn_status):(String,String)=db.query_row("SELECT provider_turn_id,status FROM orchestration_v2_projection_provider_turns WHERE run_attempt_id=?1",[&attempt],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(turn_status,"running");
+    let provider_thread:String=db.query_row("SELECT status FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1",[&attempt_thread],|r|r.get(0)).unwrap();
+    assert_eq!(provider_thread,"active");
+    let running=item("command_execution").unwrap();
+    assert_eq!((running["status"].as_str(),running["input"].as_str()),(Some("running"),Some("bash -lc ls")),"{running}");
+    assert_eq!(running["providerTurnId"],turn.as_str());
+    assert_eq!(running["providerThreadId"],attempt_thread.as_str());
+    assert_eq!(running["nativeItemRef"]["strength"],"strong");
+    let node:(String,String)=db.query_row("SELECT kind,status FROM orchestration_v2_projection_nodes WHERE node_id=?1",[running["nodeId"].as_str().unwrap()],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(node,("tool_call".into(),"running".into()));
+    let reasoning=item("reasoning").expect("reasoning item");
+    assert_eq!((reasoning["text"].as_str(),reasoning["status"].as_str(),reasoning["streaming"].as_bool()),(Some("**Checking files**"),Some("completed"),Some(false)));
+    fs::write(cwd.join("release-tool"),"").unwrap();
+    wait(&db,rid,"completed");
+    let done=item("command_execution").unwrap();
+    assert_eq!(done["id"],running["id"],"the same item completes");
+    assert_eq!((done["status"].as_str(),done["output"].as_str(),done["exitCode"].as_i64()),(Some("completed"),Some("workspace\n"),Some(0)),"{done}");
+    assert_eq!(item("file_change").unwrap()["fileName"],"src/lib.rs");
+    let tool=item("dynamic_tool").unwrap();
+    assert_eq!((tool["toolName"].as_str(),tool["input"].clone()),(Some("docs.search"),json!({"q":"x"})),"{tool}");
+    assert_eq!(item("web_search").unwrap()["patterns"],json!(["rust sqlite"]));
+    let todo=item("todo_list").unwrap();
+    assert_eq!(todo["steps"],json!([{"id":"step-1","text":"Read","status":"completed"},{"id":"step-2","text":"Write","status":"pending"}]),"{todo}");
+    assert_eq!(item("assistant_message").unwrap()["providerTurnId"],turn.as_str());
+    let ended:(String,String)=db.query_row("SELECT t.status,a.status FROM orchestration_v2_projection_provider_turns t JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id WHERE t.provider_turn_id=?1",[&turn],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(ended,("completed".into(),"completed".into()));
+    let idle:String=db.query_row("SELECT status FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1",[&attempt_thread],|r|r.get(0)).unwrap();
+    assert_eq!(idle,"idle");
+    for kind in ["run-attempt.updated","provider-turn.updated","provider-thread.updated","node.updated"]{
+        let n:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE json_extract(metadata_json,'$.runId')=?1 AND event_type=?2",params![rid,kind],|r|r.get(0)).unwrap();
+        assert!(n>0,"no {kind} event reached subscribers");
+    }
+    // The browser receives the work items as Node sends them, with bodies fetched on demand.
+    let tid=start["threadId"].as_str().unwrap();
+    let mut rpc=read_rpc(home,&bin,"orchestration:read");
+    let projection=rpc("orchestration.getThreadProjection",&json!({"threadId":tid}));
+    let items=projection["value"]["turnItems"].as_array().unwrap_or_else(||panic!("{projection}"));
+    let sent=|kind:&str|items.iter().find(|i|i["type"]==kind).cloned().unwrap_or_else(||panic!("no {kind} in {projection}"));
+    let command=sent("command_execution");
+    assert_eq!((command["outputOmitted"].as_bool(),command.get("output")),(Some(true),None),"{command}");
+    let tool=sent("dynamic_tool");
+    assert_eq!((tool["outputOmitted"].as_bool(),tool.get("output")),(Some(true),None),"{tool}");
+    for kind in ["file_change","web_search","todo_list","reasoning"]{sent(kind);}
+    let detail=rpc("orchestration.getTurnItem",&json!({"threadId":tid,"itemId":command["id"]}));
+    assert_eq!(detail["value"]["item"]["output"],"workspace\n","{detail}");
+    let missing=rpc("orchestration.getTurnItem",&json!({"threadId":tid,"itemId":"turn-item:missing"}));
+    assert_eq!(missing["value"]["item"],Value::Null,"{missing}");
+}
+
+/// A stopped turn ends its attempt, provider turn and the work it left open, as Node does.
+#[test]
+fn stopping_a_codex_turn_ends_its_open_work(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture tool progress","--json"])).unwrap();
+    let (tid,rid)=(start["threadId"].as_str().unwrap(),start["runId"].as_str().unwrap());
+    let open=||db.query_row("SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='command_execution' AND status='running'",[rid],|r|r.get::<_,i64>(0)).unwrap();
+    let end=Instant::now()+Duration::from_secs(20);
+    while open()==0{assert!(Instant::now()<end,"no command item while Codex works");thread::sleep(Duration::from_millis(60));}
+    let mut rpc=read_rpc(home,&bin,"orchestration:operate");
+    let stopped=rpc("orchestration.dispatchCommand",&json!({"type":"run.interrupt","commandId":"stop-tool","threadId":tid,"runId":rid}));
+    assert_eq!(stopped["_tag"],"Success","{stopped}");
+    wait(&db,rid,"interrupted");
+    let end=Instant::now()+Duration::from_secs(20);
+    let attempt=||db.query_row("SELECT a.status FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_run_attempts a
+        ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId') WHERE r.run_id=?1",[rid],|r|r.get::<_,String>(0)).unwrap();
+    while attempt()=="running"{assert!(Instant::now()<end,"the attempt stayed running after the stop");thread::sleep(Duration::from_millis(60));}
+    assert_eq!(attempt(),"interrupted");
+    let turns:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_provider_turns WHERE status='running'",[],|r|r.get(0)).unwrap();
+    assert_eq!(turns,0,"the provider turn ended");
+    assert_eq!(open(),0,"the command stopped spinning");
+    let nodes:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_nodes WHERE run_id=?1 AND status IN ('pending','running','waiting')",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(nodes,0);
+    let active:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_provider_threads WHERE status='active'",[],|r|r.get(0)).unwrap();
+    assert_eq!(active,0,"the provider thread is idle again");
+}
+
+fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
+    scoped_rpc(home, bin, &[scope])
+}
+
+fn scoped_rpc(home:&Path,bin:&Path,scopes:&[&str])->impl FnMut(&str,&Value)->Value + use<>{
+    use tungstenite::{Message,connect,stream::MaybeTlsStream};
+    let runtime:Value=serde_json::from_slice(&fs::read(home.join("userdata/server-runtime.json")).unwrap()).unwrap();
+    let origin=format!("http://127.0.0.1:{}",runtime["port"]);
+    let mut args = vec!["pair"];
+    for scope in scopes {
+        args.extend(["--scope", scope]);
+    }
+    let pairing=command(home,bin,&args);
+    let credential=pairing.lines().find_map(|line|line.strip_prefix("Token: ")).unwrap().to_owned();
+    let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let redeemed=agent.post(&format!("{origin}/api/auth/browser-session")).set("Content-Type","application/json")
+        .send_string(&json!({"credential":credential}).to_string()).unwrap();
+    let cookie=redeemed.header("Set-Cookie").unwrap().split(';').next().unwrap().to_owned();
+    let ticket:Value=serde_json::from_str(&agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc")).set("Cookie",&cookie).call().unwrap().into_string().unwrap()).unwrap();
+    let (mut ws,_)=connect(format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2&wsTicket={}",runtime["port"],ticket["ticket"].as_str().unwrap())).unwrap();
+    if let MaybeTlsStream::Plain(stream)=ws.get_mut(){stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();}
+    let mut next=0;
+    move|tag,input|{
+        next+=1;
+        ws.send(Message::Text(json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]}).to_string().into())).unwrap();
+        let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        response["exit"].clone()
+    }
+}
+
+#[test]
+fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("empty-path");
+    let root = home.join("project");
+    let worktree = home.join("thread worktree");
+    for dir in [&bin, &root, &worktree] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(root.join("project-marker"), "").unwrap();
+    fs::write(worktree.join("worktree-marker"), "").unwrap();
+    command(home, &bin, &["project", "add", root.to_str().unwrap()]);
+    let _server = server(home, &bin);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let project: String = db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    probe.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    let script = |message: &str| if cfg!(windows) {
+        format!(r#"if ((Test-Path worktree-marker) -and (Test-Path "$env:T3CODE_PROJECT_ROOT/project-marker") -and ((Get-Location).Path -eq $env:T3CODE_WORKTREE_PATH)) {{
+            $client = [Net.Sockets.UdpClient]::new()
+            $bytes = [Text.Encoding]::ASCII.GetBytes('{message}')
+            [void]$client.Send($bytes, $bytes.Length, '127.0.0.1', {port})
+            $client.Dispose()
+        }}"#)
+    } else {
+        format!(r#"/bin/bash -c 'test -f worktree-marker && test -f "$T3CODE_PROJECT_ROOT/project-marker" && test "$PWD" -ef "$T3CODE_WORKTREE_PATH" && printf {message} >/dev/udp/127.0.0.1/{port}'"#)
+    };
+    let scripts = json!([{"id":"cleanup","name":"Cleanup","command":script("OK"),
+        "icon":"configure","runOnWorktreeCreate":false,"runOnSettle":true}]);
+    let mut rpc = scoped_rpc(home, &bin, &["orchestration:read", "orchestration:operate", "settings:write"]);
+    let saved = rpc("server.updateSettings", &json!({"patch":{
+        "projectSettingsOverrides":{ &project: {"defaultProjectScripts":scripts} }
+    }}));
+    assert_eq!(saved["_tag"], "Success", "{}", saved["cause"]);
+    assert_eq!(saved["value"]["projectSettingsOverrides"][&project]["defaultProjectScripts"], scripts);
+    let launched = rpc("orchestration.launchThread", &json!({
+        "commandId":"cleanup-launch","threadId":"cleanup-thread","projectId":project,
+        "title":"Cleanup thread","modelSelection":{"instanceId":"codex","model":"fixture-model"},
+        "workspaceStrategy":{"type":"root"},"runtimeMode":"approval-required","interactionMode":"default"
+    }));
+    assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
+    db.execute("UPDATE orchestration_v2_projection_threads
+        SET payload_json=json_set(payload_json,'$.worktreePath',?1) WHERE thread_id='cleanup-thread'", [worktree.to_str().unwrap()]).unwrap();
+    let request = json!({"type":"thread.settle","commandId":"cleanup-settle","threadId":"cleanup-thread"});
+    let settled = rpc("orchestration.dispatchCommand", &request);
+    assert_eq!(settled["_tag"], "Success", "{}", settled["cause"]);
+    assert_eq!(rpc("orchestration.dispatchCommand", &request), settled);
+    let mut bytes = [0; 32];
+    let size = probe.recv(&mut bytes).expect("the Rust server should run the project settle script");
+    assert_eq!(&bytes[..size], b"OK");
+
+    let mut defaults = scripts.clone();
+    defaults[0]["command"] = script("NEW").into();
+    let reset = rpc("server.updateSettings", &json!({"patch":{
+        "defaultProjectScripts":defaults, "projectSettingsOverrides":{ &project: null }
+    }}));
+    assert_eq!(reset["_tag"], "Success", "{}", reset["cause"]);
+    assert!(reset["value"]["projectSettingsOverrides"].get(&project).is_none());
+
+    let reopened = rpc("orchestration.dispatchCommand", &json!({
+        "type":"thread.unsettle","commandId":"cleanup-reopen","threadId":"cleanup-thread","reason":"user"
+    }));
+    assert_eq!(reopened["_tag"], "Success", "{}", reopened["cause"]);
+    let mut request = request;
+    request["commandId"] = "cleanup-settle-again".into();
+    let resettled = rpc("orchestration.dispatchCommand", &request);
+    assert_eq!(resettled["_tag"], "Success", "{}", resettled["cause"]);
+    let size = probe.recv(&mut bytes).expect("a new settlement should run the inherited script");
+    assert_eq!(&bytes[..size], b"NEW");
+    assert_eq!(fs::read_dir(home.join("userdata/logs/settle-scripts")).unwrap().count(), 2);
+}
+
+/// A turn that moves the conversation to a fresh session (automatic compaction, a provider switch
+/// or a handoff) still shows its work while it runs, and its reply once.
+#[test]
+fn handoff_turns_show_codex_progress(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture huge context","--json"])).unwrap();
+    let tid=start["threadId"].as_str().unwrap();wait(&db,start["runId"].as_str().unwrap(),"completed");
+    let sent:Value=serde_json::from_str(&command(home,&bin,&["thread","send",tid,"fixture automatic tool progress","--json"])).unwrap();
+    let rid=sent["runId"].as_str().unwrap();
+    let running=||db.query_row("SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='command_execution' AND status='running'",[rid],|r|r.get::<_,i64>(0)).unwrap();
+    let end=Instant::now()+Duration::from_secs(20);
+    while running()==0{assert!(Instant::now()<end,"no progress during the handoff turn");thread::sleep(Duration::from_millis(60));}
+    let turn:String=db.query_row("SELECT t.status FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_turns t
+        ON t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId') WHERE r.run_id=?1",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(turn,"running");
+    let session=||db.query_row("SELECT native_session FROM native_provider_threads WHERE thread_id=?1",[tid],|r|r.get::<_,String>(0)).unwrap();
+    assert_eq!(session(),"12345678-1234-4abc-8123-123456789abc","the old session stays until the handoff commits");
+    fs::write(cwd.join("release-tool"),"").unwrap();
+    wait(&db,rid,"completed");
+    assert_eq!(session(),"12345678-1234-4abc-8123-123456789abd");
+    let replies:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='assistant'",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(replies,1);
+    let ended:String=db.query_row("SELECT t.status FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_turns t
+        ON t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId') WHERE r.run_id=?1",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(ended,"completed");
 }
 
 fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
@@ -640,6 +943,35 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
              WHERE thread_id='browser-thread' AND role='assistant'", [], |row| row.get(0),
         ).unwrap();
         assert_eq!(response, "Codex response");
+        let settle = json!({"type":"thread.settle","commandId":"browser-settle","threadId":"browser-thread"});
+        let mut stale = settle.clone();
+        stale["commandId"] = "browser-settle-stale".into();
+        stale["expectedLatestRunId"] = "different-run".into();
+        let rejected = rpc("settle-stale", "orchestration.dispatchCommand", &stale);
+        assert_eq!(rejected["cause"][0]["error"]["message"], "The thread received another run before settlement");
+        let settled = rpc("settle", "orchestration.dispatchCommand", &settle);
+        assert_eq!(settled["_tag"], "Success", "{}", settled["cause"]);
+        assert_eq!(settled, rpc("settle-retry", "orchestration.dispatchCommand", &settle));
+        let read_thread = || {
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id='browser-thread'",
+                [], |row| row.get(0),
+            ).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        assert_eq!(read_thread()["settledOverride"], "settled");
+        assert!(read_thread()["settledAt"].is_string());
+        let event: String = db.query_row(
+            "SELECT event_type FROM orchestration_events WHERE sequence=?1",
+            [settled["value"]["sequence"].as_i64().unwrap()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(event, "thread.settled");
+        let unsettled = rpc("unsettle", "orchestration.dispatchCommand", &json!({
+            "type":"thread.unsettle","commandId":"browser-unsettle","threadId":"browser-thread","reason":"user"
+        }));
+        assert_eq!(unsettled["_tag"], "Success", "{}", unsettled["cause"]);
+        assert_eq!(read_thread()["settledOverride"], "active");
+        assert!(read_thread()["settledAt"].is_null());
         let sent = rpc("4", "orchestration.dispatchCommand", &browser_follow_up);
         assert_eq!(sent["_tag"], "Success", "{}", sent["cause"]);
         assert!(sent["value"]["sequence"].as_i64().unwrap() > result["sequence"].as_i64().unwrap());
@@ -927,7 +1259,16 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         discarded["commandId"] = "browser-queue-discard".into();
         discarded["messageId"] = "browser-discarded-message".into();
         discarded["text"] = "fixture discarded message".into();
-        assert_eq!(rpc("queue-discarded", "orchestration.dispatchCommand", &discarded)["_tag"], "Success");
+        // The composer steers follow-ups by default; until steering is ported it queues instead.
+        discarded["dispatchMode"] = json!({"type":"start_immediately"});
+        discarded["deliveryIntent"] = "steer".into();
+        let steered = rpc("queue-discarded", "orchestration.dispatchCommand", &discarded);
+        assert_eq!(steered["_tag"], "Success", "{steered}");
+        let steered_status: String = db.query_row(
+            "SELECT r.status FROM orchestration_v2_projection_messages m
+             JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id WHERE m.message_id='browser-discarded-message'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(steered_status, "queued");
         let discarded_run: String = db.query_row(
             "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-discarded-message'",
             [], |row| row.get(0),
@@ -1093,8 +1434,14 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let run_for = |message: &str| db.query_row::<String, _, _>(
             "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?1",
             [message], |row| row.get(0)).unwrap();
-        let dispatch = rpc("switch-send", "orchestration.dispatchCommand", &send("switch-message", "fixture switch provider"));
+        let titles = |thread: &str| db.query_row::<(String, String), _, _>(
+            "SELECT title,json_extract(payload_json,'$.title') FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            [thread], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        let mut switch_send = send("switch-message", "fixture switch provider");
+        switch_send["titleSeed"] = "Ignored seed".into();
+        let dispatch = rpc("switch-send", "orchestration.dispatchCommand", &switch_send);
         assert_eq!(dispatch["_tag"], "Success", "{dispatch}");
+        assert_eq!(titles("browser-thread"), ("Browser thread".into(), "Browser thread".into()));
         let switched = run_for("switch-message");
         wait(db, &switched, "completed");
         let native = || db.query_row::<String, _, _>("SELECT native_session FROM native_provider_threads WHERE thread_id='browser-thread'", [], |row| row.get(0)).unwrap();
@@ -1116,8 +1463,15 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let mut follow = send("fork-message", "fixture fork delta");
         follow["threadId"] = "browser-fork".into();
         follow["modelSelection"] = json!({"instanceId":"codex","model":"fixture-model","options":[]});
+        follow["titleSeed"] = "Seeded fork title".into();
         let follow_result = rpc("fork-first-message", "orchestration.dispatchCommand", &follow);
         assert_eq!(follow_result["_tag"], "Success", "{follow_result}");
+        assert_eq!(titles("browser-fork"), ("Seeded fork title".into(), "Seeded fork title".into()));
+        let renamed: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_events WHERE stream_id='browser-fork'
+             AND event_type='thread.metadata-updated' AND json_extract(payload_json,'$.title')='Seeded fork title'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(renamed, 1);
         let fork_run = run_for("fork-message");
         wait(db, &fork_run, "completed");
         let consumed_fork: (String, String) = db.query_row(
@@ -1257,9 +1611,28 @@ fn project_coordinator_dispatches_once_and_switches_with_saved_context() {
     }
     let jobs: i64 = db.query_row("SELECT count(*) FROM native_provider_jobs WHERE thread_id=?1", [worker["threadId"].as_str().unwrap()], |row| row.get(0)).unwrap();
     assert_eq!(jobs, 1);
-    let follow_up = coord(json!({"operation":"send","expectedRevision":6,"idempotencyKey":"worker-follow-up","taskId":task,"providerInstanceId":"codex","model":"fixture-model","text":"fixture approved worker follow-up"}), true);
+    let inbox = || coord(json!({"operation":"inbox"}), true);
+    let pending = inbox();
+    assert_eq!(pending["items"][0]["taskId"], *task);
+    assert_eq!(pending["items"][0]["threadId"], worker["threadId"]);
+    assert_eq!(pending["items"][0]["runId"], worker["runId"]);
+    assert!(pending["items"][0]["output"].is_string());
+    coord(json!({"operation":"reviewTask","expectedRevision":pending["revision"],"taskId":task,
+        "runId":"stale-run","outcome":"accept"}), false);
+    let returned = coord(json!({"operation":"reviewTask","expectedRevision":pending["revision"],"taskId":task,
+        "runId":worker["runId"],"outcome":"requestChanges","feedback":"Cover the retry edge case"}), true);
+    assert_eq!(inbox()["items"], json!([]));
+    let follow_up = coord(json!({"operation":"send","expectedRevision":returned["revision"],"idempotencyKey":"worker-follow-up","taskId":task,"providerInstanceId":"codex","model":"fixture-model","text":"fixture approved worker follow-up"}), true);
     assert_eq!(follow_up["threadId"], worker["threadId"]);
     wait(&db, follow_up["runId"].as_str().unwrap(), "completed");
+    let follow_up_prompt: String = db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1", [follow_up["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert!(follow_up_prompt.contains("Cover the retry edge case"));
+    let revised = inbox();
+    assert_eq!(revised["items"][0]["runId"], follow_up["runId"]);
+    let accepted = coord(json!({"operation":"reviewTask","expectedRevision":revised["revision"],"taskId":task,
+        "runId":follow_up["runId"],"outcome":"accept"}), true);
+    assert_eq!(accepted["tasks"][0]["status"], "completed");
+    assert_eq!(inbox()["items"], json!([]));
 }
 
 #[test]
@@ -1370,6 +1743,18 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
         [&target_project]).unwrap();
     assert!(!target.join("userdata/project-worktrees").exists());
 
+    let backlog = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":2,
+        "text":"Approve linked worker prerequisites"}), None);
+    let prerequisite = &backlog["tasks"][1]["id"];
+    coord(&home, &source_project, json!({"operation":"updateTask","expectedRevision":3,
+        "taskId":task,"dependencyIds":[prerequisite]}), None);
+    launch["expectedRevision"] = json!(4);
+    coord(&home, &source_project, launch.clone(), Some("(424)"));
+    assert!(!target.join("userdata/project-worktrees").exists());
+    coord(&home, &source_project, json!({"operation":"updateTask","expectedRevision":4,
+        "taskId":prerequisite,"status":"completed"}), None);
+    launch["expectedRevision"] = json!(5);
+
     target_db.execute_batch("CREATE TRIGGER interrupt_linked_enqueue BEFORE INSERT ON native_provider_jobs
         BEGIN SELECT RAISE(ABORT, 'fixture interruption after worktree creation'); END;").unwrap();
     coord(&home, &source_project, launch.clone(), Some("422"));
@@ -1411,11 +1796,18 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     coord(&home, &source_project, json!({"operation":"linkedThread","taskId":linked_thread}), Some("404"));
     let overview = coord(&home, &source_project, json!({"operation":"overview"}), None);
     assert_eq!(overview["tasks"][0]["status"], "completed");
+    assert_eq!(overview["tasks"][0]["taskStatus"], "running");
     assert_eq!(overview["tasks"][0]["threadId"], worker["threadId"]);
     assert_eq!(overview["tasks"][0]["pendingReview"]["kind"], "approval");
     assert_eq!(overview["tasks"][0]["pullRequests"][0]["url"], "https://github.com/example/project/pull/1");
     assert_eq!(overview["tasks"][0]["linkedWorker"]["environmentId"], *environment);
     assert!(overview["tasks"][0]["threadLink"].as_str().unwrap().contains(environment.as_str().unwrap()));
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    assert_eq!(inbox["items"][0]["taskId"], *task);
+    assert_eq!(inbox["items"][0]["runId"], worker["runId"]);
+    assert_eq!(inbox["items"][0]["threadLink"], overview["tasks"][0]["threadLink"]);
+    assert_eq!(inbox["items"][0]["output"], "Linked fixture result");
+    assert_eq!(inbox["items"][0]["pullRequests"], overview["tasks"][0]["pullRequests"]);
     let (prompt, destination, mode): (String, String, String) = target_db.query_row(
         "SELECT j.prompt,t.project_id,json_extract(t.payload_json,'$.runtimeMode')
         FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t USING(thread_id)",
@@ -1431,15 +1823,43 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
         .as_array().unwrap().is_empty());
     assert!(coord(&target, &other, json!({"operation":"overview"}), None)["tasks"]
         .as_array().unwrap().is_empty());
-    let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":3,
-        "text":"fixture linked Claude task"}), None);
-    let claude_task = &state["tasks"][1]["id"];
-    let claude = coord(&home, &source_project, json!({"operation":"launch","expectedRevision":4,
+    let task_text = "fixture linked Claude task";
+    let task_text = format!("{}{task_text}", "x".repeat(16 * 1024 - task_text.len()));
+    let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":overview["revision"],
+        "text":task_text,"dependencyIds":[task]}), None);
+    let claude_task = &state["tasks"].as_array().unwrap().last().unwrap()["id"];
+    let mut next_launch = json!({"operation":"launch","expectedRevision":state["revision"],
         "idempotencyKey":"linked-claude","taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
-        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}}), None);
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}});
+    coord(&home, &source_project, next_launch.clone(), Some("(424)"));
+    let accepted = coord(&home, &source_project, json!({"operation":"reviewTask",
+        "expectedRevision":state["revision"],"taskId":task,"runId":worker["runId"],"outcome":"accept"}), None);
+    next_launch["expectedRevision"] = accepted["revision"].clone();
+    let claude = coord(&home, &source_project, next_launch, None);
     wait(&target_db, claude["runId"].as_str().unwrap(), "completed");
     let claude = coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
     assert_eq!(claude["output"], "Linked Claude result");
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    let returned = coord(&home, &source_project, json!({"operation":"reviewTask",
+        "expectedRevision":inbox["revision"],"taskId":claude_task,"runId":claude["runId"],
+        "outcome":"requestChanges","feedback":"Recheck the linked output"}), None);
+    assert_eq!(coord(&home, &source_project, json!({"operation":"inbox"}), None)["items"], json!([]));
+    let revision = coord(&home, &source_project, json!({"operation":"launch",
+        "expectedRevision":returned["revision"],"idempotencyKey":"linked-revision",
+        "taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}}), None);
+    assert_ne!(revision["runId"], claude["runId"]);
+    let revision_prompt: String = target_db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1",
+        [revision["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert!(revision_prompt.contains("Recheck the linked output"));
+    assert!(revision_prompt.contains(claude["threadId"].as_str().unwrap()));
+    wait(&target_db, revision["runId"].as_str().unwrap(), "completed");
+    coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    assert_eq!(inbox["items"][0]["runId"], revision["runId"]);
+    coord(&home, &source_project, json!({"operation":"reviewTask","expectedRevision":inbox["revision"],
+        "taskId":claude_task,"runId":revision["runId"],"outcome":"accept"}), None);
+    assert_eq!(coord(&home, &source_project, json!({"operation":"inbox"}), None)["items"], json!([]));
     let mut revoke = authorization;
     revoke["expectedRevision"] = json!(1);
     revoke["allowed"] = json!(false);

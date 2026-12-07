@@ -22,6 +22,7 @@ const scenarios = [
   "scope",
   "pi",
   "muse",
+  "providers",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -42,7 +43,7 @@ if (args[0] === "--compare") {
 }
 const native = args[0] === "--native" ? NodePath.resolve(args.splice(0, 2)[1]) : null;
 const [scenario] = args;
-if (![...scenarios, "limits"].includes(scenario)) process.exit(2);
+if (![...scenarios, "limits", "providers"].includes(scenario)) process.exit(2);
 
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-parity-"));
@@ -78,6 +79,32 @@ try {
     ["codex", codex],
   ]) {
     instances[driver] = { driver, config: { homePath: NodePath.resolve(home, "..") }, ...access };
+  }
+  if (scenario === "providers") {
+    // The Rust crate embeds a copy of Node's model manifest.
+    const manifest = (path) =>
+      NodeFSP.readFile(NodeURL.fileURLToPath(new URL(path, import.meta.url)), "utf8");
+    NodeAssert.default.equal(
+      await manifest("../src/provider_jobs/model-manifest.json"),
+      await manifest("../../../apps/server/src/provider/model-manifest.json"),
+      "copy apps/server/src/provider/model-manifest.json to rust/app/src/provider_jobs/",
+    );
+    // Runnable, without a home override: the instances the Rust catalog lists.
+    instances.claudeAgent = {
+      driver: "claudeAgent",
+      config: {
+        binaryPath: process.execPath,
+        customModels: [
+          "fixture-claude",
+          { slug: "claude-haiku-4-5", name: "Renamed Haiku" },
+          { slug: "fixture-named", name: "Fixture Named" },
+        ],
+      },
+    };
+    instances.codex = {
+      driver: "codex",
+      config: { binaryPath: process.execPath, customModels: ["fixture-codex"] },
+    };
   }
   if (scenario === "pi") {
     const pi = NodePath.join(base, "pi sessions");
@@ -438,6 +465,35 @@ try {
     const { checkedAt, ...limits } = codex.usageLimits;
     NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)));
     exit = { _tag: "Success", value: { status: codex.auth.status, limits } };
+  } else if (scenario === "providers") {
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));
+    // Rust checks only that the program runs and does not probe it: the probe's results, and
+    // the Codex models only a probe lists, are outside this comparison.
+    const probed = [
+      "auth",
+      "checkedAt",
+      "compatibilityAdvisory",
+      "installed",
+      "message",
+      "slashCommands",
+      "status",
+      "usageLimits",
+      "version",
+    ];
+    const providers = config.value.providers
+      .filter((provider) => ["codex", "claudeAgent"].includes(provider.instanceId))
+      .map((provider) => {
+        const kept = Object.fromEntries(
+          Object.entries(provider).filter(([key]) => !probed.includes(key)),
+        );
+        if (provider.driver === "codex") {
+          kept.models = provider.models.filter((model) => model.isCustom);
+        }
+        return kept;
+      })
+      .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
+    exit = { _tag: "Success", value: { providers } };
   } else {
     exit =
       scenario === "rates"

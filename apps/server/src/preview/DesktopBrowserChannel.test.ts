@@ -16,7 +16,43 @@ vi.mock("node:net", () => ({
   Socket: class {
     destroy() {}
   },
+  createConnection: vi.fn(() => ({ setNoDelay() {}, write() {}, destroy() {} })),
 }));
+
+it.effect("enables preview for the Tauri sidecar transport", () =>
+  Effect.gen(function* () {
+    const input = yield* Queue.unbounded<Uint8Array>();
+    vi.mocked(NodeStream.fromReadable).mockReturnValue(Stream.fromQueue(input));
+    const config = yield* ServerConfig.ServerConfig;
+    const key = { threadId: "thread-tauri", tabId: "tab-tauri" };
+    yield* Effect.gen(function* () {
+      const channel = yield* DesktopBrowserChannel.DesktopBrowserChannel;
+      expect(channel.available).toBe(true);
+      yield* Queue.offer(
+        input,
+        new TextEncoder().encode(JSON.stringify({ type: "attached", ...key }) + "\n"),
+      );
+      expect(yield* channel.awaitAttached(key, "2 seconds")).toBe(true);
+    }).pipe(
+      Effect.provide(
+        DesktopBrowserChannel.layer.pipe(
+          Layer.provide(
+            ServerConfig.layer({
+              ...config,
+              desktopBrowserSocket: { port: 43210, secret: "test-secret" },
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "tauri-browser-channel-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  ),
+);
 
 it.effect("protects unknown desktop visibility until an explicit hidden report arrives", () =>
   Effect.gen(function* () {

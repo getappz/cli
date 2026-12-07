@@ -83,6 +83,14 @@ pub(super) fn latest(main: &Connection, thread: &str) -> Result<Option<(String, 
     )
 }
 
+pub(super) fn has_jobs(main: &Connection) -> Result<bool> {
+    internal(main.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_provider_jobs' AND type='table')",
+        [],
+        |row| row.get(0),
+    ))
+}
+
 pub(super) fn overview(
     dir: &Path,
     main: &Connection,
@@ -107,13 +115,16 @@ pub(super) fn overview(
         value["linkedGrants"] = json!([]);
     }
     let environment = std::fs::read_to_string(dir.join("environment-id")).unwrap_or_default();
-    let has_jobs = internal(main.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_provider_jobs' AND type='table')",
-        [], |row| row.get::<_, bool>(0),
-    ))?;
+    let has_jobs = has_jobs(main)?;
+    let completed = state.completed_tasks();
     for (index, task) in state.tasks.iter().enumerate() {
+        if !task.dependency_ids.is_empty() {
+            value["tasks"][index]["blockedBy"] = json!(task.blocked_by(&completed).collect::<Vec<_>>());
+        }
         if let Some(worker) = &task.linked_worker {
-            worker.show(&mut value["tasks"][index])?;
+            let info = &mut value["tasks"][index];
+            info["taskStatus"] = info["status"].clone();
+            worker.show(info)?;
             continue;
         }
         let Some(thread) = &task.thread_id else {
@@ -137,6 +148,7 @@ pub(super) fn overview(
         }
         if has_jobs && let Some((run, status, _)) = latest(main, thread)? {
             info["runId"] = json!(run);
+            info["taskStatus"] = info["status"].clone();
             info["status"] = json!(status);
         }
         review::snapshot(main, thread)?.show(info)?;
@@ -231,6 +243,7 @@ fn new_intent(
     project: &str,
     state: &ProjectState,
     request: &Request,
+    blockers: &mut Vec<String>,
 ) -> Result<Intent> {
     validate_selection(&request.provider, &request.model)?;
     provider_jobs::validate_project_provider(dir, &request.provider)
@@ -281,12 +294,12 @@ fn new_intent(
             if text.chars().count() > 100_000 {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            let thread = state
+            let entry = state
                 .tasks
                 .iter()
                 .find(|entry| entry.id == *task && entry.linked_worker.is_none())
-                .and_then(|entry| entry.thread_id.as_deref())
                 .ok_or(StatusCode::NOT_FOUND)?;
+            let thread = entry.thread_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
             let current: Option<String> = internal(main.query_row(
                 "SELECT json_extract(payload_json,'$.modelSelection') FROM orchestration_v2_projection_threads
                  WHERE thread_id=?1 AND project_id=?2 AND deleted_at IS NULL AND archived_at IS NULL",
@@ -299,11 +312,15 @@ fn new_intent(
             {
                 return Err(StatusCode::CONFLICT);
             }
+            let message = match entry.review_feedback() {
+                Some(feedback) => prompt(state, &format!("{text}\n\nRequested changes:\n{feedback}"), false),
+                None => prompt(state, text, false),
+            };
             Ok(Intent {
                 thread_id: thread.to_owned(),
                 create_thread: false,
                 worktree: None,
-                args: json!({"threadId":thread,"message":prompt(state,text,false),"mode":"queue"}),
+                args: json!({"threadId":thread,"message":message,"mode":"queue"}),
             })
         }
         Target::Worker(task_id) => {
@@ -312,6 +329,7 @@ fn new_intent(
                 .iter()
                 .find(|task| task.id == *task_id)
                 .ok_or(StatusCode::NOT_FOUND)?;
+            state.require_dependencies(task, blockers)?;
             idle(main, state)?;
             if task.linked_worker.is_some() {
                 return Err(StatusCode::CONFLICT);
@@ -382,6 +400,7 @@ pub(super) fn run(
     mut state: ProjectState,
     expected: u64,
     request: Request,
+    blockers: &mut Vec<String>,
 ) -> Result<Value> {
     validate_key(&request.key)?;
     let encoded = internal(serde_json::to_string(&(&request, expected)))?;
@@ -399,7 +418,7 @@ pub(super) fn run(
         if expected != state.revision {
             return Err(StatusCode::CONFLICT);
         }
-        let intent = new_intent(dir, main, project, &state, &request)?;
+        let intent = new_intent(dir, main, project, &state, &request, blockers)?;
         internal(sidecar.execute(
             "INSERT INTO project_dispatches(project_id,request_key,request_json,intent_json) VALUES (?1,?2,?3,?4)",
             params![project,request.key,encoded,internal(serde_json::to_string(&intent))?],

@@ -36,7 +36,10 @@ impl Drop for Workers {
         }
     }
 }
-pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
+pub(crate) fn prepare(
+    dir: &Path,
+    preview: Option<Arc<crate::serve::preview::Preview>>,
+) -> std::result::Result<Workers, String> {
     let mut db = open(dir).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -61,76 +64,111 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    // A run another server (such as the Node server this one replaced) left unfinished has no
+    // job here and would show as working forever.
+    let orphaned = tx
+        .prepare("SELECT run_id FROM orchestration_v2_projection_runs r
+            WHERE status IN ('preparing','starting','running','waiting')
+              AND NOT EXISTS(SELECT 1 FROM native_provider_jobs j WHERE j.run_id=r.run_id AND j.state IN ('queued','running'))")
+        .and_then(|mut q| {
+            q.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| e.to_string())?;
+    let at = now();
+    for rid in orphaned {
+        projection::cancel_after_restart(&tx, &rid, &at).map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     let mut workers = Workers {
         stop: Arc::new(AtomicBool::new(false)),
         activation: Arc::new(OnceLock::new()),
         handles: vec![],
     };
-    for _ in 0..2 {
-        let dir = dir.to_owned();
-        let stop = workers.stop.clone();
-        let activation = workers.activation.clone();
-        workers.handles.push(
-            thread::Builder::new()
-                .name("t3-provider-turn".into())
-                .spawn(move || {
-                    activation.wait();
-                    let mut check_rebases_at = Instant::now();
-                    while !stop.load(Ordering::Acquire) {
-                        if Instant::now() >= check_rebases_at {
-                            let _ = check_rebases(&dir);
-                            check_rebases_at = Instant::now() + Duration::from_secs(1);
-                        }
-                        match take(&dir) {
-                            Ok(Some((rid, tid))) => {
-                                let result = execute(&dir, &rid, &tid, &stop);
-                                let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
-                                let status = if stop.load(Ordering::Acquire) {
-                                    "interrupted"
-                                } else if rebase.is_some() {
-                                    "queued"
-                                } else if result.is_ok() {
-                                    "completed"
-                                } else {
-                                    "failed"
-                                };
-                                let (execution, error) = match &result {
-                                    Ok(execution) => (Some(execution), None),
-                                    Err(error) => (None, Some(error.to_string())),
-                                };
-                                let capture = (status == "completed").then(|| {
-                                    checkpoint::capture(&dir,&rid).unwrap_or_else(|error| {
-                                        eprintln!("Could not capture checkpoint for {rid}: {error}");
-                                        None
-                                    })
-                                }).flatten();
-                                // Never rerun a provider to repair a failed final database write.
-                                loop {
-                                    let saved = (|| -> Result<()> {
-                                        let mut db = open(&dir)?;
-                                        let tx = db.transaction_with_behavior(
-                                            TransactionBehavior::Immediate,
-                                        )?;
-                                        end(&tx, &rid, status, error.as_deref(), execution,capture.as_ref(),rebase)?;
-                                        tx.commit()?;
-                                        Ok(())
-                                    })();
-                                    if saved.is_ok() || stop.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(250));
-                                }
-                            }
-                            Ok(None) => thread::sleep(Duration::from_millis(150)),
-                            Err(_) => thread::sleep(Duration::from_millis(500)),
-                        }
+    // Like the Node orchestrator, every thread may run one turn at a time with no global cap:
+    // `take` claims at most one job per thread, and each claimed job gets its own thread.
+    let dir = dir.to_owned();
+    let stop = workers.stop.clone();
+    let activation = workers.activation.clone();
+    workers.handles.push(
+        thread::Builder::new()
+            .name("t3-provider-dispatch".into())
+            .spawn(move || {
+                activation.wait();
+                let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
+                let mut check_rebases_at = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    if Instant::now() >= check_rebases_at {
+                        let _ = check_rebases(&dir);
+                        check_rebases_at = Instant::now() + Duration::from_secs(1);
                     }
-                })
-                .map_err(|e| e.to_string())?,
-        );
-    }
+                    turns.retain(|turn| !turn.is_finished());
+                    match take(&dir) {
+                        Ok(Some((rid, tid))) => {
+                            let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
+                            let spawned = thread::Builder::new()
+                                .name("t3-provider-turn".into())
+                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref()));
+                            match spawned {
+                                Ok(turn) => turns.push(turn),
+                                // The claimed job stays running; the next start marks it interrupted.
+                                Err(_) => thread::sleep(Duration::from_millis(500)),
+                            }
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(150)),
+                        Err(_) => thread::sleep(Duration::from_millis(500)),
+                    }
+                }
+                for turn in turns {
+                    let _ = turn.join();
+                }
+            })
+            .map_err(|e| e.to_string())?,
+    );
     Ok(workers)
+}
+fn run_turn(
+    dir: &Path,
+    rid: &str,
+    tid: &str,
+    stop: &AtomicBool,
+    preview: Option<&Arc<crate::serve::preview::Preview>>,
+) {
+    let result = execute(dir, rid, tid, stop, preview);
+    let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
+    let status = if stop.load(Ordering::Acquire) {
+        "interrupted"
+    } else if rebase.is_some() {
+        "queued"
+    } else if result.is_ok() {
+        "completed"
+    } else {
+        "failed"
+    };
+    let (execution, error) = match &result {
+        Ok(execution) => (Some(execution), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let capture = (status == "completed").then(|| {
+        checkpoint::capture(dir, rid).unwrap_or_else(|error| {
+            eprintln!("Could not capture checkpoint for {rid}: {error}");
+            None
+        })
+    }).flatten();
+    // Never rerun a provider to repair a failed final database write.
+    loop {
+        let saved = (|| -> Result<()> {
+            let mut db = open(dir)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if saved.is_ok() || stop.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn check_rebases(dir: &Path) -> Result<()> {
@@ -231,7 +269,13 @@ struct Replacement {
     native_fork: Option<Value>,
 }
 
-fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execution> {
+fn execute(
+    dir: &Path,
+    rid: &str,
+    tid: &str,
+    stop: &AtomicBool,
+    preview: Option<&Arc<crate::serve::preview::Preview>>,
+) -> Result<Execution> {
     let db = open(dir)?;
     let (raw, mode, prompt, workspace, resume, check_worktree, branch, design):
         (String, String, String, String, Option<String>, bool, Option<String>, Option<String>) = db.query_row(
@@ -328,6 +372,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
         images,
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
+        preview: preview.filter(|_| !compact).map(|service| service.authorize()),
     };
     if let Some(snapshot) = design {
         let selected: crate::design::DesignSelection = serde_json::from_str(&snapshot)?;
@@ -421,9 +466,32 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
     }
     if compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
         // Keep the original session until the replacement and its run commit together.
+        // Show the work while it runs; the session and the reply commit with the run.
+        let mut native: Option<provider_turn::Native> = None;
         let result = match historical_claude {
             Some(result) => result,
-            None => provider_run::run(&turn, active, |_| Ok(()))?,
+            None => provider_run::run(&turn, active, |event| {
+                let mut apply = || -> Result<()> {
+                    let mut writer = open(dir)?;
+                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    match event {
+                        provider_run::Event::Started(session) => if native.is_none() {
+                            native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                        },
+                        provider_run::Event::Item(item) => if let Some(native) = &native {
+                            provider_turn::item(&tx, rid, native, item, &now())?;
+                        },
+                        provider_run::Event::AssistantText(_) => {}
+                    }
+                    tx.commit()?;
+                    Ok(())
+                };
+                // Work items only show progress: a failed write must not fail the provider turn.
+                match apply() {
+                    Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
+                    _ => Ok(()),
+                }
+            })?,
         };
         if turn.fork_session && turn.resume.as_deref() == Some(result.session_id.as_str()) {
             return Err("Claude returned the source session instead of its fork".into());
@@ -448,8 +516,9 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
         });
     }
     let mut seen = String::new();
+    let mut native: Option<provider_turn::Native> = None;
     let result = provider_run::run(&turn, active, |event| {
-        let apply = || -> Result<()> {
+        let mut apply = || -> Result<()> {
             match event {
                 provider_run::Event::Started(session) => {
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
@@ -458,18 +527,35 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
                         params![session, tid],
                     )?;
                     save_owner(&tx, tid, instance)?;
+                    if native.is_none() {
+                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                    }
                     tx.commit()?;
                 }
                 provider_run::Event::AssistantText(text) => {
                     let mut writer = open(dir)?;
                     let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    save_response(&tx, tid, rid, text)?;
+                    if let (Some(mid), Some(native)) = (save_response(&tx, tid, rid, text)?, &native) {
+                        provider_turn::claim(&tx, native, &mid, &now())?;
+                    }
                     tx.commit()?;
+                }
+                provider_run::Event::Item(item) => {
+                    if let Some(native) = &native {
+                        let mut writer = open(dir)?;
+                        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        provider_turn::item(&tx, rid, native, item, &now())?;
+                        tx.commit()?;
+                    }
                 }
             }
             Ok(())
         };
-        apply().map_err(|e| e.to_string())?;
+        // Work items only show progress: a failed write must not fail the provider turn.
+        match apply() {
+            Err(error) if !matches!(event, provider_run::Event::Item(_)) => return Err(error.to_string()),
+            _ => {}
+        }
         if let provider_run::Event::AssistantText(text) = event {
             seen = text.clone();
         }
@@ -511,12 +597,14 @@ fn save_context(tx: &Transaction, tid: &str, result: &provider_run::Completed) -
     }
     Ok(())
 }
-fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<()> {
+fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<Option<String>> {
     if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
-        [rid], |row| row.get::<_, bool>(0)).optional()? == Some(true) {
-        projection::message(tx, tid, rid, &id(), "assistant", "provider", text, &[], &now())?;
+        [rid], |row| row.get::<_, bool>(0)).optional()? != Some(true) {
+        return Ok(None);
     }
-    Ok(())
+    let mid = id();
+    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], &now())?;
+    Ok(Some(mid))
 }
 
 fn end(
@@ -545,7 +633,12 @@ fn end(
         "UPDATE native_provider_jobs SET state=?1,error=?2 WHERE run_id=?3 AND state='running'",
         params![status, error, rid],
     )?;
-    if changed != 1 || current.as_deref() != Some("running") {
+    if changed != 1 {
+        return Ok(());
+    }
+    // A stopped run is already terminal; its attempt, provider turn and open items still end.
+    provider_turn::end(tx, rid, status, &at)?;
+    if current.as_deref() != Some("running") {
         return Ok(());
     }
     if status == "queued" && let Some(rebase) = rebase {

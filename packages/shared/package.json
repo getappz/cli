@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./previewCdpRelay": {
+      "types": "./src/previewCdpRelay.ts",
+      "import": "./src/previewCdpRelay.ts"
+    },
     "./providerDatabase": {
       "types": "./src/providerDatabase.ts",
       "import": "./src/providerDatabase.ts"

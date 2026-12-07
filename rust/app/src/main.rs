@@ -8,6 +8,8 @@ mod desktop_app;
 mod design;
 mod design_cli;
 mod design_import;
+mod dev_install;
+mod launcher_watch;
 mod doctor_cli;
 mod environment_cli;
 mod environment_id;
@@ -22,6 +24,7 @@ mod peer_names;
 mod policy_cli;
 mod preflight;
 mod project_cli;
+mod project_scripts;
 mod project_coordination;
 mod provider_run;
 mod provider_jobs;
@@ -83,6 +86,9 @@ fn main() -> ExitCode {
         && command == "__document-text"
     {
         return serve::attachments::extract_document_text(path.as_ref(), extension);
+    }
+    if let Some(code) = dev_install::dispatch(&argv[1..]) {
+        return code;
     }
     if let Some(code) = mcp_client::dispatch(&argv[1..]) {
         return code;

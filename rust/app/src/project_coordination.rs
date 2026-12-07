@@ -5,7 +5,10 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{ffi::OsString, io::Read, path::Path, process::ExitCode, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString, io::Read, path::Path, process::ExitCode, time::Duration,
+};
 use uuid::Uuid;
 
 pub(crate) const PATH: &str = "/api/projects/coordinate";
@@ -27,6 +30,13 @@ pub(crate) mod schedule;
 )]
 enum Operation {
     Overview,
+    Inbox,
+    ReviewTask {
+        task_id: String,
+        run_id: String,
+        outcome: review::Outcome,
+        feedback: Option<String>,
+    },
     Instructions {
         text: String,
     },
@@ -43,6 +53,10 @@ enum Operation {
     },
     CreateTask {
         text: String,
+        priority: Option<TaskPriority>,
+        due_at: Option<String>,
+        #[serde(default)]
+        dependency_ids: Vec<String>,
     },
     ScheduleTask {
         text: String,
@@ -53,8 +67,13 @@ enum Operation {
     },
     UpdateTask {
         task_id: String,
-        status: TaskStatus,
+        status: Option<TaskStatus>,
         thread_id: Option<String>,
+        #[serde(default, deserialize_with = "present_optional")]
+        priority: Option<Option<TaskPriority>>,
+        #[serde(default, deserialize_with = "present_optional")]
+        due_at: Option<Option<String>>,
+        dependency_ids: Option<Vec<String>>,
     },
     SelectCoordinator {
         thread_id: String,
@@ -128,12 +147,122 @@ struct Task {
     text: String,
     status: TaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    priority: Option<TaskPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    due_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dependency_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     scheduled_for: Option<String>,
     thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_worker: Option<linked::Worker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_review: Option<review::Decision>,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum TaskPriority {
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+fn present_optional<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn due_at_string(due_at: chrono::DateTime<Utc>) -> String {
+    due_at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn parse_due_at(due_at: &str) -> Result<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(due_at)
+        .map(|due| due.to_utc())
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+fn normalize_due_at(due_at: Option<String>) -> Result<Option<String>> {
+    due_at
+        .as_deref()
+        .map(parse_due_at)
+        .transpose()
+        .map(|due| due.map(|date| date.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+}
+
+impl ProjectState {
+    fn validate_dependencies(&self, task_id: Option<&str>, dependencies: &[String]) -> Result<()> {
+        if dependencies.is_empty() {
+            return Ok(());
+        }
+        let tasks: HashMap<_, _> = self
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        let mut visited = HashSet::new();
+        if dependencies.iter().any(|id| !visited.insert(id.as_str())) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut pending: Vec<_> = visited.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            if Some(id) == task_id {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let task = tasks.get(id).ok_or(StatusCode::NOT_FOUND)?;
+            pending.extend(
+                task.dependency_ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| visited.insert(*id)),
+            );
+        }
+        Ok(())
+    }
+
+    fn completed_tasks(&self) -> HashSet<&str> {
+        self.tasks
+            .iter()
+            .filter_map(|task| {
+                matches!(task.status, TaskStatus::Completed).then_some(task.id.as_str())
+            })
+            .collect()
+    }
+
+    fn require_dependencies(&self, task: &Task, blockers: &mut Vec<String>) -> Result<()> {
+        if !task.dependency_ids.is_empty() {
+            blockers.extend(task.blocked_by(&self.completed_tasks()).map(str::to_owned));
+        }
+        if !blockers.is_empty() {
+            return Err(StatusCode::FAILED_DEPENDENCY);
+        }
+        Ok(())
+    }
+}
+
+impl Task {
+    fn review_feedback(&self) -> Option<&str> {
+        if matches!(self.status, TaskStatus::Completed | TaskStatus::Canceled) {
+            None
+        } else {
+            self.worker_review.as_ref()?.feedback.as_deref()
+        }
+    }
+
+    fn blocked_by<'a>(&'a self, completed: &HashSet<&str>) -> impl Iterator<Item = &'a str> {
+        self.dependency_ids
+            .iter()
+            .map(String::as_str)
+            .filter(move |id| !completed.contains(id))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,8 +307,8 @@ fn nonblank(value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_overview(input: &Value) -> bool {
-    input.get("operation").and_then(Value::as_str) == Some("overview")
+pub(crate) fn is_summary(input: &Value) -> bool {
+    matches!(input["operation"].as_str(), Some("overview" | "inbox"))
 }
 
 pub(crate) fn is_reference_link(input: &Value) -> bool {
@@ -198,7 +327,7 @@ fn decode(mut input: Value) -> Result<(String, Option<u64>, Operation)> {
         serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
     let read = matches!(
         operation,
-        Operation::Overview | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
+        Operation::Overview | Operation::Inbox | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
             | Operation::LinkedThread { .. }
     );
     let expected = match (read, expected) {
@@ -273,19 +402,20 @@ fn load_state(db: &Connection, project: &str) -> Result<ProjectState> {
         .map(Option::unwrap_or_default)
 }
 
-pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<Value> {
+pub(crate) fn apply(
+    dir: &Path,
+    main: &Transaction<'_>,
+    input: Value,
+    blockers: &mut Vec<String>,
+) -> Result<Value> {
     let (project, expected, operation) = decode(input)?;
     check_project(main, &project)?;
     let read = matches!(
         operation,
-        Operation::Overview | Operation::ReferenceLink { .. }
+        Operation::Overview | Operation::Inbox | Operation::ReferenceLink { .. }
     );
     if read && !internal(store_path(dir).try_exists())? {
-        return if matches!(operation, Operation::Overview) {
-            dispatch::overview(dir, main, &project, ProjectState::default())
-        } else {
-            Err(StatusCode::NOT_FOUND)
-        };
+        return initial_read(dir, main, &project, operation);
     }
     let mut db = open_store(dir, read)?;
     let behavior = if read {
@@ -298,11 +428,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
         let version =
             internal(tx.pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0)))?;
         if version == 0 {
-            return if matches!(operation, Operation::Overview) {
-                dispatch::overview(dir, main, &project, ProjectState::default())
-            } else {
-                Err(StatusCode::NOT_FOUND)
-            };
+            return initial_read(dir, main, &project, operation);
         }
         if version > SCHEMA_VERSION {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
@@ -325,6 +451,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
                 }
                 Ok(output)
             }
+            Operation::Inbox => review::inbox(dir, main, &project, &state),
             Operation::ReferenceLink { reference_id } => {
                 references::find(dir, main, &project, &state, &reference_id)?;
                 Ok(serde_json::json!({"downloadPath":references::path(&project, &reference_id)}))
@@ -354,6 +481,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
                     text,
                     task_id,
                 ),
+                blockers,
             );
         }
         Operation::Launch {
@@ -371,6 +499,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
                 state,
                 expected,
                 dispatch::Request::launch(idempotency_key, provider_instance_id, model, task_id),
+                blockers,
             );
         }
         other => other,
@@ -385,7 +514,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
         Operation::ScheduleTask { .. } | Operation::CancelSchedule { .. }
     );
     match operation {
-        Operation::Overview | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
+        Operation::Overview | Operation::Inbox | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
             unreachable!()
         }
         Operation::Launch { .. } | Operation::ReconcileLinked { .. } | Operation::LinkedThread { .. } => {
@@ -459,15 +588,31 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
                 .ok_or(StatusCode::NOT_FOUND)?;
             state.decisions.remove(index);
         }
-        Operation::CreateTask { text } => {
+        Operation::ReviewTask { task_id, run_id, outcome, feedback } => {
+            let task = state.tasks.iter_mut().find(|task| task.id == task_id)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            review::decide(main, &project, task, run_id, outcome, feedback)?;
+            task.updated_at.clone_from(&now);
+        }
+        Operation::CreateTask {
+            text,
+            priority,
+            due_at,
+            dependency_ids,
+        } => {
             nonblank(&text)?;
+            state.validate_dependencies(None, &dependency_ids)?;
             state.tasks.push(Task {
                 id: Uuid::new_v4().to_string(),
                 text,
                 status: TaskStatus::Pending,
+                priority,
+                due_at: normalize_due_at(due_at)?,
+                dependency_ids,
                 scheduled_for: None,
                 thread_id: None,
                 linked_worker: None,
+                worker_review: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             });
@@ -482,7 +627,21 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
             task_id,
             status,
             thread_id,
+            priority,
+            due_at,
+            dependency_ids,
         } => {
+            if status.is_none()
+                && thread_id.is_none()
+                && priority.is_none()
+                && due_at.is_none()
+                && dependency_ids.is_none()
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if let Some(dependencies) = &dependency_ids {
+                state.validate_dependencies(Some(&task_id), dependencies)?;
+            }
             let task = state
                 .tasks
                 .iter_mut()
@@ -495,7 +654,18 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
                 check_thread(main, &project, &thread_id)?;
                 task.thread_id = Some(thread_id);
             }
-            task.status = status;
+            if let Some(status) = status {
+                task.status = status;
+            }
+            if let Some(priority) = priority {
+                task.priority = priority;
+            }
+            if let Some(due_at) = due_at {
+                task.due_at = normalize_due_at(due_at)?;
+            }
+            if let Some(dependency_ids) = dependency_ids {
+                task.dependency_ids = dependency_ids;
+            }
             task.updated_at = now.clone();
         }
         Operation::SelectCoordinator {
@@ -518,6 +688,14 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<
         output["scheduledTasks"] = serde_json::json!(schedules);
     }
     Ok(output)
+}
+
+fn initial_read(dir: &Path, main: &Connection, project: &str, operation: Operation) -> Result<Value> {
+    match operation {
+        Operation::Overview => dispatch::overview(dir, main, project, ProjectState::default()),
+        Operation::Inbox => Ok(serde_json::json!({"revision": 0, "items": []})),
+        _ => Err(StatusCode::NOT_FOUND),
+    }
 }
 
 fn persist(
@@ -581,11 +759,11 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
                     OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )?;
                 let tx = db.transaction()?;
-                apply(&dir, &tx, request)
+                apply(&dir, &tx, request, &mut Vec::new())
                     .map_err(|status| format!("Project coordination failed ({status}).").into())
             }
             Err(error) if error.is::<crate::serve::StateDirOwned>() => {
-                let scope = if is_overview(&request) || is_reference_link(&request) || linked::is_transcript(&request) {
+                let scope = if is_summary(&request) || is_reference_link(&request) || linked::is_transcript(&request) {
                     "orchestration:read"
                 } else {
                     "orchestration:operate"

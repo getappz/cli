@@ -4,7 +4,12 @@ use std::sync::Mutex;
 
 static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 
-pub(super) fn base(dir: &Path, environment: &Value, auth: &Value) -> std::io::Result<Value> {
+pub(super) fn base(
+    dir: &Path,
+    environment: &Value,
+    auth: &Value,
+    providers_enabled: bool,
+) -> std::io::Result<Value> {
     Ok(json!({
         "environment": environment,
         "auth": auth,
@@ -12,7 +17,7 @@ pub(super) fn base(dir: &Path, environment: &Value, auth: &Value) -> std::io::Re
         "keybindingsConfigPath": dir.join("keybindings.json"),
         "keybindings": [],
         "issues": [],
-        "providers": [],
+        "providers": if providers_enabled { crate::provider_jobs::catalog(dir, &server_time()) } else { Vec::new() },
         "availableEditors": [],
         "observability": {
             "logsDirectoryPath": dir.join("logs"),
@@ -25,22 +30,25 @@ pub(super) fn base(dir: &Path, environment: &Value, auth: &Value) -> std::io::Re
 }
 
 pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
-    let saved = fs::read_to_string(dir.join("settings.json"))
+    let mut saved = fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|text| crate::theme_cli::parse_settings(&text))
-        .unwrap_or_default();
+        .unwrap_or_else(|| json!({}));
+    let _ = crate::project_scripts::apply_policy(&mut saved);
     let settings = client_settings(&saved);
     let providers = super::usage::client_providers(dir, &saved, &settings, diagnostics);
     json!({"settings":settings,"providers":providers})
 }
 
 pub(super) fn client_settings(saved: &Value) -> Value {
-    // Expose usage settings without forwarding provider config or credentials.
+    // Send only allowlisted settings to clients so saved secrets and provider config stay on disk.
     let mut settings = json!({
         "workflowsEnabled": saved["workflowsEnabled"].as_bool().unwrap_or(false),
         "linkedEnvironmentsEnabled": saved["linkedEnvironmentsEnabled"].as_bool().unwrap_or(false),
+        "addProjectBaseDirectory": saved["addProjectBaseDirectory"].as_str().unwrap_or_default().trim(),
         "providerInstances": super::usage::client_instances(saved),
     });
+    crate::project_scripts::expose(saved, &mut settings);
     for key in [
         "usageHistoryRetentionDays",
         "usagePriceOverrides",
@@ -114,8 +122,12 @@ pub(super) fn save_settings(
         return Ok(state(dir, false)["settings"].take());
     };
     edit_settings(dir, first_key, authorized, |settings| {
-        for (key, value) in patch {
+        // An older client may send both maps. Apply its canonical entry last.
+        for (key, value) in patch.iter().filter(|(key, _)| *key != "projectSettingsOverrides") {
             match key.as_str() {
+                "addProjectBaseDirectory" => {
+                    settings[key] = value.as_str().ok_or_else(error)?.trim().into();
+                }
                 "workflowsEnabled" | "linkedEnvironmentsEnabled" if value.is_boolean() => {
                     settings[key] = value.clone();
                 }
@@ -158,9 +170,15 @@ pub(super) fn save_settings(
                         }
                     }
                 }
+                "defaultProjectScripts" | "projectScriptOverrides" => {
+                    crate::project_scripts::patch(settings, key, value).ok_or_else(error)?;
+                }
                 // shortcut: only settings the standalone server already reads are writable.
                 _ => return Err(error()),
             }
+        }
+        if let Some(value) = patch.get("projectSettingsOverrides") {
+            crate::project_scripts::patch(settings, "projectSettingsOverrides", value).ok_or_else(error)?;
         }
         Ok(())
     })
@@ -189,8 +207,39 @@ pub(super) fn server_time() -> String {
 
 pub(super) fn snapshot(base: &Value, mut state: Value) -> Value {
     let mut config = base.clone();
-    config["providers"] = state["providers"].take();
-    config["settings"] = state["settings"].take();
+    let mut providers = base["providers"].as_array().cloned().unwrap_or_default();
+    let mut settings = state["settings"].take();
+    for provider in &providers {
+        // The picker rebuilds custom rows from settings so a stale catalog cannot restore them.
+        let Some(id) = provider["instanceId"].as_str() else { continue };
+        let models: Vec<_> = provider["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|model| model["isCustom"] == true)
+            .map(|model| json!({"slug":model["slug"],"name":model["name"]}))
+            .collect();
+        if !models.is_empty() {
+            let instance = &mut settings["providerInstances"][id];
+            if instance["driver"].is_null() {
+                instance["driver"] = provider["driver"].clone();
+            }
+            instance["config"]["customModels"] = json!(models);
+        }
+    }
+    // Usage data belongs to the same instance as its catalog entry, when there is one.
+    for usage in state["providers"].take().as_array().into_iter().flatten() {
+        match providers.iter_mut().find(|p| p["instanceId"] == usage["instanceId"]) {
+            Some(provider) => {
+                for key in ["auth", "checkedAt", "usageLimits"] {
+                    provider[key] = usage[key].clone();
+                }
+            }
+            None => providers.push(usage.clone()),
+        }
+    }
+    config["providers"] = Value::Array(providers);
+    config["settings"] = settings;
     config["serverTime"] = server_time().into();
     config
 }

@@ -88,16 +88,27 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .then(crate::trace_pipe::TracePipe::open)
         .and_then(Result::ok);
     let trace_sender = trace.as_ref().map(|trace| trace.sender.clone());
-    let mut app = crate::router(
+    let app = crate::router(
         original.clone(),
         assets,
         Some(session.clone()),
         origins.clone(),
         browser.dev_redirect,
     );
-    if let Some(dir) = std::env::var_os("T3CODE_TAURI_DELIVERIES").map(std::path::PathBuf::from).filter(|path| path.is_absolute()) {
-        app = app.layer(middleware::from_fn_with_state((original.clone(), dir), crate::delivery::handle));
-    }
+    #[cfg(feature = "native-preview")]
+    let app =
+        if let Some(native) = crate::native_preview::NativePreview::configured(original.clone()) {
+            app.layer(middleware::from_fn_with_state(
+                native,
+                crate::native_preview::route,
+            ))
+        } else {
+            app
+        };
+    let app = match std::env::var_os("T3CODE_TAURI_DELIVERIES").map(std::path::PathBuf::from).filter(|path| path.is_absolute()) {
+        Some(dir) => app.layer(middleware::from_fn_with_state((original.clone(), dir), crate::delivery::handle)),
+        None => app,
+    };
     let app = app.layer(middleware::from_fn_with_state(
         (original.clone(), status),
         wait_for_backend,

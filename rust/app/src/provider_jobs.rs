@@ -16,6 +16,7 @@ use std::{
     thread,
     time::Duration,
 };
+mod catalog;
 mod control;
 mod checkpoint;
 mod edit;
@@ -23,7 +24,12 @@ mod fork;
 mod handoff;
 mod merge_back;
 mod projection;
+mod provider_turn;
+mod settlement;
 mod worker;
+pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
+    catalog::load(dir, checked_at)
+}
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -79,7 +85,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
     let cfg = &item["config"];
     if cfg.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| {
-            !matches!(k.as_str(), "enabled" | "binaryPath")
+            !matches!(k.as_str(), "enabled" | "binaryPath" | "customModels")
                 && !v.is_null()
                 && v.as_str() != Some("")
                 && !v.as_array().is_some_and(Vec::is_empty)
@@ -119,6 +125,7 @@ struct BrowserIds<'a> {
     source: &'a str,
     command_id: &'a str,
     input: &'a Value,
+    title_seed: Option<&'a str>,
     worktree: Option<(&'a Path, &'a str)>,
 }
 
@@ -169,6 +176,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         source,
         command_id: &launch.command_id,
         input,
+        title_seed: None,
         worktree: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
@@ -205,6 +213,9 @@ pub(crate) fn dispatch_browser_command(
     if input["type"] == "thread.model-selection.set" {
         return select_model(dir, input, authorized);
     }
+    if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
+        return settlement::dispatch(dir, input, authorized);
+    }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);
     }
@@ -220,6 +231,7 @@ pub(crate) fn dispatch_browser_command(
         creation_source: String,
         text: String,
         attachments: Vec<Value>,
+        title_seed: Option<String>,
         model_selection: Option<Value>,
         design: Option<bool>,
         delivery_intent: Option<String>,
@@ -228,10 +240,15 @@ pub(crate) fn dispatch_browser_command(
     }
 
     let command: Dispatch = serde_json::from_value(input.clone())?;
+    // shortcut: steering and restarting a running turn are not ported, so those sends queue
+    // behind the active run instead of failing.
     if command.kind != "message.dispatch"
         || command.created_by != "user"
         || !matches!(command.creation_source.as_str(), "web" | "mobile")
-        || command.delivery_intent.as_deref().is_some_and(|intent| intent != "auto")
+        || command
+            .delivery_intent
+            .as_deref()
+            .is_some_and(|intent| !matches!(intent, "auto" | "steer" | "restart"))
     {
         return Err("Only user sends with automatic delivery are supported".into());
     }
@@ -244,7 +261,7 @@ pub(crate) fn dispatch_browser_command(
     let mode = if command.dispatch_mode == json!({"type":"queue_after_active"}) {
         "queue"
     } else if command.dispatch_mode == json!({"type":"start_immediately"}) {
-        "auto"
+        if matches!(command.delivery_intent.as_deref(), Some("steer" | "restart")) { "queue" } else { "auto" }
     } else {
         return Err("Only starting a turn or queueing a message is supported".into());
     };
@@ -264,6 +281,7 @@ pub(crate) fn dispatch_browser_command(
         source: &command.creation_source,
         command_id: &command.command_id,
         input,
+        title_seed: command.title_seed.as_deref().map(str::trim).filter(|seed| !seed.is_empty()),
         worktree: None,
     };
     let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode,"design":command.design});
@@ -283,6 +301,7 @@ pub(crate) fn project_submission(
         source: "mcp",
         command_id: key,
         input: args,
+        title_seed: None,
         worktree: workspace.map(|(path, branch, _)| (path, branch)),
     };
     let scopes = ["orchestration:operate".into()];
@@ -729,6 +748,10 @@ fn submit_tx(
         let rid = id();
         let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);
         claimed.publish()?;
+        // shortcut: use the seed as the title until automatic title generation is ported.
+        if let Some(seed) = browser.and_then(|b| b.title_seed).filter(|_| title.is_none()) {
+            projection::seed_title(tx, &tid, seed, &at)?;
+        }
         if provider == "claudeAgent" && image_sizes(&claimed.metadata).next().is_some()
             && claimed.metadata.iter().any(|attachment| attachment["type"] == "file") {
             let (prompt, _) = provider_inputs(dir, &tid, text.to_owned(), &claimed.metadata, None)?;

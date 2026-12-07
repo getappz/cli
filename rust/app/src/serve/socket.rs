@@ -216,6 +216,10 @@ impl Drop for Pending {
     }
 }
 static MODEL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+fn reply_frame(reply: Value) -> Message {
+    Message::Text(reply.to_string().into())
+}
+
 async fn process(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
@@ -240,7 +244,7 @@ async fn process(
                 let active=pending.take().unwrap();
                 if !active.canceled.load(std::sync::atomic::Ordering::Acquire) {
                     let reply=exit(&active.id,outcome.ok().flatten());
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
+                    if socket.send(reply_frame(reply)).await.is_err(){break}
                 }
                 continue;
             }
@@ -248,7 +252,7 @@ async fn process(
                 if updating.as_ref().is_some_and(update::Update::can_reply)=>{
                 let (reply, finished)=updating.as_mut().unwrap().respond(outcome);
                 if finished { updating = None; }
-                if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
+                if socket.send(reply_frame(reply)).await.is_err(){break}
                 continue;
             }
             message=socket.recv()=>message
@@ -279,7 +283,7 @@ async fn process(
                     // Dropping the subscription leaves the accepted update running.
                     let update = updating.take().unwrap();
                     let reply = json!({"_tag":"Exit","requestId":update.id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                    if socket.send(reply_frame(reply)).await.is_err() {break}
                 }
                 continue;
             }
@@ -408,6 +412,25 @@ async fn process(
                             None => failure(&request_id, json!({"_tag":"AssetAttachmentNotFoundError","resource":resource})),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getTurnItem" {
+                    match (thread_id(&input), input["payload"]["itemId"].as_str()) {
+                        (Some(thread_id), Some(item_id)) => {
+                            let a = authority.clone();
+                            let session = sid.clone();
+                            let (request_id, thread_id, item_id) = (id.to_owned(), thread_id.to_owned(), item_id.to_owned());
+                            tokio::task::spawn_blocking(move || {
+                                if !a.has_scope(&session, READ_SCOPE) {
+                                    return read_denied(&request_id);
+                                }
+                                match thread_detail::turn_item(a.dir(), &thread_id, &item_id) {
+                                    Ok(item) if a.has_scope(&session, READ_SCOPE) => exit(&request_id, Some(item)),
+                                    Ok(_) => read_denied(&request_id),
+                                    Err(_) => missing_thread(&request_id, &thread_id),
+                                }
+                            }).await.unwrap_or_else(|_| exit(id, None))
+                        }
+                        _ => exit(id, None),
+                    }
                 } else if input["tag"] == "orchestration.getThreadProjection" {
                     if let Some(thread_id) = thread_id(&input) {
                         let a = authority.clone();
@@ -445,6 +468,7 @@ async fn process(
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
+                    let base = config.clone();
                     let payload = input["payload"].clone();
                     tokio::task::spawn_blocking(move || {
                         let consent = super::usage::is_consent_request(&payload);
@@ -457,8 +481,10 @@ async fn process(
                             rpc_config::save_settings(a.dir(), &payload, authorized)
                         };
                         if !authorized() { return scope_denied(&request_id, scope); }
+                        // As in getConfig, the reply carries the custom models of the catalog.
+                        let state = |settings| json!({"settings":settings,"providers":[]});
                         match result {
-                            Ok(value) => exit(&request_id, Some(value)),
+                            Ok(settings) => exit(&request_id, Some(rpc_config::snapshot(&base, state(settings))["settings"].take())),
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
@@ -529,11 +555,7 @@ async fn process(
             }
             _ => break,
         };
-        if socket
-            .send(Message::Text(output.to_string().into()))
-            .await
-            .is_err()
-        {
+        if socket.send(reply_frame(output)).await.is_err() {
             break;
         }
     }

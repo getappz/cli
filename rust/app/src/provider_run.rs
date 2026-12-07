@@ -34,11 +34,15 @@ pub(crate) struct Turn {
     pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
     pub delivery_scope: Option<(PathBuf, String)>,
+    pub preview: Option<crate::serve::preview::Credential>,
     pub skill_state_dir: Option<PathBuf>,
 }
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),
+    /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
+    /// starts, updates or completes.
+    Item(Value),
 }
 pub(crate) struct Completed {
     pub session_id: String,
@@ -95,6 +99,10 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub(crate) fn valid_model(model: &str) -> bool {
+    !model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
+}
+
 impl Turn {
     fn command(&self) -> Result<(Command, Option<tempfile::TempDir>), String> {
         if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
@@ -114,10 +122,12 @@ impl Turn {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for key in crate::serve::preview::RELAY_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.env_remove(crate::serve::preview::TOKEN_ENV);
         if let Some(model) = &self.model
-            && (model.trim().is_empty()
-                || model.starts_with('-')
-                || model.chars().any(char::is_control))
+            && !valid_model(model)
         {
             return Err("Invalid provider model".into());
         }
@@ -162,8 +172,11 @@ impl Turn {
                     cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
                         .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
                 }
-                if let Some(model) = &self.model {
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
+                }
+                if let Some(preview) = &self.preview {
+                    preview.configure_codex(&mut cmd);
                 }
                 // An explicit empty prompt keeps image-only turns out of the CLI's required stdin path.
                 cmd.arg(if self.prompt.trim().is_empty() { "" } else { "-" });
@@ -216,8 +229,11 @@ impl Turn {
                         cmd.args(["--resume-session-at", cursor]);
                     }
                 }
-                if let Some(model) = &self.model {
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
+                }
+                if let Some(preview) = &self.preview {
+                    mcp_servers.insert("t3-preview".into(), preview.claude_server(&mut cmd));
                 }
                 if !mcp_servers.is_empty() {
                     cmd.arg("--mcp-config").arg(json!({"mcpServers": mcp_servers}).to_string());
@@ -357,6 +373,17 @@ impl Transcript {
             self.cursor = row["uuid"].as_str()
                 .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                 .map(str::to_owned);
+        }
+        if provider == Provider::Codex
+            && matches!(kind, "item.started" | "item.updated" | "item.completed")
+            && matches!(row["item"]["type"].as_str(), Some("reasoning" | "command_execution" | "file_change"
+                | "mcp_tool_call" | "web_search" | "todo_list"))
+        {
+            let mut item = row["item"].clone();
+            if kind == "item.completed" && item["status"].is_null() {
+                item["status"] = "completed".into();
+            }
+            emit(&Event::Item(item))?;
         }
         let text = match (provider, kind) {
             (Provider::Codex, "item.completed") if row["item"]["type"] == "agent_message" => {
@@ -604,6 +631,7 @@ mod tests {
             skill_state_dir: None,
             resume_cursor: None,
             images: Vec::new(),
+            preview: None,
         };
         for (provider, expected) in [
             (Provider::Codex, "Codex response"),
@@ -621,6 +649,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
+                            Event::Item(_) => {}
                         }
                         Ok(())
                     },

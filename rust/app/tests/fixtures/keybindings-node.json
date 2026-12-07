@@ -1,0 +1,983 @@
+{
+  "keybindingIssueFixtures": [
+    {
+      "entry": 42,
+      "message": "SchemaError: Expected object"
+    },
+    {
+      "entry": null,
+      "message": "SchemaError: Expected object"
+    },
+    {
+      "entry": "text",
+      "message": "SchemaError: Expected object"
+    },
+    {
+      "entry": [],
+      "message": "SchemaError: Expected object"
+    },
+    {
+      "entry": {},
+      "message": "SchemaError: Missing key\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "a"
+      },
+      "message": "SchemaError: Missing key\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Missing key\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": 1,
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected string\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": null,
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected string\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "  ",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected a value with a length of at most 64\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected a value with a length of at most 64\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Expected a value with a length of at most 64\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": ""
+      },
+      "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"when\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "   "
+      },
+      "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"when\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      },
+      "message": "SchemaError: Expected a value with a length of at most 256\n  at [\"when\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+      },
+      "message": "SchemaError: Expected a value with a length of at most 256\n  at [\"when\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": 5
+      },
+      "message": "SchemaError: Expected string | undefined\n  at [\"when\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": null
+      },
+      "message": "SchemaError: Expected string | undefined\n  at [\"when\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "nope"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": ""
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": 5
+      },
+      "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": null
+      },
+      "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": {}
+      },
+      "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": []
+      },
+      "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": true
+      },
+      "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "script.Bad.run"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "script..run"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "script.-a.run"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "script.a_b.run"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "script.build"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "script.aaaaaaaaaaaaaaaaaaaaaaaaa.run"
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "",
+        "command": "nope",
+        "when": ""
+      },
+      "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "nope",
+        "when": ""
+      },
+      "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": 1
+      },
+      "message": "SchemaError: Expected string\n  at [\"key\"]"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "when": ""
+      },
+      "message": "SchemaError: Missing key\n  at [\"command\"]"
+    },
+    {
+      "entry": {
+        "key": "a+b",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "ctrl+",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "ctrl+a+b",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "mod",
+        "command": "chat.new"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "a &&"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "(a"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "a b"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "a & b"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    },
+    {
+      "entry": {
+        "key": "a",
+        "command": "chat.new",
+        "when": "(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+      },
+      "message": "SchemaError: Invalid keybinding rule"
+    }
+  ],
+  "keybindingFileFixtures": [
+    {
+      "text": "",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected a valid JSON string)"
+        }
+      ]
+    },
+    {
+      "text": "   ",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected a valid JSON string)"
+        }
+      ]
+    },
+    {
+      "text": "{}",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected array)"
+        }
+      ]
+    },
+    {
+      "text": "7",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected array)"
+        }
+      ]
+    },
+    {
+      "text": "null",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected array)"
+        }
+      ]
+    },
+    {
+      "text": "\"x\"",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected array)"
+        }
+      ]
+    },
+    {
+      "text": "[1,",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected a valid JSON string)"
+        }
+      ]
+    },
+    {
+      "text": "[,]",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected a valid JSON string)"
+        }
+      ]
+    },
+    {
+      "text": "[1,,]",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected a valid JSON string)"
+        }
+      ]
+    },
+    {
+      "text": "[]",
+      "custom": [],
+      "total": 93,
+      "issues": []
+    },
+    {
+      "text": "[{\"key\":\"a\",\"command\":\"chat.new\"},{\"key\":\" mod+shift++ \",\"command\":\"chat.new\",\"when\":\" a && !b || (c) \"},{\"key\":\"﻿Space\",\"command\":\"chat.new\",\"extra\":1},{\"key\":\"esc\",\"command\":\"script.0a-b.run\"},{\"key\":\"a\",\"command\":\"script.aaaaaaaaaaaaaaaaaaaaaaaa.run\"},{\"key\":\" xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \",\"command\":\"chat.new\"},{\"key\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\",\"command\":\"chat.new\"},{\"key\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀b\",\"command\":\"chat.new\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\"}]",
+      "custom": [
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "a",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "+",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": true,
+            "altKey": false,
+            "modKey": true
+          },
+          "whenAst": {
+            "type": "or",
+            "left": {
+              "type": "and",
+              "left": {
+                "type": "identifier",
+                "name": "a"
+              },
+              "right": {
+                "type": "not",
+                "node": {
+                  "type": "identifier",
+                  "name": "b"
+                }
+              }
+            },
+            "right": {
+              "type": "identifier",
+              "name": "c"
+            }
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": " ",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "script.0a-b.run",
+          "shortcut": {
+            "key": "escape",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "script.aaaaaaaaaaaaaaaaaaaaaaaa.run",
+          "shortcut": {
+            "key": "a",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀b",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "a",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          },
+          "whenAst": {
+            "type": "identifier",
+            "name": "a"
+          }
+        }
+      ],
+      "total": 100,
+      "issues": []
+    },
+    {
+      "text": "[42,null,\"text\",[],{},{\"key\":\"a\"},{\"command\":\"chat.new\"},{\"key\":1,\"command\":\"chat.new\"},{\"key\":null,\"command\":\"chat.new\"},{\"key\":\"\",\"command\":\"chat.new\"},{\"key\":\"  \",\"command\":\"chat.new\"},{\"key\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"command\":\"chat.new\"},{\"key\":\" xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \",\"command\":\"chat.new\"},{\"key\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\",\"command\":\"chat.new\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"   \"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":5},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":null},{\"key\":\"a\",\"command\":\"nope\"},{\"key\":\"a\",\"command\":\"\"},{\"key\":\"a\",\"command\":5},{\"key\":\"a\",\"command\":null},{\"key\":\"a\",\"command\":{}},{\"key\":\"a\",\"command\":[]},{\"key\":\"a\",\"command\":true},{\"key\":\"a\",\"command\":\"script.Bad.run\"},{\"key\":\"a\",\"command\":\"script..run\"},{\"key\":\"a\",\"command\":\"script.-a.run\"},{\"key\":\"a\",\"command\":\"script.a_b.run\"},{\"key\":\"a\",\"command\":\"script.build\"},{\"key\":\"a\",\"command\":\"script.aaaaaaaaaaaaaaaaaaaaaaaaa.run\"},{\"key\":\"\",\"command\":\"nope\",\"when\":\"\"},{\"key\":\"a\",\"command\":\"nope\",\"when\":\"\"},{\"key\":1},{\"key\":\"a\",\"when\":\"\"},{\"key\":\"a+b\",\"command\":\"chat.new\"},{\"key\":\"ctrl+\",\"command\":\"chat.new\"},{\"key\":\"ctrl+a+b\",\"command\":\"chat.new\"},{\"key\":\"mod\",\"command\":\"chat.new\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"a &&\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"(a\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"a b\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"a & b\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\"},{\"key\":\"a\",\"command\":\"chat.new\"},{\"key\":\" mod+shift++ \",\"command\":\"chat.new\",\"when\":\" a && !b || (c) \"},{\"key\":\"﻿Space\",\"command\":\"chat.new\",\"extra\":1},{\"key\":\"esc\",\"command\":\"script.0a-b.run\"},{\"key\":\"a\",\"command\":\"script.aaaaaaaaaaaaaaaaaaaaaaaa.run\"},{\"key\":\" xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \",\"command\":\"chat.new\"},{\"key\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\",\"command\":\"chat.new\"},{\"key\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀b\",\"command\":\"chat.new\"},{\"key\":\"a\",\"command\":\"chat.new\",\"when\":\"((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\"}]",
+      "custom": [
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "a",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "+",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": true,
+            "altKey": false,
+            "modKey": true
+          },
+          "whenAst": {
+            "type": "or",
+            "left": {
+              "type": "and",
+              "left": {
+                "type": "identifier",
+                "name": "a"
+              },
+              "right": {
+                "type": "not",
+                "node": {
+                  "type": "identifier",
+                  "name": "b"
+                }
+              }
+            },
+            "right": {
+              "type": "identifier",
+              "name": "c"
+            }
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": " ",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "script.0a-b.run",
+          "shortcut": {
+            "key": "escape",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "script.aaaaaaaaaaaaaaaaaaaaaaaa.run",
+          "shortcut": {
+            "key": "a",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀b",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "a",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          },
+          "whenAst": {
+            "type": "identifier",
+            "name": "a"
+          }
+        }
+      ],
+      "total": 100,
+      "issues": [
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 0,
+          "message": "SchemaError: Expected object"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 1,
+          "message": "SchemaError: Expected object"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 2,
+          "message": "SchemaError: Expected object"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 3,
+          "message": "SchemaError: Expected object"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 4,
+          "message": "SchemaError: Missing key\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 5,
+          "message": "SchemaError: Missing key\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 6,
+          "message": "SchemaError: Missing key\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 7,
+          "message": "SchemaError: Expected string\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 8,
+          "message": "SchemaError: Expected string\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 9,
+          "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 10,
+          "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 11,
+          "message": "SchemaError: Expected a value with a length of at most 64\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 12,
+          "message": "SchemaError: Expected a value with a length of at most 64\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 13,
+          "message": "SchemaError: Expected a value with a length of at most 64\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 14,
+          "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"when\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 15,
+          "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"when\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 16,
+          "message": "SchemaError: Expected a value with a length of at most 256\n  at [\"when\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 17,
+          "message": "SchemaError: Expected a value with a length of at most 256\n  at [\"when\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 18,
+          "message": "SchemaError: Expected string | undefined\n  at [\"when\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 19,
+          "message": "SchemaError: Expected string | undefined\n  at [\"when\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 20,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 21,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 22,
+          "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 23,
+          "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 24,
+          "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 25,
+          "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 26,
+          "message": "SchemaError: Expected {commands} | string\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 27,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 28,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 29,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 30,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 31,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 32,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 33,
+          "message": "SchemaError: Expected a value with a length of at least 1\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 34,
+          "message": "SchemaError: Expected {commands}\n  at [\"command\"]\nExpected a string matching template literal parts\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 35,
+          "message": "SchemaError: Expected string\n  at [\"key\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 36,
+          "message": "SchemaError: Missing key\n  at [\"command\"]"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 37,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 38,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 39,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 40,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 41,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 42,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 43,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 44,
+          "message": "SchemaError: Invalid keybinding rule"
+        },
+        {
+          "kind": "keybindings.invalid-entry",
+          "index": 45,
+          "message": "SchemaError: Invalid keybinding rule"
+        }
+      ]
+    },
+    {
+      "text": "// comment\n[ /* block */ {\"key\":\"mod+k\",\"command\":\"chat.new\",}, ]\n",
+      "custom": [
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "k",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": true
+          }
+        }
+      ],
+      "total": 92,
+      "issues": []
+    },
+    {
+      "text": "[{\"key\":\"a//b\",\"command\":\"chat.new\"}, {\"key\":\"c\",\"command\":\"chat.new\",\"when\":\"x\"},]",
+      "custom": [
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "a//b",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          }
+        },
+        {
+          "command": "chat.new",
+          "shortcut": {
+            "key": "c",
+            "metaKey": false,
+            "ctrlKey": false,
+            "shiftKey": false,
+            "altKey": false,
+            "modKey": false
+          },
+          "whenAst": {
+            "type": "identifier",
+            "name": "x"
+          }
+        }
+      ],
+      "total": 93,
+      "issues": []
+    },
+    {
+      "text": "[{\"key\":\"a\",\"command\":\"chat.new\"} /* unterminated",
+      "custom": [],
+      "total": 93,
+      "issues": [
+        {
+          "kind": "keybindings.malformed-config",
+          "message": "expected JSON array (SchemaError: Expected a valid JSON string)"
+        }
+      ]
+    }
+  ]
+}

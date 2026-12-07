@@ -15,6 +15,7 @@ pub(super) fn base(
         "auth": auth,
         "cwd": env::current_dir()?,
         "keybindingsConfigPath": dir.join("keybindings.json"),
+        // Placeholders that keep the field order; `snapshot` fills both from `state`.
         "keybindings": [],
         "issues": [],
         "providers": if providers_enabled { crate::provider_jobs::catalog(dir, &server_time()) } else { Vec::new() },
@@ -37,7 +38,8 @@ pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
     let _ = crate::project_scripts::apply_policy(&mut saved);
     let settings = client_settings(&saved);
     let providers = super::usage::client_providers(dir, &saved, &settings, diagnostics);
-    json!({"settings":settings,"providers":providers})
+    let (keybindings, issues) = super::keybindings::load(dir);
+    json!({"settings":settings,"providers":providers,"keybindings":keybindings,"issues":issues})
 }
 
 pub(super) fn client_settings(saved: &Value) -> Value {
@@ -240,6 +242,8 @@ pub(super) fn snapshot(base: &Value, mut state: Value) -> Value {
     }
     config["providers"] = Value::Array(providers);
     config["settings"] = settings;
+    config["keybindings"] = state["keybindings"].take();
+    config["issues"] = state["issues"].take();
     config["serverTime"] = server_time().into();
     config
 }

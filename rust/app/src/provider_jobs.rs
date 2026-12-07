@@ -24,6 +24,7 @@ mod fork;
 mod handoff;
 mod merge_back;
 mod projection;
+mod provider_turn;
 mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)

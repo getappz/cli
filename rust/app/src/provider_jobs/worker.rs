@@ -64,6 +64,21 @@ pub(crate) fn prepare(
         )
         .map_err(|e| e.to_string())?;
     }
+    // A run another server (such as the Node server this one replaced) left unfinished has no
+    // job here and would show as working forever.
+    let orphaned = tx
+        .prepare("SELECT run_id FROM orchestration_v2_projection_runs r
+            WHERE status IN ('preparing','starting','running','waiting')
+              AND NOT EXISTS(SELECT 1 FROM native_provider_jobs j WHERE j.run_id=r.run_id AND j.state IN ('queued','running'))")
+        .and_then(|mut q| {
+            q.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| e.to_string())?;
+    let at = now();
+    for rid in orphaned {
+        projection::cancel_after_restart(&tx, &rid, &at).map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     let mut workers = Workers {
         stop: Arc::new(AtomicBool::new(false)),
@@ -451,9 +466,32 @@ fn execute(
     }
     if compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
         // Keep the original session until the replacement and its run commit together.
+        // Show the work while it runs; the session and the reply commit with the run.
+        let mut native: Option<provider_turn::Native> = None;
         let result = match historical_claude {
             Some(result) => result,
-            None => provider_run::run(&turn, active, |_| Ok(()))?,
+            None => provider_run::run(&turn, active, |event| {
+                let mut apply = || -> Result<()> {
+                    let mut writer = open(dir)?;
+                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    match event {
+                        provider_run::Event::Started(session) => if native.is_none() {
+                            native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                        },
+                        provider_run::Event::Item(item) => if let Some(native) = &native {
+                            provider_turn::item(&tx, rid, native, item, &now())?;
+                        },
+                        provider_run::Event::AssistantText(_) => {}
+                    }
+                    tx.commit()?;
+                    Ok(())
+                };
+                // Work items only show progress: a failed write must not fail the provider turn.
+                match apply() {
+                    Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
+                    _ => Ok(()),
+                }
+            })?,
         };
         if turn.fork_session && turn.resume.as_deref() == Some(result.session_id.as_str()) {
             return Err("Claude returned the source session instead of its fork".into());
@@ -478,8 +516,9 @@ fn execute(
         });
     }
     let mut seen = String::new();
+    let mut native: Option<provider_turn::Native> = None;
     let result = provider_run::run(&turn, active, |event| {
-        let apply = || -> Result<()> {
+        let mut apply = || -> Result<()> {
             match event {
                 provider_run::Event::Started(session) => {
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
@@ -488,18 +527,35 @@ fn execute(
                         params![session, tid],
                     )?;
                     save_owner(&tx, tid, instance)?;
+                    if native.is_none() {
+                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                    }
                     tx.commit()?;
                 }
                 provider_run::Event::AssistantText(text) => {
                     let mut writer = open(dir)?;
                     let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    save_response(&tx, tid, rid, text)?;
+                    if let (Some(mid), Some(native)) = (save_response(&tx, tid, rid, text)?, &native) {
+                        provider_turn::claim(&tx, native, &mid, &now())?;
+                    }
                     tx.commit()?;
+                }
+                provider_run::Event::Item(item) => {
+                    if let Some(native) = &native {
+                        let mut writer = open(dir)?;
+                        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        provider_turn::item(&tx, rid, native, item, &now())?;
+                        tx.commit()?;
+                    }
                 }
             }
             Ok(())
         };
-        apply().map_err(|e| e.to_string())?;
+        // Work items only show progress: a failed write must not fail the provider turn.
+        match apply() {
+            Err(error) if !matches!(event, provider_run::Event::Item(_)) => return Err(error.to_string()),
+            _ => {}
+        }
         if let provider_run::Event::AssistantText(text) = event {
             seen = text.clone();
         }
@@ -541,12 +597,14 @@ fn save_context(tx: &Transaction, tid: &str, result: &provider_run::Completed) -
     }
     Ok(())
 }
-fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<()> {
+fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<Option<String>> {
     if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
-        [rid], |row| row.get::<_, bool>(0)).optional()? == Some(true) {
-        projection::message(tx, tid, rid, &id(), "assistant", "provider", text, &[], &now())?;
+        [rid], |row| row.get::<_, bool>(0)).optional()? != Some(true) {
+        return Ok(None);
     }
-    Ok(())
+    let mid = id();
+    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], &now())?;
+    Ok(Some(mid))
 }
 
 fn end(
@@ -575,7 +633,12 @@ fn end(
         "UPDATE native_provider_jobs SET state=?1,error=?2 WHERE run_id=?3 AND state='running'",
         params![status, error, rid],
     )?;
-    if changed != 1 || current.as_deref() != Some("running") {
+    if changed != 1 {
+        return Ok(());
+    }
+    // A stopped run is already terminal; its attempt, provider turn and open items still end.
+    provider_turn::end(tx, rid, status, &at)?;
+    if current.as_deref() != Some("running") {
         return Ok(());
     }
     if status == "queued" && let Some(rebase) = rebase {

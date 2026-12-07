@@ -40,6 +40,9 @@ pub(crate) struct Turn {
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),
+    /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
+    /// starts, updates or completes.
+    Item(Value),
 }
 pub(crate) struct Completed {
     pub session_id: String,
@@ -367,6 +370,17 @@ impl Transcript {
                 .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                 .map(str::to_owned);
         }
+        if provider == Provider::Codex
+            && matches!(kind, "item.started" | "item.updated" | "item.completed")
+            && matches!(row["item"]["type"].as_str(), Some("reasoning" | "command_execution" | "file_change"
+                | "mcp_tool_call" | "web_search" | "todo_list"))
+        {
+            let mut item = row["item"].clone();
+            if kind == "item.completed" && item["status"].is_null() {
+                item["status"] = "completed".into();
+            }
+            emit(&Event::Item(item))?;
+        }
         let text = match (provider, kind) {
             (Provider::Codex, "item.completed") if row["item"]["type"] == "agent_message" => {
                 row["item"]["text"].as_str().map(str::to_owned)
@@ -631,6 +645,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
+                            Event::Item(_) => {}
                         }
                         Ok(())
                     },

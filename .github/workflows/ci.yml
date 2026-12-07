@@ -608,7 +608,8 @@ jobs:
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.mobile_native != 'false' }}
+    # The xcode-27 runner exists only upstream; elsewhere the job waits for one and fails.
+    if: ${{ !cancelled() && github.repository == 'pingdotgg/t3code' && needs.changes.outputs.mobile_native != 'false' }}
     runs-on: xcode-27
     timeout-minutes: 10
     steps:

@@ -37,14 +37,14 @@ pub(super) fn create(
         return Err(StatusCode::NOT_FOUND);
     }
     nonblank(text)?;
-    let due = chrono::DateTime::parse_from_rfc3339(due_at).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let due = parse_due_at(due_at)?;
     internal(side.execute(
         "INSERT INTO project_scheduled_tasks VALUES(?1,?2,?3,?4,?5,'scheduled')",
         params![
             Uuid::new_v4().to_string(),
             project,
             text,
-            due.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true),
+            due_at_string(due),
             due.timestamp_millis()
         ],
     ))?;
@@ -134,6 +134,9 @@ fn tick(dir: &Path, now: chrono::DateTime<Utc>) -> Result<()> {
             id: id.clone(),
             text,
             status: TaskStatus::Pending,
+            priority: None,
+            due_at: None,
+            dependency_ids: vec![],
             scheduled_for: Some(due_at),
             thread_id: None,
             linked_worker: None,

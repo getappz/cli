@@ -1370,6 +1370,18 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
         [&target_project]).unwrap();
     assert!(!target.join("userdata/project-worktrees").exists());
 
+    let backlog = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":2,
+        "text":"Approve linked worker prerequisites"}), None);
+    let prerequisite = &backlog["tasks"][1]["id"];
+    coord(&home, &source_project, json!({"operation":"updateTask","expectedRevision":3,
+        "taskId":task,"dependencyIds":[prerequisite]}), None);
+    launch["expectedRevision"] = json!(4);
+    coord(&home, &source_project, launch.clone(), Some("(424)"));
+    assert!(!target.join("userdata/project-worktrees").exists());
+    coord(&home, &source_project, json!({"operation":"updateTask","expectedRevision":4,
+        "taskId":prerequisite,"status":"completed"}), None);
+    launch["expectedRevision"] = json!(5);
+
     target_db.execute_batch("CREATE TRIGGER interrupt_linked_enqueue BEFORE INSERT ON native_provider_jobs
         BEGIN SELECT RAISE(ABORT, 'fixture interruption after worktree creation'); END;").unwrap();
     coord(&home, &source_project, launch.clone(), Some("422"));
@@ -1411,6 +1423,7 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     coord(&home, &source_project, json!({"operation":"linkedThread","taskId":linked_thread}), Some("404"));
     let overview = coord(&home, &source_project, json!({"operation":"overview"}), None);
     assert_eq!(overview["tasks"][0]["status"], "completed");
+    assert_eq!(overview["tasks"][0]["taskStatus"], "running");
     assert_eq!(overview["tasks"][0]["threadId"], worker["threadId"]);
     assert_eq!(overview["tasks"][0]["pendingReview"]["kind"], "approval");
     assert_eq!(overview["tasks"][0]["pullRequests"][0]["url"], "https://github.com/example/project/pull/1");
@@ -1431,12 +1444,17 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
         .as_array().unwrap().is_empty());
     assert!(coord(&target, &other, json!({"operation":"overview"}), None)["tasks"]
         .as_array().unwrap().is_empty());
-    let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":3,
-        "text":"fixture linked Claude task"}), None);
-    let claude_task = &state["tasks"][1]["id"];
-    let claude = coord(&home, &source_project, json!({"operation":"launch","expectedRevision":4,
+    let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":overview["revision"],
+        "text":"fixture linked Claude task","dependencyIds":[task]}), None);
+    let claude_task = &state["tasks"].as_array().unwrap().last().unwrap()["id"];
+    let mut next_launch = json!({"operation":"launch","expectedRevision":state["revision"],
         "idempotencyKey":"linked-claude","taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
-        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}}), None);
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}});
+    coord(&home, &source_project, next_launch.clone(), Some("(424)"));
+    let accepted = coord(&home, &source_project, json!({"operation":"updateTask",
+        "expectedRevision":state["revision"],"taskId":task,"status":"completed"}), None);
+    next_launch["expectedRevision"] = accepted["revision"].clone();
+    let claude = coord(&home, &source_project, next_launch, None);
     wait(&target_db, claude["runId"].as_str().unwrap(), "completed");
     let claude = coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
     assert_eq!(claude["output"], "Linked Claude result");

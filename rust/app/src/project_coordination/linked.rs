@@ -247,7 +247,7 @@ fn check_peer(peer: &ProjectPeer, target: &Target, selection: &Selection) -> Res
     Ok(())
 }
 
-pub(crate) fn home(dir: &Path, input: Value) -> Result<Value> {
+pub(crate) fn home(dir: &Path, input: Value, blockers: &mut Vec<String>) -> Result<Value> {
     let (project, expected, operation) = decode(input)?;
     let (task_id, dispatch_id, response) = match operation {
         Operation::Launch {
@@ -280,6 +280,7 @@ pub(crate) fn home(dir: &Path, input: Value) -> Result<Value> {
                 &idempotency_key,
                 target,
                 selection,
+                blockers,
             )?;
             (task_id, dispatch_id, peer.project_request(&request)?)
         }
@@ -375,6 +376,7 @@ fn reserve(
     key: &str,
     target: Target,
     selection: Selection,
+    blockers: &mut Vec<String>,
 ) -> Result<(PeerRequest, String)> {
     let mut main = open_main(dir)?;
     // Serialize local and linked launches without holding a database lock across HTTP.
@@ -412,6 +414,7 @@ fn reserve(
         .position(|task| task.id == task_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     let task = &state.tasks[index];
+    state.require_dependencies(task, blockers)?;
     if task
         .linked_worker
         .as_ref()

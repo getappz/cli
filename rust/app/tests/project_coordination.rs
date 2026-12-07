@@ -231,10 +231,57 @@ fn scheduled_occurrence_recovers_once_and_waits_for_approval() {
         .unwrap(),
         0
     );
-    let approval = json!({"operation":"launch","expectedRevision":4,
+    let backlog = success(request(
+        root,
+        &project,
+        json!({"operation":"createTask","expectedRevision":4,"text":"Approve the report inputs"}),
+    ));
+    let prerequisite = &backlog["tasks"][1]["id"];
+    let blocked = success(request(
+        root,
+        &project,
+        json!({"operation":"updateTask","expectedRevision":5,"taskId":task["id"],
+            "dependencyIds":[prerequisite]}),
+    ));
+    assert_eq!(blocked["revision"], 6);
+    assert_eq!(overview()["tasks"][0]["blockedBy"], json!([prerequisite]));
+    let blocked_launch = request(
+        root,
+        &project,
+        json!({"operation":"launch","expectedRevision":6,"idempotencyKey":"scheduled-approval",
+            "taskId":task["id"],"providerInstanceId":"codex","model":"fixture-model"}),
+    );
+    assert!(!blocked_launch.status.success(), "{blocked_launch:?}");
+    let rejection = String::from_utf8(blocked_launch.stderr).unwrap();
+    assert!(rejection.contains("(424)"), "{rejection}");
+    assert!(rejection.contains(prerequisite.as_str().unwrap()), "{rejection}");
+    let store = Connection::open(root.join("userdata/project-coordination.sqlite")).unwrap();
+    assert_eq!(
+        store.query_row("SELECT count(*) FROM project_dispatches", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(!root.join("userdata/project-worktrees").exists());
+    success(request(
+        root,
+        &project,
+        json!({"operation":"updateTask","expectedRevision":6,"taskId":prerequisite,"status":"completed"}),
+    ));
+    assert_eq!(overview()["tasks"][0]["blockedBy"], json!([]));
+    let approval = json!({"operation":"launch","expectedRevision":7,
         "idempotencyKey":"scheduled-approval","taskId":task["id"],"providerInstanceId":"codex","model":"fixture-model"});
     let launched = success(request(root, &project, approval.clone()));
+    success(request(
+        root,
+        &project,
+        json!({"operation":"updateTask","expectedRevision":8,"taskId":prerequisite,"status":"pending"}),
+    ));
     assert_eq!(success(request(root, &project, approval)), launched);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     let run = launched["runId"].as_str().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
@@ -255,6 +302,59 @@ fn scheduled_occurrence_recovers_once_and_waits_for_approval() {
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
     replacement.close_owner();
+}
+
+#[test]
+fn task_metadata_survives_reopen_and_dependencies_stay_within_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let project = add_project(root, "Backlog");
+    let other = add_project(root, "Other backlog");
+    let create = |project: &str, text: &str| {
+        success(request(root, project, json!({"operation":"createTask","expectedRevision":0,"text":text})))
+    };
+    let first = create(&project, "First");
+    let prerequisite = &first["tasks"][0]["id"];
+    let unrelated = create(&other, "Unrelated");
+    let second = success(request(
+        root, &project,
+        json!({"operation":"createTask","expectedRevision":1,"text":"Second","priority":"high",
+            "dueAt":"2026-12-21T09:00:00.123456789+05:30","dependencyIds":[prerequisite]}),
+    ));
+    let id = &second["tasks"][1]["id"];
+    assert_eq!(second["tasks"][1]["priority"], "high");
+    assert_eq!(second["tasks"][1]["dueAt"], "2026-12-21T03:30:00.123456789Z");
+    assert_eq!(second["tasks"][1]["dependencyIds"], json!([prerequisite]));
+    for (task, dependency) in [
+        (prerequisite, id),
+        (id, id),
+        (id, &unrelated["tasks"][0]["id"]),
+        (id, &json!("missing")),
+    ] {
+        assert!(!request(
+            root, &project,
+            json!({"operation":"updateTask","expectedRevision":2,"taskId":task,"dependencyIds":[dependency]}),
+        ).status.success());
+    }
+    assert!(!request(
+        root, &project,
+        json!({"operation":"updateTask","expectedRevision":2,"taskId":id,"dueAt":"invalid"}),
+    ).status.success());
+    assert!(!request(
+        root, &project,
+        json!({"operation":"updateTask","expectedRevision":1,"taskId":id,"priority":"low"}),
+    ).status.success());
+    let overview = || success(request(root, &project, json!({"operation":"overview"})));
+    assert_eq!(overview()["tasks"][1]["blockedBy"], json!([prerequisite]));
+    success(request(root, &project, json!({"operation":"updateTask","expectedRevision":2,"taskId":id,"status":"pending"})));
+    assert_eq!(overview()["tasks"][1]["priority"], "high");
+    success(request(root, &project, json!({"operation":"updateTask","expectedRevision":3,"taskId":id,
+        "priority":null,"dueAt":null,"dependencyIds":[]})));
+    let cleared = overview();
+    assert!(cleared["tasks"][1]["priority"].is_null());
+    assert!(cleared["tasks"][1]["dueAt"].is_null());
+    assert_eq!(cleared["tasks"][1]["dependencyIds"].as_array().map(Vec::len).unwrap_or(0), 0);
+    assert!(cleared["tasks"][1]["blockedBy"].is_null());
 }
 
 #[test]

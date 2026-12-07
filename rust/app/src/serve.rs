@@ -373,10 +373,30 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
+            if path == crate::project_coordination::PATH {
+                return match tokio::task::spawn_blocking(move || {
+                    let mut blockers = Vec::new();
+                    a.coordinate_project(&token, payload, &mut blockers)
+                        .map_err(|status| (status, blockers))
+                })
+                .await
+                {
+                    Ok(Ok(value)) => Json(value).into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
+                    Ok(Err((StatusCode::FAILED_DEPENDENCY, blockers))) if !blockers.is_empty() => (
+                        StatusCode::FAILED_DEPENDENCY,
+                        Json(json!({
+                            "error": "Complete the task prerequisites before launching.",
+                            "blockedBy": blockers,
+                        })),
+                    ).into_response(),
+                    Ok(Err((status, _))) => status.into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             return match tokio::task::spawn_blocking(move || {
                 match path.as_str() {
                     "/api/projects/mutate" => a.mutate_project(&token, &payload),
-                    crate::project_coordination::PATH => a.coordinate_project(&token, payload),
                     crate::project_coordination::linked::PATH => {
                         let principal = a.mcp_principal(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
                         crate::project_coordination::linked::peer(a.dir(), &principal, payload)

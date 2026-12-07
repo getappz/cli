@@ -111,9 +111,15 @@ pub(super) fn overview(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_provider_jobs' AND type='table')",
         [], |row| row.get::<_, bool>(0),
     ))?;
+    let completed = state.completed_tasks();
     for (index, task) in state.tasks.iter().enumerate() {
+        if !task.dependency_ids.is_empty() {
+            value["tasks"][index]["blockedBy"] = json!(task.blocked_by(&completed).collect::<Vec<_>>());
+        }
         if let Some(worker) = &task.linked_worker {
-            worker.show(&mut value["tasks"][index])?;
+            let info = &mut value["tasks"][index];
+            info["taskStatus"] = info["status"].clone();
+            worker.show(info)?;
             continue;
         }
         let Some(thread) = &task.thread_id else {
@@ -137,6 +143,7 @@ pub(super) fn overview(
         }
         if has_jobs && let Some((run, status, _)) = latest(main, thread)? {
             info["runId"] = json!(run);
+            info["taskStatus"] = info["status"].clone();
             info["status"] = json!(status);
         }
         review::snapshot(main, thread)?.show(info)?;
@@ -231,6 +238,7 @@ fn new_intent(
     project: &str,
     state: &ProjectState,
     request: &Request,
+    blockers: &mut Vec<String>,
 ) -> Result<Intent> {
     validate_selection(&request.provider, &request.model)?;
     provider_jobs::validate_project_provider(dir, &request.provider)
@@ -312,6 +320,7 @@ fn new_intent(
                 .iter()
                 .find(|task| task.id == *task_id)
                 .ok_or(StatusCode::NOT_FOUND)?;
+            state.require_dependencies(task, blockers)?;
             idle(main, state)?;
             if task.linked_worker.is_some() {
                 return Err(StatusCode::CONFLICT);
@@ -382,6 +391,7 @@ pub(super) fn run(
     mut state: ProjectState,
     expected: u64,
     request: Request,
+    blockers: &mut Vec<String>,
 ) -> Result<Value> {
     validate_key(&request.key)?;
     let encoded = internal(serde_json::to_string(&(&request, expected)))?;
@@ -399,7 +409,7 @@ pub(super) fn run(
         if expected != state.revision {
             return Err(StatusCode::CONFLICT);
         }
-        let intent = new_intent(dir, main, project, &state, &request)?;
+        let intent = new_intent(dir, main, project, &state, &request, blockers)?;
         internal(sidecar.execute(
             "INSERT INTO project_dispatches(project_id,request_key,request_json,intent_json) VALUES (?1,?2,?3,?4)",
             params![project,request.key,encoded,internal(serde_json::to_string(&intent))?],

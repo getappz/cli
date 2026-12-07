@@ -165,6 +165,9 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
         )?;
         payload["ordinal"] = ordinal.into();
         payload["startedAt"] = at.into();
+    } else if status == "queued" {
+        payload["startedAt"] = Value::Null;
+        payload["completedAt"] = Value::Null;
     } else if status != "preparing" {
         payload["completedAt"] = at.into();
     }
@@ -181,7 +184,7 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
         tx,
         &tid,
         rid,
-        status,
+        if status == "queued" { "pending" } else { status },
         payload["startedAt"].as_str(),
         end,
         at,

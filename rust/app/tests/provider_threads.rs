@@ -25,6 +25,103 @@ fn server(home:&Path,bin:&Path)->Server{
     }
 }
 
+#[test]
+fn original_turn_resumes_after_resolving_a_rebase_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin = home.join("bin");
+    let remote = temp.path().join("remote");
+    let repo = temp.path().join("repo");
+    let worktree = temp.path().join("thread");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git").current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "core.editor=true"])
+            .args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&remote, &["init", "-b", "main"]);
+    fs::write(remote.join("workspace"), "original\n").unwrap();
+    git(&remote, &["add", "workspace"]);
+    git(&remote, &["commit", "-m", "base"]);
+    git(temp.path(), &["clone", remote.to_str().unwrap(), repo.to_str().unwrap()]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["worktree", "add", "-b", "thread", worktree.to_str().unwrap(), "main"]);
+    git(&worktree, &["config", "branch.thread.t3-merge-base-ref", "refs/remotes/origin/main"]);
+    let provider = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    assert!(Command::new("rustc").args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
+        .arg("-o").arg(&provider).status().unwrap().success());
+    let path = std::env::join_paths(std::iter::once(bin.clone())
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let search = Path::new(&path);
+    command(&home, search, &["project", "add", repo.to_str().unwrap()]);
+    fs::write(home.join("userdata/settings.json"), json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{"codex":{"config":{"binaryPath":provider}}}
+    }).to_string()).unwrap();
+    let mut running_server = Some(server(&home, search));
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let first: Value = serde_json::from_str(&command(&home, search, &[
+        "thread", "start", repo.to_str().unwrap(), "fixture first", "--provider", "codex", "--model", "fixture-model", "--json",
+    ])).unwrap();
+    let tid = first["threadId"].as_str().unwrap();
+    wait(&db, first["runId"].as_str().unwrap(), "completed");
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.worktreePath',?2,'$.branch','thread')
+         WHERE thread_id=?1", params![tid, worktree.to_str().unwrap()]
+    ).unwrap();
+    for scenario in ["live", "restart", "abort"] {
+        for (cwd, side) in [(&worktree, "thread"), (&remote, "upstream")] {
+            let edit = format!("{side} edit for {scenario}");
+            fs::write(cwd.join("workspace"), &edit).unwrap();
+            git(cwd, &["commit", "-am", &edit]);
+        }
+        let submitted: Value = serde_json::from_str(&command(&home, search, &[
+            "thread", "send", tid, "fixture continuation", "--json",
+        ])).unwrap();
+        let rid = submitted["runId"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let (state, reason): (String, Option<String>) = db.query_row(
+                "SELECT state,error FROM native_provider_jobs WHERE run_id=?1",
+                [rid], |row| Ok((row.get(0)?, row.get(1)?))
+            ).unwrap();
+            if state == "queued" && reason.as_deref().is_some_and(|text| text.contains("resume automatically")) {
+                break;
+            }
+            assert!(state != "failed" && Instant::now() < deadline, "{scenario}: {state}: {reason:?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(git(&worktree, &["diff", "--name-only", "--diff-filter=U"]), "workspace");
+        if scenario == "restart" {
+            drop(running_server.take());
+        }
+        if scenario == "abort" {
+            git(&worktree, &["rebase", "--abort"]);
+            wait(&db, rid, "interrupted");
+        } else {
+            fs::write(worktree.join("workspace"), "resolved\n").unwrap();
+            git(&worktree, &["add", "workspace"]);
+            git(&worktree, &["rebase", "--continue"]);
+            if running_server.is_none() {
+                running_server = Some(server(&home, search));
+            }
+            wait(&db, rid, "completed");
+        }
+        let replies: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='assistant'",
+            [rid], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(replies, i64::from(scenario != "abort"));
+    }
+}
+
 fn text_pdf() -> Vec<u8> {
     let stream = "BT /F1 14 Tf 72 720 Td (T3 document sidecar fixture) Tj ET\n";
     let objects = [

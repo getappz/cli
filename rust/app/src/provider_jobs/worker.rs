@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Instant};
+use worktree_freshness::{RebaseProgress, RebaseWait};
 
 const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_threads(thread_id TEXT PRIMARY KEY,native_session TEXT);
@@ -11,6 +12,7 @@ const SCHEMA:&str="
    selection TEXT NOT NULL,mode TEXT NOT NULL,prompt TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
  CREATE INDEX IF NOT EXISTS native_provider_pending ON native_provider_jobs(state,thread_id);
  CREATE UNIQUE INDEX IF NOT EXISTS native_provider_running ON native_provider_jobs(thread_id) WHERE state='running';
+ CREATE TABLE IF NOT EXISTS native_provider_rebase_waits(run_id TEXT PRIMARY KEY, details TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_receipts(request_key TEXT PRIMARY KEY,args TEXT NOT NULL,result TEXT NOT NULL);";
 pub(crate) struct Workers {
     stop: Arc<AtomicBool>,
@@ -52,6 +54,7 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
             Some("Server stopped while the provider was running"),
             None,
             None,
+            None,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -70,18 +73,26 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
                 .name("t3-provider-turn".into())
                 .spawn(move || {
                     activation.wait();
+                    let mut check_rebases_at = Instant::now();
                     while !stop.load(Ordering::Acquire) {
+                        if Instant::now() >= check_rebases_at {
+                            let _ = check_rebases(&dir);
+                            check_rebases_at = Instant::now() + Duration::from_secs(1);
+                        }
                         match take(&dir) {
                             Ok(Some((rid, tid))) => {
                                 let result = execute(&dir, &rid, &tid, &stop);
+                                let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
                                 let status = if stop.load(Ordering::Acquire) {
                                     "interrupted"
+                                } else if rebase.is_some() {
+                                    "queued"
                                 } else if result.is_ok() {
                                     "completed"
                                 } else {
                                     "failed"
                                 };
-                                let (execution, error) = match result {
+                                let (execution, error) = match &result {
                                     Ok(execution) => (Some(execution), None),
                                     Err(error) => (None, Some(error.to_string())),
                                 };
@@ -98,7 +109,7 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
                                         let tx = db.transaction_with_behavior(
                                             TransactionBehavior::Immediate,
                                         )?;
-                                        end(&tx, &rid, status, error.as_deref(), execution.as_ref(),capture.as_ref())?;
+                                        end(&tx, &rid, status, error.as_deref(), execution,capture.as_ref(),rebase)?;
                                         tx.commit()?;
                                         Ok(())
                                     })();
@@ -118,11 +129,66 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
     }
     Ok(workers)
 }
+
+fn check_rebases(dir: &Path) -> Result<()> {
+    let mut db = open(dir)?;
+    let waits = db
+        .prepare(
+            "SELECT w.run_id,w.details,json_extract(t.payload_json,'$.worktreePath')
+             FROM native_provider_rebase_waits w
+             JOIN native_provider_jobs j ON j.run_id=w.run_id AND j.state='queued'
+             JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (rid, details, current_path) in waits {
+        let waiting: RebaseWait = serde_json::from_str(&details)?;
+        let progress = if current_path.as_deref().map(Path::new) != Some(waiting.worktree.as_path()) {
+            RebaseProgress::Aborted
+        } else {
+            match waiting.progress() {
+                Ok(progress) => progress,
+                Err(_) => continue,
+            }
+        };
+        if matches!(progress, RebaseProgress::Waiting) {
+            continue;
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM native_provider_rebase_waits WHERE run_id=?1 AND details=?2",
+            params![rid, details],
+        )?;
+        if removed == 1 && matches!(progress, RebaseProgress::Aborted) {
+            let message = "The rebase ended without integrating the fetched base in the thread worktree. The pending turn was stopped.";
+            let changed = tx.execute(
+                "UPDATE native_provider_jobs SET state='interrupted',error=?2 WHERE run_id=?1 AND state='queued'",
+                params![rid, message],
+            )?;
+            if changed == 1 {
+                let at = now();
+                projection::status(&tx, &rid, "interrupted", &at)?;
+                notice(&tx, &rid, message, &at)?;
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 fn take(dir: &Path) -> Result<Option<(String, String)>> {
     let mut db = open(dir)?;
     const NEXT_THREAD:&str="SELECT j.thread_id FROM native_provider_jobs j
         JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
         WHERE j.state='queued' AND coalesce(json_extract(r.payload_json,'$.queueHeld'),0)=0
+        AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits w JOIN native_provider_jobs waiting USING(run_id)
+                       WHERE waiting.thread_id=j.thread_id AND waiting.state='queued')
         AND NOT EXISTS(SELECT 1 FROM native_provider_jobs k WHERE k.project_id=j.project_id AND k.state='running')
         ORDER BY j.rowid LIMIT 1";
     if db.query_row(NEXT_THREAD, [], |_| Ok(())).optional()?.is_none() {
@@ -139,7 +205,7 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
         [&tid], |row| row.get(0),
     )?;
     tx.execute(
-        "UPDATE native_provider_jobs SET state='running' WHERE run_id=?1",
+        "UPDATE native_provider_jobs SET state='running',error=NULL WHERE run_id=?1",
         [&rid],
     )?;
     let at = now();
@@ -448,6 +514,7 @@ fn end(
     error: Option<&str>,
     execution: Option<&Execution>,
     capture: Option<&checkpoint::Capture>,
+    rebase: Option<&RebaseWait>,
 ) -> Result<()> {
     let at = now();
     let current: Option<String> = tx
@@ -468,6 +535,12 @@ fn end(
     )?;
     if changed != 1 || current.as_deref() != Some("running") {
         return Ok(());
+    }
+    if status == "queued" && let Some(rebase) = rebase {
+        tx.execute(
+            "INSERT INTO native_provider_rebase_waits(run_id,details) VALUES(?1,?2)",
+            params![rid, serde_json::to_string(rebase)?],
+        )?;
     }
     if let Some(execution) = execution.filter(|_| status == "completed") {
         let result = &execution.result;
@@ -507,17 +580,25 @@ fn end(
     }
     projection::status(tx, rid, status, &at)?;
     if let Some(error) = error {
-        let tid: String = tx.query_row(
-            "SELECT thread_id FROM native_provider_jobs WHERE run_id=?1",
-            [rid],
-            |r| r.get(0),
-        )?;
-        let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",[&tid],|r|r.get(0))?;
-        let item = id();
-        let payload = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":format!("node:{rid}"),"providerThreadId":null,"providerTurnId":null,
-            "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice","message":error});
-        tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)",params![item,tid,rid,format!("node:{rid}"),ordinal,at,payload.to_string()])?;
-        projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, &at)?;
+        notice(tx, rid, error, &at)?;
     }
     Ok(())
+}
+
+fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Result<()> {
+    let tid: String = tx.query_row(
+        "SELECT thread_id FROM native_provider_jobs WHERE run_id=?1",
+        [rid],
+        |r| r.get(0),
+    )?;
+    let ordinal: i64 = tx.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
+        [&tid],
+        |r| r.get(0),
+    )?;
+    let item = id();
+    let payload = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":format!("node:{rid}"),"providerThreadId":null,"providerTurnId":null,
+            "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice","message":error});
+    tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,'system_notice','completed',?6,?7)",params![item,tid,rid,format!("node:{rid}"),ordinal,at,payload.to_string()])?;
+    projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)
 }

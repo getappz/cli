@@ -1,17 +1,69 @@
 use super::{AtomicBool, Duration, Ordering, Result, checkpoint};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Instant,
 };
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct RebaseWait {
+    pub(super) worktree: PathBuf,
+    git_dir: PathBuf,
+    branch: String,
+    target: String,
+    base: String,
+}
+
+impl std::fmt::Display for RebaseWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "The rebase has conflicts against {}. Resolve and stage the conflicts, then run git rebase --continue. This turn will resume automatically. Run git rebase --abort to restore the original branch and stop this turn.", self.base)
+    }
+}
+
+impl std::error::Error for RebaseWait {}
+
+pub(super) enum RebaseProgress {
+    Waiting,
+    Finished,
+    Aborted,
+}
+
+impl RebaseWait {
+    pub(super) fn progress(&self) -> Result<RebaseProgress> {
+        if self.git_dir.join("rebase-merge").try_exists()?
+            || self.git_dir.join("rebase-apply").try_exists()?
+        {
+            return Ok(RebaseProgress::Waiting);
+        }
+        if checkpoint::root(&self.worktree)?.is_none() {
+            return Ok(RebaseProgress::Aborted);
+        }
+        let git = |args: &[&str]| checkpoint::git(&self.worktree).args(args).output();
+        let head = git(&["symbolic-ref", "--quiet", "HEAD"])?;
+        if !head.status.success() || stdout(&head) != self.branch {
+            return Ok(RebaseProgress::Aborted);
+        }
+        let contains = git(&["merge-base", "--is-ancestor", &self.target, "HEAD"])?;
+        match contains.status.code() {
+            Some(0) => Ok(RebaseProgress::Finished),
+            Some(1) => Ok(RebaseProgress::Aborted),
+            _ => Err("Could not verify the outcome of the rebase.".into()),
+        }
+    }
+}
 
 pub(super) fn ensure_fresh(
     cwd: &Path,
     expected_branch: Option<&str>,
     stop: &AtomicBool,
 ) -> Result<()> {
-    ensure_fresh_inner(cwd, expected_branch, stop)
-        .map_err(|error| format!("Turn paused before starting the provider: {error}").into())
+    ensure_fresh_inner(cwd, expected_branch, stop).map_err(|error| {
+        if error.is::<RebaseWait>() {
+            error
+        } else {
+            format!("Turn paused before starting the provider: {error}").into()
+        }
+    })
 }
 
 fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBool) -> Result<()> {
@@ -210,7 +262,17 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
         if !result.status.success() {
             let unmerged = git(&["ls-files", "--unmerged", "-z"])?;
             if unmerged.status.success() && !unmerged.stdout.is_empty() {
-                return Err(format!("The rebase has conflicts against {base}. Resolve and stage the conflicts, then run git rebase --continue. To restore the original branch, run git rebase --abort.").into());
+                let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
+                if !git_dir.status.success() {
+                    return Err("The rebase has conflicts, but the Git directory could not be read. Finish or abort the rebase before retrying.".into());
+                }
+                return Err(RebaseWait {
+                    worktree: cwd.to_owned(),
+                    git_dir: PathBuf::from(stdout(&git_dir)),
+                    branch: head,
+                    target,
+                    base,
+                }.into());
             }
         }
         ("rebase", result)

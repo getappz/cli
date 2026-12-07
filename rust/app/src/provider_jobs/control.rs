@@ -110,6 +110,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             }
             // Running jobs keep their slot until the worker has reaped the provider process.
             tx.execute("UPDATE native_provider_jobs SET state='interrupted' WHERE run_id=?1 AND state='queued'", [run_id])?;
+            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
             projection::status(&tx, run_id, "interrupted", &at)?;
             hold_queue.then_some(true)
         }
@@ -120,13 +121,16 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
                  JOIN orchestration_v2_projection_runs AS run ON run.run_id=job.run_id
                  WHERE job.run_id=?1 AND job.thread_id=?2 AND run.thread_id=?2
                    AND job.state='queued' AND run.status='queued'
+                   AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits
+                       JOIN native_provider_jobs AS waiting USING(run_id)
+                       WHERE waiting.thread_id=?2 AND waiting.state='queued')
                    AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
                        WHERE thread_id=?2 AND status IN ('preparing','starting','running','waiting')))",
                 params![run_id, thread_id], |row| row.get(0),
             )?;
             if !can_start {
                 return Err(
-                    "A queued message can only be sent now while its thread is stopped".into(),
+                    "A queued message can only be sent now while its thread is stopped and no rebase is pending".into(),
                 );
             }
             Some(false)
@@ -142,6 +146,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             if changed != 1 {
                 return Err("Run is not queued in this thread".into());
             }
+            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
             projection::status(&tx, run_id, "cancelled", &at)?;
             None
         }

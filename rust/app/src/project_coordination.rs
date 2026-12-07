@@ -10,8 +10,13 @@ use uuid::Uuid;
 
 pub(crate) const PATH: &str = "/api/projects/coordinate";
 pub(crate) const MAX_REQUEST: usize = 256 * 1024;
+const SCHEMA_VERSION: u32 = 4;
 type Result<T> = std::result::Result<T, StatusCode>;
 mod dispatch;
+pub(crate) mod linked;
+pub(crate) mod references;
+mod review;
+pub(crate) mod schedule;
 
 #[derive(Deserialize)]
 #[serde(
@@ -39,6 +44,13 @@ enum Operation {
     CreateTask {
         text: String,
     },
+    ScheduleTask {
+        text: String,
+        due_at: String,
+    },
+    CancelSchedule {
+        schedule_id: String,
+    },
     UpdateTask {
         task_id: String,
         status: TaskStatus,
@@ -60,6 +72,24 @@ enum Operation {
         provider_instance_id: String,
         model: String,
         task_id: String,
+        linked_host: Option<linked::Destination>,
+    },
+    AuthorizeLinked {
+        peer_session_id: String,
+        allowed: bool,
+    },
+    ReconcileLinked {
+        task_id: String,
+    },
+    AddReference {
+        source_thread_id: String,
+        attachment_id: String,
+    },
+    RemoveReference {
+        reference_id: String,
+    },
+    ReferenceLink {
+        reference_id: String,
     },
 }
 
@@ -71,6 +101,8 @@ struct ProjectState {
     decisions: Vec<Decision>,
     tasks: Vec<Task>,
     coordinator: Option<Coordinator>,
+    #[serde(default)]
+    references: Vec<references::Reference>,
     updated_at: Option<String>,
 }
 
@@ -90,7 +122,11 @@ struct Task {
     id: String,
     text: String,
     status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_for: Option<String>,
     thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_worker: Option<linked::Worker>,
     created_at: String,
     updated_at: String,
 }
@@ -141,7 +177,11 @@ pub(crate) fn is_overview(input: &Value) -> bool {
     input.get("operation").and_then(Value::as_str) == Some("overview")
 }
 
-pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Result<Value> {
+pub(crate) fn is_reference_link(input: &Value) -> bool {
+    input.get("operation").and_then(Value::as_str) == Some("referenceLink")
+}
+
+fn decode(mut input: Value) -> Result<(String, Option<u64>, Operation)> {
     let fields = input.as_object_mut().ok_or(StatusCode::BAD_REQUEST)?;
     let project = fields
         .remove("projectId")
@@ -151,58 +191,140 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Res
     let expected = fields.remove("expectedRevision");
     let operation: Operation =
         serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let read = matches!(operation, Operation::Overview);
+    let read = matches!(
+        operation,
+        Operation::Overview | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
+    );
     let expected = match (read, expected) {
         (true, None) => None,
         (false, Some(revision)) => Some(revision.as_u64().ok_or(StatusCode::BAD_REQUEST)?),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    if !internal(crate::project_cli::exists(main, &project))? {
+    Ok((project, expected, operation))
+}
+
+fn check_project(main: &Connection, project: &str) -> Result<()> {
+    if !internal(crate::project_cli::exists(main, project))? {
         return Err(StatusCode::NOT_FOUND);
     }
+    Ok(())
+}
 
-    let path = dir.join("project-coordination.sqlite");
-    if read && !internal(path.try_exists())? {
-        return internal(serde_json::to_value(ProjectState::default()));
-    }
+fn store_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("project-coordination.sqlite")
+}
+
+fn open_store(dir: &Path, read: bool) -> Result<Connection> {
     let flags = if read {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
     };
-    let mut db = internal(Connection::open_with_flags(path, flags))?;
+    let db = internal(Connection::open_with_flags(store_path(dir), flags))?;
     internal(db.busy_timeout(Duration::from_secs(5)))?;
+    Ok(db)
+}
+
+fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    let version =
+        internal(tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)))?;
+    match version {
+        0 => internal(tx.execute_batch(include_str!("project_coordination/schema.sql")))?,
+        1..=SCHEMA_VERSION => (),
+        _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    if version < 2 {
+        internal(tx.execute_batch(include_str!("project_coordination/dispatch.sql")))?;
+    }
+    if version < 3 {
+        internal(tx.execute_batch(
+            "CREATE TABLE project_link_grants (
+                project_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                PRIMARY KEY (project_id, session_id)
+            );
+            PRAGMA user_version = 3;",
+        ))?;
+    }
+    if version < 4 {
+        schedule::migrate(tx)?;
+    }
+    Ok(())
+}
+
+fn load_state(db: &Connection, project: &str) -> Result<ProjectState> {
+    let stored = internal(
+        db.query_row(
+            "SELECT state_json FROM project_coordination WHERE project_id=?1",
+            [project],
+            |row| row.get::<_, String>(0),
+        )
+        .optional(),
+    )?;
+    stored
+        .map(|raw| internal(serde_json::from_str(&raw)))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, input: Value) -> Result<Value> {
+    let (project, expected, operation) = decode(input)?;
+    check_project(main, &project)?;
+    let read = matches!(
+        operation,
+        Operation::Overview | Operation::ReferenceLink { .. }
+    );
+    if read && !internal(store_path(dir).try_exists())? {
+        return if matches!(operation, Operation::Overview) {
+            dispatch::overview(dir, main, &project, ProjectState::default())
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        };
+    }
+    let mut db = open_store(dir, read)?;
     let behavior = if read {
         TransactionBehavior::Deferred
     } else {
         TransactionBehavior::Immediate
     };
     let tx = internal(db.transaction_with_behavior(behavior))?;
-    let version =
-        internal(tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0)))?;
-    match version {
-        0 if read => return internal(serde_json::to_value(ProjectState::default())),
-        0 => internal(tx.execute_batch(include_str!("project_coordination/schema.sql")))?,
-        1 | 2 => (),
-        _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-    if !read && version < 2 {
-        internal(tx.execute_batch(include_str!("project_coordination/dispatch.sql")))?;
-    }
-    let stored = internal(
-        tx.query_row(
-            "SELECT state_json FROM project_coordination WHERE project_id=?1",
-            [&project],
-            |row| row.get::<_, String>(0),
-        )
-        .optional(),
-    )?;
-    let mut state: ProjectState = match stored {
-        Some(raw) => internal(serde_json::from_str(&raw))?,
-        None => ProjectState::default(),
+    let version = if read {
+        let version =
+            internal(tx.pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0)))?;
+        if version == 0 {
+            return if matches!(operation, Operation::Overview) {
+                dispatch::overview(dir, main, &project, ProjectState::default())
+            } else {
+                Err(StatusCode::NOT_FOUND)
+            };
+        }
+        if version > SCHEMA_VERSION {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        version
+    } else {
+        migrate(&tx)?;
+        SCHEMA_VERSION
     };
+    let mut state = load_state(&tx, &project)?;
     let Some(expected) = expected else {
-        return dispatch::overview(dir, main, &project, state);
+        return match operation {
+            Operation::Overview => {
+                let mut output = dispatch::overview(dir, main, &project, state)?;
+                if version >= 4 {
+                    output["scheduledTasks"] = serde_json::json!(schedule::list(&tx, &project)?);
+                }
+                if version >= 3 && output["linkedDispatchEnabled"] == true {
+                    output["linkedGrants"] = serde_json::json!(linked::grants(&tx, &project)?);
+                }
+                Ok(output)
+            }
+            Operation::ReferenceLink { reference_id } => {
+                references::find(dir, main, &project, &state, &reference_id)?;
+                Ok(serde_json::json!({"downloadPath":references::path(&project, &reference_id)}))
+            }
+            _ => Err(StatusCode::BAD_REQUEST),
+        };
     };
     let operation = match operation {
         Operation::Send {
@@ -233,6 +355,7 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Res
             provider_instance_id,
             model,
             task_id,
+            linked_host: None,
         } => {
             return dispatch::run(
                 dir,
@@ -251,9 +374,53 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Res
     }
 
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let show_schedules = matches!(
+        operation,
+        Operation::ScheduleTask { .. } | Operation::CancelSchedule { .. }
+    );
     match operation {
-        Operation::Overview | Operation::Send { .. } | Operation::Launch { .. } => unreachable!(),
+        Operation::Overview | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
+            unreachable!()
+        }
+        Operation::Launch { .. } | Operation::ReconcileLinked { .. } => {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Operation::AuthorizeLinked {
+            peer_session_id,
+            allowed,
+        } => {
+            linked::authorize(main, &tx, &project, &peer_session_id, allowed)?;
+        }
         Operation::Instructions { text } => state.instructions = text,
+        Operation::AddReference {
+            source_thread_id,
+            attachment_id,
+        } => {
+            let entry = references::Reference::new(
+                dir,
+                main,
+                &project,
+                source_thread_id,
+                attachment_id,
+                &now,
+            )?;
+            if state
+                .references
+                .iter()
+                .any(|existing| existing.same_file(&entry))
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            state.references.push(entry);
+        }
+        Operation::RemoveReference { reference_id } => {
+            let index = state
+                .references
+                .iter()
+                .position(|entry| entry.id == reference_id)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            state.references.remove(index);
+        }
         Operation::Remember {
             text,
             source_thread_id,
@@ -292,10 +459,18 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Res
                 id: Uuid::new_v4().to_string(),
                 text,
                 status: TaskStatus::Pending,
+                scheduled_for: None,
                 thread_id: None,
+                linked_worker: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             });
+        }
+        Operation::ScheduleTask { text, due_at } => {
+            schedule::create(main, &tx, &project, &text, &due_at)?;
+        }
+        Operation::CancelSchedule { schedule_id } => {
+            schedule::cancel(&tx, &project, &schedule_id)?;
         }
         Operation::UpdateTask {
             task_id,
@@ -308,6 +483,9 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Res
                 .find(|task| task.id == task_id)
                 .ok_or(StatusCode::NOT_FOUND)?;
             if let Some(thread_id) = thread_id {
+                if task.linked_worker.is_some() {
+                    return Err(StatusCode::CONFLICT);
+                }
                 check_thread(main, &project, &thread_id)?;
                 task.thread_id = Some(thread_id);
             }
@@ -326,7 +504,14 @@ pub(crate) fn apply(dir: &Path, main: &Transaction<'_>, mut input: Value) -> Res
             });
         }
     }
-    persist(tx, &project, state, now)
+    let schedules = show_schedules
+        .then(|| schedule::list(&tx, &project))
+        .transpose()?;
+    let mut output = persist(tx, &project, state, now)?;
+    if let Some(schedules) = schedules {
+        output["scheduledTasks"] = serde_json::json!(schedules);
+    }
+    Ok(output)
 }
 
 fn persist(
@@ -340,13 +525,18 @@ fn persist(
         .checked_add(1)
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     state.updated_at = Some(now);
+    let output = save_state(&tx, project, &state)?;
+    internal(tx.commit())?;
+    Ok(output)
+}
+
+fn save_state(tx: &Transaction<'_>, project: &str, state: &ProjectState) -> Result<Value> {
     let output = internal(serde_json::to_value(state))?;
     internal(tx.execute(
         "INSERT INTO project_coordination(project_id,state_json) VALUES(?1,?2)
          ON CONFLICT(project_id) DO UPDATE SET state_json=excluded.state_json",
         params![project, output.to_string()],
     ))?;
-    internal(tx.commit())?;
     Ok(output)
 }
 
@@ -374,7 +564,10 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
         let dir = crate::policy_cli::state_directory(base);
         match crate::serve::ownership(&dir) {
             Ok(_owner) => {
-                if matches!(request["operation"].as_str(), Some("send" | "launch")) {
+                if matches!(
+                    request["operation"].as_str(),
+                    Some("send" | "launch" | "reconcileLinked" | "referenceLink")
+                ) {
                     return Err("Start the Rust T3 server to dispatch project work.".into());
                 }
                 let mut db = Connection::open_with_flags(
@@ -386,7 +579,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
                     .map_err(|status| format!("Project coordination failed ({status}).").into())
             }
             Err(error) if error.is::<crate::serve::StateDirOwned>() => {
-                let scope = if is_overview(&request) {
+                let scope = if is_overview(&request) || is_reference_link(&request) {
                     "orchestration:read"
                 } else {
                     "orchestration:operate"
@@ -395,7 +588,16 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
                     crate::serve::auth::cli_session(&dir, &[scope]).map_err(|e| e.to_string())?;
                 let response =
                     crate::project_cli::post(&session.origin, &session.token, PATH, &request)?;
-                Ok(serde_json::from_reader(response.into_reader())?)
+                let output: Value = serde_json::from_reader(response.into_reader())?;
+                if is_reference_link(&request) {
+                    let path = output["downloadPath"]
+                        .as_str()
+                        .ok_or("Missing project reference path.")?;
+                    return Ok(
+                        serde_json::json!({"downloadUrl":format!("{}{path}", session.origin)}),
+                    );
+                }
+                Ok(output)
             }
             Err(error) => Err(error.to_string().into()),
         }

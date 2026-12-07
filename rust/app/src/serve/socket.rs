@@ -236,6 +236,9 @@ async fn process(
         let Ok(input) = serde_json::from_str::<Value>(&body) else {
             break;
         };
+        if std::env::var_os("T3_PROJECT_SMOKE_TRACE").is_some() {
+            eprintln!("T3 smoke RPC {} {}", input["_tag"], input["tag"]);
+        }
         let output = match input["_tag"].as_str() {
             Some("Ping") => json!({"_tag":"Pong"}),
             Some("Interrupt") => {

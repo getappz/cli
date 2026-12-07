@@ -229,6 +229,83 @@ fn secret_file(dir: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(dir.join("secrets").join(format!("{name}.bin")))
 }
+
+pub(crate) struct ProjectPeer {
+    origin: String,
+    token: String,
+}
+
+pub(crate) fn project_environments(db: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut stmt = db.prepare(
+        "SELECT environment_id,label,access FROM peer_environment_links
+         WHERE fenced=1 AND expires_at>?1 ORDER BY label,environment_id",
+    )?;
+    let rows = stmt.query_map([now], |row| {
+        Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?))
+    })?;
+    let mut environments = Vec::new();
+    for row in rows {
+        let (id, label, level) = row?;
+        if access(&level).is_some_and(|scopes| scopes.contains(&"orchestration:operate")) {
+            environments.push(json!({"environmentId":id,"label":label}));
+        }
+    }
+    Ok(environments)
+}
+
+impl ProjectPeer {
+    pub(crate) fn resolve(dir: &Path, id: &str) -> std::result::Result<Self, axum::http::StatusCode> {
+        use axum::http::StatusCode as Status;
+        if !enabled(dir) {
+            return Err(Status::FORBIDDEN);
+        }
+        let db = Connection::open_with_flags(dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let now = iso(current_ms()).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let (secret, urls, level): (String, String, String) = db.query_row(
+            "SELECT secret_name,urls_json,access FROM peer_environment_links
+             WHERE environment_id=?1 AND fenced=1 AND expires_at>?2",
+            params![id, now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(|_| Status::INTERNAL_SERVER_ERROR)?.ok_or(Status::NOT_FOUND)?;
+        if !access(&level).is_some_and(|scopes| scopes.contains(&"orchestration:operate")) {
+            return Err(Status::FORBIDDEN);
+        }
+        let token = secret_file(dir, &secret)
+            .and_then(|path| Ok(fs::read_to_string(path)?))
+            .map_err(|_| Status::FORBIDDEN)?;
+        let urls: Vec<String> = serde_json::from_str(&urls).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let primary = urls.first().and_then(|url| origin(url).ok()).ok_or(Status::BAD_GATEWAY)?;
+        let origin = urls.iter().filter_map(|url| origin(url).ok())
+            .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
+            .find(|url| probe(url).is_ok_and(|v| {
+                v["environmentId"] == id && v["capabilities"]["linkedProjectDispatch"] == true
+            }))
+            .ok_or(Status::BAD_GATEWAY)?;
+        Ok(Self { origin, token })
+    }
+
+    pub(crate) fn project_request(&self, body: &impl serde::Serialize) -> std::result::Result<Value, axum::http::StatusCode> {
+        use axum::http::StatusCode as Status;
+        let path = crate::project_coordination::linked::PATH;
+        let body = serde_json::to_vec(body).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let reply = agent().post(&format!("{}{path}", self.origin))
+            .timeout(Duration::from_secs(45))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/json")
+            .send_bytes(&body);
+        match reply {
+            Ok(reply) if reply.status() == 200 => {
+                serde_json::from_reader(reply.into_reader().take(64 * 1024)).map_err(|_| Status::BAD_GATEWAY)
+            }
+            Err(ureq::Error::Status(401 | 403, _)) => Err(Status::FORBIDDEN),
+            Err(ureq::Error::Status(code @ (400 | 404 | 409 | 422 | 503), _)) => {
+                Err(Status::from_u16(code).unwrap_or(Status::BAD_GATEWAY))
+            }
+            _ => Err(Status::BAD_GATEWAY),
+        }
+    }
+}
 fn label() -> String {
     ["T3CODE_ENVIRONMENT_LABEL", "COMPUTERNAME", "HOSTNAME"]
         .into_iter()

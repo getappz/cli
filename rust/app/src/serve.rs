@@ -269,6 +269,9 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         if local && read && path.starts_with(attachments::VIEW_PREFIX) {
             return attachments::view(authority.clone(), request).await;
         }
+        if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
+            return attachments::reference_view(authority.clone(), request).await;
+        }
         if local && path.starts_with("/oauth/mcp/") && request.method() == Method::POST {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
@@ -322,6 +325,7 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             && request.method() == Method::POST
             && (path == "/api/projects/mutate"
                 || path == crate::project_coordination::PATH
+                || path == crate::project_coordination::linked::PATH
                 || crate::auth_cli::access_path(path))
         {
             let path = path.to_owned();
@@ -356,6 +360,10 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                 match path.as_str() {
                     "/api/projects/mutate" => a.mutate_project(&token, &payload),
                     crate::project_coordination::PATH => a.coordinate_project(&token, payload),
+                    crate::project_coordination::linked::PATH => {
+                        let principal = a.mcp_principal(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+                        crate::project_coordination::linked::peer(a.dir(), &principal, payload)
+                    }
                     _ => a.manage_access(&token, &path, &payload),
                 }
             })
@@ -766,6 +774,19 @@ async fn run(config: Config) -> Result<()> {
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
+    let app = if env::var_os("T3_PROJECT_SMOKE_TRACE").is_some() {
+        app.layer(axum::middleware::from_fn(|request: Request, next: axum::middleware::Next| async move {
+            let path = request.uri().path().to_owned();
+            let method = request.method().clone();
+            let response = next.run(request).await;
+            if path.starts_with("/api") || path.starts_with("/ws") || path.starts_with("/.well-known") {
+                eprintln!("T3 smoke HTTP {method} {path} {}", response.status());
+            }
+            response
+        }))
+    } else {
+        app
+    };
     let app = if let Some(development) = &development {
         app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
     } else {
@@ -816,6 +837,7 @@ async fn run(config: Config) -> Result<()> {
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
     if local_pairing {
+        descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
@@ -916,7 +938,14 @@ async fn run(config: Config) -> Result<()> {
         };
         open_browser(&target);
     }
-    server.await??;
+    if local_pairing {
+        tokio::select! {
+            result = server => result??,
+            () = crate::project_coordination::schedule::run(&dir) => {}
+        }
+    } else {
+        server.await??;
+    }
     Ok(())
 }
 
@@ -951,8 +980,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
-    let result =
-        config(args, root).and_then(|config| tokio::runtime::Runtime::new()?.block_on(run(config)));
+    let result = config(args, root)
+        .and_then(|config| tokio::runtime::Runtime::new()?.block_on(run_with_owner(config)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -963,6 +992,23 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+async fn run_with_owner(config: Config) -> Result<()> {
+    if env::var("T3CODE_TAURI_OWNER_PIPE").as_deref() != Ok("1") {
+        return run(config).await;
+    }
+    let (closed, owner_closed) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("desktop-owner-pipe".into()).spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = closed.send(());
+    })?;
+    // The OS closes the desktop's pipe even when the desktop is force-terminated.
+    tokio::select! {
+        biased;
+        _ = owner_closed => Ok(()),
+        result = run(config) => result,
     }
 }
 

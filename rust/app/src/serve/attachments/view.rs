@@ -4,6 +4,45 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 pub(in crate::serve) const VIEW_PREFIX: &str = "/api/assets/";
 const IMAGE_VIEW: &str = "attachment-image-view";
 const FILE_VIEW: &str = "attachment-file-view";
+const REFERENCE_VIEW: &str = "attachment-project-reference-view";
+
+pub(in crate::serve) fn issue_reference_view(authority: &auth::Authority, sid: &str, path: &str) -> Value {
+    let now = auth::millis();
+    let exp = now + 120_000;
+    let token = authority.sign(&json!({"v":1,"kind":REFERENCE_VIEW,"sid":sid,"iat":now,"exp":exp,"path":path}));
+    json!({"downloadPath":path,"relativeUrl":format!("{path}?access={token}"),"expiresAt":exp})
+}
+
+pub(in crate::serve) async fn reference_view(authority: Arc<auth::Authority>, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let ticket = request.uri().query().and_then(|q| q.strip_prefix("access="))
+        .filter(|t| t.len() <= 4096).map(str::to_owned);
+    let bearer = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
+    let file = tokio::task::spawn_blocking(move || {
+        let allowed = match (bearer, ticket) {
+            (Some(token), None) => authority.bearer(&token).ok().is_some_and(|grant|
+                grant["permissions"].as_array().is_some_and(|scopes| scopes.iter().any(|s| s == READ_SCOPE))),
+            (None, Some(token)) => authority.verify(&token, REFERENCE_VIEW).ok().is_some_and(|claims|
+                claims["path"] == path && claims["sid"].as_str().is_some_and(|sid| authority.has_scope(sid, READ_SCOPE))),
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        let db = shell::open(authority.dir()).ok()?;
+        let tx = db.unchecked_transaction().ok()?;
+        crate::project_coordination::references::download(authority.dir(), &tx, &path)
+    }).await.ok().flatten();
+    let Some(file) = file else {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    let label = utf8_percent_encode(&file.name, NON_ALPHANUMERIC);
+    let Ok(disposition) = format!("attachment; filename*=UTF-8''{label}").parse() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_file(file.path, "application/octet-stream", disposition, request).await
+}
 
 fn file_delivery(ext: &str, requested: &str) -> (&'static str, &'static str) {
     if requested != "inline" {
@@ -96,6 +135,10 @@ pub(in crate::serve) async fn view(authority: Arc<auth::Authority>, request: Req
     else {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
     };
+    serve_file(path, mime, disposition, request).await
+}
+
+async fn serve_file(path: PathBuf, mime: &'static str, disposition: header::HeaderValue, request: Request) -> Response {
     let result = match ServeFile::new(path).oneshot(request).await {
         Ok(result) => result,
         Err(never) => match never {},

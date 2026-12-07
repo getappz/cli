@@ -73,6 +73,22 @@ fn check_file(path: &Path, size: u64) -> AttachmentResult<()> {
     Ok(())
 }
 
+pub(crate) struct ReferenceFile {
+    pub(crate) path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) size: u64,
+}
+
+pub(crate) fn reference_file(dir: &Path, thread: &str, metadata: &Value) -> Option<ReferenceFile> {
+    let attachment = Attachment::parse(metadata)?;
+    if attachment.segment != thread_segment(thread).ok()? {
+        return None;
+    }
+    let path = dir.join("attachments").join(format!("{}.{}", attachment.id, attachment.ext));
+    check_file(&path, attachment.size).ok()?;
+    Some(ReferenceFile { path, name:attachment.name, size:attachment.size })
+}
+
 #[derive(Default)]
 pub(crate) struct ClaimedAttachments {
     pub(crate) metadata: Vec<Value>,

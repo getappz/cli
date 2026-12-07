@@ -46,9 +46,18 @@ impl Request {
     }
 }
 
+impl Intent {
+    pub(super) fn launch_receipt(&self, main: &Connection, command: &str) -> Result<Value> {
+        internal(provider_jobs::project_launch_receipt(
+            main, command, &self.args,
+        ))?
+        .ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
-struct Intent {
-    thread_id: String,
+pub(super) struct Intent {
+    pub(super) thread_id: String,
     create_thread: bool,
     args: Value,
     worktree: Option<Worktree>,
@@ -61,7 +70,7 @@ struct Worktree {
     base: String,
 }
 
-fn latest(main: &Connection, thread: &str) -> Result<Option<(String, String, String)>> {
+pub(super) fn latest(main: &Connection, thread: &str) -> Result<Option<(String, String, String)>> {
     internal(
         main.query_row(
             "SELECT r.run_id,r.status,j.state FROM orchestration_v2_projection_runs r
@@ -81,12 +90,32 @@ pub(super) fn overview(
     state: ProjectState,
 ) -> Result<Value> {
     let mut value = internal(serde_json::to_value(&state))?;
+    value["scheduledTasks"] = json!([]);
+    let mut references = Vec::new();
+    for entry in &state.references {
+        if let Some(item) = entry.listing(dir, main, project)? {
+            references.push(item);
+        }
+    }
+    value["references"] = json!(references);
+    value["referenceSources"] = json!(references::sources(dir, main, project, &state)?);
+    if crate::environment_cli::enabled(dir) {
+        value["linkedDispatchEnabled"] = json!(true);
+        value["linkedEnvironments"] = json!(internal(
+            crate::environment_cli::project_environments(main)
+        )?);
+        value["linkedGrants"] = json!([]);
+    }
     let environment = std::fs::read_to_string(dir.join("environment-id")).unwrap_or_default();
     let has_jobs = internal(main.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_provider_jobs' AND type='table')",
         [], |row| row.get::<_, bool>(0),
     ))?;
     for (index, task) in state.tasks.iter().enumerate() {
+        if let Some(worker) = &task.linked_worker {
+            worker.show(&mut value["tasks"][index])?;
+            continue;
+        }
         let Some(thread) = &task.thread_id else {
             continue;
         };
@@ -110,18 +139,12 @@ pub(super) fn overview(
             info["runId"] = json!(run);
             info["status"] = json!(status);
         }
-        let pull_requests: Option<String> = internal(main.query_row(
-            "SELECT json_extract(payload_json,'$.pullRequests') FROM orchestration_v2_projection_threads
-             WHERE thread_id=?1 AND deleted_at IS NULL", [thread], |row| row.get(0),
-        ).optional())?.flatten();
-        if let Some(raw) = pull_requests {
-            info["pullRequests"] = internal(serde_json::from_str(&raw))?;
-        }
+        review::snapshot(main, thread)?.show(info)?;
     }
     Ok(value)
 }
 
-fn bounded(text: &str, length: usize) -> &str {
+pub(super) fn bounded(text: &str, length: usize) -> &str {
     &text[..text.floor_char_boundary(length.min(text.len()))]
 }
 
@@ -151,6 +174,57 @@ fn prompt(state: &ProjectState, request: &str, coordinator: bool) -> String {
     )
 }
 
+pub(super) fn validate_selection(provider: &str, model: &str) -> Result<()> {
+    nonblank(provider)?;
+    if model.trim().is_empty() || model.starts_with('-') || model.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+pub(super) fn worker_intent(
+    dir: &Path,
+    main: &Connection,
+    project: &str,
+    thread_id: String,
+    args: Value,
+) -> Result<Intent> {
+    let root: String = internal(main.query_row(
+        "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND archived_at IS NULL AND deleted_at IS NULL",
+        [project], |row| row.get(0),
+    ).optional())?.ok_or(StatusCode::NOT_FOUND)?;
+    let base = provider_jobs::project_worktree_base(Path::new(&root))
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let worktree = Worktree {
+        path: dir.join("project-worktrees").join(&thread_id),
+        branch: format!("t3/project-{thread_id}"),
+        base,
+    };
+    Ok(Intent {
+        thread_id,
+        create_thread: true,
+        args,
+        worktree: Some(worktree),
+    })
+}
+
+pub(super) fn idle(main: &Connection, state: &ProjectState) -> Result<()> {
+    for task in &state.tasks {
+        let active = if let Some(worker) = &task.linked_worker {
+            worker.active()
+        } else if let Some(thread) = &task.thread_id {
+            latest(main, thread)?
+                .is_some_and(|(_, _, state)| matches!(state.as_str(), "queued" | "running"))
+        } else {
+            false
+        };
+        if active {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+    Ok(())
+}
+
 fn new_intent(
     dir: &Path,
     main: &Transaction<'_>,
@@ -158,13 +232,7 @@ fn new_intent(
     state: &ProjectState,
     request: &Request,
 ) -> Result<Intent> {
-    nonblank(&request.provider)?;
-    if request.model.trim().is_empty()
-        || request.model.starts_with('-')
-        || request.model.chars().any(char::is_control)
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    validate_selection(&request.provider, &request.model)?;
     provider_jobs::validate_project_provider(dir, &request.provider)
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let selected = json!({"instanceId":request.provider, "model":request.model});
@@ -216,7 +284,7 @@ fn new_intent(
             let thread = state
                 .tasks
                 .iter()
-                .find(|entry| entry.id == *task)
+                .find(|entry| entry.id == *task && entry.linked_worker.is_none())
                 .and_then(|entry| entry.thread_id.as_deref())
                 .ok_or(StatusCode::NOT_FOUND)?;
             let current: Option<String> = internal(main.query_row(
@@ -244,16 +312,9 @@ fn new_intent(
                 .iter()
                 .find(|task| task.id == *task_id)
                 .ok_or(StatusCode::NOT_FOUND)?;
-            for existing in state
-                .tasks
-                .iter()
-                .filter_map(|task| task.thread_id.as_deref())
-            {
-                if latest(main, existing)?
-                    .is_some_and(|(_, _, state)| matches!(state.as_str(), "queued" | "running"))
-                {
-                    return Err(StatusCode::CONFLICT);
-                }
+            idle(main, state)?;
+            if task.linked_worker.is_some() {
+                return Err(StatusCode::CONFLICT);
             }
             if let Some(thread) = &task.thread_id {
                 check_thread(main, project, thread)?;
@@ -264,27 +325,53 @@ fn new_intent(
             if task.text.chars().count() > 100_000 {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            let root: String = internal(main.query_row(
-                "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND archived_at IS NULL AND deleted_at IS NULL",
-                [project], |row| row.get(0),
-            ).optional())?.ok_or(StatusCode::NOT_FOUND)?;
-            let base = provider_jobs::project_worktree_base(Path::new(&root))
-                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-            let thread_id = Uuid::new_v4().to_string();
-            let worktree = Worktree {
-                path: dir.join("project-worktrees").join(&thread_id),
-                branch: format!("t3/project-{thread_id}"),
-                base,
-            };
-            Ok(Intent {
-                thread_id,
-                create_thread: true,
-                worktree: Some(worktree),
-                args: json!({"projectId":project,"title":bounded(&task.text,160),"modelSelection":selected,
+            worker_intent(
+                dir,
+                main,
+                project,
+                Uuid::new_v4().to_string(),
+                json!({"projectId":project,"title":bounded(&task.text,160),"modelSelection":selected,
                     "runtimeMode":"auto-accept-edits","message":prompt(state,&task.text,false)}),
-            })
+            )
         }
     }
+}
+
+pub(super) fn validate_key(key: &str) -> Result<()> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+pub(super) fn submit(
+    dir: &Path,
+    main: &Transaction<'_>,
+    intent: &Intent,
+    command: &str,
+) -> Result<Value> {
+    let workspace = intent
+        .worktree
+        .as_ref()
+        .map(|w| (w.path.as_path(), w.branch.as_str(), w.base.as_str()));
+    provider_jobs::project_submission(
+        main,
+        dir,
+        &intent.args,
+        command,
+        &intent.thread_id,
+        intent.create_thread,
+        workspace,
+    )
+    .map_err(|error| {
+        eprintln!("Project provider submission failed: {error}");
+        StatusCode::UNPROCESSABLE_ENTITY
+    })
 }
 
 pub(super) fn run(
@@ -296,15 +383,7 @@ pub(super) fn run(
     expected: u64,
     request: Request,
 ) -> Result<Value> {
-    if request.key.is_empty()
-        || request.key.len() > 128
-        || !request
-            .key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    validate_key(&request.key)?;
     let encoded = internal(serde_json::to_string(&(&request, expected)))?;
     let previous = internal(sidecar.query_row(
         "SELECT request_json,intent_json,applied FROM project_dispatches WHERE project_id=?1 AND request_key=?2",
@@ -330,23 +409,7 @@ pub(super) fn run(
     // Keep the stable launch identity across crashes between SQLite and Git.
     internal(sidecar.commit())?;
     let command = format!("project:{project}:{}", request.key);
-    let workspace = intent
-        .worktree
-        .as_ref()
-        .map(|w| (w.path.as_path(), w.branch.as_str(), w.base.as_str()));
-    let result = provider_jobs::project_submission(
-        main,
-        dir,
-        &intent.args,
-        &command,
-        &intent.thread_id,
-        intent.create_thread,
-        workspace,
-    )
-    .map_err(|error| {
-        eprintln!("Project provider submission failed: {error}");
-        StatusCode::UNPROCESSABLE_ENTITY
-    })?;
+    let result = submit(dir, main, &intent, &command)?;
     if !applied {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         match request.target {

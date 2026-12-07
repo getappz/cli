@@ -12,11 +12,12 @@ pub(crate) mod delivery;
 #[cfg(test)]
 mod delivery_tests;
 pub(crate) use claims::{ClaimedAttachments, provider_inputs};
+pub(crate) use claims::{ReferenceFile, reference_file};
 pub(super) mod inline;
 mod document_text;
 pub(crate) use document_text::run as extract_document_text;
 mod view;
-pub(super) use view::{VIEW_PREFIX, issue_view, view};
+pub(super) use view::{VIEW_PREFIX, issue_reference_view, issue_view, reference_view, view};
 
 pub(super) const UPLOAD_PREFIX: &str = "/api/attachments/upload/";
 const KIND: &str = "attachment-upload";

@@ -669,12 +669,15 @@ impl Authority {
         payload: Value,
     ) -> std::result::Result<Value, StatusCode> {
         let mut db = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let read = crate::project_coordination::is_overview(&payload);
-        let (behavior, scope) = if read {
-            (rusqlite::TransactionBehavior::Deferred, "orchestration:read")
+        let reference = crate::project_coordination::is_reference_link(&payload);
+        let read = reference || crate::project_coordination::is_overview(&payload);
+        let linked = crate::project_coordination::linked::handles(&payload);
+        let behavior = if read || linked {
+            rusqlite::TransactionBehavior::Deferred
         } else {
-            (rusqlite::TransactionBehavior::Immediate, "orchestration:operate")
+            rusqlite::TransactionBehavior::Immediate
         };
+        let scope = if read { "orchestration:read" } else { "orchestration:operate" };
         let tx = db
             .transaction_with_behavior(behavior)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -684,8 +687,18 @@ impl Authority {
         if !grants.iter().any(|grant| grant == scope) {
             return Err(StatusCode::FORBIDDEN);
         }
+        if linked {
+            tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            return crate::project_coordination::linked::home(self.dir(), payload);
+        }
         let result = crate::project_coordination::apply(self.dir(), &tx, payload)?;
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if reference {
+            let claims = self.verify(token, "session").map_err(|_| StatusCode::UNAUTHORIZED)?;
+            let sid = claims["sid"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
+            let path = result["downloadPath"].as_str().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Ok(super::attachments::issue_reference_view(self, sid, path));
+        }
         Ok(result)
     }
     pub fn ticket(&self, session: &Value, audience: Option<&str>) -> Result<Value> {

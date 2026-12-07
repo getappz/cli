@@ -303,6 +303,10 @@ pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()
     Ok(())
 }
 
+pub(crate) fn project_launch_receipt(db: &Connection, key: &str, args: &Value) -> Result<Option<Value>> {
+    request_receipt(db, &browser_request_key(true, key)?, args)
+}
+
 pub(crate) fn project_worktree_base(root: &Path) -> Result<String> {
     checkpoint::root(root)?.ok_or("Project workspace must be a Git checkout root")?;
     git_project_value(root, &["rev-parse", "--verify", "HEAD^{commit}"])
@@ -418,6 +422,11 @@ fn request_receipt(db: &Connection, key: &str, input: &Value) -> Result<Option<V
         return Err("Client request id was reused with different arguments".into());
     }
     Ok(Some(serde_json::from_str(&result)?))
+}
+
+fn browser_request_key(launch: bool, command_id: &str) -> Result<String> {
+    let operation = if launch { "browser.launch" } else { "browser.dispatch" };
+    Ok(serde_json::to_string(&(operation, command_id))?)
 }
 
 fn save_receipt(tx: &Transaction, key: &str, input: &Value, result: &Value) -> Result<()> {
@@ -573,8 +582,7 @@ fn prepare_submission(
         .ok_or("Missing project or thread id")?;
     let receipt_input = browser.map_or(args, |browser| browser.input);
     let request_key = if let Some(browser) = browser {
-        let operation = if launch { "browser.launch" } else { "browser.dispatch" };
-        Some(serde_json::to_string(&(operation, browser.command_id))?)
+        Some(browser_request_key(launch, browser.command_id)?)
     } else {
         args["clientRequestId"]
             .as_str()

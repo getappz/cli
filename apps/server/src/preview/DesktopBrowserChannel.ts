@@ -8,6 +8,7 @@ import {
   type DesktopBrowserCommand as DesktopBrowserCommandType,
   type PreviewAutomationLoadError,
 } from "@t3tools/contracts";
+import { makeNativeBrowserRelay } from "./NativeBrowserRelay.ts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -28,6 +29,10 @@ import { writeAllToFileDescriptor } from "../resourceTelemetry/DesktopTelemetryR
 
 const decodeEvent = Schema.decodeUnknownEffect(DesktopBrowserEvent);
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(DesktopBrowserCommand));
+class TauriRelayWriteError extends Schema.TaggedError<TauriRelayWriteError>()(
+  "TauriRelayWriteError",
+  { cause: Schema.Defect() },
+) {}
 
 export interface DesktopTabKey {
   readonly threadId: string;
@@ -67,6 +72,7 @@ export class DesktopBrowserChannel extends Context.Service<
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const socketOptions = config.desktopBrowserSocket;
   const inputFd = config.desktopBrowserFd;
   const controlFd = config.desktopBrowserControlFd;
   const changes = yield* PubSub.unbounded<{ key: DesktopTabKey; attached: boolean }>();
@@ -78,7 +84,7 @@ const make = Effect.gen(function* () {
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
 
-  if (inputFd === undefined || controlFd === undefined) {
+  if (!socketOptions && (inputFd === undefined || controlFd === undefined)) {
     return DesktopBrowserChannel.of({
       available: false,
       awaitAttached: Effect.fn("DesktopBrowserChannel.awaitAttached")(function () {
@@ -109,10 +115,38 @@ const make = Effect.gen(function* () {
     });
   }
 
+  const readable = yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      if (!socketOptions)
+        return new NodeNet.Socket({ fd: inputFd!, readable: true, writable: false });
+      const socket = NodeNet.createConnection({ host: "127.0.0.1", port: socketOptions.port });
+      socket.setNoDelay(true);
+      socket.write(`${socketOptions.secret}\n`);
+      return socket;
+    }),
+    (stream) => Effect.sync(() => stream.destroy()),
+  );
+  const sendLine = (
+    line: string,
+  ): Effect.Effect<
+    void,
+    TauriRelayWriteError | Effect.Error<ReturnType<typeof writeAllToFileDescriptor>>
+  > => {
+    const data = Buffer.from(`${line}\n`);
+    if (!socketOptions) return writeAllToFileDescriptor(controlFd!, data);
+    return Effect.tryPromise({
+      try: () =>
+        new Promise<void>((resolve, reject) =>
+          readable.write(data, (error) => (error ? reject(error) : resolve())),
+        ),
+      catch: (cause) => new TauriRelayWriteError({ cause }),
+    });
+  };
+
   const command = (message: DesktopBrowserCommandType) =>
     writeLock.withPermits(1)(
       encodeCommand(message).pipe(
-        Effect.flatMap((line) => writeAllToFileDescriptor(controlFd, Buffer.from(`${line}\n`))),
+        Effect.flatMap(sendLine),
         Effect.catchCause((cause) =>
           Effect.logWarning("desktop browser command failed", { cause }),
         ),
@@ -120,10 +154,6 @@ const make = Effect.gen(function* () {
     );
 
   // Use cancellable socket reads; filesystem pipe reads keep Node alive after scope shutdown.
-  const readable = yield* Effect.acquireRelease(
-    Effect.sync(() => new NodeNet.Socket({ fd: inputFd, readable: true, writable: false })),
-    (stream) => Effect.sync(() => stream.destroy()),
-  );
   yield* NodeStream.fromReadable<Uint8Array, Error>({
     evaluate: () => readable,
     closeOnDone: true,
@@ -167,7 +197,9 @@ const make = Effect.gen(function* () {
     }),
     Effect.catchCause((cause) => Effect.logWarning("desktop browser channel stopped", { cause })),
     Effect.ensuring(
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        for (const queue of inbound.values()) yield* Queue.shutdown(queue);
+        attachedTabs.clear();
         shownTabs.clear();
         loadFailures.clear();
       }),
@@ -192,9 +224,11 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        if (inbound.get(id) === queue) inbound.delete(id);
+        if (inbound.get(id) === queue) {
+          inbound.delete(id);
+          yield* command({ type: "release", ...key });
+        }
         yield* Queue.shutdown(queue);
-        yield* command({ type: "release", ...key });
       }),
     );
     // The relay serves one Playwright connection; a second would see the first's sessions.
@@ -206,6 +240,41 @@ const make = Effect.gen(function* () {
           connected = true;
           const writer = yield* socket.writer;
           const reader = yield* socket.reader;
+          if (socketOptions) {
+            const output = yield* Queue.unbounded<string>();
+            const context = yield* Effect.context();
+            const run = Effect.runForkWith(context);
+            const relay = makeNativeBrowserRelay(
+              (message) => {
+                run(command({ type: "cdp", ...key, message }));
+              },
+              (message) => {
+                Queue.offerUnsafe(output, message);
+              },
+              () => {
+                run(Queue.shutdown(output));
+              },
+            );
+            const fromNative = Stream.fromQueue(queue).pipe(
+              Stream.runForEach((message) => Effect.sync(() => relay.receiveNative(message))),
+            );
+            const toClient = Stream.fromQueue(output).pipe(
+              Stream.runForEach((message) => writer.write(message)),
+            );
+            const decoder = new TextDecoder();
+            const fromClient = reader.pull.pipe(
+              Effect.tap((frames) =>
+                Effect.sync(() => {
+                  for (const frame of frames)
+                    relay.receive(typeof frame === "string" ? frame : decoder.decode(frame));
+                }),
+              ),
+              Effect.forever,
+            );
+            return yield* Effect.raceFirst(fromNative, Effect.raceFirst(toClient, fromClient)).pipe(
+              Effect.ensuring(Effect.sync(() => relay.dispose())),
+            );
+          }
           // A detach shuts the queue down. Ending here closes the socket, so Playwright's
           // pending commands fail instead of waiting forever for the tab to answer.
           const toPlaywright = Stream.fromQueue(queue).pipe(

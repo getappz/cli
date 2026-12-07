@@ -24,7 +24,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["windows-na
 sha2 = "0.10"
 hmac = "0.12"
 getrandom = "0.3"
-tokio = { version = "1", features = ["net", "io-util", "rt", "time", "sync"] }
+tokio = { version = "1", features = ["net", "io-util", "rt", "time", "sync", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22"

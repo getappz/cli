@@ -260,6 +260,9 @@ fn ensure_child_webview(
         )
         .map_err(|e| e.to_string())?;
     let _ = webview.hide();
+    #[cfg(windows)]
+    crate::preview_relay::subscribe(app.clone(), tab_id.to_owned(), &webview)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -303,6 +306,11 @@ pub async fn preview_register_webview(
         }
     }
     update_tab(&app, &tab_id, |_| {});
+    #[cfg(windows)]
+    {
+        crate::preview_relay::lifecycle(&app, &tab_id, "attached", None);
+        crate::preview_relay::lifecycle(&app, &tab_id, "shown", Some(tab.shown));
+    }
     Ok(())
 }
 
@@ -416,6 +424,8 @@ pub fn preview_navigate(app: AppHandle, tab_id: String, url: String) -> Result<(
 
 #[tauri::command]
 pub fn preview_close_tab(app: AppHandle, tab_id: String) -> Result<(), String> {
+    #[cfg(windows)]
+    crate::preview_relay::lifecycle(&app, &tab_id, "detached", None);
     let state = app.state::<PreviewState>();
     let removed = state
         .tabs
@@ -436,6 +446,8 @@ pub fn preview_close_tab(app: AppHandle, tab_id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn preview_set_shown(app: AppHandle, tab_id: String, shown: bool) -> Result<(), String> {
     update_tab(&app, &tab_id, |tab| tab.shown = shown);
+    #[cfg(windows)]
+    crate::preview_relay::lifecycle(&app, &tab_id, "shown", Some(shown));
     Ok(())
 }
 

@@ -24,6 +24,11 @@ pub struct ServerRuntime {
     pub ws_base_url: String,
     pub bootstrap_token: String,
     pub bearer_token: Option<String>,
+    #[serde(skip)]
+    pub preview_relay: bool,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub environment_id: Option<String>,
 }
 
 impl ServerRuntime {
@@ -250,7 +255,8 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
 
     let secret = random_secret();
     let token = bootstrap_token(&secret);
-    let envelope = json!({
+    #[allow(unused_mut)]
+    let mut envelope = json!({
         "mode": "desktop",
         "noBrowser": true,
         "port": port,
@@ -262,6 +268,15 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
         "tailscaleServeEnabled": false,
         "tailscaleServePort": port,
     });
+
+    #[cfg(windows)]
+    {
+        let secret = random_secret();
+        match crate::preview_relay::start(app.clone(), secret.clone()) {
+            Ok(port) => envelope["desktopBrowserSocket"] = json!({"port": port, "secret": secret}),
+            Err(error) => sidecar_debug(home, &format!("preview relay startup failed: {error}")),
+        }
+    }
 
     let stdout = match File::create(home.join("tauri-server.log")) {
         Ok(file) => file,
@@ -313,6 +328,11 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
         ws_base_url: format!("ws://127.0.0.1:{port}"),
         bootstrap_token: token,
         bearer_token: None,
+        preview_relay: envelope.get("desktopBrowserSocket").is_some(),
+        #[cfg(windows)]
+        environment_id: http_request(port, "GET", "/.well-known/t3/environment", None, None)
+            .and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok())
+            .and_then(|body| body["environmentId"].as_str().map(str::to_owned)),
     };
     runtime.bearer_token = exchange_bearer(port, &runtime.bootstrap_token);
     sidecar_debug(

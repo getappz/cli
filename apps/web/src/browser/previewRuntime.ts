@@ -20,6 +20,9 @@ import { environmentServerConfigsAtom } from "~/state/server";
 
 import { tunnelsEnvironmentLoopback } from "./browserTargetResolver";
 
+const hasTauriPreviewRelay =
+  typeof window !== "undefined" && "__T3_TAURI_PREVIEW_RELAY__" in window;
+
 export const hasTauriPreview =
   typeof customElements !== "undefined" && customElements.get("t3-preview-webview") !== undefined;
 
@@ -36,7 +39,11 @@ const desktopLoadsLoopbackAtom = Atom.family((environmentId: EnvironmentId) =>
 export function previewRuntimeFor(environmentId: EnvironmentId): PreviewRuntime | undefined {
   if (!readEnvironmentSupportsServerBrowser(environmentId)) return undefined;
   // The Tauri sidecar does not have a server-to-desktop browser channel yet.
-  if (hasTauriPreview && environmentId === appAtomRegistry.get(primaryEnvironmentIdAtom)) {
+  if (
+    hasTauriPreview &&
+    !hasTauriPreviewRelay &&
+    environmentId === appAtomRegistry.get(primaryEnvironmentIdAtom)
+  ) {
     return "desktop";
   }
   // Without its tunnel, another environment's tabs stream from it, as on the web.
@@ -83,7 +90,7 @@ export function rendersServerTabNatively(
 ): boolean {
   return (
     isElectron &&
-    !hasTauriPreview &&
+    (!hasTauriPreview || hasTauriPreviewRelay) &&
     snapshot?.runtime === "server" &&
     !snapshot.headless &&
     primaryEnvironmentId !== null &&

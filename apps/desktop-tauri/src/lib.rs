@@ -7,6 +7,8 @@ mod activation;
 mod bridge;
 mod diagnostics;
 mod preview;
+#[cfg(windows)]
+mod preview_relay;
 mod sidecar;
 mod tray;
 
@@ -119,7 +121,7 @@ pub fn run() {
     diagnostics::mark_started();
     let home = home_dir();
     let activation = activation::Activation::new();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be registered first: a second launch hands off to this process and exits
         // before it spawns its own window or sidecar.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -134,7 +136,10 @@ pub fn run() {
             server: Mutex::new(None),
         })
         .manage(preview::PreviewState::default())
-        .manage(activation.clone())
+        .manage(activation.clone());
+    #[cfg(windows)]
+    let builder = builder.manage(preview_relay::RelayState::default());
+    builder
         .invoke_handler(tauri::generate_handler![
             bridge::get_client_settings,
             bridge::set_client_settings,
@@ -271,6 +276,9 @@ pub fn run() {
                     serde_json::to_string(&vec![runtime.bootstrap()]).expect("bootstrap json")
                 ));
                 init_script.push_str("window.__T3_DESKTOP_MANAGED__ = true;\n");
+                if runtime.preview_relay {
+                    init_script.push_str("window.__T3_TAURI_PREVIEW_RELAY__ = true;\n");
+                }
                 init_script.push_str("try{localStorage.setItem('t3code:desktop.localEnvironmentEnabled.v1','1');}catch{}\n");
             }
             init_script.push_str(include_str!("bridge/init.js"));

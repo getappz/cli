@@ -706,18 +706,27 @@ fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
     db.busy_timeout(Duration::from_secs(3)).unwrap();
     let project: String = db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
 
-    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    probe.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
-    let port = probe.local_addr().unwrap().port();
+    let logs = home.join("userdata/logs/settle-scripts");
     let script = |message: &str| if cfg!(windows) {
-        format!(r#"if ((Test-Path worktree-marker) -and (Test-Path "$env:T3CODE_PROJECT_ROOT/project-marker") -and ((Get-Location).Path -eq $env:T3CODE_WORKTREE_PATH)) {{
-            $client = [Net.Sockets.UdpClient]::new()
-            $bytes = [Text.Encoding]::ASCII.GetBytes('{message}')
-            [void]$client.Send($bytes, $bytes.Length, '127.0.0.1', {port})
-            $client.Dispose()
-        }}"#)
+        format!(r#"if (!(Test-Path -LiteralPath worktree-marker)) {{ throw 'Missing worktree marker in the working directory' }}
+            if (!(Test-Path -LiteralPath "$env:T3CODE_PROJECT_ROOT/project-marker")) {{ throw 'Missing project marker in T3CODE_PROJECT_ROOT' }}
+            if (!(Test-Path -LiteralPath "$env:T3CODE_WORKTREE_PATH/worktree-marker")) {{ throw 'Missing worktree marker in T3CODE_WORKTREE_PATH' }}
+            Write-Output '{message}'"#)
     } else {
-        format!(r#"/bin/bash -c 'test -f worktree-marker && test -f "$T3CODE_PROJECT_ROOT/project-marker" && test "$PWD" -ef "$T3CODE_WORKTREE_PATH" && printf {message} >/dev/udp/127.0.0.1/{port}'"#)
+        format!(r#"test -f worktree-marker && test -f "$T3CODE_PROJECT_ROOT/project-marker" && test "$PWD" -ef "$T3CODE_WORKTREE_PATH" && echo {message}"#)
+    };
+    let wait_for_script = |message: &str, expected_count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let output: Vec<_> = fs::read_dir(&logs).into_iter().flatten().map(|entry| {
+                fs::read_to_string(entry.unwrap().path()).unwrap()
+            }).collect();
+            if output.len() == expected_count && output.iter().any(|log| log.lines().any(|line| line == message)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "expected {expected_count} settle logs containing {message:?}, got {output:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
     };
     let scripts = json!([{"id":"cleanup","name":"Cleanup","command":script("OK"),
         "icon":"configure","runOnWorktreeCreate":false,"runOnSettle":true}]);
@@ -739,9 +748,7 @@ fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
     let settled = rpc("orchestration.dispatchCommand", &request);
     assert_eq!(settled["_tag"], "Success", "{}", settled["cause"]);
     assert_eq!(rpc("orchestration.dispatchCommand", &request), settled);
-    let mut bytes = [0; 32];
-    let size = probe.recv(&mut bytes).expect("the Rust server should run the project settle script");
-    assert_eq!(&bytes[..size], b"OK");
+    wait_for_script("OK", 1);
 
     let mut defaults = scripts.clone();
     defaults[0]["command"] = script("NEW").into();
@@ -759,9 +766,7 @@ fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
     request["commandId"] = "cleanup-settle-again".into();
     let resettled = rpc("orchestration.dispatchCommand", &request);
     assert_eq!(resettled["_tag"], "Success", "{}", resettled["cause"]);
-    let size = probe.recv(&mut bytes).expect("a new settlement should run the inherited script");
-    assert_eq!(&bytes[..size], b"NEW");
-    assert_eq!(fs::read_dir(home.join("userdata/logs/settle-scripts")).unwrap().count(), 2);
+    wait_for_script("NEW", 2);
 }
 
 /// A turn that moves the conversation to a fresh session (automatic compaction, a provider switch

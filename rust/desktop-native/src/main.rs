@@ -9,6 +9,7 @@ mod composer_drafts;
 mod connection_form;
 mod diff;
 mod files;
+mod gpu_probe;
 mod image_preview;
 mod new_thread;
 mod pins;
@@ -1621,14 +1622,11 @@ impl DockPanels<bool> for Desktop {
     }
 }
 fn main() -> eframe::Result {
-    app::run(
-        AppSpec::new(
-            "t3.desktop.native",
-            "T3 Code",
-            Defaults::new([960., 640.], [480., 320.]),
-        ),
-        Desktop::new,
-    )
+    gpu_probe::run(AppSpec::new(
+        "t3.desktop.native",
+        "T3 Code",
+        Defaults::new([960., 640.], [480., 320.]),
+    ))
 }
 
 #[cfg(test)]

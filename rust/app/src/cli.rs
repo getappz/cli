@@ -21,10 +21,6 @@ fn use_color() -> bool {
             || (!force.is_empty() && force != "0" && !force.eq_ignore_ascii_case("false")))
 }
 
-fn serve_help() -> &'static str {
-    &PAGES["serve"][usize::from(use_color())]
-}
-
 pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
     let (command, flags) = args.split_first()?;
     if command != "serve" {
@@ -53,9 +49,12 @@ pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
         if matches!(value, "web" | "desktop") {
             return None;
         }
-        return Some(emit_serve_error(&format!(
-            "Invalid value for flag --mode: \"{value}\". Expected: \"web\" | \"desktop\""
-        )));
+        return Some(emit_usage_error(
+            "serve",
+            &format!(
+                "Invalid value for flag --mode: \"{value}\". Expected: \"web\" | \"desktop\""
+            ),
+        ));
     }
     if name != "--port" {
         return None;
@@ -90,12 +89,13 @@ pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
             format!("Invalid value for flag --port: \"{value}\". {expected}")
         }
     };
-    Some(emit_serve_error(&message))
+    Some(emit_usage_error("serve", &message))
 }
 
-fn emit_serve_error(message: &str) -> ExitCode {
-    print!("{}", serve_help());
-    if use_color() {
+pub(crate) fn emit_usage_error(command: &str, message: &str) -> ExitCode {
+    let color = use_color();
+    print!("{}", PAGES[command][usize::from(color)]);
+    if color {
         eprintln!("\n\x1b[1m\x1b[31mERROR\x1b[0m\n  {message}\x1b[0m");
     } else {
         eprintln!("\nERROR\n  {message}");

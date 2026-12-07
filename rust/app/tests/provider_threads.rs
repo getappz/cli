@@ -1257,9 +1257,28 @@ fn project_coordinator_dispatches_once_and_switches_with_saved_context() {
     }
     let jobs: i64 = db.query_row("SELECT count(*) FROM native_provider_jobs WHERE thread_id=?1", [worker["threadId"].as_str().unwrap()], |row| row.get(0)).unwrap();
     assert_eq!(jobs, 1);
-    let follow_up = coord(json!({"operation":"send","expectedRevision":6,"idempotencyKey":"worker-follow-up","taskId":task,"providerInstanceId":"codex","model":"fixture-model","text":"fixture approved worker follow-up"}), true);
+    let inbox = || coord(json!({"operation":"inbox"}), true);
+    let pending = inbox();
+    assert_eq!(pending["items"][0]["taskId"], *task);
+    assert_eq!(pending["items"][0]["threadId"], worker["threadId"]);
+    assert_eq!(pending["items"][0]["runId"], worker["runId"]);
+    assert!(pending["items"][0]["output"].is_string());
+    coord(json!({"operation":"reviewTask","expectedRevision":pending["revision"],"taskId":task,
+        "runId":"stale-run","outcome":"accept"}), false);
+    let returned = coord(json!({"operation":"reviewTask","expectedRevision":pending["revision"],"taskId":task,
+        "runId":worker["runId"],"outcome":"requestChanges","feedback":"Cover the retry edge case"}), true);
+    assert_eq!(inbox()["items"], json!([]));
+    let follow_up = coord(json!({"operation":"send","expectedRevision":returned["revision"],"idempotencyKey":"worker-follow-up","taskId":task,"providerInstanceId":"codex","model":"fixture-model","text":"fixture approved worker follow-up"}), true);
     assert_eq!(follow_up["threadId"], worker["threadId"]);
     wait(&db, follow_up["runId"].as_str().unwrap(), "completed");
+    let follow_up_prompt: String = db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1", [follow_up["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert!(follow_up_prompt.contains("Cover the retry edge case"));
+    let revised = inbox();
+    assert_eq!(revised["items"][0]["runId"], follow_up["runId"]);
+    let accepted = coord(json!({"operation":"reviewTask","expectedRevision":revised["revision"],"taskId":task,
+        "runId":follow_up["runId"],"outcome":"accept"}), true);
+    assert_eq!(accepted["tasks"][0]["status"], "completed");
+    assert_eq!(inbox()["items"], json!([]));
 }
 
 #[test]
@@ -1429,6 +1448,12 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     assert_eq!(overview["tasks"][0]["pullRequests"][0]["url"], "https://github.com/example/project/pull/1");
     assert_eq!(overview["tasks"][0]["linkedWorker"]["environmentId"], *environment);
     assert!(overview["tasks"][0]["threadLink"].as_str().unwrap().contains(environment.as_str().unwrap()));
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    assert_eq!(inbox["items"][0]["taskId"], *task);
+    assert_eq!(inbox["items"][0]["runId"], worker["runId"]);
+    assert_eq!(inbox["items"][0]["threadLink"], overview["tasks"][0]["threadLink"]);
+    assert_eq!(inbox["items"][0]["output"], "Linked fixture result");
+    assert_eq!(inbox["items"][0]["pullRequests"], overview["tasks"][0]["pullRequests"]);
     let (prompt, destination, mode): (String, String, String) = target_db.query_row(
         "SELECT j.prompt,t.project_id,json_extract(t.payload_json,'$.runtimeMode')
         FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t USING(thread_id)",
@@ -1444,20 +1469,43 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
         .as_array().unwrap().is_empty());
     assert!(coord(&target, &other, json!({"operation":"overview"}), None)["tasks"]
         .as_array().unwrap().is_empty());
+    let task_text = "fixture linked Claude task";
+    let task_text = format!("{}{task_text}", "x".repeat(16 * 1024 - task_text.len()));
     let state = coord(&home, &source_project, json!({"operation":"createTask","expectedRevision":overview["revision"],
-        "text":"fixture linked Claude task","dependencyIds":[task]}), None);
+        "text":task_text,"dependencyIds":[task]}), None);
     let claude_task = &state["tasks"].as_array().unwrap().last().unwrap()["id"];
     let mut next_launch = json!({"operation":"launch","expectedRevision":state["revision"],
         "idempotencyKey":"linked-claude","taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
         "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}});
     coord(&home, &source_project, next_launch.clone(), Some("(424)"));
-    let accepted = coord(&home, &source_project, json!({"operation":"updateTask",
-        "expectedRevision":state["revision"],"taskId":task,"status":"completed"}), None);
+    let accepted = coord(&home, &source_project, json!({"operation":"reviewTask",
+        "expectedRevision":state["revision"],"taskId":task,"runId":worker["runId"],"outcome":"accept"}), None);
     next_launch["expectedRevision"] = accepted["revision"].clone();
     let claude = coord(&home, &source_project, next_launch, None);
     wait(&target_db, claude["runId"].as_str().unwrap(), "completed");
     let claude = coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
     assert_eq!(claude["output"], "Linked Claude result");
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    let returned = coord(&home, &source_project, json!({"operation":"reviewTask",
+        "expectedRevision":inbox["revision"],"taskId":claude_task,"runId":claude["runId"],
+        "outcome":"requestChanges","feedback":"Recheck the linked output"}), None);
+    assert_eq!(coord(&home, &source_project, json!({"operation":"inbox"}), None)["items"], json!([]));
+    let revision = coord(&home, &source_project, json!({"operation":"launch",
+        "expectedRevision":returned["revision"],"idempotencyKey":"linked-revision",
+        "taskId":claude_task,"providerInstanceId":"claudeAgent","model":"fixture-model",
+        "linkedHost":{"environmentId":environment,"projectId":target_project,"forwardContext":true}}), None);
+    assert_ne!(revision["runId"], claude["runId"]);
+    let revision_prompt: String = target_db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1",
+        [revision["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert!(revision_prompt.contains("Recheck the linked output"));
+    assert!(revision_prompt.contains(claude["threadId"].as_str().unwrap()));
+    wait(&target_db, revision["runId"].as_str().unwrap(), "completed");
+    coord(&home, &source_project, json!({"operation":"reconcileLinked","taskId":claude_task}), None);
+    let inbox = coord(&home, &source_project, json!({"operation":"inbox"}), None);
+    assert_eq!(inbox["items"][0]["runId"], revision["runId"]);
+    coord(&home, &source_project, json!({"operation":"reviewTask","expectedRevision":inbox["revision"],
+        "taskId":claude_task,"runId":revision["runId"],"outcome":"accept"}), None);
+    assert_eq!(coord(&home, &source_project, json!({"operation":"inbox"}), None)["items"], json!([]));
     let mut revoke = authorization;
     revoke["expectedRevision"] = json!(1);
     revoke["allowed"] = json!(false);

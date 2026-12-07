@@ -83,6 +83,14 @@ pub(super) fn latest(main: &Connection, thread: &str) -> Result<Option<(String, 
     )
 }
 
+pub(super) fn has_jobs(main: &Connection) -> Result<bool> {
+    internal(main.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_provider_jobs' AND type='table')",
+        [],
+        |row| row.get(0),
+    ))
+}
+
 pub(super) fn overview(
     dir: &Path,
     main: &Connection,
@@ -107,10 +115,7 @@ pub(super) fn overview(
         value["linkedGrants"] = json!([]);
     }
     let environment = std::fs::read_to_string(dir.join("environment-id")).unwrap_or_default();
-    let has_jobs = internal(main.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='native_provider_jobs' AND type='table')",
-        [], |row| row.get::<_, bool>(0),
-    ))?;
+    let has_jobs = has_jobs(main)?;
     let completed = state.completed_tasks();
     for (index, task) in state.tasks.iter().enumerate() {
         if !task.dependency_ids.is_empty() {
@@ -289,12 +294,12 @@ fn new_intent(
             if text.chars().count() > 100_000 {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            let thread = state
+            let entry = state
                 .tasks
                 .iter()
                 .find(|entry| entry.id == *task && entry.linked_worker.is_none())
-                .and_then(|entry| entry.thread_id.as_deref())
                 .ok_or(StatusCode::NOT_FOUND)?;
+            let thread = entry.thread_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
             let current: Option<String> = internal(main.query_row(
                 "SELECT json_extract(payload_json,'$.modelSelection') FROM orchestration_v2_projection_threads
                  WHERE thread_id=?1 AND project_id=?2 AND deleted_at IS NULL AND archived_at IS NULL",
@@ -307,11 +312,15 @@ fn new_intent(
             {
                 return Err(StatusCode::CONFLICT);
             }
+            let message = match entry.review_feedback() {
+                Some(feedback) => prompt(state, &format!("{text}\n\nRequested changes:\n{feedback}"), false),
+                None => prompt(state, text, false),
+            };
             Ok(Intent {
                 thread_id: thread.to_owned(),
                 create_thread: false,
                 worktree: None,
-                args: json!({"threadId":thread,"message":prompt(state,text,false),"mode":"queue"}),
+                args: json!({"threadId":thread,"message":message,"mode":"queue"}),
             })
         }
         Target::Worker(task_id) => {

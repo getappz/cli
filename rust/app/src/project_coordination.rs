@@ -30,6 +30,13 @@ pub(crate) mod schedule;
 )]
 enum Operation {
     Overview,
+    Inbox,
+    ReviewTask {
+        task_id: String,
+        run_id: String,
+        outcome: review::Outcome,
+        feedback: Option<String>,
+    },
     Instructions {
         text: String,
     },
@@ -150,6 +157,8 @@ struct Task {
     thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_worker: Option<linked::Worker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_review: Option<review::Decision>,
     created_at: String,
     updated_at: String,
 }
@@ -240,6 +249,14 @@ impl ProjectState {
 }
 
 impl Task {
+    fn review_feedback(&self) -> Option<&str> {
+        if matches!(self.status, TaskStatus::Completed | TaskStatus::Canceled) {
+            None
+        } else {
+            self.worker_review.as_ref()?.feedback.as_deref()
+        }
+    }
+
     fn blocked_by<'a>(&'a self, completed: &HashSet<&str>) -> impl Iterator<Item = &'a str> {
         self.dependency_ids
             .iter()
@@ -290,8 +307,8 @@ fn nonblank(value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_overview(input: &Value) -> bool {
-    input.get("operation").and_then(Value::as_str) == Some("overview")
+pub(crate) fn is_summary(input: &Value) -> bool {
+    matches!(input["operation"].as_str(), Some("overview" | "inbox"))
 }
 
 pub(crate) fn is_reference_link(input: &Value) -> bool {
@@ -310,7 +327,7 @@ fn decode(mut input: Value) -> Result<(String, Option<u64>, Operation)> {
         serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
     let read = matches!(
         operation,
-        Operation::Overview | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
+        Operation::Overview | Operation::Inbox | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
             | Operation::LinkedThread { .. }
     );
     let expected = match (read, expected) {
@@ -395,14 +412,10 @@ pub(crate) fn apply(
     check_project(main, &project)?;
     let read = matches!(
         operation,
-        Operation::Overview | Operation::ReferenceLink { .. }
+        Operation::Overview | Operation::Inbox | Operation::ReferenceLink { .. }
     );
     if read && !internal(store_path(dir).try_exists())? {
-        return if matches!(operation, Operation::Overview) {
-            dispatch::overview(dir, main, &project, ProjectState::default())
-        } else {
-            Err(StatusCode::NOT_FOUND)
-        };
+        return initial_read(dir, main, &project, operation);
     }
     let mut db = open_store(dir, read)?;
     let behavior = if read {
@@ -415,11 +428,7 @@ pub(crate) fn apply(
         let version =
             internal(tx.pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0)))?;
         if version == 0 {
-            return if matches!(operation, Operation::Overview) {
-                dispatch::overview(dir, main, &project, ProjectState::default())
-            } else {
-                Err(StatusCode::NOT_FOUND)
-            };
+            return initial_read(dir, main, &project, operation);
         }
         if version > SCHEMA_VERSION {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
@@ -442,6 +451,7 @@ pub(crate) fn apply(
                 }
                 Ok(output)
             }
+            Operation::Inbox => review::inbox(dir, main, &project, &state),
             Operation::ReferenceLink { reference_id } => {
                 references::find(dir, main, &project, &state, &reference_id)?;
                 Ok(serde_json::json!({"downloadPath":references::path(&project, &reference_id)}))
@@ -504,7 +514,7 @@ pub(crate) fn apply(
         Operation::ScheduleTask { .. } | Operation::CancelSchedule { .. }
     );
     match operation {
-        Operation::Overview | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
+        Operation::Overview | Operation::Inbox | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
             unreachable!()
         }
         Operation::Launch { .. } | Operation::ReconcileLinked { .. } | Operation::LinkedThread { .. } => {
@@ -578,6 +588,12 @@ pub(crate) fn apply(
                 .ok_or(StatusCode::NOT_FOUND)?;
             state.decisions.remove(index);
         }
+        Operation::ReviewTask { task_id, run_id, outcome, feedback } => {
+            let task = state.tasks.iter_mut().find(|task| task.id == task_id)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            review::decide(main, &project, task, run_id, outcome, feedback)?;
+            task.updated_at.clone_from(&now);
+        }
         Operation::CreateTask {
             text,
             priority,
@@ -596,6 +612,7 @@ pub(crate) fn apply(
                 scheduled_for: None,
                 thread_id: None,
                 linked_worker: None,
+                worker_review: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             });
@@ -673,6 +690,14 @@ pub(crate) fn apply(
     Ok(output)
 }
 
+fn initial_read(dir: &Path, main: &Connection, project: &str, operation: Operation) -> Result<Value> {
+    match operation {
+        Operation::Overview => dispatch::overview(dir, main, project, ProjectState::default()),
+        Operation::Inbox => Ok(serde_json::json!({"revision": 0, "items": []})),
+        _ => Err(StatusCode::NOT_FOUND),
+    }
+}
+
 fn persist(
     tx: Transaction<'_>,
     project: &str,
@@ -738,7 +763,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
                     .map_err(|status| format!("Project coordination failed ({status}).").into())
             }
             Err(error) if error.is::<crate::serve::StateDirOwned>() => {
-                let scope = if is_overview(&request) || is_reference_link(&request) || linked::is_transcript(&request) {
+                let scope = if is_summary(&request) || is_reference_link(&request) || linked::is_transcript(&request) {
                     "orchestration:read"
                 } else {
                     "orchestration:operate"

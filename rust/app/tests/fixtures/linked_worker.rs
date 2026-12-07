@@ -37,7 +37,9 @@ fn main() {
             args.windows(2)
                 .any(|pair| pair == ["--permission-mode", "manual"])
         );
-        assert!(prompt.ends_with("fixture linked Claude task"));
+        let task = prompt.split_once("\n\nRequested changes:\n")
+            .map_or(prompt.as_str(), |(task, _)| task);
+        assert!(task.ends_with("fixture linked Claude task"));
         println!(
             "{}",
             r#"{"type":"system","subtype":"init","session_id":"12345678-1234-4abc-8123-123456789abd"}"#

@@ -140,6 +140,7 @@ fn tick(dir: &Path, now: chrono::DateTime<Utc>) -> Result<()> {
             scheduled_for: Some(due_at),
             thread_id: None,
             linked_worker: None,
+            worker_review: None,
             created_at: timestamp.clone(),
             updated_at: timestamp.clone(),
         });

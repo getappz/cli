@@ -7,6 +7,7 @@ mod activation;
 mod bridge;
 mod diagnostics;
 mod preview;
+mod project_view;
 #[cfg(windows)]
 mod preview_relay;
 #[cfg(windows)]
@@ -132,6 +133,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .register_uri_scheme_protocol(diagnostics::SCHEME, diagnostics::handle)
+        .manage(project_view::Session::new())
+        .register_asynchronous_uri_scheme_protocol(project_view::SCHEME, project_view::protocol)
+        .on_menu_event(project_view::on_menu)
         .manage(DesktopState {
             home: home.clone(),
             sidecar: Mutex::new(None),
@@ -300,6 +304,7 @@ pub fn run() {
                 .build()
                 .expect("main window");
             let _ = window.set_focus();
+            project_view::install_menu(app.handle())?;
             tray::setup(app.handle())?;
             activation.attach(app.handle().clone());
             activation.start(&home);

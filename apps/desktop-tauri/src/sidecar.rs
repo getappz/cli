@@ -26,6 +26,8 @@ pub struct ServerRuntime {
     pub bearer_token: Option<String>,
     #[serde(skip)]
     pub preview_relay: bool,
+    #[serde(skip)]
+    pub native_rust: bool,
     #[cfg(windows)]
     #[serde(skip)]
     pub environment_id: Option<String>,
@@ -47,7 +49,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn random_secret() -> String {
+pub(super) fn random_secret() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("random source");
     hex(&bytes)
@@ -64,7 +66,7 @@ fn bootstrap_token(secret: &str) -> String {
     hex(&mac.finalize().into_bytes())
 }
 
-fn url_encode(value: &str) -> String {
+pub(super) fn url_encode(value: &str) -> String {
     let mut result = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -104,13 +106,57 @@ fn http_request(
     content_type: Option<&str>,
     body: Option<&str>,
 ) -> Option<(u16, String)> {
+    request(
+        port,
+        method,
+        path,
+        content_type,
+        body,
+        None,
+        Duration::from_secs(5),
+    )
+}
+
+pub(super) fn project_request(
+    runtime: &ServerRuntime,
+    path: &str,
+    payload: Option<&Value>,
+) -> Option<(u16, String)> {
+    let token = runtime.bearer_token.as_deref()?;
+    if token.bytes().any(|byte| !byte.is_ascii_graphic()) || path.contains(['\r', '\n', ' ']) {
+        return None;
+    }
+    let body = payload.map(Value::to_string);
+    request(
+        runtime.port,
+        if body.is_some() { "POST" } else { "GET" },
+        path,
+        Some("application/json"),
+        body.as_deref(),
+        Some(token),
+        Duration::from_secs(60),
+    )
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: Option<&str>,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .ok()?;
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
     if let Some(body) = body {
         request.push_str(&format!(
             "Content-Type: {}\r\nContent-Length: {}\r\n",
@@ -124,7 +170,17 @@ fn http_request(
     }
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
+    if token.is_some() {
+        stream
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_string(&mut response)
+            .ok()?;
+        if response.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+    } else {
+        stream.read_to_string(&mut response).ok()?;
+    }
     let status = response.split_whitespace().nth(1)?.parse().ok()?;
     let split = response.find("\r\n\r\n")? + 4;
     let headers = &response[..split];
@@ -354,6 +410,7 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
         bootstrap_token: token,
         bearer_token: None,
         preview_relay: envelope.get("desktopBrowserSocket").is_some(),
+        native_rust: false,
         #[cfg(windows)]
         environment_id: http_request(port, "GET", "/.well-known/t3/environment", None, None)
             .and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok())
@@ -482,6 +539,7 @@ fn start_native(
             bootstrap_token: String::new(),
             bearer_token: Some(token.to_owned()),
             preview_relay: false,
+            native_rust: true,
             environment_id: Some(environment_id),
         })
     };
@@ -623,6 +681,9 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
             bootstrap_token: String::new(),
             bearer_token: Some(bearer_token),
             preview_relay: false,
+            native_rust: true,
+            #[cfg(windows)]
+            environment_id: None,
         };
         let state = app.state::<DesktopState>();
         *state.sidecar.lock().expect("sidecar lock") = Some(child);

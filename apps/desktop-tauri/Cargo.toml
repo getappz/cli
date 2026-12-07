@@ -42,3 +42,5 @@ windows-core = "0.61"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[workspace]

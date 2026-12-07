@@ -1,0 +1,295 @@
+use super::*;
+
+#[test]
+fn project_forms_cover_schedule_access_decisions_and_task_review() {
+    let payload = |action: &str, suffix: &str| {
+        let body = format!("operation={action}&projectId=home&revision=5&{suffix}");
+        coordination_payload(&parse_form(body.as_bytes()).unwrap()).unwrap()
+    };
+    assert_eq!(
+        payload("scheduleTask", "dueAt=2027-01-02T09%3A30&text=Follow+up")["dueAt"],
+        "2027-01-02T09:30:00Z"
+    );
+    assert_eq!(payload("cancelSchedule", "scheduleId=s")["scheduleId"], "s");
+    assert_eq!(
+        payload("authorizeLinked", "peerSessionId=peer&allowed=yes")["allowed"],
+        true
+    );
+    assert_eq!(
+        payload("authorizeLinked", "peerSessionId=peer&allowed=no")["allowed"],
+        false
+    );
+    assert_eq!(
+        payload("editDecision", "decisionId=d&text=Changed")["text"],
+        "Changed"
+    );
+    assert_eq!(
+        payload("updateTask", "taskId=t&status=blocked&threadId=thread")["threadId"],
+        "thread"
+    );
+    assert_eq!(
+        payload(
+            "selectCoordinator",
+            "coordinator=%5B%22thread%22%2C%22codex%22%5D"
+        )["providerInstanceId"],
+        "codex"
+    );
+    let mut html = String::new();
+    render_project(
+        &mut html,
+        &json!({"id":"home","title":"Home"}),
+        &json!({
+            "revision":5,"linkedDispatchEnabled":true,"linkedEnvironments":[{"environmentId":"env","label":"Peer Host"}],
+            "linkedClients":[{"sessionId":"one","label":"Peer One"},{"sessionId":"two","label":"Peer Two"}],
+            "linkedGrants":["one"],"scheduledTasks":[{"id":"s","text":"Follow up","dueAt":"2027-01-02T09:30:00.000Z","status":"scheduled"}],
+            "tasks":[{"id":"t","text":"Work","status":"pending"}],"decisions":[{"id":"d","text":"Use fixtures"}],
+        }),
+        &Value::Null,
+        &json!({"threads":[{"id":"thread","projectId":"home","providerInstanceId":"codex","title":"Existing thread"}]}),
+        "csrf",
+    );
+    for control in [
+        "Schedule task",
+        "Cancel schedule",
+        "Revoke access for Peer One",
+        "Grant access to Peer Two",
+        "Peer Host",
+        "Edit decision",
+        "Save task",
+        "Set coordinator",
+        "Source thread",
+    ] {
+        assert!(html.contains(control), "{control}");
+    }
+}
+use serde_json::json;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    time::Duration,
+};
+
+#[test]
+fn forms_pin_project_revision_and_only_send_allowed_fields() {
+    let fields = parse_form(b"operation=launch&projectId=project-a&revision=3&taskId=task-1&provider=codex&model=fixture-model&key=approved-1&csrf=value").unwrap();
+    assert_eq!(
+        coordination_payload(&fields).unwrap(),
+        json!({
+            "operation": "launch", "projectId": "project-a", "expectedRevision": 3,
+            "taskId": "task-1", "providerInstanceId":"codex", "model":"fixture-model",
+            "idempotencyKey":"approved-1"
+        })
+    );
+    assert!(parse_form(b"projectId=project-a&projectId=project-b").is_err());
+    assert!(
+        coordination_payload(
+            &parse_form(b"operation=deleteProject&projectId=project-a&revision=3").unwrap()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn linked_launch_requires_consent_and_remote_results_use_linked_controls() {
+    let mut fields = parse_form(b"operation=launchLinked&projectId=home&revision=3&taskId=task&provider=codex&model=fixture-model&key=once&environmentId=peer&targetProjectId=remote").unwrap();
+    assert!(coordination_payload(&fields).is_err());
+    fields.insert("forwardContext".into(), "yes".into());
+    let payload = coordination_payload(&fields).unwrap();
+    assert_eq!(payload["operation"], "launch");
+    assert_eq!(
+        payload["linkedHost"],
+        json!({"environmentId":"peer","projectId":"remote","forwardContext":true})
+    );
+    fields.insert("operation".into(), "reconcileLinked".into());
+    assert_eq!(
+        coordination_payload(&fields).unwrap(),
+        json!({
+            "operation":"reconcileLinked","projectId":"home","taskId":"task"
+        })
+    );
+
+    let mut html = String::new();
+    render_project(
+        &mut html,
+        &json!({"id":"home","title":"Home"}),
+        &json!({
+            "revision":4,"linkedDispatchEnabled":true,
+            "tasks":[{"id":"task","text":"Linked task","status":"completed","threadId":"remote-thread",
+                "linkedWorker":{"environmentId":"peer","projectId":"remote","result":{"output":"<script>bad</script>"}}}]
+        }),
+        &Value::Null,
+        &json!({"threads":[{"id":"remote-thread","projectId":"home"}]}),
+        "csrf",
+    );
+    assert!(html.contains("Refresh linked worker"));
+    assert!(html.contains("&lt;script&gt;bad&lt;/script&gt;"));
+    assert!(!html.contains("Open worker thread"));
+    assert!(!html.contains("Send a follow-up"));
+}
+
+#[test]
+fn linked_transcript_keeps_navigation_in_projects_and_escapes_messages() {
+    let body = json!({
+        "title": "Fixture worker",
+        "status": "completed",
+        "messages": [{"role":"assistant","text":"<script>worker</script>","truncated":false}],
+        "olderOffset": 3,
+    });
+    let page = render::linked_thread("project&a", "task#b", 0, Ok(&body));
+    assert!(page.contains(
+        "/?projectId=project%26a&amp;view=linkedThread&amp;taskId=task%23b&amp;offset=3"
+    ));
+    assert!(page.contains("&lt;script&gt;worker&lt;/script&gt;"));
+    assert!(!page.contains("<script>"));
+    assert!(page.contains("Back to Projects"));
+}
+
+#[test]
+fn project_view_lists_reference_sources_and_worker_review() {
+    let mut fields = parse_form(b"operation=addReference&projectId=home&revision=3").unwrap();
+    fields.insert("source".into(), r#"["thread","attachment"]"#.into());
+    assert_eq!(
+        coordination_payload(&fields).unwrap(),
+        json!({
+            "operation":"addReference","projectId":"home","expectedRevision":3,
+            "sourceThreadId":"thread","attachmentId":"attachment"
+        })
+    );
+    let mut html = String::new();
+    render_project(
+        &mut html,
+        &json!({"id":"home","title":"Home"}),
+        &json!({
+            "revision":3,
+            "referenceSources":[{"sourceThreadId":"thread","attachmentId":"attachment","name":"<fixture>","threadTitle":"Worker"}],
+            "references":[{"id":"ref","name":"Saved notes"}],
+            "tasks":[{"id":"task","text":"Review","status":"running","threadId":"thread",
+                "pendingReview":{"kind":"approval"}, "pullRequests":[{"url":"https://github.com/example/repo/pull/1"}]}],
+        }),
+        &Value::Null,
+        &Value::Null,
+        "csrf",
+    );
+    for label in [
+        "&lt;fixture&gt;",
+        "Saved notes",
+        "Download",
+        "Needs approval or input",
+        "Open pull request",
+    ] {
+        assert!(html.contains(label), "{label}");
+    }
+}
+
+#[test]
+fn renders_provider_content_as_text_and_uses_native_forms() {
+    let project = json!({"id":"project-a","title":"Project <A>"});
+    let overview = json!({
+        "revision":3,"instructions":"<img src=x>", "decisions":[{"id":"d","text":"A & B"}],
+        "tasks":[{"id":"task-1","text":"Fix <one>","status":"pending"}],
+    });
+    let mut html = String::new();
+    render_project(
+        &mut html,
+        &project,
+        &overview,
+        &Value::Null,
+        &Value::Null,
+        "private-form-key",
+    );
+    assert!(html.contains("Project &lt;A&gt;"));
+    assert!(html.contains("Fix &lt;one&gt;"));
+    assert!(html.contains("A &amp; B"));
+    assert!(html.contains("Approve and launch"));
+    assert!(html.contains("method=\"post\""));
+    assert!(!html.contains("<img"));
+    assert!(!html.contains("<script"));
+}
+
+#[test]
+fn older_sidecar_is_reported_without_rendering_the_bearer() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixture = std::thread::spawn(move || {
+        for (endpoint, status, body) in [
+            (
+                "GET /api/orchestration/shell",
+                "200 OK",
+                r#"{"projects":[{"id":"p","title":"Older"}]}"#,
+            ),
+            ("POST /api/projects/coordinate", "404 Not Found", ""),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut input = BufReader::new(&mut stream);
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            assert!(line.starts_with(endpoint));
+            let mut authorized = false;
+            let mut length = 0;
+            loop {
+                line.clear();
+                input.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                authorized |= line.trim_end() == "Authorization: Bearer test-token";
+                if let Some(raw) = line.strip_prefix("Content-Length: ") {
+                    length = raw.trim().parse().unwrap();
+                }
+            }
+            assert!(authorized);
+            let mut request = vec![0; length];
+            input.read_exact(&mut request).unwrap();
+            if endpoint == "POST /api/projects/coordinate" {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request).unwrap(),
+                    json!({"operation":"overview","projectId":"p"})
+                );
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let runtime = ServerRuntime {
+        port,
+        http_base_url: format!("http://127.0.0.1:{port}/"),
+        ws_base_url: String::new(),
+        bootstrap_token: String::new(),
+        bearer_token: Some("test-token".into()),
+        native_rust: true,
+        preview_relay: false,
+        #[cfg(windows)]
+        environment_id: None,
+    };
+    let html = render_page(&runtime, "p", "form-key", None);
+    assert!(html.contains("sidecar does not support project coordination"));
+    assert!(!html.contains("test-token"));
+    fixture.join().unwrap();
+}
+
+#[test]
+fn review_forms_pin_the_run_and_require_revision_feedback() {
+    let fields = parse_form(
+        b"operation=reviewTask&projectId=p&revision=7&taskId=task&runId=run&outcome=accept",
+    )
+    .unwrap();
+    assert_eq!(
+        coordination_payload(&fields).unwrap(),
+        json!({"operation":"reviewTask","projectId":"p","expectedRevision":7,"taskId":"task","runId":"run","outcome":"accept"})
+    );
+    let mut fields = fields;
+    fields.insert("outcome".into(), "requestChanges".into());
+    assert!(coordination_payload(&fields).is_err());
+    fields.insert("feedback".into(), "Try again".into());
+    assert_eq!(
+        coordination_payload(&fields).unwrap()["feedback"],
+        "Try again"
+    );
+}

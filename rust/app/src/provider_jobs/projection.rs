@@ -198,7 +198,8 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
     let end = payload["completedAt"].as_str();
     tx.execute("UPDATE orchestration_v2_projection_runs SET status=?1,completed_at=?2,payload_json=?3,ordinal=?4 WHERE run_id=?5",params![status,end,payload.to_string(),ordinal,rid])?;
     event(tx, &tid, Some(rid), "run.updated", &payload, at)?;
-    if status == "preparing" {
+    // A run another server created keeps its own root node; recovery ends that one.
+    if status == "preparing" || payload["rootNodeId"].as_str().is_some_and(|root| root != format!("node:{rid}")) {
         return Ok(());
     }
     node(
@@ -214,8 +215,9 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
 /// Ends a run that a previous server left unfinished, as Node's provider runtime recovery does at
 /// startup: the run and its unfinished nodes and items are cancelled and a notice explains why.
 pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
-    let tid: String =
-        tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
+    let (tid, raw): (String, String) = tx.query_row(
+        "SELECT thread_id,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let run: Value = serde_json::from_str(&raw)?;
     super::provider_turn::end(tx, rid, "cancelled", at)?;
     status(tx, rid, "cancelled", at)?;
     let rows = |sql: &str| -> Result<Vec<(String, String)>> {
@@ -249,6 +251,22 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
             params![item, at, payload.to_string()])?;
         event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)?;
     }
+    // Live questions are answered by a message instead; other requests can no longer resolve.
+    for (request, raw) in rows("SELECT q.runtime_request_id,q.payload_json FROM orchestration_v2_projection_runtime_requests q
+        JOIN orchestration_v2_projection_nodes n ON n.node_id=q.node_id WHERE n.run_id=?1 AND q.status='pending'")? {
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        if payload["kind"] == "user_input" && payload["responseCapability"]["type"] == "live" {
+            payload["responseCapability"] = json!({"type":"message"});
+        } else {
+            payload["status"] = "expired".into();
+            payload["responseCapability"] = json!({"type":"not_resumable",
+                "reason":"The server restarted before this runtime request was resolved."});
+            payload["resolvedAt"] = at.into();
+        }
+        tx.execute("UPDATE orchestration_v2_projection_runtime_requests SET status=?2,resolved_at=?3,payload_json=?4 WHERE runtime_request_id=?1",
+            params![request, payload["status"].as_str().unwrap_or("pending"), payload["resolvedAt"].as_str(), payload.to_string()])?;
+        event(tx, &tid, Some(rid), "runtime-request.updated", &payload, at)?;
+    }
     for (mid, raw) in rows("SELECT message_id,payload_json FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1")? {
         let mut payload: Value = serde_json::from_str(&raw)?;
         payload["streaming"] = false.into();
@@ -259,8 +277,9 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
     }
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1", [&tid], |r| r.get(0))?;
-    let (item, node) = (id(), format!("node:{rid}"));
-    let payload = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":null,"providerTurnId":null,
+    let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{rid}"), str::to_owned);
+    let item = id();
+    let payload = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":run["providerThreadId"],"providerTurnId":null,
         "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Server restarted",
         "startedAt":at,"completedAt":at,"updatedAt":at,"type":"system_notice",
         "message":"Cancelled because the server restarted before the provider work completed."});

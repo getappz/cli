@@ -128,20 +128,37 @@ fn verify(binary: &Path) -> Result<(), String> {
     }
 }
 
-/// Copies `new` over `target`. Windows will not overwrite a running exe but lets it be renamed,
-/// so a locked target moves aside to `.old`, which the next install clears.
+/// Installs `new` at `target` without ever leaving a partial binary there: the copy is staged
+/// beside the target and renamed into place. Windows will not replace a running exe but lets it
+/// be renamed, so a locked target moves aside under a unique `.old-*` name, swept by later installs.
 fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
-    let old = target.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    if std::fs::copy(new, target).is_ok() {
-        return Ok(());
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&format!("{name}.old-")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
-    std::fs::rename(target, &old)?;
-    if let Err(error) = std::fs::copy(new, target) {
-        let _ = std::fs::rename(&old, target);
+    let staged = dir.join(format!("{name}.new"));
+    if let Err(error) = std::fs::copy(new, &staged) {
+        let _ = std::fs::remove_file(&staged);
         return Err(error);
     }
-    let _ = std::fs::remove_file(&old);
+    if std::fs::rename(&staged, target).is_ok() {
+        return Ok(());
+    }
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let aside = dir.join(format!("{name}.old-{}-{unique}", std::process::id()));
+    if let Err(error) = std::fs::rename(target, &aside) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staged, target) {
+        let _ = std::fs::rename(&aside, target);
+        let _ = std::fs::remove_file(&staged);
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(&aside);
     Ok(())
 }
 
@@ -189,6 +206,22 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"fresh");
         assert!(replace(&dir.path().join("missing"), &target).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn replace_twice_ignores_leftovers_it_cannot_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, target) = (dir.path().join("new"), dir.path().join("t3.exe"));
+        // Stand-ins for a moved-aside exe that is still running: they cannot be deleted.
+        std::fs::create_dir_all(dir.path().join("t3.exe.old-1-1/busy")).unwrap();
+        std::fs::create_dir_all(dir.path().join("t3.old/busy")).unwrap();
+        std::fs::write(&target, b"stale").unwrap();
+        for content in [b"one", b"two"] {
+            std::fs::write(&new, content).unwrap();
+            replace(&new, &target).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), content);
+        }
+        assert!(!dir.path().join("t3.exe.new").exists());
     }
 
     #[test]

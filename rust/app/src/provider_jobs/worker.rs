@@ -310,8 +310,9 @@ fn execute(
                 let mut writer = open(dir)?;
                 let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 match event {
-                    provider_run::Event::Started(session) =>
-                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?),
+                    provider_run::Event::Started(session) => if native.is_none() {
+                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                    },
                     provider_run::Event::Item(item) => if let Some(native) = &native {
                         provider_turn::item(&tx, rid, native, item, &now())?;
                     },
@@ -320,7 +321,11 @@ fn execute(
                 tx.commit()?;
                 Ok(())
             };
-            apply().map_err(|e| e.to_string())
+            // Work items only show progress: a failed write must not fail the provider turn.
+            match apply() {
+                Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
+                _ => Ok(()),
+            }
         })?;
         if !switching && resume.as_deref() == Some(result.session_id.as_str()) {
             return Err("Provider returned the existing session during a portable handoff".into());
@@ -344,7 +349,9 @@ fn execute(
                         params![session, tid],
                     )?;
                     save_owner(&tx, tid, instance)?;
-                    native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                    if native.is_none() {
+                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                    }
                     tx.commit()?;
                 }
                 provider_run::Event::AssistantText(text) => {
@@ -366,7 +373,11 @@ fn execute(
             }
             Ok(())
         };
-        apply().map_err(|e| e.to_string())?;
+        // Work items only show progress: a failed write must not fail the provider turn.
+        match apply() {
+            Err(error) if !matches!(event, provider_run::Event::Item(_)) => return Err(error.to_string()),
+            _ => {}
+        }
         if let provider_run::Event::AssistantText(text) = event {
             seen = text.clone();
         }
@@ -444,7 +455,12 @@ fn end(
         "UPDATE native_provider_jobs SET state=?1,error=?2 WHERE run_id=?3 AND state='running'",
         params![status, error, rid],
     )?;
-    if changed != 1 || current.as_deref() != Some("running") {
+    if changed != 1 {
+        return Ok(());
+    }
+    // A stopped run is already terminal; its attempt, provider turn and open items still end.
+    provider_turn::end(tx, rid, status, &at)?;
+    if current.as_deref() != Some("running") {
         return Ok(());
     }
     if let Some(compaction) = compaction.filter(|_| status == "completed") {
@@ -472,7 +488,6 @@ fn end(
             save_response(tx, &tid, rid, &compaction.result.text)?;
         }
     }
-    provider_turn::end(tx, rid, status, &at)?;
     projection::status(tx, rid, status, &at)?;
     if let Some(error) = error {
         let tid: String = tx.query_row(

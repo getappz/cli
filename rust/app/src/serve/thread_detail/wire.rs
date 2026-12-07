@@ -106,6 +106,9 @@ fn detail(mut item: Value) -> Value {
 
 /// `orchestration.getTurnItem`: one item of a thread with its bounded body, or null.
 pub(crate) fn get(db: &Connection, thread: &str, id: &str) -> Result<Value> {
+    // A deleted thread is missing here too, as it is for its projection.
+    db.query_row("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+        [thread], |_| Ok(()))?;
     let raw: Option<String> = db.query_row(
         "SELECT json_set(payload_json,'$.id',turn_item_id,'$.ordinal',ordinal) FROM orchestration_v2_projection_turn_items
          WHERE thread_id=?1 AND turn_item_id=?2",

@@ -168,11 +168,18 @@ fn restart_cancels_runs_left_running_by_another_server(){
     let rid=start["runId"].as_str().unwrap();wait(&db,rid,"completed");
     drop(first);
     // The old Node server owned this run, so the Rust server has no job for it.
+    // Node names the root node `node:run:<id>:root`, and the run may wait on an approval.
     let item=json!({"id":"item:node-command","type":"command_execution","status":"running"}).to_string();
+    let request=json!({"id":"request:node","kind":"approval","status":"pending","responseCapability":{"type":"live"}}).to_string();
     db.execute_batch(&format!(
         "UPDATE orchestration_v2_projection_runs SET status='running',completed_at=NULL,
-           payload_json=json_set(payload_json,'$.status','running','$.completedAt',NULL) WHERE run_id='{rid}';
-         UPDATE orchestration_v2_projection_nodes SET status='running',completed_at=NULL WHERE run_id='{rid}';
+           payload_json=json_set(payload_json,'$.status','running','$.completedAt',NULL,'$.rootNodeId','node:run:{rid}:root','$.providerThreadId','provider-thread:node')
+           WHERE run_id='{rid}';
+         UPDATE orchestration_v2_projection_nodes SET status='running',completed_at=NULL,node_id='node:run:{rid}:root',root_node_id='node:run:{rid}:root',
+           payload_json=json_set(payload_json,'$.id','node:run:{rid}:root','$.rootNodeId','node:run:{rid}:root') WHERE run_id='{rid}';
+         INSERT INTO orchestration_v2_projection_runtime_requests(runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+           SELECT 'request:node',thread_id,'node:run:{rid}:root','approval','pending',requested_at,'{request}'
+           FROM orchestration_v2_projection_runs WHERE run_id='{rid}';
          INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
            SELECT 'item:node-command',thread_id,run_id,'node:'||run_id,1000,'command_execution','running',requested_at,'{item}'
            FROM orchestration_v2_projection_runs WHERE run_id='{rid}';
@@ -182,13 +189,18 @@ fn restart_cancels_runs_left_running_by_another_server(){
     let status=||db.query_row("SELECT status,json_extract(payload_json,'$.status'),completed_at IS NOT NULL FROM orchestration_v2_projection_runs WHERE run_id=?1",[rid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).unwrap();
     while status().0=="running"{assert!(Instant::now()<end,"run stayed running");thread::sleep(Duration::from_millis(60));}
     assert_eq!(status(),("cancelled".into(),"cancelled".into(),true));
-    let node:String=db.query_row("SELECT status FROM orchestration_v2_projection_nodes WHERE run_id=?1",[rid],|r|r.get(0)).unwrap();
-    assert_eq!(node,"cancelled");
+    let nodes:Vec<(String,String)>=db.prepare("SELECT node_id,status FROM orchestration_v2_projection_nodes WHERE run_id=?1").unwrap()
+        .query_map([rid],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(nodes,vec![(format!("node:run:{rid}:root"),"cancelled".into())],"no second root node");
+    let request:(String,String)=db.query_row("SELECT status,payload_json FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id='request:node'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let payload:Value=serde_json::from_str(&request.1).unwrap();
+    assert_eq!((request.0.as_str(),payload["status"].as_str(),payload["responseCapability"]["type"].as_str()),("expired",Some("expired"),Some("not_resumable")),"{payload}");
     let item:(String,String)=db.query_row("SELECT status,json_extract(payload_json,'$.status') FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item:node-command'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(item,("cancelled".into(),"cancelled".into()));
     let notice:String=db.query_row("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='system_notice'",[rid],|r|r.get(0)).unwrap();
     let notice:Value=serde_json::from_str(&notice).unwrap();
     assert_eq!(notice["title"],"Server restarted","{notice}");
+    assert_eq!((notice["nodeId"].as_str(),notice["providerThreadId"].as_str()),(Some(format!("node:run:{rid}:root").as_str()),Some("provider-thread:node")),"{notice}");
     assert_eq!(notice["message"],"Cancelled because the server restarted before the provider work completed.","{notice}");
     let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE json_extract(metadata_json,'$.runId')=?1 AND event_type='run.updated' AND json_extract(payload_json,'$.status')='cancelled'",[rid],|r|r.get(0)).unwrap();
     assert_eq!(events,1,"subscribers learn the run ended");
@@ -217,6 +229,8 @@ fn codex_items_reach_the_thread_while_the_turn_runs(){
     let (attempt_status,attempt_thread):(String,String)=db.query_row("SELECT status,provider_thread_id FROM orchestration_v2_projection_run_attempts WHERE attempt_id=?1",[&attempt],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(attempt_status,"running");
     assert_eq!(run["providerThreadId"],attempt_thread.as_str());
+    let column:String=db.query_row("SELECT provider_thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(column,attempt_thread,"a reloaded snapshot keeps the provider thread");
     let (turn,turn_status):(String,String)=db.query_row("SELECT provider_turn_id,status FROM orchestration_v2_projection_provider_turns WHERE run_attempt_id=?1",[&attempt],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(turn_status,"running");
     let provider_thread:String=db.query_row("SELECT status FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1",[&attempt_thread],|r|r.get(0)).unwrap();
@@ -252,7 +266,7 @@ fn codex_items_reach_the_thread_while_the_turn_runs(){
     }
     // The browser receives the work items as Node sends them, with bodies fetched on demand.
     let tid=start["threadId"].as_str().unwrap();
-    let mut rpc=read_rpc(home,&bin);
+    let mut rpc=read_rpc(home,&bin,"orchestration:read");
     let projection=rpc("orchestration.getThreadProjection",&json!({"threadId":tid}));
     let items=projection["value"]["turnItems"].as_array().unwrap_or_else(||panic!("{projection}"));
     let sent=|kind:&str|items.iter().find(|i|i["type"]==kind).cloned().unwrap_or_else(||panic!("no {kind} in {projection}"));
@@ -267,11 +281,45 @@ fn codex_items_reach_the_thread_while_the_turn_runs(){
     assert_eq!(missing["value"]["item"],Value::Null,"{missing}");
 }
 
-fn read_rpc(home:&Path,bin:&Path)->impl FnMut(&str,&Value)->Value{
+/// A stopped turn ends its attempt, provider turn and the work it left open, as Node does.
+#[test]
+fn stopping_a_codex_turn_ends_its_open_work(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture tool progress","--json"])).unwrap();
+    let (tid,rid)=(start["threadId"].as_str().unwrap(),start["runId"].as_str().unwrap());
+    let open=||db.query_row("SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='command_execution' AND status='running'",[rid],|r|r.get::<_,i64>(0)).unwrap();
+    let end=Instant::now()+Duration::from_secs(20);
+    while open()==0{assert!(Instant::now()<end,"no command item while Codex works");thread::sleep(Duration::from_millis(60));}
+    let mut rpc=read_rpc(home,&bin,"orchestration:operate");
+    let stopped=rpc("orchestration.dispatchCommand",&json!({"type":"run.interrupt","commandId":"stop-tool","threadId":tid,"runId":rid}));
+    assert_eq!(stopped["_tag"],"Success","{stopped}");
+    wait(&db,rid,"interrupted");
+    let end=Instant::now()+Duration::from_secs(20);
+    let attempt=||db.query_row("SELECT a.status FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_run_attempts a
+        ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId') WHERE r.run_id=?1",[rid],|r|r.get::<_,String>(0)).unwrap();
+    while attempt()=="running"{assert!(Instant::now()<end,"the attempt stayed running after the stop");thread::sleep(Duration::from_millis(60));}
+    assert_eq!(attempt(),"interrupted");
+    let turns:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_provider_turns WHERE status='running'",[],|r|r.get(0)).unwrap();
+    assert_eq!(turns,0,"the provider turn ended");
+    assert_eq!(open(),0,"the command stopped spinning");
+    let nodes:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_nodes WHERE run_id=?1 AND status IN ('pending','running','waiting')",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(nodes,0);
+    let active:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_provider_threads WHERE status='active'",[],|r|r.get(0)).unwrap();
+    assert_eq!(active,0,"the provider thread is idle again");
+}
+
+fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
     use tungstenite::{Message,connect,stream::MaybeTlsStream};
     let runtime:Value=serde_json::from_slice(&fs::read(home.join("userdata/server-runtime.json")).unwrap()).unwrap();
     let origin=format!("http://127.0.0.1:{}",runtime["port"]);
-    let pairing=command(home,bin,&["pair","--scope","orchestration:read"]);
+    let pairing=command(home,bin,&["pair","--scope",scope]);
     let credential=pairing.lines().find_map(|line|line.strip_prefix("Token: ")).unwrap().to_owned();
     let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
     let redeemed=agent.post(&format!("{origin}/api/auth/browser-session")).set("Content-Type","application/json")

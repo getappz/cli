@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::OnceLock;
 
 const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_threads(thread_id TEXT PRIMARY KEY,native_session TEXT);
@@ -9,17 +10,24 @@ const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_receipts(request_key TEXT PRIMARY KEY,args TEXT NOT NULL,result TEXT NOT NULL);";
 pub(crate) struct Workers {
     stop: Arc<AtomicBool>,
+    activation: Arc<OnceLock<()>>,
     handles: Vec<thread::JoinHandle<()>>,
+}
+impl Workers {
+    pub(crate) fn activate(&self) {
+        let _ = self.activation.set(());
+    }
 }
 impl Drop for Workers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.activate();
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
     }
 }
-pub(crate) fn start(dir: &Path) -> std::result::Result<Workers, String> {
+pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
     let mut db = open(dir).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -44,15 +52,18 @@ pub(crate) fn start(dir: &Path) -> std::result::Result<Workers, String> {
     tx.commit().map_err(|e| e.to_string())?;
     let mut workers = Workers {
         stop: Arc::new(AtomicBool::new(false)),
+        activation: Arc::new(OnceLock::new()),
         handles: vec![],
     };
     for _ in 0..2 {
         let dir = dir.to_owned();
         let stop = workers.stop.clone();
+        let activation = workers.activation.clone();
         workers.handles.push(
             thread::Builder::new()
                 .name("t3-provider-turn".into())
                 .spawn(move || {
+                    activation.wait();
                     while !stop.load(Ordering::Acquire) {
                         match take(&dir) {
                             Ok(Some((rid, tid))) => {

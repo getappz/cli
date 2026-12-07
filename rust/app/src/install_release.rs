@@ -127,16 +127,18 @@ fn newest(channel: &str, mirror: Option<&str>, token: Option<&str>) -> Result<St
     Err(format!("No {channel} release was found.").into())
 }
 const MAX: u64 = 512 * 1024 * 1024;
-fn download(
+pub(super) fn download(
     layout: &Layout,
     v: &str,
     base: &str,
     token: Option<&str>,
     require_published: bool,
+    database: &Path,
 ) -> Result<PathBuf> {
     let target = layout.image(v)?;
     let cached = real_image(&target, v)?;
     if cached && !require_published {
+        preflight(&target, database, v)?;
         return Ok(target);
     }
     if target.exists() && !cached {
@@ -214,7 +216,9 @@ fn download(
     }
     let dir = target.parent().unwrap();
     fs::create_dir_all(dir)?;
-    let mut staged = NamedTempFile::new_in(dir)?;
+    let mut staged = tempfile::Builder::new()
+        .suffix(env::consts::EXE_SUFFIX)
+        .tempfile_in(dir)?;
     // Only the named executable is streamed. Archive entries cannot create files or symlinks.
     let tar = if cfg!(windows) {
         env::var_os("SystemRoot")
@@ -261,19 +265,87 @@ fn download(
         if digest_file(&target)? != digest_file(staged.path())? {
             return Err("Cached executable differs from the managed release.".into());
         }
+        preflight(&target, database, v)?;
     } else {
+        // The Windows loader needs the staging file's writable handle closed.
+        let staged = staged.into_temp_path();
+        preflight(&staged, database, v)?;
         persist_durably(staged, &target)?;
     }
     Ok(target)
 }
+
+fn preflight(target: &Path, database: &Path, version: &str) -> Result<()> {
+    let output = Command::new(target)
+        .arg("__service-preflight")
+        .arg("--database-path")
+        .arg(database)
+        .args(["--launcher-protocol", "4"])
+        .output()?;
+    let outcome: Value = serde_json::from_slice(&output.stdout)?;
+    if !output.status.success() || outcome["status"] != "ready" || outcome["version"] != version {
+        return Err(outcome["reason"]
+            .as_str()
+            .unwrap_or("Release preflight failed.")
+            .into());
+    }
+    Ok(())
+}
+
+fn check_update_policy(policy: Option<&Value>, channel: &str) -> Result<()> {
+    if let Some(doc) = policy {
+        let organization = doc["organization"].as_str().unwrap_or("Your organization");
+        if doc.pointer("/limits/updates/mode").is_some_and(|mode| mode == "off") {
+            return Err(format!("{organization} manages T3 Code updates.").into());
+        }
+        if channel != "stable"
+            && doc
+                .pointer("/limits/updates/allowNightly")
+                .is_some_and(|allow| allow == false)
+        {
+            return Err(format!("{organization} manages T3 Code updates. Only stable releases can be installed.").into());
+        }
+    }
+    Ok(())
+}
+const RELEASE_BASE: &str = "https://github.com/pingdotgg/t3code/releases/download";
+
+pub(super) fn stage_source(
+    database: &Path,
+    version: &str,
+    target_migration: Option<i64>,
+) -> Result<(String, bool)> {
+    let channel = track(checked_version(version)?);
+    let installed = crate::policy_cli::installed_policy()?;
+    let policy = installed.as_ref().map(|(_, document)| document);
+    check_update_policy(policy, channel)?;
+    let current_channel = track(VERSION);
+    if current_channel != channel && current_channel != "preview" && channel != "preview" {
+        let current = match crate::migrations::history(database) {
+            crate::migrations::History::Recorded(history) => history.iter().map(|m| m.id).max(),
+            _ => None,
+        };
+        let (Some(current), Some(target)) = (current, target_migration) else {
+            return Err(format!("Cannot confirm this database works with t3@{version}. Switch tracks from Settings → About → Update track, which checks it first.").into());
+        };
+        if target < current {
+            return Err(format!("This database has changes t3@{version} does not support yet; it stays on this release.").into());
+        }
+    }
+    let mirror = policy.and_then(|doc| doc.pointer("/limits/updates/feedUrl")?.as_str());
+    let source = env::var("T3CODE_RELEASE_BASE_URL").ok();
+    let source = mirror.or(source.as_deref().filter(|url| !url.trim().is_empty()));
+    Ok((source.unwrap_or(RELEASE_BASE).to_owned(), mirror.is_some()))
+}
+
 /// A crash before the page cache is written back must not leave a truncated executable
 /// under the name the launcher is about to use.
-pub(super) fn persist_durably(staged: NamedTempFile, target: &Path) -> Result<()> {
+pub(super) fn persist_durably(staged: tempfile::TempPath, target: &Path) -> Result<()> {
     // `fs::copy` replaces the file, so flush through the path rather than the first handle.
     fs::OpenOptions::new()
         .read(true)
         .write(cfg!(windows))
-        .open(staged.path())?
+        .open(&staged)?
         .sync_all()?;
     staged.persist_noclobber(target)?;
     // NTFS journals the rename, and Windows cannot open a directory this way.
@@ -303,30 +375,7 @@ pub(super) fn update(layout: &Layout, opts: Options, yes: bool) -> Result<()> {
     if !matches!(channel, "stable" | "nightly" | "preview") {
         return Err("Unknown release channel.".into());
     }
-    if let Some((_, doc)) = &policy {
-        let updates = doc.pointer("/limits/updates");
-        if updates
-            .and_then(|p| p.get("mode"))
-            .is_some_and(|m| m == "off")
-        {
-            return Err(format!(
-                "{} manages T3 Code updates.",
-                doc["organization"].as_str().unwrap_or("Your organization")
-            )
-            .into());
-        }
-        if channel != "stable"
-            && updates
-                .and_then(|p| p.get("allowNightly"))
-                .is_some_and(|v| v == false)
-        {
-            return Err(format!(
-                "{} manages T3 Code updates. Only stable releases can be installed.",
-                doc["organization"].as_str().unwrap_or("Your organization")
-            )
-            .into());
-        }
-    }
+    check_update_policy(policy.as_ref().map(|(_, doc)| doc), channel)?;
     let v = if let Some(s) = opts.version {
         checked_version(&s)?;
         s
@@ -367,31 +416,19 @@ pub(super) fn update(layout: &Layout, opts: Options, yes: bool) -> Result<()> {
     if channel == "preview" && opts.channel.is_none() && !confirm("Install the preview build?")? {
         return Ok(());
     }
+    let db = crate::policy_cli::state_directory(layout.base.to_str()).join("statev2.sqlite");
     let target = download(
         layout,
         &v,
-        source.unwrap_or("https://github.com/pingdotgg/t3code/releases/download"),
+        source.unwrap_or(RELEASE_BASE),
         if source.is_none() {
             token.as_deref()
         } else {
             None
         },
         mirror.is_some(),
+        &db,
     )?;
-    let db = crate::policy_cli::state_directory(layout.base.to_str()).join("statev2.sqlite");
-    let output = Command::new(&target)
-        .arg("__service-preflight")
-        .arg("--database-path")
-        .arg(db)
-        .args(["--launcher-protocol", "4"])
-        .output()?;
-    let outcome: Value = serde_json::from_slice(&output.stdout)?;
-    if !output.status.success() || outcome["status"] != "ready" || outcome["version"] != v {
-        return Err(outcome["reason"]
-            .as_str()
-            .unwrap_or("Release preflight failed.")
-            .into());
-    }
     let restart = service
         && service_version.as_deref() != Some(&v)
         && (yes

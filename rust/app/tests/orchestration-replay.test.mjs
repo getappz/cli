@@ -1,13 +1,16 @@
-import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeModule from "node:module";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
-const nativeCli = resolve(process.argv[2]);
+const nativeCli = NodePath.resolve(process.argv[2]);
 const server = new URL("../../../apps/server/", import.meta.url);
-const serverRequire = createRequire(new URL("package.json", server));
-const viteRequire = createRequire(serverRequire.resolve("vite-plus/package.json"));
-const vitest = join(dirname(viteRequire.resolve("vitest/package.json")), "vitest.mjs");
+const serverRequire = NodeModule.createRequire(new URL("package.json", server));
+const viteRequire = NodeModule.createRequire(serverRequire.resolve("vite-plus/package.json"));
+const vitest = NodePath.join(
+  NodePath.dirname(viteRequire.resolve("vitest/package.json")),
+  "vitest.mjs",
+);
 const guard = new URL("./forbid-node-sqlite.mjs", import.meta.url);
 
 for (const native of [false, true]) {
@@ -17,7 +20,7 @@ for (const native of [false, true]) {
     env.T3_TEST_NATIVE_REPLAY = nativeCli;
     env.NODE_OPTIONS = [env.NODE_OPTIONS, "--import=" + guard.href].filter(Boolean).join(" ");
   }
-  const result = spawnSync(
+  const result = NodeChildProcess.spawnSync(
     process.execPath,
     [
       vitest,
@@ -25,7 +28,7 @@ for (const native of [false, true]) {
       "src/persistence/OrchestrationEventStore.test.ts",
       "src/persistence/OrchestrationEventStore.sequence.test.ts",
     ],
-    { cwd: fileURLToPath(server), env, stdio: "inherit" },
+    { cwd: NodeURL.fileURLToPath(server), env, stdio: "inherit" },
   );
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);

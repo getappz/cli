@@ -190,7 +190,7 @@ it.effect.each(["success", "error", "timeout", "interrupt"] as const)(
       const init = makeHarness({
         baseDir,
         local: { version: "0.156.1" },
-        platform: process.platform,
+        platform: HostProcess.Platform.defaultValue(),
         discoveryCli,
         spawner,
       });

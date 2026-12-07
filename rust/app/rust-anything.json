@@ -1,8 +1,6 @@
 {
   "schema": "rust-anything/front-door@1",
   "name": "t3-migration-baseline",
-  "commands": [
-    "serve"
-  ],
+  "commands": ["serve"],
   "units": []
 }

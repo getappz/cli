@@ -4,10 +4,12 @@ use axum::extract::{
     ws::{Message, WebSocket},
 };
 mod subscriptions;
+mod update;
 
 pub(super) async fn upgrade(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
+    lifecycle: Arc<Value>,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -46,7 +48,7 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
             let _open = open;
-            process(authority, config, sid, socket).await
+            process(authority, config, lifecycle, sid, socket).await
         })
 }
 
@@ -189,9 +191,16 @@ impl Drop for Pending {
     }
 }
 static MODEL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: String, mut socket: WebSocket) {
+async fn process(
+    authority: Arc<auth::Authority>,
+    config: Arc<Value>,
+    lifecycle: Arc<Value>,
+    sid: String,
+    mut socket: WebSocket,
+) {
     let mut pending: Option<Pending> = None;
-    let mut streams = subscriptions::Subscriptions::default();
+    let mut updating: Option<update::Update> = None;
+    let mut streams = subscriptions::Subscriptions::new(lifecycle);
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -208,6 +217,13 @@ async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: Strin
                     let reply=exit(&active.id,outcome.ok().flatten());
                     if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
                 }
+                continue;
+            }
+            outcome=async{updating.as_mut().unwrap().next().await},
+                if updating.as_ref().is_some_and(update::Update::can_reply)=>{
+                let (reply, finished)=updating.as_mut().unwrap().respond(outcome);
+                if finished { updating = None; }
+                if socket.send(Message::Text(reply.to_string().into())).await.is_err(){break}
                 continue;
             }
             message=socket.recv()=>message
@@ -231,11 +247,24 @@ async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: Strin
                 {
                     p.canceled.store(true, std::sync::atomic::Ordering::Release);
                 }
+                if updating.as_ref().is_some_and(|update| input["requestId"] == update.id) {
+                    // Dropping the subscription leaves the accepted update running.
+                    let update = updating.take().unwrap();
+                    let reply = json!({"_tag":"Exit","requestId":update.id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                }
                 continue;
             }
             Some("Ack") => {
                 if let Some(id) = input["requestId"].as_str() {
                     streams.ack(id);
+                    if let Some(update) = &mut updating
+                        && update.id == id && update.acknowledge()
+                    {
+                        updating = None;
+                        let reply = exit(id, Some(Value::Null));
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                    }
                 }
                 continue;
             }
@@ -243,7 +272,9 @@ async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: Strin
                 let Some(id) = input["id"].as_str() else {
                     break;
                 };
-                if streams.contains(id) || pending.as_ref().is_some_and(|p| p.id == id) {
+                if streams.contains(id) || pending.as_ref().is_some_and(|p| p.id == id)
+                    || updating.as_ref().is_some_and(|update| update.id == id)
+                {
                     break;
                 }
                 if input["tag"] == "server.listTextGeneratorModels"
@@ -271,7 +302,19 @@ async fn process(authority: Arc<auth::Authority>, config: Arc<Value>, sid: Strin
                     });
                     continue;
                 }
-                if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "orchestration.subscribeShell" | "orchestration.subscribeThread")) {
+                if matches!(input["tag"].as_str(), Some("server.updateServer" | "server.updateServerWithProgress")) {
+                    match update::Update::start(&authority, &sid, id, &input, updating.is_some()).await {
+                        Ok((operation, initial)) => {
+                            updating = Some(operation);
+                            if let Some(frame) = initial {
+                                frame
+                            } else {
+                                continue;
+                            }
+                        }
+                        Err(reply) => reply,
+                    }
+                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "orchestration.subscribeShell" | "orchestration.subscribeThread")) {
                     if streams.start(id, &input) {
                         continue;
                     }

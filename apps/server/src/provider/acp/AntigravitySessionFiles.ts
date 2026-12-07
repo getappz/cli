@@ -70,9 +70,16 @@ async function readDatabaseWorkspacePaths(
   if (databasePath === undefined) return undefined;
 
   try {
-    const rows = await Effect.runPromise(readProviderDatabase(databasePath, 100, (sql) =>
-      sql<{ data: Uint8Array }>`SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ${MAX_METADATA_BLOB_BYTES} LIMIT 2`
-    ));
+    const rows = await Effect.runPromise(
+      readProviderDatabase(
+        databasePath,
+        100,
+        (sql) =>
+          sql<{
+            data: Uint8Array;
+          }>`SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ${MAX_METADATA_BLOB_BYTES} LIMIT 2`,
+      ),
+    );
     if (rows.length !== 1) return undefined;
     const row = rows[0];
     if (

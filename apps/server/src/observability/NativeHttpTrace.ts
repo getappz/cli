@@ -2,7 +2,7 @@ import type { TraceSink } from "@t3tools/shared/observability";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- libuv exposes the inherited descriptor as a Node stream.
-import type { Readable } from "node:stream";
+import type * as NodeStream from "node:stream";
 
 export class NativeHttpTrace extends Context.Service<NativeHttpTrace, Pick<TraceSink, "push">>()(
   "t3/observability/NativeHttpTrace",
@@ -27,7 +27,10 @@ const decode = Schema.decodeUnknownSync(
 );
 
 // A separate inherited stream carries bounded batches. Closing it disables the native path.
-export function collectNativeHttpTraces(stream: Readable, sink: Pick<TraceSink, "push">) {
+export function collectNativeHttpTraces(
+  stream: NodeStream.Readable,
+  sink: Pick<TraceSink, "push">,
+) {
   let partial = "";
   stream.setEncoding("utf8");
   stream.on("error", () => stream.destroy());

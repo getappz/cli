@@ -243,6 +243,16 @@ fn run(args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     if do_db {
+        if let Ok(Some(shortfall)) =
+            crate::service_cli::reclaim_space_shortfall(&path, used.saturating_sub(free))
+        {
+            return Err(format!(
+                "Reclaiming needs {} of free disk space in {}. {} is free.",
+                bytes(shortfall.needed),
+                shortfall.directory.display(),
+                bytes(shortfall.available)
+            ).into());
+        }
         println!("\nReclaiming database space. Each step is shown as it starts.");
         crate::service_cli::with_stopped(dir.parent().ok_or("Missing T3 home")?, || {
             compact(&path).map_err(|e| e.to_string())

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { once } from "node:events";
+import * as NodeEvents from "node:events";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -40,11 +40,13 @@ const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
 
 async function checkAuthenticatedRpc(origin: string, credential: string) {
   const signal = AbortSignal.timeout(10_000);
-  const session = await fetch(`${origin}/api/auth/browser-session`, {
+  const request = (path: string, init: RequestInit) =>
+    // @effect-diagnostics-next-line globalFetch:off -- The HTTP bootstrap shares a native AbortSignal with the WebSocket probe.
+    fetch(new URL(path, origin), { ...init, signal });
+  const session = await request("/api/auth/browser-session", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ credential }),
-    signal,
   });
   const cookie = session.headers
     .getSetCookie()
@@ -52,10 +54,9 @@ async function checkAuthenticatedRpc(origin: string, credential: string) {
     .join("; ");
   await session.body?.cancel();
   if (session.status !== 200 || !cookie) throw new Error("Browser session bootstrap failed");
-  const grant = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+  const grant = await request("/api/auth/websocket-ticket/rpc", {
     method: "POST",
     headers: { cookie },
-    signal,
   });
   if (grant.status !== 200) throw new Error(`WebSocket ticket returned ${grant.status}`);
   const { ticket } = (await grant.json()) as { ticket?: string };
@@ -65,8 +66,8 @@ async function checkAuthenticatedRpc(origin: string, credential: string) {
   url.search = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: ticket }).toString();
   const socket = new WebSocket(url);
   try {
-    await once(socket, "open", { signal });
-    const reply = once(socket, "message", { signal });
+    await NodeEvents.EventEmitter.once(socket, "open", { signal });
+    const reply = NodeEvents.EventEmitter.once(socket, "message", { signal });
     socket.send(JSON.stringify({ _tag: "Ping" }));
     if (JSON.parse((await reply)[0].data)._tag !== "Pong") throw new Error("Expected RPC pong");
   } finally {

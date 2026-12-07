@@ -151,14 +151,15 @@ it.effect.each([2, 81])(
         Effect.provideService(HostProcess.Environment, rustDatabaseEnvironment),
       );
       const started = workerData.slice(startedBefore);
-      if (rustDatabaseEnvironment.T3CODE_RUST_SQLITE_WORKER) assert.lengthOf(started,0);
-      else assert.deepInclude(started, {
-        filename: dbPath,
-        readOnly: false,
-        requireWal: false,
-        allowExtension: false,
-        prepareCacheSize: 200,
-      });
+      if (rustDatabaseEnvironment.T3CODE_RUST_SQLITE_WORKER) assert.lengthOf(started, 0);
+      else
+        assert.deepInclude(started, {
+          filename: dbPath,
+          readOnly: false,
+          requireWal: false,
+          allowExtension: false,
+          prepareCacheSize: 200,
+        });
     }).pipe(
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
     );

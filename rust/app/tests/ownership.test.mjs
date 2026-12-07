@@ -1,29 +1,29 @@
-import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { setTimeout } from "node:timers/promises";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeTimersPromises from "node:timers/promises";
 import { holdOwnership, probeOwnership } from "../../../apps/server/src/nativeOwnership.ts";
 
-const cli = resolve(process.argv[2]);
-const root = mkdtempSync(join(tmpdir(), "t3-owner-parity-"));
-const file = join(root, "server-owner.sqlite");
+const cli = NodePath.resolve(process.argv[2]);
+const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-owner-parity-"));
+const file = NodePath.join(root, "server-owner.sqlite");
 const busy = (err) => err.errcode === 5;
 try {
-  assert.equal(probeOwnership(cli, file), false);
-  const original = new DatabaseSync(file);
+  NodeAssert.default.equal(probeOwnership(cli, file), false);
+  const original = new NodeSqlite.DatabaseSync(file);
   try {
     original.exec("BEGIN EXCLUSIVE");
-    assert.equal(probeOwnership(cli, file), true);
-    await assert.rejects(holdOwnership(cli, file), busy);
+    NodeAssert.default.equal(probeOwnership(cli, file), true);
+    await NodeAssert.default.rejects(holdOwnership(cli, file), busy);
     original.exec("ROLLBACK");
     const close = await holdOwnership(cli, file);
     try {
-      assert.throws(() => original.exec("BEGIN EXCLUSIVE"), busy);
-      assert.equal(probeOwnership(cli, file), true);
+      NodeAssert.default.throws(() => original.exec("BEGIN EXCLUSIVE"), busy);
+      NodeAssert.default.equal(probeOwnership(cli, file), true);
     } finally {
       await close();
     }
@@ -33,7 +33,7 @@ try {
   }
 
   const helper = new URL("../../../apps/server/src/nativeOwnership.ts", import.meta.url);
-  const host = spawn(
+  const host = NodeChildProcess.spawn(
     process.execPath,
     [
       "--import",
@@ -48,18 +48,18 @@ try {
     { stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
   );
   try {
-    assert.match(String((await once(host.stdout, "data"))[0]), /ready/);
-    assert.equal(probeOwnership(cli, file), true);
+    NodeAssert.default.match(String((await NodeEvents.once(host.stdout, "data"))[0]), /ready/);
+    NodeAssert.default.equal(probeOwnership(cli, file), true);
   } finally {
-    const stopped = once(host, "close");
+    const stopped = NodeEvents.once(host, "close");
     host.kill("SIGKILL");
     await stopped;
   }
-  for (let i = 0; i < 30 && probeOwnership(cli, file); i++) await setTimeout(30);
-  assert.equal(probeOwnership(cli, file), false);
+  for (let i = 0; i < 30 && probeOwnership(cli, file); i++) await NodeTimersPromises.setTimeout(30);
+  NodeAssert.default.equal(probeOwnership(cli, file), false);
   await (
     await holdOwnership(cli, file)
   )();
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  NodeFS.rmSync(root, { recursive: true, force: true });
 }

@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The service launcher starts before the CLI runtime.
 import * as NodeModule from "node:module";
-import * as NodeFs from "node:fs";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
@@ -73,12 +73,14 @@ if (
     run();
   } else {
     if (process.argv[2] === "serve" && NodeSea.isSea()) {
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Bootstrap runs before the Effect CLI loads.
+      const platform = process.platform;
       const runtime = NodePath.join(
         NodePath.dirname(process.execPath),
-        process.platform === "win32" ? "t3-native.exe" : "t3-native",
+        platform === "win32" ? "t3-native.exe" : "t3-native",
       );
-      if (NodeFs.existsSync(runtime)) {
-        if (process.platform === "linux") process.env.T3CODE_RUST_CLAUDE_WATCHDOG ??= runtime;
+      if (NodeFS.existsSync(runtime)) {
+        if (platform === "linux") process.env.T3CODE_RUST_CLAUDE_WATCHDOG ??= runtime;
         if (process.env.T3CODE_RUST_HTTP_FRONTEND === undefined) {
           process.env.T3CODE_RUST_HTTP_FRONTEND = runtime;
           process.env.T3CODE_RUST_HTTP_CONFIG_V2_CLI ??= runtime;

@@ -1,9 +1,9 @@
-import { once } from "node:events";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { createConnection, createServer } from "node:net";
-import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeNet from "node:net";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
 
 const host = "127.0.0.1";
 const testToken = process.env.T3CODE_MIGRATION_WS_TEST_TOKEN;
@@ -42,26 +42,26 @@ if (!Number.isInteger(replayPort) || replayPort < 1 || replayPort > 65535) {
 }
 
 const stateRoot = new URL("../../.t3/migration-http-runs/", import.meta.url);
-mkdirSync(stateRoot, { recursive: true });
-process.env.T3CODE_HOME = mkdtempSync(fileURLToPath(new URL("run-", stateRoot)));
+NodeFS.mkdirSync(stateRoot, { recursive: true });
+process.env.T3CODE_HOME = NodeFS.mkdtempSync(NodeURL.fileURLToPath(new URL("run-", stateRoot)));
 process.env.T3CODE_ENVIRONMENT_LABEL = "Migration baseline";
 
-const reservation = createServer().listen(0, host);
-await once(reservation, "listening");
+const reservation = NodeNet.createServer().listen(0, host);
+await NodeEvents.once(reservation, "listening");
 const { port } = reservation.address();
 reservation.close();
-await once(reservation, "close");
+await NodeEvents.once(reservation, "close");
 
 const args = ["serve", "--host", host, "--port", String(port), "--no-browser"];
 const configFile = process.env.T3CODE_MIGRATION_SESSION_CONFIG_FILE;
 if (configFile && process.env.T3CODE_BOOTSTRAP_FD === undefined) {
-  writeFileSync(
+  NodeFS.writeFileSync(
     configFile,
     JSON.stringify({
       mode: process.env.T3CODE_MODE ?? "web",
       host,
       port,
-      stateDir: join(process.env.T3CODE_HOME, "userdata"),
+      stateDir: NodePath.join(process.env.T3CODE_HOME, "userdata"),
       development: Boolean(testToken) || process.env.VITE_DEV_SERVER_URL !== undefined,
     }),
   );
@@ -83,18 +83,18 @@ while (!ready && Date.now() < deadline) {
   }).catch(() => undefined);
   ready = response?.ok === true;
   await response?.body?.cancel();
-  if (!ready) await sleep(100);
+  if (!ready) await NodeTimersPromises.setTimeout(100);
 }
 if (!ready) throw new Error("T3 Code did not finish starting within 150 seconds.");
 
-const proxy = createServer((client) => {
-  const backend = createConnection(port, host);
+const proxy = NodeNet.createServer((client) => {
+  const backend = NodeNet.createConnection(port, host);
   client.on("error", () => backend.destroy());
   backend.on("error", () => client.destroy());
   client.pipe(backend).pipe(client);
 });
 proxy.listen(replayPort, host);
-await once(proxy, "listening");
+await NodeEvents.once(proxy, "listening");
 
 // Windows can terminate the replay launcher before its child cleanup runs.
 const parentPid = process.ppid;

@@ -1,10 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A pipe keeps the Rust ownership transaction alive.
-import { execFileSync, spawn } from "node:child_process";
-import { Socket } from "node:net";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeNet from "node:net";
 
 export function probeOwnership(cli: string, filename: string): boolean {
   return (
-    execFileSync(cli, ["__probe-ownership", filename], {
+    NodeChildProcess.execFileSync(cli, ["__probe-ownership", filename], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 5000,
@@ -14,7 +14,7 @@ export function probeOwnership(cli: string, filename: string): boolean {
 
 export function holdOwnership(cli: string, filename: string): Promise<() => Promise<void>> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cli, ["__hold-ownership", filename], {
+    const child = NodeChildProcess.spawn(cli, ["__hold-ownership", filename], {
       stdio: ["pipe", "pipe", "inherit"],
       windowsHide: true,
     });
@@ -50,7 +50,8 @@ export function holdOwnership(cli: string, filename: string): Promise<() => Prom
       }
       held = true;
       child.unref();
-      for (const pipe of [child.stdin, child.stdout]) if (pipe instanceof Socket) pipe.unref();
+      for (const pipe of [child.stdin, child.stdout])
+        if (pipe instanceof NodeNet.Socket) pipe.unref();
       resolve(() => {
         closing = true;
         child.ref();

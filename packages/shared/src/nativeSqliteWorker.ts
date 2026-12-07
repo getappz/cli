@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The SQLite transport uses dedicated process pipes.
-import { spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { Socket } from "node:net";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeNet from "node:net";
 
 interface Query {
   readonly id: number;
@@ -160,15 +160,24 @@ function decode(body: Buffer) {
   return { id, rows, more: Boolean(flags & 1) };
 }
 
-export class NativeSqliteWorker extends EventEmitter {
+export class NativeSqliteWorker extends NodeEvents.EventEmitter {
   private readonly child;
   private readonly exited: Promise<number>;
 
-  constructor(cli: string, filename: string, role: "reader" | "writer", readOnly: boolean, busyTimeoutMs?: number) {
+  constructor(
+    cli: string,
+    filename: string,
+    role: "reader" | "writer",
+    readOnly: boolean,
+    busyTimeoutMs?: number,
+  ) {
     super();
-    this.child = spawn(
+    this.child = NodeChildProcess.spawn(
       cli,
-      ["__sqlite-worker", filename, role === "writer" && readOnly ? "readonly-writer" : role,
+      [
+        "__sqlite-worker",
+        filename,
+        role === "writer" && readOnly ? "readonly-writer" : role,
         ...(busyTimeoutMs === undefined ? [] : [String(busyTimeoutMs)]),
       ],
       {
@@ -237,12 +246,12 @@ export class NativeSqliteWorker extends EventEmitter {
   ref() {
     this.child.ref();
     for (const stream of [this.child.stdout, this.child.stdin])
-      if (stream instanceof Socket) stream.ref();
+      if (stream instanceof NodeNet.Socket) stream.ref();
   }
   unref() {
     this.child.unref();
     for (const stream of [this.child.stdout, this.child.stdin])
-      if (stream instanceof Socket) stream.unref();
+      if (stream instanceof NodeNet.Socket) stream.unref();
   }
   terminate() {
     this.child.kill("SIGKILL");

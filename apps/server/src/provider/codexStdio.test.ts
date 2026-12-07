@@ -35,7 +35,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", (lin
 });
 `;
 
-if (process.platform === "win32") {
+if (HostProcess.Platform.defaultValue() === "win32") {
   it.effect("launches cmd and bat providers with the original resolver's exact arguments", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

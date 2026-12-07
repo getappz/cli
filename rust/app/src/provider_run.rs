@@ -313,6 +313,29 @@ impl Drop for Tree {
 }
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const MAX_LINE: usize = 1024 * 1024;
+const CODEX_MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
+const CODEX_JSON_ERROR: &str = "Codex App Server protocol operation 'decode-wire-message' failed.";
+
+fn read_codex_line(reader: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    let count = reader
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(|error| {
+            format!("Codex App Server transport operation 'read-input-stream' failed: {error}")
+        })?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.len() > limit {
+        return Err(format!("Incoming message exceeded {limit} bytes."));
+    }
+    Ok(Some(line))
+}
+
 struct Transcript {
     session: Option<String>,
     started: bool,
@@ -473,23 +496,33 @@ pub(crate) fn run(
         }
         let _ = io::copy(&mut stderr, &mut io::sink());
     });
-    let (tx, rx) = mpsc::sync_channel(8);
+    let codex = turn.provider == Provider::Codex;
+    let (tx, rx) = mpsc::sync_channel(if codex { 0 } else { 8 });
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
-            let mut line = Vec::new();
-            match (&mut reader)
-                .take((MAX_LINE + 1) as u64)
-                .read_until(b'\n', &mut line)
-            {
-                Ok(0) => break,
-                Ok(_) if line.len() <= MAX_LINE => {
+            let frame = if codex {
+                read_codex_line(&mut reader, CODEX_MESSAGE_LIMIT)
+            } else {
+                let mut line = Vec::new();
+                match (&mut reader)
+                    .take((MAX_LINE + 1) as u64)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) => Ok(None),
+                    Ok(_) if line.len() <= MAX_LINE => Ok(Some(line)),
+                    _ => Err("Invalid or oversized provider event".into()),
+                }
+            };
+            match frame {
+                Ok(Some(line)) => {
                     if tx.send(Ok(line)).is_err() {
                         break;
                     }
                 }
-                _ => {
-                    let _ = tx.send(Err("Invalid or oversized provider event"));
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = tx.send(Err(error));
                     break;
                 }
             }
@@ -531,18 +564,25 @@ pub(crate) fn run(
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(line)) => {
-                total += line.len();
-                if total > MAX_OUTPUT {
-                    return Err("Provider output limit exceeded".into());
+                if !codex {
+                    total += line.len();
+                    if total > MAX_OUTPUT {
+                        return Err("Provider output limit exceeded".into());
+                    }
                 }
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                let row =
-                    serde_json::from_slice(&line).map_err(|_| "Invalid provider JSON output")?;
+                let row = serde_json::from_slice(&line).map_err(|_| {
+                    if codex {
+                        CODEX_JSON_ERROR
+                    } else {
+                        "Invalid provider JSON output"
+                    }
+                })?;
                 state.record(turn.provider, row, &mut emit)?;
             }
-            Ok(Err(e)) => return Err(e.into()),
+            Ok(Err(e)) => return Err(e),
             Err(RecvTimeoutError::Disconnected) => closed = true,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -572,6 +612,27 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_message_limit_counts_bytes_and_excludes_lf() {
+        let mut input = "é\r\n1234\nlast".as_bytes();
+        assert_eq!(
+            read_codex_line(&mut input, 3).unwrap().unwrap(),
+            "é\r".as_bytes()
+        );
+        assert_eq!(
+            read_codex_line(&mut input, 3).unwrap_err(),
+            "Incoming message exceeded 3 bytes."
+        );
+
+        let mut input = "é\nend".as_bytes();
+        assert_eq!(
+            read_codex_line(&mut input, 3).unwrap().unwrap(),
+            "é".as_bytes()
+        );
+        assert_eq!(read_codex_line(&mut input, 3).unwrap().unwrap(), b"end");
+        assert_eq!(read_codex_line(&mut input, 3).unwrap(), None);
+    }
 
     #[test]
     fn claude_cursor_uses_the_last_root_assistant_message() {
@@ -639,7 +700,11 @@ mod tests {
         ] {
             turn.provider = provider;
             turn.resume = None;
-            for prompt in ["fixture first", "fixture continuation"] {
+            let mut prompts = vec!["fixture first", "fixture continuation"];
+            if provider == Provider::Codex {
+                prompts.push("fixture large Codex output");
+            }
+            for prompt in prompts {
                 turn.prompt = prompt.into();
                 let mut events = Vec::new();
                 let result = run(
@@ -664,7 +729,7 @@ mod tests {
         turn.resume = None;
         for (prompt, error) in [
             ("fixture unfinished", "before completing"),
-            ("fixture malformed", "Invalid provider JSON"),
+            ("fixture malformed", CODEX_JSON_ERROR),
         ] {
             turn.prompt = prompt.into();
             assert!(
@@ -674,6 +739,19 @@ mod tests {
                     .contains(error)
             );
         }
+        let fixture_mode = dir.path().join("codex-app-server-fixture");
+        let session = "12345678-1234-4abc-8123-123456789abc";
+        fs::write(&fixture_mode, "large").unwrap();
+        assert_eq!(
+            fork_codex(&turn.executable, &turn.cwd, session, None, || true).unwrap(),
+            "12345678-1234-4abc-8123-123456789abd"
+        );
+        fs::write(&fixture_mode, "malformed").unwrap();
+        assert_eq!(
+            fork_codex(&turn.executable, &turn.cwd, session, None, || true).unwrap_err(),
+            "Codex App Server protocol operation 'decode-wire-message' failed."
+        );
+        fs::remove_file(fixture_mode).unwrap();
         turn.prompt = "fixture cancellation".into();
         assert!(
             run(&turn, || !dir.path().join("started").exists(), |_| Ok(()))

@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     process::Command,
     thread,
     time::Duration,
@@ -9,6 +9,21 @@ const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args == ["app-server"] {
+        if let Ok(mode) = fs::read_to_string("codex-app-server-fixture") {
+            for line in io::stdin().lock().lines() {
+                let line = line.unwrap();
+                if line.contains(r#""method":"initialize""#) {
+                    println!(r#"{{"id":0,"result":{{}}}}"#);
+                } else if line.contains(r#""method":"thread/fork""#) {
+                    if mode == "malformed" {
+                        println!("malformed");
+                    }
+                    let output = "x".repeat(2 * 1024 * 1024);
+                    println!(r#"{{"id":1,"result":{{"thread":{{"id":"12345678-1234-4abc-8123-123456789abd"}},"fixture":"{output}"}}}}"#);
+                    break;
+                }
+            }
+        }
         return;
     }
     if args == ["descendant"] {
@@ -233,6 +248,12 @@ fn main() {
             println!(r#"{{"type":"item.completed","item":{{"id":"item_3","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{{"q":"x"}},"result":{{"content":[]}},"error":null,"status":"completed"}}}}"#);
             println!(r#"{{"type":"item.completed","item":{{"id":"item_4","type":"web_search","query":"rust sqlite"}}}}"#);
             println!(r#"{{"type":"item.completed","item":{{"id":"item_5","type":"todo_list","items":[{{"text":"Read","completed":true}},{{"text":"Write","completed":false}}]}}}}"#);
+        }
+        if prompt == "fixture large Codex output" {
+            let output = "x".repeat(2 * 1024 * 1024);
+            for index in 0..17 {
+                println!(r#"{{"type":"item.completed","item":{{"id":"large_{index}","type":"command_execution","aggregated_output":"{output}"}}}}"#);
+            }
         }
         println!(
             r#"{{"type":"item.completed","item":{{"id":"item_9","type":"agent_message","text":"Codex response"}}}}"#

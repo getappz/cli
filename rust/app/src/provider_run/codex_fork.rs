@@ -339,21 +339,21 @@ fn run_app_server<T>(
         .stdout
         .take()
         .ok_or("Codex app server stdout unavailable")?;
-    let (sender, receiver) = mpsc::sync_channel(16);
+    let (sender, receiver) = mpsc::sync_channel(0);
     thread::spawn(move || {
         let mut reader = BufReader::new(output);
         loop {
-            let mut line = Vec::new();
-            match (&mut reader)
-                .take((MAX_LINE + 1) as u64)
-                .read_until(b'\n', &mut line)
-            {
-                Ok(size) if size > 0 && size <= MAX_LINE => {
-                    if sender.send(line).is_err() {
+            match read_codex_line(&mut reader, CODEX_MESSAGE_LIMIT) {
+                Ok(Some(line)) => {
+                    if sender.send(Ok(line)).is_err() {
                         break;
                     }
                 }
-                _ => break,
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
+                }
             }
         }
     });
@@ -369,13 +369,14 @@ fn run_app_server<T>(
                 return Err("Codex app-server request timed out or was cancelled".into());
             }
             let line = match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => line,
+                Ok(line) => line?,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err("Codex app server exited".into()),
             };
-            let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
-            };
+            }
+            let frame: Value = serde_json::from_slice(&line).map_err(|_| CODEX_JSON_ERROR)?;
             if frame["id"] != id {
                 continue;
             }

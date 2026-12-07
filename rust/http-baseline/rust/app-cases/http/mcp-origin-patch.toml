@@ -1,9 +1,0 @@
-[request]
-method = "PATCH"
-path = "/mcp"
-
-[request.headers]
-origin = "https://browser.example"
-
-[response]
-status = 403

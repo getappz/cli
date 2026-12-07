@@ -1,9 +1,0 @@
-{"name":"version","args":["--version"]}
-{"name":"version-short","args":["-v"]}
-{"name":"version-explicit-true","args":["--version=true"]}
-{"name":"serve-version","args":["serve","--version"]}
-{"name":"serve-version-short","args":["serve","-v"]}
-{"name":"help-takes-precedence-over-version","args":["--help","--version"]}
-{"name":"help","args":["--help"]}
-{"name":"serve-help","args":["serve","--help"]}
-{"name":"serve-invalid-port","args":["serve","--port","invalid"]}

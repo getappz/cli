@@ -30,10 +30,11 @@ pub(super) fn base(
 }
 
 pub(super) fn settings(dir: &Path) -> Value {
-    let saved = fs::read_to_string(dir.join("settings.json"))
+    let mut saved = fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|text| crate::theme_cli::parse_settings(&text))
-        .unwrap_or_default();
+        .unwrap_or_else(|| json!({}));
+    let _ = crate::project_scripts::apply_policy(&mut saved);
     client_settings(&saved)
 }
 
@@ -44,6 +45,7 @@ fn client_settings(saved: &Value) -> Value {
         "linkedEnvironmentsEnabled": saved["linkedEnvironmentsEnabled"].as_bool().unwrap_or(false),
         "addProjectBaseDirectory": saved["addProjectBaseDirectory"].as_str().unwrap_or_default().trim(),
     });
+    crate::project_scripts::expose(saved, &mut settings);
     for key in [
         "usageHistoryRetentionDays",
         "usagePriceOverrides",
@@ -117,7 +119,8 @@ pub(super) fn save_settings(
         return Ok(settings(dir));
     };
     edit_settings(dir, first_key, authorized, |settings| {
-        for (key, value) in patch {
+        // An older client may send both maps. Apply its canonical entry last.
+        for (key, value) in patch.iter().filter(|(key, _)| *key != "projectSettingsOverrides") {
             match key.as_str() {
                 "addProjectBaseDirectory" => {
                     settings[key] = value.as_str().ok_or_else(error)?.trim().into();
@@ -164,9 +167,15 @@ pub(super) fn save_settings(
                         }
                     }
                 }
+                "defaultProjectScripts" | "projectScriptOverrides" => {
+                    crate::project_scripts::patch(settings, key, value).ok_or_else(error)?;
+                }
                 // shortcut: only settings the standalone server already reads are writable.
                 _ => return Err(error()),
             }
+        }
+        if let Some(value) = patch.get("projectSettingsOverrides") {
+            crate::project_scripts::patch(settings, "projectSettingsOverrides", value).ok_or_else(error)?;
         }
         Ok(())
     })

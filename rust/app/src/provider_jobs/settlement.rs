@@ -1,4 +1,5 @@
 use super::*;
+mod script;
 
 pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
     #[derive(serde::Deserialize)]
@@ -102,7 +103,6 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
                 }
             }
         }
-        // shortcut: persist thread state here, port Node's settle scripts with the terminal effects.
         "thread.settled"
     } else {
         if input["reason"] != "user" {
@@ -127,7 +127,19 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         )?;
         projection::event(&tx, thread_id, None, event, &thread, &at)?;
     }
-    control::commit(tx, thread_id, &key, input)
+    let result = control::commit(tx, thread_id, &key, input)?;
+    let worktree = thread["worktreePath"]
+        .as_str()
+        .filter(|_| event == "thread.settled" && thread["settledAt"] != before["settledAt"]);
+    if let (Some(worktree), Some(sequence)) = (worktree, result["sequence"].as_i64()) {
+        script::enqueue(
+            dir.to_owned(),
+            thread_id.to_owned(),
+            worktree.to_owned(),
+            sequence,
+        );
+    }
+    Ok(result)
 }
 
 fn timestamp(value: Option<&Value>, default: &str) -> Result<Value> {

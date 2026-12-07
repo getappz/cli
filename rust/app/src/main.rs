@@ -24,6 +24,7 @@ mod peer_names;
 mod policy_cli;
 mod preflight;
 mod project_cli;
+mod project_scripts;
 mod project_coordination;
 mod provider_run;
 mod provider_jobs;

@@ -61,57 +61,76 @@ pub(crate) fn prepare(
         activation: Arc::new(OnceLock::new()),
         handles: vec![],
     };
-    for _ in 0..2 {
-        let dir = dir.to_owned();
-        let stop = workers.stop.clone();
-        let activation = workers.activation.clone();
-        let preview = preview.clone();
-        workers.handles.push(
-            thread::Builder::new()
-                .name("t3-provider-turn".into())
-                .spawn(move || {
-                    activation.wait();
-                    while !stop.load(Ordering::Acquire) {
-                        match take(&dir) {
-                            Ok(Some((rid, tid))) => {
-                                let result = execute(&dir, &rid, &tid, &stop, preview.as_ref());
-                                let status = if stop.load(Ordering::Acquire) {
-                                    "interrupted"
-                                } else if result.is_ok() {
-                                    "completed"
-                                } else {
-                                    "failed"
-                                };
-                                let (compaction, error) = match result {
-                                    Ok(compaction) => (compaction, None),
-                                    Err(error) => (None, Some(error.to_string())),
-                                };
-                                // Never rerun a provider to repair a failed final database write.
-                                loop {
-                                    let saved = (|| -> Result<()> {
-                                        let mut db = open(&dir)?;
-                                        let tx = db.transaction_with_behavior(
-                                            TransactionBehavior::Immediate,
-                                        )?;
-                                        end(&tx, &rid, status, error.as_deref(), compaction.as_ref())?;
-                                        tx.commit()?;
-                                        Ok(())
-                                    })();
-                                    if saved.is_ok() || stop.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(250));
-                                }
+    // Like the Node orchestrator, every thread may run one turn at a time with no global cap:
+    // `take` claims at most one job per thread, and each claimed job gets its own thread.
+    let dir = dir.to_owned();
+    let stop = workers.stop.clone();
+    let activation = workers.activation.clone();
+    workers.handles.push(
+        thread::Builder::new()
+            .name("t3-provider-dispatch".into())
+            .spawn(move || {
+                activation.wait();
+                let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    turns.retain(|turn| !turn.is_finished());
+                    match take(&dir) {
+                        Ok(Some((rid, tid))) => {
+                            let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
+                            let spawned = thread::Builder::new()
+                                .name("t3-provider-turn".into())
+                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref()));
+                            match spawned {
+                                Ok(turn) => turns.push(turn),
+                                // The claimed job stays running; the next start marks it interrupted.
+                                Err(_) => thread::sleep(Duration::from_millis(500)),
                             }
-                            Ok(None) => thread::sleep(Duration::from_millis(150)),
-                            Err(_) => thread::sleep(Duration::from_millis(500)),
                         }
+                        Ok(None) => thread::sleep(Duration::from_millis(150)),
+                        Err(_) => thread::sleep(Duration::from_millis(500)),
                     }
-                })
-                .map_err(|e| e.to_string())?,
-        );
-    }
+                }
+                for turn in turns {
+                    let _ = turn.join();
+                }
+            })
+            .map_err(|e| e.to_string())?,
+    );
     Ok(workers)
+}
+fn run_turn(
+    dir: &Path,
+    rid: &str,
+    tid: &str,
+    stop: &AtomicBool,
+    preview: Option<&Arc<crate::serve::preview::Preview>>,
+) {
+    let result = execute(dir, rid, tid, stop, preview);
+    let status = if stop.load(Ordering::Acquire) {
+        "interrupted"
+    } else if result.is_ok() {
+        "completed"
+    } else {
+        "failed"
+    };
+    let (compaction, error) = match result {
+        Ok(compaction) => (compaction, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    // Never rerun a provider to repair a failed final database write.
+    loop {
+        let saved = (|| -> Result<()> {
+            let mut db = open(dir)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            end(&tx, rid, status, error.as_deref(), compaction.as_ref())?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if saved.is_ok() || stop.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 fn take(dir: &Path) -> Result<Option<(String, String)>> {
     let mut db = open(dir)?;

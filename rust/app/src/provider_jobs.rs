@@ -225,10 +225,15 @@ pub(crate) fn dispatch_browser_command(
     }
 
     let command: Dispatch = serde_json::from_value(input.clone())?;
+    // shortcut: steering and restarting a running turn are not ported, so those sends queue
+    // behind the active run instead of failing.
     if command.kind != "message.dispatch"
         || command.created_by != "user"
         || !matches!(command.creation_source.as_str(), "web" | "mobile")
-        || command.delivery_intent.as_deref().is_some_and(|intent| intent != "auto")
+        || command
+            .delivery_intent
+            .as_deref()
+            .is_some_and(|intent| !matches!(intent, "auto" | "steer" | "restart"))
     {
         return Err("Only user sends with automatic delivery are supported".into());
     }
@@ -241,7 +246,7 @@ pub(crate) fn dispatch_browser_command(
     let mode = if command.dispatch_mode == json!({"type":"queue_after_active"}) {
         "queue"
     } else if command.dispatch_mode == json!({"type":"start_immediately"}) {
-        "auto"
+        if matches!(command.delivery_intent.as_deref(), Some("steer" | "restart")) { "queue" } else { "auto" }
     } else {
         return Err("Only starting a turn or queueing a message is supported".into());
     };

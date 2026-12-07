@@ -586,7 +586,16 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         discarded["commandId"] = "browser-queue-discard".into();
         discarded["messageId"] = "browser-discarded-message".into();
         discarded["text"] = "fixture discarded message".into();
-        assert_eq!(rpc("queue-discarded", "orchestration.dispatchCommand", &discarded)["_tag"], "Success");
+        // The composer steers follow-ups by default; until steering is ported it queues instead.
+        discarded["dispatchMode"] = json!({"type":"start_immediately"});
+        discarded["deliveryIntent"] = "steer".into();
+        let steered = rpc("queue-discarded", "orchestration.dispatchCommand", &discarded);
+        assert_eq!(steered["_tag"], "Success", "{steered}");
+        let steered_status: String = db.query_row(
+            "SELECT r.status FROM orchestration_v2_projection_messages m
+             JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id WHERE m.message_id='browser-discarded-message'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(steered_status, "queued");
         let discarded_run: String = db.query_row(
             "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-discarded-message'",
             [], |row| row.get(0),

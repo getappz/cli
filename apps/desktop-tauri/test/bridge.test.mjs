@@ -5,10 +5,10 @@ import * as NodeVM from "node:vm";
 
 const source = NodeFS.readFileSync(new URL("../src/bridge/init.js", import.meta.url), "utf8");
 
-function install(platform) {
+function install(platform, fetch) {
   const calls = [];
   const callbacks = new Map();
-  const window = {};
+  const window = fetch ? { __T3_NATIVE_SERVER__: "http://127.0.0.1:3000/" } : {};
   const navigator = {
     userAgent: "Mozilla/5.0",
     platform,
@@ -25,7 +25,7 @@ function install(platform) {
   window.__TAURI_INTERNALS__ = {
     invoke(command, args) {
       calls.push([command, args]);
-      return Promise.resolve(null);
+      return Promise.resolve(command === "get_local_environment_bearer_token" ? "test-token" : null);
     },
     transformCallback(handler) {
       const id = String(callbacks.size);
@@ -36,11 +36,23 @@ function install(platform) {
       callbacks.delete(id);
     },
   };
-  const sandbox = { window, navigator, document, console };
+  const sandbox = { window, navigator, document, console, fetch, URL };
   NodeVM.createContext(sandbox);
   NodeVM.runInContext(source, sandbox);
   return { bridge: window.desktopBridge, calls };
 }
+
+NodeTest.test("delivered files use the local environment and the selected thread", async () => {
+  const requests = [];
+  const { bridge } = install("Win32", async (url, options) => {
+    requests.push([url.toString(), options.headers.Authorization]);
+    return { ok: true, json: async () => ({ files: [] }) };
+  });
+  const result = await bridge.getDeliveredFiles("http://127.0.0.1:3000", "thread:a/b");
+  NodeAssert.equal(JSON.stringify(result), '{"files":[]}');
+  NodeAssert.deepEqual(requests, [["http://127.0.0.1:3000/api/delivered-files?threadId=thread%3Aa%2Fb", "Bearer test-token"]]);
+  await NodeAssert.rejects(bridge.getDeliveredFiles("https://example.test", "thread"), /local environment/);
+});
 
 NodeTest.test("init script exposes the Electron-shaped desktop bridge", () => {
   const { bridge } = install("Win32");

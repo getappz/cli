@@ -101,6 +101,12 @@ pub fn run() {
             };
             let mut init_script = String::new();
             if let Some(runtime) = &runtime {
+                if runtime.native_rust {
+                    init_script.push_str(&format!(
+                        "window.__T3_NATIVE_SERVER__ = {};\n",
+                        serde_json::to_string(&runtime.http_base_url).expect("server URL")
+                    ));
+                }
                 init_script.push_str(&format!(
                     "window.__T3_BOOTSTRAPS__ = {};\n",
                     serde_json::to_string(&vec![runtime.bootstrap()]).expect("bootstrap json")

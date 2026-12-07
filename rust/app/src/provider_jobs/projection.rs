@@ -187,6 +187,15 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
         at,
     )
 }
+
+pub(super) fn rollback_run(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
+    let (thread, raw): (String, String) = tx.query_row(
+        "UPDATE orchestration_v2_projection_runs SET status='rolled_back',
+             payload_json=json_set(payload_json,'$.status','rolled_back')
+         WHERE run_id=?1 RETURNING thread_id,payload_json",
+        [rid], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)
+}
 pub(super) fn message(
     tx: &Transaction,
     tid: &str,

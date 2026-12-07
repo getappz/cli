@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 mod control;
+mod checkpoint;
 mod edit;
 mod fork;
 mod handoff;
@@ -193,6 +194,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if input["type"] == "thread.fork" {
         return fork::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "checkpoint.rollback" {
+        return checkpoint::rollback(dir, input, authorized);
     }
     if input["type"] == "thread.model-selection.set" {
         return select_model(dir, input, authorized);

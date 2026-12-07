@@ -8,6 +8,9 @@ use std::{
 const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args == ["app-server"] {
+        return;
+    }
     if args == ["descendant"] {
         thread::sleep(Duration::from_secs(2));
         fs::write("orphan", "uncontained").unwrap();

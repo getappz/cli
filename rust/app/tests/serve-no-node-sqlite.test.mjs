@@ -1,18 +1,18 @@
-import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
 
-const cli = resolve(process.argv[2]);
-const home = mkdtempSync(join(tmpdir(), "t3-native-serve-"));
-const repository = fileURLToPath(new URL("../../../", import.meta.url));
-const reservation = createServer().listen(0, "127.0.0.1");
-await once(reservation, "listening");
+const cli = NodePath.resolve(process.argv[2]);
+const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-native-serve-"));
+const repository = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
+const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
+await NodeEvents.once(reservation, "listening");
 const port = reservation.address().port;
 await new Promise((done) => reservation.close(done));
 const env = Object.fromEntries(
@@ -35,10 +35,10 @@ Object.assign(env, {
   USERPROFILE: home,
   APPDATA: home,
   LOCALAPPDATA: home,
-  CODEX_HOME: join(home, "codex"),
-  XDG_CONFIG_HOME: join(home, "config"),
-  XDG_DATA_HOME: join(home, "data"),
-  XDG_STATE_HOME: join(home, "state"),
+  CODEX_HOME: NodePath.join(home, "codex"),
+  XDG_CONFIG_HOME: NodePath.join(home, "config"),
+  XDG_DATA_HOME: NodePath.join(home, "data"),
+  XDG_STATE_HOME: NodePath.join(home, "state"),
   T3CODE_HOME: home,
   T3CODE_RUST_SQLITE_WORKER: cli,
   T3CODE_RUST_MIGRATOR: cli,
@@ -47,7 +47,7 @@ Object.assign(env, {
   T3CODE_RUST_CLI: cli,
   NODE_OPTIONS: "--import=" + new URL("./forbid-node-sqlite.mjs", import.meta.url).href,
 });
-const child = spawn(
+const child = NodeChildProcess.spawn(
   process.execPath,
   [
     "apps/server/src/bin.ts",
@@ -60,7 +60,7 @@ const child = spawn(
   ],
   { cwd: repository, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
 );
-const exit = once(child, "close");
+const exit = NodeEvents.once(child, "close");
 let output = "";
 for (const pipe of [child.stdout, child.stderr])
   pipe.on("data", (chunk) => {
@@ -79,12 +79,12 @@ try {
         break;
       }
     } catch {}
-    await setTimeout(250);
+    await NodeTimersPromises.setTimeout(250);
   }
-  assert.ok(session, "Source server failed to return a session.\n" + output);
-  assert.equal(session.authenticated, false);
+  NodeAssert.default.ok(session, "Source server failed to return a session.\n" + output);
+  NodeAssert.default.equal(session.authenticated, false);
 } finally {
   if (child.exitCode === null) child.kill("SIGTERM");
   await exit;
-  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  NodeFS.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

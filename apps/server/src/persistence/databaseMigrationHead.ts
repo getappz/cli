@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - read synchronously by the preflight subprocess and at startup.
-import { execFileSync } from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import type * as NodeSqlite from "node:sqlite";
 import { openNodeSqlite } from "@t3tools/shared/openNodeSqlite";
@@ -24,7 +24,7 @@ export function recordedMigrations(
   if (rustCli) {
     try {
       return decodeRecorded(
-        execFileSync(rustCli, ["__recorded-migrations", databasePath], {
+        NodeChildProcess.execFileSync(rustCli, ["__recorded-migrations", databasePath], {
           encoding: "utf8",
           windowsHide: true,
           timeout: 5_000,

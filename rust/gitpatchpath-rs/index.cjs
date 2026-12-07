@@ -69,7 +69,7 @@ const wStr = (s) => {
   wU8(4);
   wUnits(s);
 };
-const wDyn = (v) => {
+const _wDyn = (v) => {
   switch (typeof v) {
     case "undefined":
       wU8(0);
@@ -93,7 +93,7 @@ const wDyn = (v) => {
       if (Array.isArray(v)) {
         wU8(6);
         wU32(v.length);
-        for (let i = 0; i < v.length; i++) if (!wDyn(v[i])) return false;
+        for (let i = 0; i < v.length; i++) if (!_wDyn(v[i])) return false;
         return true;
       }
       if (Object.getPrototypeOf(v) !== Object.prototype && Object.getPrototypeOf(v) !== null)
@@ -104,7 +104,7 @@ const wDyn = (v) => {
         wU32(keys.length);
         for (const k of keys) {
           wUnits(k);
-          if (!wDyn(v[k])) return false;
+          if (!_wDyn(v[k])) return false;
         }
         return true;
       }
@@ -137,7 +137,7 @@ const rUnits = (wellFormed) => {
 };
 // Tag 1: a string from Rust (well-formed); 4: raw code units, lone surrogates included.
 const rStr = () => rUnits(rU8() === 1);
-const rDyn = () => {
+const _rDyn = () => {
   switch (rU8()) {
     case 0:
       return undefined;
@@ -154,7 +154,7 @@ const rDyn = () => {
     case 6: {
       const n = rU32();
       const a = new Array(n);
-      for (let i = 0; i < n; i++) a[i] = rDyn();
+      for (let i = 0; i < n; i++) a[i] = _rDyn();
       return a;
     }
     case 7: {
@@ -162,7 +162,7 @@ const rDyn = () => {
       const o = {};
       for (let i = 0; i < n; i++) {
         const k = rUnits(false);
-        o[k] = rDyn();
+        o[k] = _rDyn();
       }
       return o;
     }

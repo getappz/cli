@@ -1,5 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { constants } from "node:os";
+import * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
@@ -140,7 +140,7 @@ export const spawnManagedChild = Effect.fn("spawnManagedChild")(function* (
     exitCode: nativeIo("exitCode", async () => {
       const code = await child.wait();
       if (!windows && code < 0) {
-        const signal = Object.entries(constants.signals).find(
+        const signal = Object.entries(NodeOS.constants.signals).find(
           ([, number]) => number === -code,
         )?.[0];
         throw new Error(`Process interrupted due to receipt of signal: '${signal ?? -code}'`);

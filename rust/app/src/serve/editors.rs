@@ -108,8 +108,11 @@ fn run(command: &str, args: &[&str], limit: Duration) -> Ran {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                // The pipe closes as the probe exits, so a probe that finishes near the deadline
+                // still gets a moment for the reader to hand over its output.
                 let left = deadline.saturating_duration_since(Instant::now());
-                let out = receive.recv_timeout(left).unwrap_or_default();
+                let grace = left.max(Duration::from_millis(250));
+                let out = receive.recv_timeout(grace).unwrap_or_default();
                 return Ran::Done(status.success(), out);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
@@ -782,9 +785,12 @@ impl Cache {
             .is_none_or(|(at, _)| at.elapsed() >= ttl);
         if stale && !slot.scanning {
             slot.scanning = true;
-            // fire-and-forget: it stores its result, and a probe that hangs is killed after 2 s.
+            // fire-and-forget: it stores its result (even after a panic), and a probe that hangs is
+            // killed after 2 s.
             thread::spawn(move || {
-                let value = scan();
+                // A panicking scan stores no editors, retried after the TTL, so `scanning` resets.
+                let value = std::panic::catch_unwind(scan)
+                    .unwrap_or_else(|_| json!({"availableEditors": []}));
                 let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Slot {
                     value: Some((Instant::now(), value)),
@@ -1379,5 +1385,26 @@ mod tests {
             CACHE.get(ttl, Duration::from_secs(10), scan),
             json!({"availableEditors": ["zed"]})
         );
+    }
+
+    #[test]
+    fn a_panicking_scan_reports_no_editors_and_is_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CACHE: Cache = Cache::new();
+        static SCANS: AtomicUsize = AtomicUsize::new(0);
+        fn scan() -> Value {
+            if SCANS.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("first scan fails");
+            }
+            json!({"availableEditors": ["zed"]})
+        }
+        let wait = Duration::from_secs(10);
+        let none = json!({"availableEditors": []});
+        assert_eq!(CACHE.get(Duration::from_secs(3600), wait, scan), none);
+        let deadline = Instant::now() + wait;
+        while CACHE.get(Duration::ZERO, wait, scan) == none {
+            assert!(Instant::now() < deadline, "no rescan after the panic");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

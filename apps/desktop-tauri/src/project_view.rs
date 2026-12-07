@@ -13,7 +13,9 @@ use tauri::{
 };
 
 mod render;
-use render::{document, escape, header as page_header, render_inbox, render_project, safe_link};
+use render::{
+    document, escape, header as page_header, render_design, render_inbox, render_project, safe_link,
+};
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,10 @@ pub(super) const LABEL: &str = "projects";
 const MENU_ID: &str = "open-t3-projects";
 const LINK_ACTION: &str = "openThread";
 const COORDINATE: &str = "/api/projects/coordinate";
+const DESIGN: &str = "/api/projects/design";
+const DESIGN_TURN: &str = "/api/design/turn";
+pub(super) const PREVIEW: &str = "design-preview";
+const DESIGN_UNAVAILABLE: &str = "Design Mode requires a Rust T3 sidecar with Design support.";
 const UNAVAILABLE: &str =
     "Project coordination requires a running Rust T3 server with project support.";
 type Form = BTreeMap<String, String>;
@@ -77,13 +83,19 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
         return window.set_focus();
     }
     let url = Url::parse("t3-projects://localhost/").expect("project view URL");
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::CustomProtocol(url))
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::CustomProtocol(url))
         .title("Projects · T3 Code")
         .inner_size(1100.0, 800.0)
         .min_inner_size(570.0, 420.0)
         .center()
         .on_navigation(navigation_allowed)
         .build()?;
+    let app = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            close_preview(&app);
+        }
+    });
     Ok(())
 }
 
@@ -151,9 +163,11 @@ fn handle(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
         .ok()
         .and_then(|runtime| runtime.clone());
     let Some(runtime) = runtime.filter(|r| r.native_rust) else {
+        close_preview(app);
         return response(StatusCode::OK, unavailable_page(UNAVAILABLE));
     };
     let Some(bearer) = runtime.bearer_token.as_deref() else {
+        close_preview(app);
         return response(StatusCode::OK, unavailable_page(UNAVAILABLE));
     };
     let csrf = &app.state::<Session>().form_key(bearer);
@@ -164,12 +178,27 @@ fn handle(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
                 .into(),
         );
     }
+    if !post {
+        close_preview(app);
+    }
     let notice = match post.then(|| run_action(app, &runtime, &fields)) {
         Some(Ok(Some(id))) => {
             fields.insert("projectId".into(), id);
             None
         }
         Some(Err(message)) => Some(message),
+        Some(Ok(None))
+            if fields
+                .get("operation")
+                .is_some_and(|op| op == "designImport") =>
+        {
+            Some(
+                "Created DESIGN.md and design.tokens.json. Select them to use them in Design turns.",
+            )
+        }
+        Some(Ok(None)) if fields.get("operation").is_some_and(|op| op == "designSend") => {
+            Some("Design request submitted.")
+        }
         _ => None,
     };
     let selected = fields.get("projectId").map_or("", String::as_str);
@@ -179,6 +208,14 @@ fn handle(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
             .is_some_and(|view| view == "linkedThread")
     {
         linked_thread_page(&runtime, selected, &fields)
+    } else if fields.get("view").is_some_and(|view| view == "design") {
+        design_page(
+            &runtime,
+            selected,
+            fields.get("threadId").map_or("", String::as_str),
+            csrf,
+            notice,
+        )
     } else {
         render_page(&runtime, selected, csrf, notice)
     };
@@ -220,6 +257,79 @@ fn required<'a>(fields: &'a Form, field: &str) -> Result<&'a str> {
         .map(String::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or("A required project field is missing.")
+}
+
+fn design_payload(fields: &Form) -> Result<Value> {
+    let action = match required(fields, "operation")? {
+        "designSelect" => "select",
+        "designClear" => "clear",
+        "designImport" => "import",
+        _ => return Err("Unsupported Design action."),
+    };
+    let mut payload = json!({"projectId":required(fields, "projectId")?, "action":action});
+    if action == "select" {
+        let mut selection = json!({"designFile":required(fields, "designFile")?});
+        for key in ["tokensFile", "componentsFile"] {
+            if let Ok(path) = required(fields, key) {
+                selection[key] = json!(path);
+            }
+        }
+        payload["selection"] = selection;
+    }
+    if action == "import" {
+        payload["sourceFile"] = json!(required(fields, "sourceFile")?);
+    }
+    Ok(payload)
+}
+
+fn design_turn_payload(fields: &Form) -> Result<Value> {
+    let key = required(fields, "key")?;
+    Ok(json!({
+        "type":"message.dispatch", "commandId":key, "messageId":format!("message-{key}"),
+        "threadId":required(fields, "threadId")?, "text":required(fields, "text")?,
+        "createdBy":"user", "creationSource":"web", "attachments":[],
+        "dispatchMode":{"type":"queue_after_active"}, "design":true
+    }))
+}
+
+fn preview_url(raw: &str, sidecar_port: u16) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|_| "Enter the local development server URL.")?;
+    if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        || !url.port().is_some_and(|port| port != sidecar_port)
+        || !preview_navigation(&url, &url)
+    {
+        return Err(
+            "Enter a loopback development server URL with a separate port, such as http://localhost:5173.",
+        );
+    }
+    Ok(url)
+}
+
+fn preview_navigation(origin: &Url, target: &Url) -> bool {
+    matches!(target.scheme(), "http" | "https")
+        && target.origin() == origin.origin()
+        && target.username().is_empty()
+        && target.password().is_none()
+}
+
+pub(super) fn close_preview(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(PREVIEW) {
+        let _ = window.destroy();
+    }
+}
+
+fn open_preview(app: &AppHandle, url: Url) -> Result<()> {
+    close_preview(app);
+    let origin = url.clone();
+    WebviewWindowBuilder::new(app, PREVIEW, WebviewUrl::External(url))
+        .title("Design Preview · T3 Code")
+        .inner_size(1024.0, 760.0)
+        .incognito(true)
+        .on_navigation(move |target| preview_navigation(&origin, target))
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()
+        .map_err(|_| "Could not open the Design preview.")?;
+    Ok(())
 }
 
 fn coordination_payload(fields: &Form) -> Result<Value> {
@@ -355,6 +465,13 @@ fn api(runtime: &ServerRuntime, path: &str, payload: Option<&Value>) -> Result<V
         401 | 403 => Err(
             "The desktop session cannot access the project server. Restart the local server to reconnect.",
         ),
+        404 if matches!(path, DESIGN | DESIGN_TURN) => Err(DESIGN_UNAVAILABLE),
+        400 | 422 if path == DESIGN => Err(
+            "Check the project-relative file paths and the format of the selected design files.",
+        ),
+        400 | 422 if path == DESIGN_TURN => {
+            Err("Check the selected design files and the thread, then try again.")
+        }
         404 if path == COORDINATE => {
             Err("This project was removed or the sidecar does not support project coordination.")
         }
@@ -362,6 +479,9 @@ fn api(runtime: &ServerRuntime, path: &str, payload: Option<&Value>) -> Result<V
         400 if payload.is_some_and(|request| request["operation"] == "scheduleTask") => {
             Err("Choose a valid date and time in UTC.")
         }
+        409 if path == DESIGN => Err(
+            "Import could not write DESIGN.md or design.tokens.json because a destination already exists.",
+        ),
         409 => Err(
             "The project changed or an agent is still working. The latest state is shown below.",
         ),
@@ -454,6 +574,22 @@ fn run_action(app: &AppHandle, runtime: &ServerRuntime, fields: &Form) -> Result
     }
     let project = required(fields, "projectId")?;
     match operation {
+        "designSelect" | "designClear" | "designImport" => {
+            api(runtime, DESIGN, Some(&design_payload(fields)?))?;
+        }
+        "designSend" => {
+            thread(runtime, project, required(fields, "threadId")?)?;
+            api(runtime, DESIGN_TURN, Some(&design_turn_payload(fields)?))?;
+        }
+        "designOpenPreview" => {
+            thread(runtime, project, required(fields, "threadId")?)?;
+            design_status(runtime, project)?;
+            open_preview(
+                app,
+                preview_url(required(fields, "previewUrl")?, runtime.port)?,
+            )?;
+        }
+        "designClosePreview" => close_preview(app),
         LINK_ACTION => {
             let thread_id = required(fields, "threadId")?;
             thread(runtime, project, thread_id)?;
@@ -529,6 +665,55 @@ fn linked_thread_page(runtime: &ServerRuntime, project: &str, fields: &Form) -> 
     )
 }
 
+fn design_status(runtime: &ServerRuntime, project: &str) -> Result<Value> {
+    let mut value = api(
+        runtime,
+        DESIGN,
+        Some(&json!({"projectId":project,"action":"status"})),
+    )?;
+    let selection = value
+        .as_object_mut()
+        .and_then(|data| data.remove("selection"));
+    selection
+        .filter(|value| value.is_null() || value["designFile"].is_string())
+        .ok_or(DESIGN_UNAVAILABLE)
+}
+
+fn design_page(
+    runtime: &ServerRuntime,
+    project_id: &str,
+    thread_id: &str,
+    csrf: &str,
+    notice: Option<&str>,
+) -> String {
+    let shell = match api(runtime, "/api/orchestration/shell", None) {
+        Ok(shell) => shell,
+        Err(error) => return unavailable_page(error),
+    };
+    let projects = items(&shell, "/projects");
+    let Some(project) = projects.iter().find(|p| {
+        text(p, "id") == project_id && p["archivedAt"].is_null() && !project_id.is_empty()
+    }) else {
+        return unavailable_page("The selected project is unavailable.");
+    };
+    let mut page = String::new();
+    page_header(&mut page, projects, project_id, csrf);
+    page.push_str("<main>");
+    render_notice(&mut page, notice);
+    render_design(
+        &mut page,
+        project,
+        &shell,
+        thread_id,
+        csrf,
+        design_status(runtime, project_id)
+            .as_ref()
+            .map_err(|error| *error),
+    );
+    page.push_str("</main>");
+    page
+}
+
 fn render_notice(page: &mut String, notice: Option<&str>) {
     if let Some(message) = notice {
         let _ = write!(
@@ -570,6 +755,11 @@ fn render_page(
     render_notice(&mut page, notice);
     if let Some(project) = selected {
         let id = text(project, "id");
+        let _ = write!(
+            page,
+            "<p><a class=\"button\" href=\"/?projectId={}&amp;view=design\">Open Design</a></p>",
+            url_encode(id)
+        );
         match overview(runtime, id) {
             Ok(mut overview) => {
                 if overview["linkedDispatchEnabled"] == true

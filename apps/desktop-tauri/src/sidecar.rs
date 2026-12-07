@@ -741,7 +741,8 @@ pub fn sidecar_start(app: AppHandle) -> Option<ServerRuntime> {
 }
 
 #[tauri::command]
-pub fn sidecar_stop(state: tauri::State<'_, DesktopState>) -> String {
+pub fn sidecar_stop(app: AppHandle, state: tauri::State<'_, DesktopState>) -> String {
+    crate::project_view::close_preview(&app);
     let mut guard = state.sidecar.lock().expect("sidecar lock");
     if let Some(mut child) = guard.take() {
         let _ = child.kill();

@@ -256,6 +256,132 @@ pub(super) fn render_inbox(
     page.push_str("</section>");
 }
 
+fn design_form(page: &mut String, project: &str, thread: &str, csrf: &str, operation: &str) {
+    form(page, project, csrf, operation, None);
+    hidden(page, "view", "design");
+    hidden(page, "threadId", thread);
+}
+
+pub(super) fn render_design(
+    page: &mut String,
+    project: &Value,
+    shell: &Value,
+    thread_id: &str,
+    csrf: &str,
+    status: super::Result<&Value>,
+) {
+    let project_id = text(project, "id");
+    let _ = write!(
+        page,
+        "<div class=\"row\"><h2>Design · {}</h2><a class=\"button\" href=\"/?projectId={}\">Exit Design</a></div>",
+        escape(text(project, "title")),
+        super::url_encode(project_id)
+    );
+    let selection = match status {
+        Ok(selection) => selection,
+        Err(error) => {
+            let _ = write!(
+                page,
+                "<p class=\"notice\" role=\"status\">{}</p>",
+                escape(error)
+            );
+            return;
+        }
+    };
+    let threads: Vec<_> = items(shell, "/threads")
+        .iter()
+        .filter(|thread| {
+            text(thread, "projectId") == project_id
+                && !text(thread, "id").is_empty()
+                && thread["archivedAt"].is_null()
+        })
+        .collect();
+    let thread = threads
+        .iter()
+        .find(|thread| text(thread, "id") == thread_id);
+    let thread_id = thread.map_or("", |thread| text(thread, "id"));
+    page.push_str("<div class=\"grid\"><div class=\"stack\"><section><h2>Design system</h2>");
+    if selection.is_null() {
+        page.push_str("<p>No design system selected.</p>");
+    }
+    page.push_str(
+        "<p class=\"muted\">Use paths relative to the project root on the project host.</p>",
+    );
+    design_form(page, project_id, thread_id, csrf, "designSelect");
+    for (name, label, required) in [
+        (
+            "designFile",
+            "Design rules",
+            " required placeholder=\"DESIGN.md\"",
+        ),
+        ("tokensFile", "Tokens (optional)", ""),
+        ("componentsFile", "Component guidance (optional)", ""),
+    ] {
+        let _ = write!(
+            page,
+            "<label>{label}<input name=\"{name}\" maxlength=\"1024\" value=\"{}\"{required}></label>",
+            escape(text(selection, name))
+        );
+    }
+    let submit = if selection.is_null() {
+        "Select design system"
+    } else {
+        "Save selection"
+    };
+    let _ = write!(page, "<button type=\"submit\">{submit}</button></form>");
+    if !selection.is_null() {
+        design_form(page, project_id, thread_id, csrf, "designClear");
+        page.push_str("<button type=\"submit\">Clear selection</button></form>");
+    }
+    page.push_str("</section><section><h2>Import DesignFlare export</h2>");
+    design_form(page, project_id, thread_id, csrf, "designImport");
+    page.push_str("<label>Path to JSON export<input name=\"sourceFile\" maxlength=\"1024\" required></label><button type=\"submit\">Import files</button></form></section></div>");
+
+    page.push_str("<div class=\"stack\"><section><h2>Design thread</h2>");
+    if threads.is_empty() {
+        page.push_str("<p>Start a thread in this project to send a design request.</p>");
+    } else {
+        page.push_str("<form method=\"get\" action=\"/\">");
+        hidden(page, "projectId", project_id);
+        hidden(page, "view", "design");
+        if let Some(thread) = thread {
+            let _ = write!(
+                page,
+                "<p>Selected thread <strong>{}</strong></p>",
+                escape(text(thread, "title"))
+            );
+        }
+        page.push_str("<label>Project thread<select name=\"threadId\" required>");
+        for thread in threads {
+            let id = text(thread, "id");
+            let selected = if id == thread_id { " selected" } else { "" };
+            let _ = write!(
+                page,
+                "<option value=\"{}\"{selected}>{}</option>",
+                escape(id),
+                escape(text(thread, "title"))
+            );
+        }
+        page.push_str("</select></label><button type=\"submit\">Select thread</button></form>");
+    }
+    if !thread_id.is_empty() {
+        if selection.is_null() {
+            page.push_str("<p>Select a design system to send a design request.</p>");
+        } else {
+            design_form(page, project_id, thread_id, csrf, "designSend");
+            hidden(page, "key", &random_secret());
+            page.push_str("<label>Design request<textarea name=\"text\" required maxlength=\"32000\"></textarea></label><button class=\"primary\" type=\"submit\">Send design request</button></form>");
+        }
+        design_form(page, project_id, thread_id, csrf, LINK_ACTION);
+        page.push_str("<button type=\"submit\">Open thread and source diff</button></form></section><section><h2>Live preview</h2><p class=\"muted\">Start the app’s dev server and enter its local URL. For a remote project, use a locally forwarded URL.</p>");
+        design_form(page, project_id, thread_id, csrf, "designOpenPreview");
+        page.push_str("<label>Local preview URL<input type=\"url\" name=\"previewUrl\" placeholder=\"http://localhost:5173\" required></label><button type=\"submit\">Open preview</button></form>");
+        design_form(page, project_id, thread_id, csrf, "designClosePreview");
+        page.push_str("<button type=\"submit\">Close preview</button></form>");
+    }
+    page.push_str("</section></div></div>");
+}
+
 pub(super) fn render_project(
     page: &mut String,
     project: &Value,

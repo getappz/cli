@@ -12,19 +12,28 @@ const native = resolve(binary);
 const original = fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const fixtures = new URL("../../app-cases/", import.meta.url);
 const names = JSON.parse(readFileSync(new URL("rust-anything.json", fixtures), "utf8")).recorded;
-const cases = command.length > 0 ? [[command.join(" "), command]] : names.map((name) => {
-  const fixture = readFileSync(new URL(`${name}.toml`, fixtures), "utf8");
-  const argv = /^args = (\[.*\])$/m.exec(fixture)?.[1];
-  assert.ok(argv, `${name} must have an argument array`);
-  return [name, JSON.parse(argv)];
-});
+const cases =
+  command.length > 0
+    ? [[command.join(" "), command]]
+    : names.map((name) => {
+        const fixture = readFileSync(new URL(`${name}.toml`, fixtures), "utf8");
+        const argv = /^args = (\[.*\])$/m.exec(fixture)?.[1];
+        assert.ok(argv, `${name} must have an argument array`);
+        return [name, JSON.parse(argv)];
+      });
 const referenceEnv = { ...process.env, CI: "1", NO_COLOR: "1", T3CODE_TELEMETRY_ENABLED: "false" };
 for (const name of Object.keys(referenceEnv)) {
   if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(name)) delete referenceEnv[name];
 }
 
 function capture(program, args, cwd, env) {
-  const result = spawnSync(program, args, { cwd, env, encoding: "utf8", timeout: 60_000, windowsHide: true });
+  const result = spawnSync(program, args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout: 60_000,
+    windowsHide: true,
+  });
   if (result.error) throw result.error;
   assert.equal(result.signal, null, `${program} terminated by signal`);
   return {

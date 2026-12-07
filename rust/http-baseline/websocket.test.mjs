@@ -38,7 +38,14 @@ const original = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
 const env = {
   ...process.env,
   ...(serve && process.env.T3_TEST_FORBID_NODE_SQLITE === "1"
-    ? { NODE_OPTIONS: [process.env.NODE_OPTIONS, "--import=" + new URL("../app/tests/forbid-node-sqlite.mjs", import.meta.url).href].filter(Boolean).join(" ") }
+    ? {
+        NODE_OPTIONS: [
+          process.env.NODE_OPTIONS,
+          "--import=" + new URL("../app/tests/forbid-node-sqlite.mjs", import.meta.url).href,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      }
     : {}),
   PORT: String(port),
   T3CODE_MIGRATION_WS_TEST_TOKEN: credential,

@@ -241,7 +241,10 @@ interface BatchLaunch {
   readonly prompt: string;
 }
 
-const plannerCallIdsAt = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, plannerIdx: number) {
+const plannerCallIdsAt = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  plannerIdx: number,
+) {
   const [row] = yield* sql`SELECT step_payload FROM steps WHERE idx = ${plannerIdx}
     AND step_format = 0 AND length(step_payload) <= ${MAX_STEP_BYTES} LIMIT 1`;
   const planner = payloadOf(row);
@@ -276,7 +279,7 @@ const findInvokeRecord = Effect.fnUntraced(function* (
     let bytes = 0;
     for (let offset = 0; offset < MAX_INVOKE_ROWS; offset += 4) {
       // A read transaction fixes row positions across these bounded batches.
-      const batch = yield* sql<{size: number; step_payload: Uint8Array | null}>`
+      const batch = yield* sql<{ size: number; step_payload: Uint8Array | null }>`
         SELECT length(step_payload) AS size,
           CASE WHEN length(step_payload) <= ${MAX_STEP_BYTES} THEN step_payload END AS step_payload
         FROM steps WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE} AND step_format = 0 AND idx > ${plannerIdx}
@@ -1045,7 +1048,9 @@ async function resolveAntigravityInvokeRecord(
     )
   )?.path;
   if (databasePath === undefined) return undefined;
-  return Effect.runPromise(readProviderDatabase(databasePath, 0, (sql) => findInvokeRecord(sql, input)));
+  return Effect.runPromise(
+    readProviderDatabase(databasePath, 0, (sql) => findInvokeRecord(sql, input)),
+  );
 }
 
 /**

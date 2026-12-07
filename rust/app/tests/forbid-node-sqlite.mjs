@@ -3,7 +3,8 @@ import { registerHooks } from "node:module";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "node:sqlite") throw new Error("Native integration loaded node:sqlite from " + context.parentURL);
+    if (specifier === "node:sqlite")
+      throw new Error("Native integration loaded node:sqlite from " + context.parentURL);
     return nextResolve(specifier, context);
   },
 });

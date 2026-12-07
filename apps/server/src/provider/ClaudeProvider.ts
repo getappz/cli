@@ -246,9 +246,12 @@ export function spawnClaudeProbeThroughLauncher(launch: LaunchedChild.Spawn, use
     if (native) return native;
     const { command, args, cwd, env, signal } = options;
     // The probe ignores stderr.
-    return launch(command, args, { cwd, env, signal, stdio: ["pipe", "pipe", "ignore"] }) as ReturnType<
-      NonNullable<ClaudeQueryOptions["spawnClaudeCodeProcess"]>
-    >;
+    return launch(command, args, {
+      cwd,
+      env,
+      signal,
+      stdio: ["pipe", "pipe", "ignore"],
+    }) as ReturnType<NonNullable<ClaudeQueryOptions["spawnClaudeCodeProcess"]>>;
   };
 }
 
@@ -274,7 +277,12 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     ...(spawnVia === "launcher-thread"
       ? { spawnClaudeCodeProcess: spawnClaudeProbeOffThread }
       : spawnVia !== undefined
-        ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughLauncher(spawnVia, input.useNativeUnixProbe) }
+        ? {
+            spawnClaudeCodeProcess: spawnClaudeProbeThroughLauncher(
+              spawnVia,
+              input.useNativeUnixProbe,
+            ),
+          }
         : {}),
     persistSession: false,
     pathToClaudeCodeExecutable: input.executablePath,

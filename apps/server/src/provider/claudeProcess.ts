@@ -37,7 +37,9 @@ const addon = loadRustAddon<{
   ): Promise<NativeChild>;
   NativeCodexProcess?: { prototype: Partial<NativeChild> };
   spawnClaudeWatchedProcess?(
-    watchdog: string, args: string[], environment: Record<string, string>,
+    watchdog: string,
+    args: string[],
+    environment: Record<string, string>,
   ): Promise<NativeChild & { releaseClaudeGate(): void }>;
   spawnClaudeUnixProcess?(
     shellArgs: string[],
@@ -208,9 +210,14 @@ export function spawnClaudeUnixProcess(
   const watchdog = HostProcess.Environment.defaultValue().T3CODE_RUST_CLAUDE_WATCHDOG;
   const nativeWatch = addon?.spawnClaudeWatchedProcess;
   if (!watchdog || !nativeWatch) recordRustFallback("provider.claude.shell-watchdog");
-  const started = watchdog && nativeWatch
-    ? nativeWatch(watchdog, ["__claude-watch-exec", options.cwd ?? ".", options.command, ...options.args], environment)
-    : spawn(claudeGroupArgs(options), environment);
+  const started =
+    watchdog && nativeWatch
+      ? nativeWatch(
+          watchdog,
+          ["__claude-watch-exec", options.cwd ?? ".", options.command, ...options.args],
+          environment,
+        )
+      : spawn(claudeGroupArgs(options), environment);
   const launch = started.then(async (proc) => {
     try {
       forget = register?.(proc.pid);

@@ -387,7 +387,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
 
   const start = () => {
     const worker = options.nativeCli
-      ? new NativeSqliteWorker(options.nativeCli, options.filename, options.role, readOnly, options.busyTimeoutMs)
+      ? new NativeSqliteWorker(
+          options.nativeCli,
+          options.filename,
+          options.role,
+          readOnly,
+          options.busyTimeoutMs,
+        )
       : new NodeWorkerThreads.Worker(workerSource, {
           eval: true,
           workerData: {

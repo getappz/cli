@@ -1,1 +1,12 @@
-{"codex":{"label":"Codex","launchArgs":true,"binaryPath":true},"claudeAgent":{"label":"Claude","launchArgs":true,"binaryPath":true},"antigravity":{"label":"Antigravity","launchArgs":false,"binaryPath":true},"cursor":{"label":"Grok Build","launchArgs":false,"binaryPath":true},"fx":{"label":"fx","launchArgs":false,"binaryPath":true},"kiro":{"label":"Kiro","launchArgs":false,"binaryPath":true},"muse":{"label":"Muse Code","launchArgs":false,"binaryPath":true},"opencode":{"label":"OpenCode","launchArgs":false,"binaryPath":true},"pi":{"label":"Pi","launchArgs":true,"binaryPath":true},"acpRegistry":{"label":"ACP Registry","launchArgs":false,"binaryPath":false}}
+{
+  "codex": { "label": "Codex", "launchArgs": true, "binaryPath": true },
+  "claudeAgent": { "label": "Claude", "launchArgs": true, "binaryPath": true },
+  "antigravity": { "label": "Antigravity", "launchArgs": false, "binaryPath": true },
+  "cursor": { "label": "Grok Build", "launchArgs": false, "binaryPath": true },
+  "fx": { "label": "fx", "launchArgs": false, "binaryPath": true },
+  "kiro": { "label": "Kiro", "launchArgs": false, "binaryPath": true },
+  "muse": { "label": "Muse Code", "launchArgs": false, "binaryPath": true },
+  "opencode": { "label": "OpenCode", "launchArgs": false, "binaryPath": true },
+  "pi": { "label": "Pi", "launchArgs": true, "binaryPath": true },
+  "acpRegistry": { "label": "ACP Registry", "launchArgs": false, "binaryPath": false }
+}

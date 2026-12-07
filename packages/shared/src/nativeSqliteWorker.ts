@@ -164,11 +164,20 @@ export class NativeSqliteWorker extends EventEmitter {
   private readonly child;
   private readonly exited: Promise<number>;
 
-  constructor(cli: string, filename: string, role: "reader" | "writer", readOnly: boolean, busyTimeoutMs?: number) {
+  constructor(
+    cli: string,
+    filename: string,
+    role: "reader" | "writer",
+    readOnly: boolean,
+    busyTimeoutMs?: number,
+  ) {
     super();
     this.child = spawn(
       cli,
-      ["__sqlite-worker", filename, role === "writer" && readOnly ? "readonly-writer" : role,
+      [
+        "__sqlite-worker",
+        filename,
+        role === "writer" && readOnly ? "readonly-writer" : role,
         ...(busyTimeoutMs === undefined ? [] : [String(busyTimeoutMs)]),
       ],
       {

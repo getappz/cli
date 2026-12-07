@@ -398,6 +398,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path();
         run(git(path).arg("init")).unwrap();
+        // Windows runners set core.autocrlf, which would restore the file with CRLF.
+        run(git(path).args(["config", "core.autocrlf", "false"])).unwrap();
         fs::write(path.join(".gitignore"), "ignored\n").unwrap();
         fs::write(path.join("marker"), "first\n").unwrap();
         let saved = snapshot(path).unwrap();

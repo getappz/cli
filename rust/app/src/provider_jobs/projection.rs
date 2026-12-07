@@ -66,6 +66,30 @@ pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<(
     Ok(())
 }
 
+/// Titles an untitled thread from its first message, as the Node server does with `titleSeed`.
+/// A renamed thread, or a fresh root thread named on purpose, keeps its title.
+pub(super) fn seed_title(tx: &Transaction, tid: &str, seed: &str, at: &str) -> Result<()> {
+    let (raw, messages): (String, i64) = tx.query_row(
+        "SELECT payload_json,(SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1)
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [tid], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut thread: Value = serde_json::from_str(&raw)?;
+    let title = thread["title"].as_str().unwrap_or("").trim();
+    let placeholder = title.rsplit_once(" thread ")
+        .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    let chosen = thread["titleRenamed"] == true
+        || (thread["forkedFrom"].is_null() && thread["lineage"]["sideChat"] != true
+            && !title.is_empty() && title != "New thread" && !placeholder && title != seed);
+    if messages > 0 || chosen {
+        return Ok(());
+    }
+    thread["title"] = seed.into();
+    thread["updatedAt"] = at.into();
+    tx.execute("UPDATE orchestration_v2_projection_threads SET title=?2,payload_json=?3,updated_at=?4 WHERE thread_id=?1",
+        params![tid, seed, thread.to_string(), at])?;
+    event(tx, tid, None, "thread.metadata-updated", &thread, at)
+}
+
 pub(super) fn select_model(tx: &Transaction, tid: &str, selection: &Value, provider: Provider, at: &str) -> Result<()> {
     let (old, raw): (String, String) = tx.query_row(
         "SELECT t.provider_instance_id,t.payload_json FROM orchestration_v2_projection_threads t

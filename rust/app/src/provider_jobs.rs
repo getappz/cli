@@ -121,6 +121,7 @@ struct BrowserIds<'a> {
     source: &'a str,
     command_id: &'a str,
     input: &'a Value,
+    title_seed: Option<&'a str>,
 }
 
 pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
@@ -169,6 +170,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         source,
         command_id: &launch.command_id,
         input,
+        title_seed: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
         .into_iter()
@@ -216,6 +218,7 @@ pub(crate) fn dispatch_browser_command(
         creation_source: String,
         text: String,
         attachments: Vec<Value>,
+        title_seed: Option<String>,
         model_selection: Option<Value>,
         delivery_intent: Option<String>,
         dispatch_mode: Value,
@@ -250,6 +253,7 @@ pub(crate) fn dispatch_browser_command(
         source: &command.creation_source,
         command_id: &command.command_id,
         input,
+        title_seed: command.title_seed.as_deref().map(str::trim).filter(|seed| !seed.is_empty()),
     };
     let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
@@ -614,6 +618,10 @@ fn submit_tx(
         let rid = id();
         let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);
         claimed.publish()?;
+        // shortcut: use the seed as the title until automatic title generation is ported.
+        if let Some(seed) = browser.and_then(|b| b.title_seed).filter(|_| title.is_none()) {
+            projection::seed_title(tx, &tid, seed, &at)?;
+        }
         if provider == "claudeAgent" && image_sizes(&claimed.metadata).next().is_some()
             && claimed.metadata.iter().any(|attachment| attachment["type"] == "file") {
             let (prompt, _) = provider_inputs(dir, &tid, text.to_owned(), &claimed.metadata, None)?;

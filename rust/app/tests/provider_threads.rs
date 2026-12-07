@@ -752,8 +752,14 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let run_for = |message: &str| db.query_row::<String, _, _>(
             "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?1",
             [message], |row| row.get(0)).unwrap();
-        let dispatch = rpc("switch-send", "orchestration.dispatchCommand", &send("switch-message", "fixture switch provider"));
+        let titles = |thread: &str| db.query_row::<(String, String), _, _>(
+            "SELECT title,json_extract(payload_json,'$.title') FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            [thread], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        let mut switch_send = send("switch-message", "fixture switch provider");
+        switch_send["titleSeed"] = "Ignored seed".into();
+        let dispatch = rpc("switch-send", "orchestration.dispatchCommand", &switch_send);
         assert_eq!(dispatch["_tag"], "Success", "{dispatch}");
+        assert_eq!(titles("browser-thread"), ("Browser thread".into(), "Browser thread".into()));
         let switched = run_for("switch-message");
         wait(db, &switched, "completed");
         let native = || db.query_row::<String, _, _>("SELECT native_session FROM native_provider_threads WHERE thread_id='browser-thread'", [], |row| row.get(0)).unwrap();
@@ -775,8 +781,15 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let mut follow = send("fork-message", "fixture fork delta");
         follow["threadId"] = "browser-fork".into();
         follow["modelSelection"] = json!({"instanceId":"codex","model":"fixture-model","options":[]});
+        follow["titleSeed"] = "Seeded fork title".into();
         let follow_result = rpc("fork-first-message", "orchestration.dispatchCommand", &follow);
         assert_eq!(follow_result["_tag"], "Success", "{follow_result}");
+        assert_eq!(titles("browser-fork"), ("Seeded fork title".into(), "Seeded fork title".into()));
+        let renamed: i64 = db.query_row(
+            "SELECT count(*) FROM orchestration_events WHERE stream_id='browser-fork'
+             AND event_type='thread.metadata-updated' AND json_extract(payload_json,'$.title')='Seeded fork title'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(renamed, 1);
         let fork_run = run_for("fork-message");
         wait(db, &fork_run, "completed");
         let consumed_fork: (String, String) = db.query_row(

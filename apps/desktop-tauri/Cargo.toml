@@ -26,5 +26,11 @@ hmac = "0.12"
 getrandom = "0.3"
 tokio = { version = "1", features = ["net", "io-util", "rt", "time", "sync"] }
 
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
+time = { version = "0.3", features = ["formatting"] }
+webview2-com = "0.38"
+windows-core = "0.61"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -271,25 +271,38 @@ fn find_tab_id_by_webcontents(state: &PreviewState, web_contents_id: i64) -> Opt
 }
 
 #[tauri::command]
-pub fn preview_register_webview(
+pub async fn preview_register_webview(
     app: AppHandle,
     tab_id: String,
     web_contents_id: i64,
 ) -> Result<(), String> {
-    {
+    let tab = app
+        .state::<PreviewState>()
+        .tabs
+        .lock()
+        .map_err(|_| "preview lock poisoned")?
+        .get(&tab_id)
+        .cloned()
+        .ok_or("Preview tab is closed")?;
+    ensure_child_webview(&app, &tab_id, &tab, web_contents_id)?;
+    let previous_id = {
         let state = app.state::<PreviewState>();
         let mut tabs = state.tabs.lock().map_err(|_| "preview lock poisoned")?;
-        if let Some(tab) = tabs.get_mut(&tab_id) {
-            tab.web_contents_id = Some(web_contents_id);
+        tabs.get_mut(&tab_id)
+            .map(|tab| tab.web_contents_id.replace(web_contents_id))
+    };
+    let Some(previous_id) = previous_id else {
+        if let Some(view) = app.get_webview(&format!("pv-{web_contents_id}")) {
+            let _ = view.close();
+        }
+        return Err("Preview tab is closed".into());
+    };
+    if let Some(id) = previous_id.filter(|id| *id != web_contents_id) {
+        if let Some(view) = app.get_webview(&format!("pv-{id}")) {
+            let _ = view.close();
         }
     }
-    let state = app.state::<PreviewState>();
-    let tabs = state.tabs.lock().map_err(|_| "preview lock poisoned")?;
-    if let Some(tab) = tabs.get(&tab_id) {
-        let tab = tab.clone();
-        drop(tabs);
-        ensure_child_webview(&app, &tab_id, &tab, web_contents_id)?;
-    }
+    update_tab(&app, &tab_id, |_| {});
     Ok(())
 }
 
@@ -322,16 +335,6 @@ pub fn preview_set_bounds_by_webcontents(
     web_contents_id: i64,
     bounds: BoundsInput,
 ) -> Result<(), String> {
-    let state = app.state::<PreviewState>();
-    let tab_id = find_tab_id_by_webcontents(&state, web_contents_id);
-    if let Some(tab_id) = tab_id {
-        let tabs = state.tabs.lock().map_err(|_| "preview lock poisoned")?;
-        if let Some(tab) = tabs.get(&tab_id) {
-            let tab = tab.clone();
-            drop(tabs);
-            ensure_child_webview(&app, &tab_id, &tab, web_contents_id)?;
-        }
-    }
     let label = format!("pv-{web_contents_id}");
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.set_bounds(Rect {
@@ -432,25 +435,7 @@ pub fn preview_close_tab(app: AppHandle, tab_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn preview_set_shown(app: AppHandle, tab_id: String, shown: bool) -> Result<(), String> {
-    let state = app.state::<PreviewState>();
-    let mut tabs = state.tabs.lock().map_err(|_| "preview lock poisoned")?;
-    if let Some(tab) = tabs.get_mut(&tab_id) {
-        tab.shown = shown;
-        let web_contents_id = tab.web_contents_id;
-        let tab_clone = tab.clone();
-        drop(tabs);
-        if let Some(id) = web_contents_id {
-            let label = format!("pv-{id}");
-            if let Some(wv) = app.get_webview(&label) {
-                if shown {
-                    let _ = wv.show();
-                } else {
-                    let _ = wv.hide();
-                }
-            }
-        }
-        emit_tab_state(&app, &tab_id, &tab_clone);
-    }
+    update_tab(&app, &tab_id, |tab| tab.shown = shown);
     Ok(())
 }
 
@@ -559,9 +544,102 @@ pub fn preview_pick_element(_tab_id: String, _voice: Option<Value>) -> Result<Va
 pub fn preview_cancel_pick_element(_tab_id: String) -> Result<(), String> {
     Ok(())
 }
+#[cfg(windows)]
+async fn capture_webview_png(webview: tauri::Webview) -> Result<Vec<u8>, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::w;
+
+    let (send, receive) = tokio::sync::oneshot::channel();
+    webview
+        .with_webview(move |view| {
+            let result = unsafe { view.controller().CoreWebView2() };
+            let webview = match result {
+                Ok(webview) => webview,
+                Err(error) => {
+                    let _ = send.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let callback = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |status, response| {
+                    let _ = send.send(status.map(|_| response).map_err(|error| error.to_string()));
+                    Ok(())
+                },
+            ));
+            // A failed dispatch drops the callback and closes the channel.
+            let _ = unsafe {
+                webview.CallDevToolsProtocolMethod(
+                    w!("Page.captureScreenshot"),
+                    w!(r#"{"format":"png","captureBeyondViewport":false}"#),
+                    &callback,
+                )
+            };
+        })
+        .map_err(|error| error.to_string())?;
+
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), receive)
+        .await
+        .map_err(|_| "Preview screenshot timed out")?
+        .map_err(|_| "Preview screenshot could not be dispatched")??;
+    let result: Value = serde_json::from_str(&response).map_err(|error| error.to_string())?;
+    let data = result["data"]
+        .as_str()
+        .ok_or("Preview screenshot returned no PNG")?;
+    STANDARD.decode(data).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
-pub fn preview_capture_screenshot(_tab_id: String) -> Result<Value, String> {
-    Err("preview capture not ported".into())
+pub async fn preview_capture_screenshot(app: AppHandle, tab_id: String) -> Result<Value, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, tab_id);
+        Err("Preview screenshots are currently available on Windows".into())
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+        let state = app.state::<PreviewState>();
+        let web_contents_id = state
+            .tabs
+            .lock()
+            .map_err(|_| "preview lock poisoned")?
+            .get(&tab_id)
+            .and_then(|tab| tab.web_contents_id)
+            .ok_or("Preview tab has no webview")?;
+        let webview = app
+            .get_webview(&format!("pv-{web_contents_id}"))
+            .ok_or("Preview webview is closed")?;
+        let bytes = capture_webview_png(webview).await?;
+        let created_at = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|error| error.to_string())?;
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+        let id = format!("{:032x}", u128::from_be_bytes(random));
+        let directory = app
+            .state::<crate::DesktopState>()
+            .home
+            .join("tauri-preview-captures");
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let path = directory.join(format!("{id}.png"));
+        let mut file = std::fs::File::create_new(&path).map_err(|error| error.to_string())?;
+        if let Err(error) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.to_string());
+        }
+        Ok(json!({
+            "id": id,
+            "tabId": tab_id,
+            "path": path,
+            "mimeType": "image/png",
+            "sizeBytes": bytes.len(),
+            "createdAt": created_at,
+        }))
+    }
 }
 #[tauri::command]
 pub fn preview_reveal_artifact(_path: String) -> Result<(), String> {
@@ -635,12 +713,41 @@ pub fn preview_recording_save(
 ) -> Result<Value, String> {
     Err("not ported".into())
 }
+fn artifact_filename(id: &str) -> Result<String, String> {
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid preview screenshot ID".into());
+    }
+    Ok(format!("{id}.png"))
+}
+
 #[tauri::command]
 pub fn preview_read_artifact(
-    _artifact_id: String,
-    _max_bytes: Option<u64>,
-) -> Result<Value, String> {
-    Err("not ported".into())
+    state: tauri::State<'_, crate::DesktopState>,
+    artifact_id: String,
+    max_bytes: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    use std::io::Read;
+    let filename = artifact_filename(&artifact_id)?;
+    let directory = state
+        .home
+        .join("tauri-preview-captures")
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let path = directory.join(filename);
+    if path.canonicalize().map_err(|error| error.to_string())? != path {
+        return Err("Preview screenshot path changed".into());
+    }
+    let limit = max_bytes.unwrap_or(32 * 1024 * 1024).min(32 * 1024 * 1024);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|error| error.to_string())?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("Preview screenshot exceeds the requested size limit".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
 }
 #[tauri::command]
 pub fn preview_annotation_voice_update(_state: Value) -> Result<(), String> {
@@ -650,6 +757,17 @@ pub fn preview_annotation_voice_update(_state: Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{PreviewTab, preview_tab_state_json};
+
+    #[test]
+    fn screenshot_ids_cannot_address_other_files() {
+        use super::artifact_filename;
+        assert_eq!(
+            artifact_filename("0123456789abcdef0123456789abcdef").unwrap(),
+            "0123456789abcdef0123456789abcdef.png"
+        );
+        assert!(artifact_filename("../settings.json").is_err());
+        assert!(artifact_filename("0123456789abcdef0123456789abcde/").is_err());
+    }
 
     fn tab() -> PreviewTab {
         PreviewTab {

@@ -3326,6 +3326,7 @@ dependencies = [
 name = "t3-desktop-tauri"
 version = "0.1.13"
 dependencies = [
+ "base64 0.22.1",
  "getrandom 0.3.4",
  "hmac",
  "keyring",
@@ -3338,7 +3339,10 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
+ "time",
  "tokio",
+ "webview2-com",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

@@ -2,7 +2,11 @@
   const I = window.__TAURI_INTERNALS__;
   const previewByWebContentsId = new Map();
   window.__T3_PREVIEW_BY_ID__ = previewByWebContentsId;
-  if (typeof HTMLElement !== "undefined" && globalThis.customElements && !customElements.get("webview")) {
+  if (
+    typeof HTMLElement !== "undefined" &&
+    globalThis.customElements &&
+    !customElements.get("t3-preview-webview")
+  ) {
     class T3PreviewWebview extends HTMLElement {
       constructor() {
         super();
@@ -15,7 +19,11 @@
         previewByWebContentsId.set(this._id, this);
         const sendBounds = () => {
           const r = this.getBoundingClientRect();
-          const visible = this.offsetParent !== null && r.width > 1 && r.height > 1;
+          const visible =
+            this.isConnected &&
+            this.getAttribute("aria-hidden") !== "true" &&
+            r.width > 1 &&
+            r.height > 1;
           void invoke("preview_set_bounds_by_webcontents", {
             webContentsId: this._id,
             bounds: { x: r.left, y: r.top, width: r.width, height: r.height, visible },
@@ -25,46 +33,70 @@
           this._ro = new ResizeObserver(sendBounds);
           this._ro.observe(this);
         }
+        this._observer = new MutationObserver(sendBounds);
+        this._observer.observe(this, {
+          attributes: true,
+          attributeFilter: ["aria-hidden", "style"],
+        });
         window.addEventListener("resize", sendBounds);
         this._sendBounds = sendBounds;
         queueMicrotask(() => {
           this.dispatchEvent(new Event("did-attach"));
           this.dispatchEvent(new Event("dom-ready"));
           sendBounds();
-          if (this._src && this._src !== "about:blank") {
-            void invoke("preview_navigate_by_webcontents", { webContentsId: this._id, url: this._src });
-          }
         });
       }
       disconnectedCallback() {
-        if (this._ro) { this._ro.disconnect(); this._ro = null; }
-        if (this._sendBounds) window.removeEventListener("resize", this._sendBounds);
+        if (this._ro) {
+          this._ro.disconnect();
+          this._ro = null;
+        }
+        this._observer?.disconnect();
+        if (this._sendBounds) {
+          window.removeEventListener("resize", this._sendBounds);
+          this._sendBounds();
+        }
         previewByWebContentsId.delete(this._id);
       }
       set src(value) {
         this._src = value || "about:blank";
-        if (this.isConnected) void invoke("preview_navigate_by_webcontents", { webContentsId: this._id, url: this._src });
+        if (this._registration)
+          void this._registration
+            .then(() =>
+              invoke("preview_navigate_by_webcontents", {
+                webContentsId: this._id,
+                url: this._src,
+              }),
+            )
+            .catch(() => {});
       }
-      get src() { return this._src; }
+      get src() {
+        return this._src;
+      }
       set partition(_value) {}
-      get partition() { return "persist:preview-default"; }
+      get partition() {
+        return "persist:preview-default";
+      }
       set preload(_value) {}
       set webpreferences(_value) {}
-      getWebContentsId() { return this._id; }
-      executeJavaScript() { return Promise.resolve(null); }
-      reload() { void invoke("preview_reload_by_webcontents", { webContentsId: this._id }); }
-      goBack() { void invoke("preview_go_back_by_webcontents", { webContentsId: this._id }); }
-      goForward() { void invoke("preview_go_forward_by_webcontents", { webContentsId: this._id }); }
+      getWebContentsId() {
+        return this._id;
+      }
+      executeJavaScript() {
+        return Promise.resolve(null);
+      }
+      reload() {
+        void invoke("preview_reload_by_webcontents", { webContentsId: this._id });
+      }
+      goBack() {
+        void invoke("preview_go_back_by_webcontents", { webContentsId: this._id });
+      }
+      goForward() {
+        void invoke("preview_go_forward_by_webcontents", { webContentsId: this._id });
+      }
       stop() {}
     }
-    // "webview" has no hyphen, so it is not a valid custom element name and define() throws.
-    // Contain it: an uncaught throw here aborts this script before window.desktopBridge exists,
-    // and the web app then shows the pairing screen instead of using the desktop bootstrap.
-    try {
-      customElements.define("webview", T3PreviewWebview);
-    } catch (error) {
-      console.warn("[t3-desktop] <webview> preview shim unavailable:", error);
-    }
+    customElements.define("t3-preview-webview", T3PreviewWebview);
   }
 
   const invoke = (cmd, args) => {
@@ -117,7 +149,24 @@
     setForwardedShortcuts: (shortcuts) => invoke("preview_set_forwarded_shortcuts", { shortcuts }),
     createTab: (tabId, defaults) => invoke("preview_create_tab", { tabId, defaults }),
     closeTab: (tabId) => invoke("preview_close_tab", { tabId }),
-    registerWebview: (tabId, webContentsId) => invoke("preview_register_webview", { tabId, webContentsId }),
+    registerWebview: (tabId, webContentsId) => {
+      const element = previewByWebContentsId.get(webContentsId);
+      const register = () => invoke("preview_register_webview", { tabId, webContentsId });
+      if (!element) return register();
+      element._registration ??= register()
+        .then(async () => {
+          if (!element.isConnected) return;
+          element._sendBounds();
+          if (element.src !== "about:blank") {
+            await invoke("preview_navigate_by_webcontents", { webContentsId, url: element.src });
+          }
+        })
+        .catch((error) => {
+          element._registration = null;
+          throw error;
+        });
+      return element._registration;
+    },
     navigate: (tabId, url) => invoke("preview_navigate", { tabId, url }),
     goBack: (tabId) => invoke("preview_go_back", { tabId }),
     goForward: (tabId) => invoke("preview_go_forward", { tabId }),
@@ -128,28 +177,42 @@
     resetZoom: (tabId) => invoke("preview_reset_zoom", { tabId }),
     setZoomFactor: (tabId, zoomFactor) => invoke("preview_set_zoom_factor", { tabId, zoomFactor }),
     hardReload: (tabId) => invoke("preview_hard_reload", { tabId }),
-    setColorScheme: (tabId, colorScheme) => invoke("preview_set_color_scheme", { tabId, colorScheme }),
+    setColorScheme: (tabId, colorScheme) =>
+      invoke("preview_set_color_scheme", { tabId, colorScheme }),
     setAudioMuted: (tabId, audioMuted) => invoke("preview_set_audio_muted", { tabId, audioMuted }),
     findInPage: (tabId, text, options) => invoke("preview_find_in_page", { tabId, text, options }),
     stopFindInPage: (tabId) => invoke("preview_stop_find_in_page", { tabId }),
     setShown: (tabId, shown) => invoke("preview_set_shown", { tabId, shown }),
     setCaptureDrawn: (tabId, drawn) => invoke("preview_set_capture_drawn", { tabId, drawn }),
     openDevTools: (tabId) => invoke("preview_open_devtools", { tabId }),
-    clearCookies: (environmentId, profileId) => invoke("preview_clear_cookies", { environmentId, profileId }),
-    clearCache: (environmentId, profileId) => invoke("preview_clear_cache", { environmentId, profileId }),
+    clearCookies: (environmentId, profileId) =>
+      invoke("preview_clear_cookies", { environmentId, profileId }),
+    clearCache: (environmentId, profileId) =>
+      invoke("preview_clear_cache", { environmentId, profileId }),
     getPreviewConfig: (environmentId, profileId, tunnelLoopback) =>
       invoke("preview_get_config", { environmentId, profileId, tunnelLoopback }),
-    onTunnelAccessRequest: (listener) => listen("desktop://preview-tunnel-access-request", (e) => listener((e && e.payload) || e)),
-    resolveTunnelAccess: (requestId, url) => invoke("preview_resolve_tunnel_access", { requestId, url }),
+    onTunnelAccessRequest: (listener) =>
+      listen("desktop://preview-tunnel-access-request", (e) => listener((e && e.payload) || e)),
+    resolveTunnelAccess: (requestId, url) =>
+      invoke("preview_resolve_tunnel_access", { requestId, url }),
     onMouseEvent: noop,
-    onPointerEvent: (listener) => listen("desktop://preview-pointer-event", (e) => listener((e && e.payload) || e)),
+    onPointerEvent: (listener) =>
+      listen("desktop://preview-pointer-event", (e) => listener((e && e.payload) || e)),
     onScrollEvent: noop,
-    onFindResult: (listener) => listen("desktop://preview-find-result", (e) => listener((e && e.payload) || e)),
-    onOpenLink: (listener) => listen("desktop://preview-open-link", (e) => listener((e && e.payload) || e)),
-    onRecordingInput: (listener) => listen("desktop://preview-recording-input", (e) => listener((e && e.payload) || e)),
-    onTabState: (listener) => listen("desktop://preview-tab-state", (e) => { const p = (e && e.payload) || e || {}; listener(p.tabId, p.state); }),
+    onFindResult: (listener) =>
+      listen("desktop://preview-find-result", (e) => listener((e && e.payload) || e)),
+    onOpenLink: (listener) =>
+      listen("desktop://preview-open-link", (e) => listener((e && e.payload) || e)),
+    onRecordingInput: (listener) =>
+      listen("desktop://preview-recording-input", (e) => listener((e && e.payload) || e)),
+    onTabState: (listener) =>
+      listen("desktop://preview-tab-state", (e) => {
+        const p = (e && e.payload) || e || {};
+        listener(p.tabId, p.state);
+      }),
     setAnnotationTheme: (theme) => invoke("preview_set_annotation_theme", { theme }),
-    setAnnotationSendEnabled: (tabId, enabled) => invoke("preview_set_annotation_send_enabled", { tabId, enabled }),
+    setAnnotationSendEnabled: (tabId, enabled) =>
+      invoke("preview_set_annotation_send_enabled", { tabId, enabled }),
     pickElement: (tabId, voice) => invoke("preview_pick_element", { tabId, voice }),
     cancelPickElement: (tabId) => invoke("preview_cancel_pick_element", { tabId }),
     captureScreenshot: (tabId) => invoke("preview_capture_screenshot", { tabId }),
@@ -157,14 +220,21 @@
     copyArtifact: (path) => invoke("preview_copy_artifact", { path }),
     startDisplayMediaCapture: (tabId) => invoke("preview_start_display_media_capture", { tabId }),
     stopDisplayMediaCapture: (tabId) => invoke("preview_stop_display_media_capture", { tabId }),
-    onAnnotationVoiceEvent: (listener) => listen("desktop://preview-annotation-voice-event", (e) => { const p = (e && e.payload) || e || {}; listener(p.tabId, p.value); }),
+    onAnnotationVoiceEvent: (listener) =>
+      listen("desktop://preview-annotation-voice-event", (e) => {
+        const p = (e && e.payload) || e || {};
+        listener(p.tabId, p.value);
+      }),
     startAnnotationVoice: (tabId) => invoke("preview_start_annotation_voice", { tabId }),
     stopAnnotationVoice: (tabId) => invoke("preview_stop_annotation_voice", { tabId }),
-    forwardPort: (environmentId, remotePort) => invoke("preview_forward_port", { environmentId, remotePort }),
-    stopPortForward: (environmentId, remotePort) => invoke("preview_stop_port_forward", { environmentId, remotePort }),
+    forwardPort: (environmentId, remotePort) =>
+      invoke("preview_forward_port", { environmentId, remotePort }),
+    stopPortForward: (environmentId, remotePort) =>
+      invoke("preview_stop_port_forward", { environmentId, remotePort }),
     listPortForwards: () => invoke("preview_list_port_forwards"),
     sharesLoopback: (environmentId) => invoke("preview_shares_loopback", { environmentId }),
-    onPortForwards: (listener) => listen("desktop://preview-port-forwards", (e) => listener((e && e.payload) || e)),
+    onPortForwards: (listener) =>
+      listen("desktop://preview-port-forwards", (e) => listener((e && e.payload) || e)),
     listBrowserImportSources: () => invoke("preview_list_browser_import_sources"),
     importBrowserCookies: (input) => invoke("preview_import_browser_cookies", { input }),
     pictureInPicture: {
@@ -172,16 +242,26 @@
       close: (tabId) => invoke("preview_picture_in_picture_close", { tabId }),
     },
     recording: {
-      onInput: (listener) => listen("desktop://preview-recording-input", (e) => listener((e && e.payload) || e)),
+      onInput: (listener) =>
+        listen("desktop://preview-recording-input", (e) => listener((e && e.payload) || e)),
       startScreencast: (tabId) => invoke("preview_recording_start", { tabId }),
       stopScreencast: (tabId) => invoke("preview_recording_stop", { tabId }),
       save: (tabId, mimeType, data) => invoke("preview_recording_save", { tabId, mimeType, data }),
     },
-    onStateChange: (listener) => listen("desktop://preview-tab-state", (e) => { const p = (e && e.payload) || e || {}; listener(p.tabId, p.state); }),
-    readArtifact: (artifactId, maxBytes) => invoke("preview_read_artifact", { artifactId, maxBytes }),
+    onStateChange: (listener) =>
+      listen("desktop://preview-tab-state", (e) => {
+        const p = (e && e.payload) || e || {};
+        listener(p.tabId, p.state);
+      }),
+    readArtifact: async (artifactId, maxBytes) =>
+      new Uint8Array(await invoke("preview_read_artifact", { artifactId, maxBytes })),
     copyArtifactToClipboard: (path) => invoke("preview_copy_artifact", { path }),
     annotationVoice: {
-      onEvent: (listener) => listen("desktop://preview-annotation-voice-event", (e) => { const p = (e && e.payload) || e || {}; listener(p.tabId, p.value); }),
+      onEvent: (listener) =>
+        listen("desktop://preview-annotation-voice-event", (e) => {
+          const p = (e && e.payload) || e || {};
+          listener(p.tabId, p.value);
+        }),
       update: (state) => invoke("preview_annotation_voice_update", { state }),
     },
     appleSpeech: {

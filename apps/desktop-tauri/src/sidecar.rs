@@ -135,6 +135,11 @@ fn http_request(
 }
 
 fn server_entry(app: &AppHandle) -> PathBuf {
+    let checkout_entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../server/dist/bin.mjs");
+    // The development build resolves external Node packages from the server workspace.
+    if cfg!(debug_assertions) && checkout_entry.is_file() {
+        return checkout_entry;
+    }
     if let Ok(dir) = app.path().resource_dir() {
         for relative in [
             PathBuf::from("apps/server/dist/bin.mjs"),
@@ -148,8 +153,7 @@ fn server_entry(app: &AppHandle) -> PathBuf {
             }
         }
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest.join("../server/dist/bin.mjs")
+    checkout_entry
 }
 
 fn wait_for_ready(port: u16, child: &mut Child) -> bool {

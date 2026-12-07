@@ -5,10 +5,10 @@ import * as NodeVM from "node:vm";
 
 const source = NodeFS.readFileSync(new URL("../src/bridge/init.js", import.meta.url), "utf8");
 
-function install(platform) {
+function install(platform, browserGlobals = {}) {
   const calls = [];
   const callbacks = new Map();
-  const window = {};
+  const window = { addEventListener() {}, removeEventListener() {} };
   const navigator = {
     userAgent: "Mozilla/5.0",
     platform,
@@ -25,6 +25,9 @@ function install(platform) {
   window.__TAURI_INTERNALS__ = {
     invoke(command, args) {
       calls.push([command, args]);
+      if (command === "preview_read_artifact") {
+        return Promise.resolve(Uint8Array.of(137, 80, 78, 71).buffer);
+      }
       return Promise.resolve(null);
     },
     transformCallback(handler) {
@@ -36,11 +39,67 @@ function install(platform) {
       callbacks.delete(id);
     },
   };
-  const sandbox = { window, navigator, document, console };
+  const sandbox = {
+    window,
+    navigator,
+    document,
+    console,
+    Event,
+    queueMicrotask,
+    ...browserGlobals,
+  };
   NodeVM.createContext(sandbox);
   NodeVM.runInContext(source, sandbox);
   return { bridge: window.desktopBridge, calls };
 }
+
+NodeTest.test("Tauri preview registers a custom element and reads PNG bytes", async () => {
+  const elements = new Map();
+  class Element extends EventTarget {
+    style = {};
+    isConnected = true;
+    offsetParent = {};
+    getAttribute() {
+      return null;
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 720, height: 500 };
+    }
+  }
+  const { bridge, calls } = install("Win32", {
+    HTMLElement: Element,
+    MutationObserver: class {
+      observe() {}
+    },
+    customElements: {
+      get: (name) => elements.get(name),
+      define: (name, element) => {
+        NodeAssert.ok(name.includes("-"));
+        elements.set(name, element);
+      },
+    },
+  });
+  const PreviewElement = elements.get("t3-preview-webview");
+  NodeAssert.ok(PreviewElement);
+  const preview = new PreviewElement();
+  preview.src = "http://127.0.0.1:3000";
+  preview.connectedCallback();
+  const id = preview.getWebContentsId();
+  await Promise.all([
+    bridge.preview.registerWebview("tab", id),
+    bridge.preview.registerWebview("tab", id),
+  ]);
+  const commands = calls.map(([command]) => command);
+  NodeAssert.equal(commands.filter((command) => command === "preview_register_webview").length, 1);
+  NodeAssert.ok(
+    commands.indexOf("preview_navigate_by_webcontents") >
+      commands.indexOf("preview_register_webview"),
+  );
+  NodeAssert.deepEqual(
+    Array.from(await bridge.preview.readArtifact("capture", 4)),
+    [137, 80, 78, 71],
+  );
+});
 
 NodeTest.test("init script exposes the Electron-shaped desktop bridge", () => {
   const { bridge } = install("Win32");

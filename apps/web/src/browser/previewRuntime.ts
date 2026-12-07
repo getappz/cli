@@ -20,6 +20,9 @@ import { environmentServerConfigsAtom } from "~/state/server";
 
 import { tunnelsEnvironmentLoopback } from "./browserTargetResolver";
 
+export const hasTauriPreview =
+  typeof customElements !== "undefined" && customElements.get("t3-preview-webview") !== undefined;
+
 /** Whether this desktop loads the environment's localhost itself: it is local, or its tunnel is on. */
 const desktopLoadsLoopbackAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get) => {
@@ -32,6 +35,10 @@ const desktopLoadsLoopbackAtom = Atom.family((environmentId: EnvironmentId) =>
 
 export function previewRuntimeFor(environmentId: EnvironmentId): PreviewRuntime | undefined {
   if (!readEnvironmentSupportsServerBrowser(environmentId)) return undefined;
+  // The Tauri sidecar does not have a server-to-desktop browser channel yet.
+  if (hasTauriPreview && environmentId === appAtomRegistry.get(primaryEnvironmentIdAtom)) {
+    return "desktop";
+  }
   // Without its tunnel, another environment's tabs stream from it, as on the web.
   if (
     isPreviewSupportedInRuntime() &&
@@ -76,6 +83,7 @@ export function rendersServerTabNatively(
 ): boolean {
   return (
     isElectron &&
+    !hasTauriPreview &&
     snapshot?.runtime === "server" &&
     !snapshot.headless &&
     primaryEnvironmentId !== null &&

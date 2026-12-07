@@ -1,0 +1,4 @@
+bin.name = "t3-project"
+args = ["project", "add", "workspace", "--title", "  Sample  ", "--track", "external"]
+status.code = 0
+fs.sandbox = true

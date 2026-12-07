@@ -198,8 +198,8 @@ fn run_with(
     Ok(())
 }
 
-pub fn standalone(path: &Path) -> Result<i64> {
-    run_with(path, i64::MAX, "setup", |_| Ok(()))?;
+pub fn standalone(path: &Path, report: impl Fn(Value) -> io::Result<()>) -> Result<i64> {
+    run_with(path, i64::MAX, "setup", report)?;
     Ok(recorded(path)?.last().map_or(0, |row| row.id))
 }
 

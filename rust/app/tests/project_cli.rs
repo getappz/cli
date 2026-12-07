@@ -180,6 +180,49 @@ fn ok(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 #[test]
+fn blank_project_arguments_use_the_node_error_stream() {
+    let home = tempdir().unwrap();
+    let workspace = home.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let path = workspace.to_str().unwrap();
+    ok(run(home.path(), &["add", path]));
+
+    for (args, diagnostic, frame) in [
+        (
+            &["add", " \u{feff}"][..],
+            "ProjectPathEmptyError: Project path cannot be empty.",
+            "at Object.handle",
+        ),
+        (
+            &["rename", " ", "New"],
+            "ProjectIdentifierEmptyError: Project identifier cannot be empty.",
+            "at projectRenameMutation",
+        ),
+        (
+            &["remove", " "],
+            "ProjectIdentifierEmptyError: Project identifier cannot be empty.",
+            "at projectRemoveMutation",
+        ),
+        (
+            &["rename", path, " "],
+            "ProjectTitleEmptyError: Project title cannot be empty.",
+            "at resolveProjectTitle",
+        ),
+    ] {
+        let output = run(home.path(), args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("] ERROR (#2): {diagnostic}\n")),
+            "{stdout}"
+        );
+        assert!(stdout.contains(frame), "{stdout}");
+    }
+    assert!(ok(run(home.path(), &["rename", path, "workspace"])).contains("already named"));
+}
+
+#[test]
 fn add_rename_restore_and_remove_use_original_events_and_receipts() {
     let home = tempdir().unwrap();
     let base = home.path();

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 mod deletion;
 mod folders;
+mod validation;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize)]
@@ -57,14 +58,6 @@ fn target_path(value: &str) -> Result<PathBuf> {
         normalized(&expand(value.trim()))
     }
 }
-fn title(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Err("Project title cannot be empty.".into())
-    } else {
-        Ok(trimmed.to_string())
-    }
-}
 fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
     let args: Vec<_> = args
         .iter()
@@ -94,7 +87,13 @@ fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
                     .ok_or_else(|| format!("Missing value for {flag}"))?;
                 match flag {
                     "--base-dir" => base = Some(v.to_string()),
-                    "--title" if command == "add" => name = Some(title(v)?),
+                    "--title" if command == "add" => {
+                        let trimmed = validation::trim(v);
+                        if trimmed.is_empty() {
+                            return Err("Project title cannot be empty.".into());
+                        }
+                        name = Some(trimmed.to_string());
+                    }
                     "--track" if command == "add" => {
                         if v.trim().is_empty() {
                             return Err("--track folder path cannot be empty.".into());
@@ -114,8 +113,8 @@ fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
     }
     let mutation = match (command, positional.as_slice()) {
         ("add", [raw]) => {
-            if raw.trim().is_empty() {
-                return Err("Project path cannot be empty.".into());
+            if validation::trim(raw).is_empty() {
+                return Err(validation::Blank::AddPath.into());
             }
             let root = target_path(raw)?;
             if !root.is_dir() {
@@ -129,16 +128,13 @@ fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
                 track,
             }
         }
-        ("rename" | "remove", [id, ..]) if id.trim().is_empty() => {
-            return Err("Project identifier cannot be empty.".into());
-        }
         ("rename", [id, t]) => Mutation::Rename {
-            identifier: id.trim().into(),
+            identifier: validation::identifier(id, validation::Blank::RenameId)?,
             path: target_path(id)?,
-            title: title(t)?,
+            title: validation::trim(t).into(),
         },
         ("remove", [id]) => Mutation::Remove {
-            identifier: id.trim().into(),
+            identifier: validation::identifier(id, validation::Blank::RemoveId)?,
             path: target_path(id)?,
             force,
         },
@@ -286,6 +282,9 @@ fn plan(db: &Connection, m: &Mutation) -> Result<Planned> {
                 .ok_or_else(|| format!("No active project found for '{identifier}'."))?;
             request["projectId"] = json!(r.id);
             if let Mutation::Rename { title, .. } = m {
+                if title.is_empty() {
+                    return Err(validation::Blank::RenameTitle.into());
+                }
                 if &r.title == title {
                     return Ok(Planned {
                         request: None,
@@ -579,7 +578,11 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("{e}");
+            if let Some(validation) = e.downcast_ref::<validation::Blank>() {
+                validation.print();
+            } else {
+                eprintln!("{e}");
+            }
             ExitCode::FAILURE
         }
     })

@@ -1,0 +1,40 @@
+{
+  "schema": "rust-anything-cases/1",
+  "original": {
+    "runtime": "node v26.10.0"
+  },
+  "cases": {
+    "project-add-empty-path": {
+      "digest": "e405327703ac5a6a2266ade14976167268a63198385f42e9e70ad872c103702b",
+      "wild": []
+    },
+    "project-add-tracked-folder": {
+      "digest": "0922e7ec415974fd9c83475ee15db2dfef00a6ea5d7177fc7bb10e643d2c85d0",
+      "wild": []
+    },
+    "project-remove": {
+      "digest": "d93c14bd8445bcbd11d5c0e7c901d4ac675740397b0db6f0918f3c1d53dc6a2b",
+      "wild": []
+    },
+    "project-remove-empty-id": {
+      "digest": "01b30f8d25e1905ea8d0da92623c7cd536ae930354fe36632e2204eec93d0088",
+      "wild": []
+    },
+    "project-rename": {
+      "digest": "5b10b18843e95d2d1358bb0d66546191cb4bbccc94490cee31bd96a2d46a9052",
+      "wild": []
+    },
+    "project-rename-empty-id": {
+      "digest": "a75f34fc60a14dc29ff410ed43cc8b1fdd12ef4751e35572d7fdb213c6397b5c",
+      "wild": []
+    },
+    "project-rename-empty-title": {
+      "digest": "b8d5536b359cacab872b6e5d9954e879814196341dd15585125e4ca48ad780cb",
+      "wild": []
+    },
+    "project-rename-same-title": {
+      "digest": "6c129bd815f7456a682c919f23710d973205c55c38e2d09614d3c449cd28ecd8",
+      "wild": []
+    }
+  }
+}

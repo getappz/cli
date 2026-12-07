@@ -1,0 +1,5 @@
+bin.name = "t3-project"
+args = ["project", "rename", "workspace", " "]
+env.add.T3_PROJECT_PARITY_SEED = "Sample"
+status.code = 1
+fs.sandbox = true

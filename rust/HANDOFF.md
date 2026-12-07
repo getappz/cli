@@ -128,13 +128,31 @@ Run on Windows against checkout `4df4e18dfe3feea3d2b2db0d6ebbd24e73e61470`. The 
 | --- | --- | --- |
 | Existing CLI corpus | 9/9 | 9/9, zero fallback |
 | Existing HTTP corpus | 24/24 | 24/24 through the HTTP relay, 6/24 fallback |
-| Fresh CLI recording with project validation | Eleven cases recorded | 9/11, zero fallback. Both additional cases exit 1 and reject the blank argument. The original writes timestamped errors and stack traces to stdout. Rust writes a concise message to stderr. The two reference recordings also contain generated wildcards, so they remain exploratory. |
+| Historical CLI recording with project validation | Eleven cases recorded | 9/11, zero fallback. The blank add path and remove identifier both exited 1. Node logged the error and stack to stdout while Rust used stderr. The recordings contained generated wildcards. |
 | Project mutations and local bearer | Existing Rust cases exercise the original receipt and event formats | 6/6 in `project_cli` |
 | Provider process and worktree behavior | Existing provider fixtures are the reference | 2/2 in `provider_threads`. Covers fixture-backed switching, browser-dispatched fork, retry after rejected merge-back, queue recovery, and Claude invalid-session recovery. |
 | Standalone server | Node reference WebSocket smoke passed | 1/1 in `standalone_serve`, using the packaged asset fixture without Node. The legacy `websocket.test.mjs --serve` harness stops first at its assertion that discovery was proxied. Standalone Rust serves discovery directly. |
 | Authenticated HTTP relay | Original WebSocket smoke passed its bound-client flow | The relay smoke reaches the DPoP bootstrap-token exchange and receives HTTP 401 instead of 200. Full authenticated relay parity remains open. |
 
 The original provider-switch fixture passed the queued Codex-to-Claude case. The two sibling merge-back fixtures and the leading-space project path passed on a targeted rerun with a 60-second test timeout. The original Windows worktree suite still has one baseline failure where its literal path comparison expects a slash and the implementation returns a backslash.
+
+The focused Windows [project CLI corpus](project-cli-parity/rust/app-cases/) records blank add paths, blank rename and remove identifiers, and blank rename titles. It also records adding a tracked folder, renaming a project, repeating the same rename, and removing a project. The capture harness creates a disposable home per invocation and seeds projects through the CLI under test. It sets `T3CODE_LOG_LEVEL=Warn` to keep migration INFO logs outside these cases. With the default log level, Node emits database migration progress on first use and Rust omits it. Other validation errors and terminal color output still need separate comparisons.
+
+Rust Anything 5.1.1 replay passed 8/8 on Node 26.10.0 and 8/8 on Rust with zero fallback. The pre-fix Rust binary matched the four successful cases and differed on stdout and stderr for the four rejections. The root CLI baseline still passed 9/9 with zero fallback. The obligations report counted eight inputs when run against the original project CLI source and the focused corpus together. Its detector did not identify the Effect CLI commands or flags, so the case replay supplies the behavior evidence.
+
+Run the project replay from the repository root after building `t3.exe`. Set `T3_CLI_PARITY_ORIGINAL` to the same revision's `apps/server/src/bin.ts` if the installed Node dependencies are in another checkout.
+
+```powershell
+$t3Cli = Join-Path $env:CARGO_TARGET_DIR 'debug/t3.exe'
+$projectCorpus = Join-Path $PWD 'rust/project-cli-parity'
+$projectHarness = Join-Path $PWD 'rust/app/tests/node_cli_parity.mjs'
+(Get-Content (Join-Path $projectCorpus 'rust/app-cases/rust-anything.json') -Raw | ConvertFrom-Json).recorded |
+  ForEach-Object {
+    rust-anything app replay $projectCorpus --case $_
+    if ($LASTEXITCODE) { throw "Node replay failed for $_" }
+  }
+rust-anything app replay $projectCorpus --build "node $projectHarness --project-capture $t3Cli"
+```
 
 To rerun the focused Rust gates, build both manifests in the handoff above, use the corresponding binaries with `app replay`, and run the existing fixture suites:
 

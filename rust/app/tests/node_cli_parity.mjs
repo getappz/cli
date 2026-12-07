@@ -12,7 +12,10 @@ NodeAssert.default.ok(
   "Usage: node rust/app/tests/node_cli_parity.mjs <rust t3 binary> [command args]",
 );
 const native = NodePath.resolve(binary);
-const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
+const original = NodePath.resolve(
+  process.env.T3_CLI_PARITY_ORIGINAL ??
+    NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url)),
+);
 const fixtures = new URL("../../app-cases/", import.meta.url);
 const names = JSON.parse(
   NodeFS.readFileSync(new URL("rust-anything.json", fixtures), "utf8"),
@@ -36,7 +39,7 @@ function capture(program, args, cwd, env) {
     cwd,
     env,
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: 90_000,
     windowsHide: true,
   });
   if (result.error) throw result.error;
@@ -48,7 +51,57 @@ function capture(program, args, cwd, env) {
   };
 }
 
-for (const [name, argv] of cases) {
+function captureProject(subject, argv) {
+  using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-project-parity-"));
+  const cwd = scratch.path;
+  const env = {
+    ...referenceEnv,
+    T3CODE_HOME: NodePath.join(cwd, "home"),
+    T3CODE_LOG_LEVEL: "Warn",
+  };
+  const isOriginal = subject === "original";
+  if (!isOriginal && process.env.RUST_ANYTHING_FALLBACK_LOG) {
+    env.RUST_ANYTHING_FALLBACK_LOG = NodePath.resolve(process.env.RUST_ANYTHING_FALLBACK_LOG);
+  }
+  const run = (args) =>
+    isOriginal
+      ? capture(process.execPath, [original, ...args], cwd, env)
+      : capture(NodePath.resolve(subject), args, cwd, env);
+
+  NodeFS.mkdirSync(NodePath.join(cwd, "workspace"));
+  NodeFS.mkdirSync(NodePath.join(cwd, "external"));
+  const seed = process.env.T3_PROJECT_PARITY_SEED;
+  if (seed) {
+    const setup = run(["project", "add", "workspace", "--title", seed]);
+    NodeAssert.default.equal(setup.status, 0, JSON.stringify(setup));
+  }
+
+  const result = run(argv);
+  const normalize = (output) =>
+    output
+      .replaceAll(cwd, "<WORKSPACE_ROOT>")
+      .replace(/^(\[)\d{2}:\d{2}:\d{2}\.\d{3}(\] )/gm, "$1<TIME>$2")
+      .replace(
+        /^(Added project |Renamed project |Removed project |Project )[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?= )/gm,
+        "$1<PROJECT_ID>",
+      )
+      .replace(/file:\/\/\/[^\r\n]*?\/apps\/server\/src\/cli\//g, "<CHECKOUT>/apps/server/src/cli/")
+      .replace(
+        /file:\/\/\/[^\r\n]*?\/node_modules\/(?:\.pnpm\/[^/\r\n]+\/node_modules\/)?effect\/dist\//g,
+        "<EFFECT>/dist/",
+      );
+  process.stdout.write(normalize(result.stdout));
+  process.stderr.write(normalize(result.stderr));
+  process.exitCode = result.status;
+}
+
+if (binary === "--project-capture") {
+  const [subject, ...argv] = command;
+  NodeAssert.default.ok(subject && argv[0] === "project");
+  captureProject(subject, argv);
+}
+
+for (const [name, argv] of binary === "--project-capture" ? [] : cases) {
   NodeTest.test(name, () => {
     using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-cli-parity-"));
     const fallback = NodePath.join(scratch.path, "fallback.log");

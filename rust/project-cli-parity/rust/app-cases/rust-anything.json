@@ -1,0 +1,21 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "t3-project",
+  "run": [
+    "node",
+    "../app/tests/node_cli_parity.mjs",
+    "--project-capture",
+    "original"
+  ],
+  "timeout_secs": 200,
+  "recorded": [
+    "project-add-empty-path",
+    "project-rename-empty-id",
+    "project-remove-empty-id",
+    "project-rename-empty-title",
+    "project-add-tracked-folder",
+    "project-rename",
+    "project-rename-same-title",
+    "project-remove"
+  ]
+}

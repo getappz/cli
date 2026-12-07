@@ -1,0 +1,8 @@
+{"name":"project-add-empty-path","args":["project","add"," "]}
+{"name":"project-rename-empty-id","args":["project","rename"," ","Fresh"]}
+{"name":"project-remove-empty-id","args":["project","remove"," "]}
+{"name":"project-rename-empty-title","args":["project","rename","workspace"," "],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}
+{"name":"project-add-tracked-folder","args":["project","add","workspace","--title","  Sample  ","--track","external"]}
+{"name":"project-rename","args":["project","rename","workspace","Renamed"],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}
+{"name":"project-rename-same-title","args":["project","rename","workspace","Sample"],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}
+{"name":"project-remove","args":["project","remove","workspace"],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}

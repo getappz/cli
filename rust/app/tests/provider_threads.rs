@@ -859,6 +859,35 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
              WHERE thread_id='browser-thread' AND role='assistant'", [], |row| row.get(0),
         ).unwrap();
         assert_eq!(response, "Codex response");
+        let settle = json!({"type":"thread.settle","commandId":"browser-settle","threadId":"browser-thread"});
+        let mut stale = settle.clone();
+        stale["commandId"] = "browser-settle-stale".into();
+        stale["expectedLatestRunId"] = "different-run".into();
+        let rejected = rpc("settle-stale", "orchestration.dispatchCommand", &stale);
+        assert_eq!(rejected["cause"][0]["error"]["message"], "The thread received another run before settlement");
+        let settled = rpc("settle", "orchestration.dispatchCommand", &settle);
+        assert_eq!(settled["_tag"], "Success", "{}", settled["cause"]);
+        assert_eq!(settled, rpc("settle-retry", "orchestration.dispatchCommand", &settle));
+        let read_thread = || {
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id='browser-thread'",
+                [], |row| row.get(0),
+            ).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        assert_eq!(read_thread()["settledOverride"], "settled");
+        assert!(read_thread()["settledAt"].is_string());
+        let event: String = db.query_row(
+            "SELECT event_type FROM orchestration_events WHERE sequence=?1",
+            [settled["value"]["sequence"].as_i64().unwrap()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(event, "thread.settled");
+        let unsettled = rpc("unsettle", "orchestration.dispatchCommand", &json!({
+            "type":"thread.unsettle","commandId":"browser-unsettle","threadId":"browser-thread","reason":"user"
+        }));
+        assert_eq!(unsettled["_tag"], "Success", "{}", unsettled["cause"]);
+        assert_eq!(read_thread()["settledOverride"], "active");
+        assert!(read_thread()["settledAt"].is_null());
         let sent = rpc("4", "orchestration.dispatchCommand", &browser_follow_up);
         assert_eq!(sent["_tag"], "Success", "{}", sent["cause"]);
         assert!(sent["value"]["sequence"].as_i64().unwrap() > result["sequence"].as_i64().unwrap());

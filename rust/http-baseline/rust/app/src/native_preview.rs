@@ -1,3 +1,5 @@
+mod obscura;
+
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -31,25 +33,36 @@ use uuid::Uuid;
 use crate::original::{self, Original};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Cdp = Connection<CdpJsonEventMessage>;
+enum Cdp {
+    Webview(Connection<CdpJsonEventMessage>),
+    Obscura(obscura::Client),
+}
 const LIMIT: usize = 4 * 1024 * 1024;
 const BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 pub(crate) struct NativePreview {
-    port: u16,
+    port: Option<u16>,
+    obscura: Option<obscura::Backend>,
     artifacts: PathBuf,
     original: Original,
 }
 
 impl NativePreview {
     pub(crate) fn configured(original: Original) -> Option<Self> {
-        let port = std::env::var("T3_NATIVE_PREVIEW_PORT").ok()?.parse().ok()?;
+        let port = std::env::var("T3_NATIVE_PREVIEW_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let obscura = obscura::Backend::configured();
+        if port.is_none() && obscura.is_none() {
+            return None;
+        }
         let artifacts = PathBuf::from(std::env::var_os("T3CODE_HOME")?)
             .join("userdata")
             .join("browser-artifacts");
         Some(Self {
             port,
+            obscura,
             artifacts,
             original,
         })
@@ -184,6 +197,14 @@ pub(crate) async fn route(
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return next.run(fallback()).await;
     };
+    if let Some(backend) = &state.obscura {
+        if let Some(response) = backend.route(&state, &parts, &msg).await {
+            return response;
+        }
+    }
+    let Some(port) = state.port else {
+        return next.run(fallback()).await;
+    };
     let Some(operation) = operation(&msg) else {
         return next.run(fallback()).await;
     };
@@ -206,8 +227,13 @@ pub(crate) async fn route(
     }
 
     let gate = Uuid::new_v4().simple().to_string();
-    let endpoint = format!("ws://127.0.0.1:{}/{gate}", state.port);
-    let mut cdp = match tokio::time::timeout(Duration::from_secs(1), Cdp::connect(endpoint)).await {
+    let endpoint = format!("ws://127.0.0.1:{port}/{gate}");
+    let mut cdp = match tokio::time::timeout(
+        Duration::from_secs(1),
+        Connection::<CdpJsonEventMessage>::connect(endpoint),
+    )
+    .await
+    {
         Ok(Ok(cdp)) => cdp,
         _ => return next.run(fallback()).await,
     };
@@ -229,7 +255,11 @@ pub(crate) async fn route(
         return next.run(fallback()).await;
     }
     let answer = {
-        let work = tokio::time::timeout(BUDGET, operate(cdp, &operation, &state.artifacts));
+        let operation_ref = &operation;
+        let artifacts = &state.artifacts;
+        let work = tokio::time::timeout(BUDGET, async move {
+            operate(&mut Cdp::Webview(cdp), operation_ref, artifacts).await
+        });
         tokio::pin!(work);
         tokio::select! {
             biased;
@@ -323,6 +353,10 @@ fn tool_error(id: &Value, message: &str) -> Response {
 }
 
 async fn execute<T: Command>(cdp: &mut Cdp, command: T) -> Result<T::Response> {
+    let cdp = match cdp {
+        Cdp::Webview(cdp) => cdp,
+        Cdp::Obscura(cdp) => return cdp.execute(command).await,
+    };
     let id = cdp.submit_command(command.identifier(), None, serde_json::to_value(command)?)?;
     while let Some(message) = cdp.next().await {
         if let Message::Response(reply) = message? {
@@ -341,29 +375,26 @@ async fn execute<T: Command>(cdp: &mut Cdp, command: T) -> Result<T::Response> {
 }
 
 async fn evaluate(cdp: &mut Cdp, expression: impl Into<String>) -> Result<Value> {
-    let frame = execute(cdp, GetFrameTreeParams::default())
-        .await?
-        .frame_tree
-        .frame
-        .id;
-    let world = execute(
-        cdp,
-        CreateIsolatedWorldParams::builder()
-            .frame_id(frame)
-            .world_name("t3-native-preview")
-            .build()?,
-    )
-    .await?;
-
-    let reply = execute(
-        cdp,
-        EvaluateParams::builder()
-            .expression(expression.into())
-            .context_id(world.execution_context_id)
-            .return_by_value(true)
-            .build()?,
-    )
-    .await?;
+    let mut request = EvaluateParams::builder()
+        .expression(expression.into())
+        .return_by_value(true);
+    if matches!(cdp, Cdp::Webview(_)) {
+        let frame = execute(cdp, GetFrameTreeParams::default())
+            .await?
+            .frame_tree
+            .frame
+            .id;
+        let world = execute(
+            cdp,
+            CreateIsolatedWorldParams::builder()
+                .frame_id(frame)
+                .world_name("t3-native-preview")
+                .build()?,
+        )
+        .await?;
+        request = request.context_id(world.execution_context_id);
+    }
+    let reply = execute(cdp, request.build()?).await?;
     if reply.exception_details.is_some() {
         return Err("Unable to evaluate the native Preview page.".into());
     }
@@ -379,23 +410,28 @@ const METADATA: &str = r#"(() => ({
 }))()"#;
 
 async fn operate(
-    mut cdp: Cdp,
+    cdp: &mut Cdp,
     operation: &Operation<'_>,
     artifacts: &std::path::Path,
 ) -> Result<Option<Value>> {
     match operation {
         Operation::Navigate { url, dom_ready } => {
-            let previous = evaluate(&mut cdp, "performance.timeOrigin").await?;
-            let reply = execute(&mut cdp, NavigateParams::new(*url)).await?;
+            let obscura = matches!(cdp, Cdp::Obscura(_));
+            let previous = if obscura {
+                Value::Null
+            } else {
+                evaluate(cdp, "performance.timeOrigin").await?
+            };
+            let reply = execute(cdp, NavigateParams::new(*url)).await?;
             if reply.is_download == Some(true) {
                 return Err("The navigation started a download.".into());
             }
             if let Some(error) = reply.error_text {
                 return Err(error.into());
             }
-            loop {
+            while !obscura {
                 if let Ok(state) =
-                    evaluate(&mut cdp, "[performance.timeOrigin, document.readyState]").await
+                    evaluate(cdp, "[performance.timeOrigin, document.readyState]").await
                 {
                     if (reply.loader_id.is_none() || state[0] != previous)
                         && (state[1] == "complete" || (*dom_ready && state[1] == "interactive"))
@@ -414,7 +450,7 @@ async fn operate(
             {
                 let css = css.strip_prefix("css=").unwrap_or(css);
                 let css = serde_json::to_string(css)?;
-                let point = evaluate(&mut cdp, format!(r#"(() => {{
+                let point = evaluate(cdp, format!(r#"(() => {{
                     const elements = document.querySelectorAll({css});
                     if (elements.length !== 1) return null;
                     const e = elements[0];
@@ -451,19 +487,22 @@ async fn operate(
                     command.button = Some(button.clone());
                     command.click_count = Some(args["clickCount"].as_i64().unwrap_or(1));
                 }
-                execute(&mut cdp, command).await?;
+                execute(cdp, command).await?;
             }
             Ok(Some(json!({})))
         }
         Operation::Snapshot { save } => {
-            let before = evaluate(&mut cdp, METADATA).await?;
+            if let Cdp::Obscura(client) = cdp {
+                return client.snapshot(*save, artifacts).await.map(Some);
+            }
+            let before = evaluate(cdp, METADATA).await?;
             if before["protected"] != false
                 || !safe_url(&before["url"])
-                || complex_document(&mut cdp).await?
+                || complex_document(cdp).await?
             {
                 return Ok(None);
             }
-            let tree = execute(&mut cdp, GetFullAxTreeParams::default()).await?;
+            let tree = execute(cdp, GetFullAxTreeParams::default()).await?;
             let mut access = String::new();
             for node in tree.nodes.into_iter().filter(|node| !node.ignored) {
                 let Some(Value::String(role)) = node.role.and_then(|role| role.value) else {
@@ -485,12 +524,12 @@ async fn operate(
                 }
                 access.push('\n');
             }
-            let after = evaluate(&mut cdp, METADATA).await?;
-            if before != after || after["protected"] != false || complex_document(&mut cdp).await? {
+            let after = evaluate(cdp, METADATA).await?;
+            if before != after || after["protected"] != false || complex_document(cdp).await? {
                 return Ok(None);
             }
             let png = execute(
-                &mut cdp,
+                cdp,
                 CaptureScreenshotParams::builder()
                     .format(CaptureScreenshotFormat::Png)
                     .build(),

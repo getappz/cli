@@ -3694,6 +3694,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
 ]

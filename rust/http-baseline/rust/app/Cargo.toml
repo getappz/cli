@@ -10,9 +10,16 @@ name = "t3-migration-baseline"
 path = "src/main.rs"
 
 [features]
-native-preview = ["dep:chromiumoxide", "dep:uuid", "tokio/fs"]
+native-preview = [
+  "dep:chromiumoxide",
+  "dep:uuid",
+  "dep:tokio-tungstenite",
+  "tokio/fs",
+  "tokio/process",
+]
 
 [dependencies]
+tokio-tungstenite = { version = "0.28", optional = true }
 chromiumoxide = { version = "=0.9.1", default-features = false, optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 async-compression = { version = "0.4", default-features = false, features = [

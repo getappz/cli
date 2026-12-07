@@ -70,6 +70,111 @@ use std::{
 };
 
 #[test]
+fn design_forms_send_relative_paths_and_explicit_turn_opt_in() {
+    let select = parse_form(b"operation=designSelect&projectId=p&designFile=docs%2FDESIGN.md&tokensFile=&componentsFile=docs%2Fcomponents.md").unwrap();
+    assert_eq!(
+        design_payload(&select).unwrap(),
+        json!({
+            "projectId":"p","action":"select",
+            "selection":{"designFile":"docs/DESIGN.md","componentsFile":"docs/components.md"}
+        })
+    );
+    let import = parse_form(b"operation=designImport&projectId=p&sourceFile=export.json").unwrap();
+    assert_eq!(
+        design_payload(&import).unwrap(),
+        json!({"projectId":"p","action":"import","sourceFile":"export.json"})
+    );
+    let send = parse_form(b"threadId=thread&text=Use+the+existing+button&key=example").unwrap();
+    let turn = design_turn_payload(&send).unwrap();
+    assert_eq!(turn["threadId"], "thread");
+    assert_eq!(turn["design"], true);
+    assert_eq!(turn["text"], "Use the existing button");
+}
+
+#[test]
+fn preview_accepts_only_the_chosen_loopback_origin() {
+    let url = preview_url("http://localhost:5173/screen", 3773).unwrap();
+    assert!(preview_url("http://localhost:5173/other", 3773).is_ok());
+    assert!(preview_navigation(
+        &url,
+        &Url::parse("http://localhost:5173/other").unwrap()
+    ));
+    for blocked in [
+        "http://localhost:3773/",
+        "http://localhost/",
+        "http://localhost:5174/",
+        "http://user:pass@localhost:5173/",
+        "http://localhost.example.org:5173/",
+        "https://app.t3.codes/",
+        "t3-projects://localhost/",
+        "file:///C:/Users/test",
+    ] {
+        assert!(
+            !preview_navigation(&url, &Url::parse(blocked).unwrap()),
+            "{blocked}"
+        );
+    }
+    for blocked in [
+        "http://127.0.0.1:3773/",
+        "http://localhost/",
+        "https://app.t3.codes/",
+    ] {
+        assert!(preview_url(blocked, 3773).is_err(), "{blocked}");
+    }
+}
+
+#[test]
+fn design_view_scopes_controls_to_a_project_thread_and_current_session() {
+    let project = json!({"id":"home","title":"Project"});
+    let shell = json!({"threads":[
+        {"id":"thread","projectId":"home","title":"Screen"},
+        {"id":"foreign","projectId":"other","title":"Other project thread"}
+    ]});
+    let selection = json!({"designFile":"docs/<rules>.md","tokensFile":"tokens.css"});
+    let mut html = String::new();
+    render_design(
+        &mut html,
+        &project,
+        &shell,
+        "thread",
+        "csrf",
+        Ok(&selection),
+    );
+    assert!(html.contains("docs/&lt;rules&gt;.md"));
+    assert!(html.contains("Send design request"));
+    assert!(html.contains("Close preview"));
+    assert!(!html.contains("Other project thread"));
+
+    html.clear();
+    render_design(
+        &mut html,
+        &project,
+        &shell,
+        "foreign",
+        "csrf",
+        Ok(&selection),
+    );
+    assert!(!html.contains("Send design request"));
+    html.clear();
+    render_design(
+        &mut html,
+        &project,
+        &shell,
+        "thread",
+        "csrf",
+        Err(DESIGN_UNAVAILABLE),
+    );
+    assert!(html.contains(DESIGN_UNAVAILABLE));
+    assert!(!html.contains("designSelect"));
+
+    let session = Session::new();
+    let old = session.form_key("old-token");
+    assert_eq!(old, session.form_key("old-token"));
+    assert_ne!(old, session.form_key("new-token"));
+    assert!(!old.contains("old-token"));
+}
+
+#[test]
 fn forms_pin_project_revision_and_only_send_allowed_fields() {
     let fields = parse_form(b"operation=launch&projectId=project-a&revision=3&taskId=task-1&provider=codex&model=fixture-model&key=approved-1&csrf=value").unwrap();
     assert_eq!(
@@ -218,6 +323,12 @@ fn older_sidecar_is_reported_without_rendering_the_bearer() {
                 r#"{"projects":[{"id":"p","title":"Older"}]}"#,
             ),
             ("POST /api/projects/coordinate", "404 Not Found", ""),
+            (
+                "GET /api/orchestration/shell",
+                "200 OK",
+                r#"{"projects":[{"id":"p","title":"Older"}]}"#,
+            ),
+            ("POST /api/projects/design", "404 Not Found", ""),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -248,6 +359,11 @@ fn older_sidecar_is_reported_without_rendering_the_bearer() {
                     serde_json::from_slice::<Value>(&request).unwrap(),
                     json!({"operation":"overview","projectId":"p"})
                 );
+            } else if endpoint == "POST /api/projects/design" {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request).unwrap(),
+                    json!({"action":"status","projectId":"p"})
+                );
             }
             write!(
                 stream,
@@ -271,6 +387,10 @@ fn older_sidecar_is_reported_without_rendering_the_bearer() {
     let html = render_page(&runtime, "p", "form-key", None);
     assert!(html.contains("sidecar does not support project coordination"));
     assert!(!html.contains("test-token"));
+    let html = design_page(&runtime, "p", "", "form-key", None);
+    assert!(html.contains(DESIGN_UNAVAILABLE));
+    assert!(!html.contains("test-token"));
+    assert!(!html.contains("designSelect"));
     fixture.join().unwrap();
 }
 

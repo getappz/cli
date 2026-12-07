@@ -40,6 +40,7 @@ export function McpSignInAction({
   providerThreadId,
   server,
   noticeAt,
+  recordedSignIn,
 }: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -47,13 +48,20 @@ export function McpSignInAction({
   readonly server: string;
   /** When the environment raised the notice, in epoch milliseconds. */
   readonly noticeAt: number;
+  readonly recordedSignIn: boolean;
 }) {
   const gt = useGT();
   const formId = useId();
   const allowed = useAtomValue(threadEnvironment.mcpSignInStart.permissionAtom(environmentId));
-  const signedIn = useAtomValue(
-    threadEnvironment.mcpSignedInAtom(environmentId, { threadId, server, noticeAt }),
+  const recentSignIn = useAtomValue(
+    threadEnvironment.mcpSignedInAtom(environmentId, {
+      threadId,
+      providerThreadId,
+      server,
+      noticeAt,
+    }),
   );
+  const signedIn = recordedSignIn || recentSignIn;
   const start = useAtomCommand(threadEnvironment.mcpSignInStart, { reportFailure: false });
   const complete = useAtomCommand(threadEnvironment.mcpSignInComplete, { reportFailure: false });
   const { copyToClipboard, isCopied } = useCopyToClipboard();

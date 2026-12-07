@@ -254,6 +254,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Option
         prompt,
         resume: if compact || automatic || switching || !transfers.is_empty() { None } else { resume.clone() },
         images,
+        delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
     };
     if compact || automatic || switching || !transfers.is_empty() {
         // Keep the original session until the replacement and its run commit together.

@@ -3,7 +3,7 @@ name = "t3-desktop-tauri"
 version = "0.1.13"
 description = "Tauri shell for T3 Code, reusing the Electron app's web frontend"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 publish = false
 
 [lib]

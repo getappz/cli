@@ -12,7 +12,6 @@ path = "src/main.rs"
 [features]
 native-preview = [
   "dep:chromiumoxide",
-  "dep:uuid",
   "dep:tokio-tungstenite",
   "tokio/fs",
   "tokio/process",
@@ -21,7 +20,7 @@ native-preview = [
 [dependencies]
 tokio-tungstenite = { version = "0.28", optional = true }
 chromiumoxide = { version = "=0.9.1", default-features = false, optional = true }
-uuid = { version = "1", features = ["v4"], optional = true }
+uuid = { version = "1", features = ["v4"] }
 async-compression = { version = "0.4", default-features = false, features = [
   "brotli",
   "gzip",
@@ -43,6 +42,8 @@ sha1 = "0.10"
 socket2 = "0.6"
 url = "2"
 tempfile = "3"
+rusqlite = { version = "0.42", features = ["bundled"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tokio = { version = "1", features = [
   "fs",
   "io-util",
@@ -54,5 +55,8 @@ tokio = { version = "1", features = [
   "sync",
   "time",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [workspace]

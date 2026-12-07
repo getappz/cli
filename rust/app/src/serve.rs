@@ -362,7 +362,8 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         let shell_snapshot = request.method() == Method::GET && path == "/api/orchestration/shell";
         let thread_snapshot = (request.method() == Method::GET)
             .then(|| thread_detail::http_route(path)).flatten();
-        if local && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some()) {
+        let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
+        if local && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -452,7 +453,7 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
-            if shell_snapshot || thread_snapshot.is_some() {
+            if shell_snapshot || thread_snapshot.is_some() || delivered_files {
                 let deny = rejection(&request);
                 let Some(token) = token else { return deny };
                 let query = request.uri().query().unwrap_or_default().to_owned();
@@ -466,6 +467,12 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                     }
                     let snapshot = match thread_snapshot {
                         Some((id, view)) => thread_detail::http_snapshot(a.dir(), &id, view, &query),
+                        None if delivered_files => {
+                            let thread = url::form_urlencoded::parse(query.as_bytes())
+                                .find_map(|(key, value)| (key == "threadId" && !value.is_empty() && value.len() <= 512).then_some(value))
+                                .ok_or(StatusCode::BAD_REQUEST)?;
+                            attachments::delivery::list(&a, sid, &thread).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                        }
                         None => shell::snapshot(a.dir(), false).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
                     };
                     if !a.has_scope(sid, "orchestration:read") {
@@ -630,12 +637,14 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
 fn assets() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     [
-        exe.parent()?.join("client"),
-        exe.parent()?.join("dist/client"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/server/dist/client"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"),
+        env::var_os("T3CODE_DESKTOP_CLIENT_DIR").filter(|path| !path.is_empty()).map(PathBuf::from),
+        Some(exe.parent()?.join("client")),
+        Some(exe.parent()?.join("dist/client")),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/server/dist/client")),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist")),
     ]
     .into_iter()
+    .flatten()
     .find_map(|p| {
         p.join("index.html")
             .is_file()

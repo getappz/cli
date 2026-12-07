@@ -42,7 +42,33 @@ enum Command<'a> {
 }
 
 pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
-    let command = Command::deserialize(input)?;
+    dispatch_command(dir, input, Command::deserialize(input)?, None, authorized)
+}
+
+pub(super) fn resume_after_rebase_abort(
+    dir: &Path,
+    input: &Value,
+    command_id: &str,
+    thread_id: &str,
+    stopped_run: &str,
+    authorized: impl Fn() -> bool,
+) -> Result<Value> {
+    dispatch_command(
+        dir,
+        input,
+        Command::Resume { command_id, thread_id },
+        Some(stopped_run),
+        authorized,
+    )
+}
+
+fn dispatch_command(
+    dir: &Path,
+    input: &Value,
+    command: Command<'_>,
+    stopped_rebase: Option<&str>,
+    authorized: impl Fn() -> bool,
+) -> Result<Value> {
     let (command_id, thread_id) = match command {
         Command::Interrupt {
             command_id,
@@ -114,7 +140,21 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             projection::status(&tx, run_id, "interrupted", &at)?;
             hold_queue.then_some(true)
         }
-        Command::Resume { .. } => Some(false),
+        Command::Resume { .. } => {
+            // Composer Resume can target the interrupted turn. Release its queue without replaying it.
+            if let Some(run_id) = stopped_rebase {
+                let stopped: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_provider_jobs
+                     WHERE thread_id=?1 AND run_id=?2 AND state='interrupted' AND error=?3)",
+                    params![thread_id, run_id, worker::REBASE_ABORT_NOTICE],
+                    |row| row.get(0),
+                )?;
+                if !stopped {
+                    return Err("Only the queue can be resumed after an aborted rebase.".into());
+                }
+            }
+            Some(false)
+        }
         Command::Start { run_id, .. } => {
             let can_start: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_provider_jobs AS job
@@ -160,7 +200,16 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         }
     };
     if let Some(hold) = hold {
-        let updates = tx.prepare(
+        set_queue_held(&tx, thread_id, hold, &at)?;
+    }
+    if let Command::Start { run_id, .. } = command {
+        projection::status(&tx, run_id, "preparing", &at)?;
+    }
+    commit(tx, thread_id, &key, input)
+}
+
+pub(super) fn set_queue_held(tx: &Transaction, thread_id: &str, hold: bool, at: &str) -> Result<()> {
+    let updates = tx.prepare(
             "UPDATE orchestration_v2_projection_runs AS run
              SET payload_json=json_set(payload_json,'$.queueHeld',json(?2))
              WHERE thread_id=?1 AND status='queued'
@@ -169,21 +218,17 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
              RETURNING run_id,payload_json",
         )?.query_map(params![thread_id, if hold { "true" } else { "false" }, hold], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (run_id, payload) in updates {
-            projection::event(
-                &tx,
-                thread_id,
-                Some(&run_id),
-                "run.updated",
-                &serde_json::from_str(&payload)?,
-                &at,
-            )?;
-        }
+    for (run_id, payload) in updates {
+        projection::event(
+            tx,
+            thread_id,
+            Some(&run_id),
+            "run.updated",
+            &serde_json::from_str(&payload)?,
+            at,
+        )?;
     }
-    if let Command::Start { run_id, .. } = command {
-        projection::status(&tx, run_id, "preparing", &at)?;
-    }
-    commit(tx, thread_id, &key, input)
+    Ok(())
 }
 
 pub(super) fn commit(tx: Transaction, thread_id: &str, key: &str, input: &Value) -> Result<Value> {

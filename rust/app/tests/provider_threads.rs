@@ -103,8 +103,48 @@ fn original_turn_resumes_after_resolving_a_rebase_conflict() {
             drop(running_server.take());
         }
         if scenario == "abort" {
+            let enqueue = || {
+                let response: Value = serde_json::from_str(&command(&home, search, &[
+                    "thread", "send", tid, "fixture continuation", "--json",
+                ])).unwrap();
+                response["runId"].as_str().unwrap().to_owned()
+            };
+            let queued = enqueue();
             git(&worktree, &["rebase", "--abort"]);
             wait(&db, rid, "interrupted");
+            let assert_held = |run_id: &str| {
+                let state: (String, Option<bool>) = db.query_row(
+                    "SELECT status,json_extract(payload_json,'$.queueHeld')
+                     FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                    [run_id], |row| Ok((row.get(0)?, row.get(1)?))
+                ).unwrap();
+                assert_eq!(state, ("queued".into(), Some(true)));
+            };
+            assert_held(&queued);
+            let later = enqueue();
+            assert_held(&later);
+            assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+
+            // Integrate the base while the queue is held, then send the composer's Resume command.
+            git(&worktree, &["rebase", "-X", "theirs", "FETCH_HEAD"]);
+            resume_rebase_test_queue(&home, search, tid, rid);
+            wait(&db, &queued, "completed");
+            wait(&db, &later, "completed");
+            wait(&db, rid, "interrupted");
+            let starts = db.prepare(
+                "SELECT json_extract(payload_json,'$.id') FROM orchestration_events
+                 WHERE stream_id=?1 AND event_type='run.updated'
+                   AND json_extract(payload_json,'$.status')='running'
+                   AND json_extract(payload_json,'$.id') IN (?2,?3)
+                 ORDER BY sequence"
+            ).unwrap().query_map(params![tid, queued, later], |row| row.get::<_, String>(0))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(starts, [queued, later]);
+            let replayed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id='resume-marker')",
+                [], |row| row.get(0)
+            ).unwrap();
+            assert!(!replayed);
         } else {
             fs::write(worktree.join("workspace"), "resolved\n").unwrap();
             git(&worktree, &["add", "workspace"]);
@@ -120,6 +160,42 @@ fn original_turn_resumes_after_resolving_a_rebase_conflict() {
         ).unwrap();
         assert_eq!(replies, i64::from(scenario != "abort"));
     }
+}
+
+fn resume_rebase_test_queue(home: &Path, search: &Path, thread: &str, stopped_run: &str) {
+    use tungstenite::{Message, connect, stream::MaybeTlsStream};
+
+    let runtime: Value = serde_json::from_slice(
+        &fs::read(home.join("userdata/server-runtime.json")).unwrap(),
+    ).unwrap();
+    let port = runtime["port"].as_u64().unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let token = command(home, search, &["pair", "--scope", "orchestration:read", "--scope", "orchestration:operate"]);
+    let credential = token.lines().find_map(|line| line.strip_prefix("Token: ")).unwrap();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let redeemed = agent.post(&format!("{origin}/api/auth/browser-session"))
+        .set("Content-Type", "application/json")
+        .send_string(&json!({"credential":credential}).to_string()).unwrap();
+    let cookie = redeemed.header("Set-Cookie").unwrap().split(';').next().unwrap();
+    let ticket: Value = serde_json::from_str(&agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc"))
+        .set("Cookie", cookie).call().unwrap().into_string().unwrap()).unwrap();
+    let (mut ws, _) = connect(format!(
+        "ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}",
+        ticket["ticket"].as_str().unwrap()
+    )).unwrap();
+    if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    }
+    ws.send(Message::Text(json!({
+        "_tag":"Request", "id":"resume-after-abort", "tag":"orchestration.dispatchCommand",
+        "payload":{"type":"message.dispatch", "commandId":"resume-after-abort", "threadId":thread,
+            "messageId":"resume-marker", "createdBy":"user", "creationSource":"web",
+            "text":"Continue from where you left off.", "attachments":[],
+            "manualContinuationOfRunId":stopped_run, "dispatchMode":{"type":"start_immediately"}},
+        "headers":[]
+    }).to_string().into())).unwrap();
+    let response: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(response["exit"]["_tag"], "Success", "{response}");
 }
 
 fn text_pdf() -> Vec<u8> {

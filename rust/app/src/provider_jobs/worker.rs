@@ -2,6 +2,8 @@ use super::*;
 use std::{sync::OnceLock, time::Instant};
 use worktree_freshness::{RebaseProgress, RebaseWait};
 
+pub(super) const REBASE_ABORT_NOTICE: &str = "The rebase ended without integrating the fetched base. The pending turn was stopped. Any remaining messages are held until you resume the queue.";
+
 const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_threads(thread_id TEXT PRIMARY KEY,native_session TEXT);
  CREATE TABLE IF NOT EXISTS native_provider_owner(thread_id TEXT PRIMARY KEY,instance TEXT NOT NULL);
@@ -134,7 +136,7 @@ fn check_rebases(dir: &Path) -> Result<()> {
     let mut db = open(dir)?;
     let waits = db
         .prepare(
-            "SELECT w.run_id,w.details,json_extract(t.payload_json,'$.worktreePath')
+            "SELECT w.run_id,w.details,j.thread_id,json_extract(t.payload_json,'$.worktreePath')
              FROM native_provider_rebase_waits w
              JOIN native_provider_jobs j ON j.run_id=w.run_id AND j.state='queued'
              JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id",
@@ -143,11 +145,12 @@ fn check_rebases(dir: &Path) -> Result<()> {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (rid, details, current_path) in waits {
+    for (rid, details, thread_id, current_path) in waits {
         let waiting: RebaseWait = serde_json::from_str(&details)?;
         let progress = if current_path.as_deref().map(Path::new) != Some(waiting.worktree.as_path()) {
             RebaseProgress::Aborted
@@ -166,15 +169,15 @@ fn check_rebases(dir: &Path) -> Result<()> {
             params![rid, details],
         )?;
         if removed == 1 && matches!(progress, RebaseProgress::Aborted) {
-            let message = "The rebase ended without integrating the fetched base in the thread worktree. The pending turn was stopped.";
             let changed = tx.execute(
                 "UPDATE native_provider_jobs SET state='interrupted',error=?2 WHERE run_id=?1 AND state='queued'",
-                params![rid, message],
+                params![rid, REBASE_ABORT_NOTICE],
             )?;
             if changed == 1 {
                 let at = now();
                 projection::status(&tx, &rid, "interrupted", &at)?;
-                notice(&tx, &rid, message, &at)?;
+                control::set_queue_held(&tx, &thread_id, true, &at)?;
+                notice(&tx, &rid, REBASE_ABORT_NOTICE, &at)?;
             }
         }
         tx.commit()?;

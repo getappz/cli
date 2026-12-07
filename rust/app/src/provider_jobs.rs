@@ -220,6 +220,7 @@ pub(crate) fn dispatch_browser_command(
         model_selection: Option<Value>,
         delivery_intent: Option<String>,
         dispatch_mode: Value,
+        manual_continuation_of_run_id: Option<String>,
     }
 
     let command: Dispatch = serde_json::from_value(input.clone())?;
@@ -243,6 +244,14 @@ pub(crate) fn dispatch_browser_command(
     } else {
         return Err("Only starting a turn or queueing a message is supported".into());
     };
+    if let Some(stopped_run) = &command.manual_continuation_of_run_id {
+        if mode != "auto" || !command.attachments.is_empty() {
+            return Err("Resume the queue without attachments after an aborted rebase.".into());
+        }
+        return control::resume_after_rebase_abort(
+            dir, input, &command.command_id, &command.thread_id, stopped_run, authorized,
+        );
+    }
     let browser = BrowserIds {
         thread: None,
         message: Some(&command.message_id),

@@ -127,7 +127,16 @@ pub(super) fn create_run(
 ) -> Result<()> {
     let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_runs WHERE thread_id=?1",[tid],|r|r.get(0))?;
     let root = format!("node:{rid}");
-    let run = json!({"id":rid,"threadId":tid,"ordinal":ordinal,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"providerThreadId":null,"userMessageId":msg,"rootNodeId":root,"activeAttemptId":null,"status":status,"requestedAt":at,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null});
+    let mut run = json!({"id":rid,"threadId":tid,"ordinal":ordinal,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"providerThreadId":null,"userMessageId":msg,"rootNodeId":root,"activeAttemptId":null,"status":status,"requestedAt":at,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null});
+    if status == "queued" && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+         JOIN native_provider_jobs j USING(run_id)
+         WHERE r.thread_id=?1 AND r.status='queued' AND j.state='queued'
+           AND json_extract(r.payload_json,'$.queueHeld')=1)",
+        [tid], |row| row.get::<_, bool>(0),
+    )? {
+        run["queueHeld"] = Value::Bool(true);
+    }
     tx.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![rid,tid,ordinal,driver,selection["instanceId"].as_str(),status,at,run.to_string()])?;
     event(tx, tid, Some(rid), "run.created", &run, at)?;
     node(tx, tid, rid, "pending", None, None, at)

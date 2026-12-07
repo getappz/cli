@@ -30,6 +30,7 @@ pub(crate) struct Turn {
     pub resume: Option<String>,
     pub images: Vec<PathBuf>,
     pub delivery_scope: Option<(PathBuf, String)>,
+    pub preview: Option<crate::serve::preview::Credential>,
 }
 pub(crate) enum Event {
     Started(String),
@@ -44,7 +45,7 @@ pub(crate) struct Completed {
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
     The next message starts a new session without the earlier conversation.";
 
-fn binary(name: &Path) -> Result<PathBuf, String> {
+pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     let candidate = if name.is_absolute() {
         name.to_owned()
     } else {
@@ -88,6 +89,10 @@ fn binary(name: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub(crate) fn valid_model(model: &str) -> bool {
+    !model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
+}
+
 impl Turn {
     fn command(&self) -> Result<(Command, Option<tempfile::TempDir>), String> {
         if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
@@ -107,10 +112,12 @@ impl Turn {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for key in crate::serve::preview::RELAY_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.env_remove(crate::serve::preview::TOKEN_ENV);
         if let Some(model) = &self.model
-            && (model.trim().is_empty()
-                || model.starts_with('-')
-                || model.chars().any(char::is_control))
+            && !valid_model(model)
         {
             return Err("Invalid provider model".into());
         }
@@ -139,8 +146,11 @@ impl Turn {
                     cmd.arg("-c").arg(format!("mcp_servers.t3_delivered_files.command={}", serde_json::json!(exe)))
                         .arg("-c").arg(format!("mcp_servers.t3_delivered_files.args={}", serde_json::json!(["__deliver-files-mcp", &dir.to_string_lossy(), run])));
                 }
-                if let Some(model) = &self.model {
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
+                }
+                if let Some(preview) = &self.preview {
+                    preview.configure_codex(&mut cmd);
                 }
                 // An explicit empty prompt keeps image-only turns out of the CLI's required stdin path.
                 cmd.arg(if self.prompt.trim().is_empty() { "" } else { "-" });
@@ -184,14 +194,22 @@ impl Turn {
                 if let Some(id) = &self.resume {
                     cmd.args(["--resume", id]);
                 }
-                if let Some(model) = &self.model {
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
                 }
+                let mut mcp_servers = serde_json::Map::new();
                 if let Some((dir, run)) = &self.delivery_scope {
                     let exe = env::current_exe().map_err(|e| e.to_string())?;
-                    cmd.arg("--mcp-config").arg(serde_json::json!({"mcpServers":{"t3_delivered_files":{
+                    mcp_servers.insert("t3_delivered_files".into(), serde_json::json!({
                         "command":exe, "args":["__deliver-files-mcp", &dir.to_string_lossy(), run]
-                    }}}).to_string());
+                    }));
+                }
+                if let Some(preview) = &self.preview {
+                    mcp_servers.insert("t3-preview".into(), preview.claude_server(&mut cmd));
+                }
+                if !mcp_servers.is_empty() {
+                    cmd.arg("--mcp-config")
+                        .arg(serde_json::json!({"mcpServers":mcp_servers}).to_string());
                 }
             }
         }
@@ -486,6 +504,7 @@ mod tests {
             resume: None,
             images: Vec::new(),
             delivery_scope: None,
+            preview: None,
         };
         for (provider, expected) in [
             (Provider::Codex, "Codex response"),

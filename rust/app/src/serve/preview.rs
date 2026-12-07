@@ -1,0 +1,523 @@
+#[path = "../../../http-baseline/rust/app/src/native_preview/engine.rs"]
+mod engine;
+mod relay;
+
+use axum::{
+    Json,
+    body::to_bytes,
+    extract::Request,
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use engine::{BUDGET, Cdp, Operation, Result, obscura_client};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub(crate) const TOKEN_PREFIX: &str = "native-preview-";
+pub(crate) const TOKEN_ENV: &str = "T3CODE_PREVIEW_RUN_TOKEN";
+pub(crate) const RELAY_ENV: [&str; 3] = [relay::PORT_ENV, relay::SECRET_ENV, relay::GATES_ENV];
+const MAX_TABS: usize = 4;
+const TOOLS: &[(&str, &str)] = &[
+    (
+        "preview_open",
+        "Open a new agent-owned Preview. Use open:false for Obscura headless or open:true for visible WebView2.",
+    ),
+    (
+        "preview_status",
+        "Report tabs in this run, or report the URL and title of one tab.",
+    ),
+    (
+        "preview_navigate",
+        "Navigate a Preview tab to an HTTP(S) URL.",
+    ),
+    (
+        "preview_act",
+        "Click in a Preview tab at viewport coordinates x and y, or use a css= locator.",
+    ),
+    (
+        "preview_snapshot",
+        "Read a tab's accessibility snapshot. Set save:true to save a PNG to disk.",
+    ),
+    (
+        "t3_preview_close",
+        "Close a Preview tab opened by this run.",
+    ),
+];
+
+pub(crate) struct Preview {
+    url: String,
+    artifacts: PathBuf,
+    relay: Option<relay::Relay>,
+    obscura: Option<PathBuf>,
+    headless_slots: Arc<tokio::sync::Semaphore>,
+    runs: Mutex<HashMap<String, Arc<Run>>>,
+    runtime: tokio::runtime::Handle,
+}
+
+#[derive(Default)]
+struct Run {
+    closed: AtomicBool,
+    tabs: tokio::sync::Mutex<HashMap<String, Tab>>,
+}
+
+enum Tab {
+    Visible,
+    Headless {
+        cdp: Box<Cdp>,
+        _slot: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
+pub(crate) struct Credential {
+    state: Arc<Preview>,
+    token: String,
+}
+
+impl Credential {
+    pub(crate) fn configure_codex(&self, cmd: &mut std::process::Command) {
+        cmd.env(TOKEN_ENV, &self.token);
+        cmd.arg("-c").arg(format!(
+            "mcp_servers.t3-preview={{url={},bearer_token_env_var=\"{TOKEN_ENV}\",tool_timeout_sec=35}}",
+            json!(self.state.url),
+        ));
+    }
+
+    pub(crate) fn claude_server(&self, cmd: &mut std::process::Command) -> Value {
+        cmd.env(TOKEN_ENV, &self.token);
+        json!({
+            "type":"http", "url":self.state.url,
+            "headers":{"Authorization":format!("Bearer ${{{TOKEN_ENV}}}")}
+        })
+    }
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        let Some(run) = self.state.runs.lock().unwrap().remove(&self.token) else {
+            return;
+        };
+        run.closed.store(true, Ordering::Release);
+        let state = self.state.clone();
+        self.state.runtime.spawn(async move {
+            let mut tabs = run.tabs.lock().await;
+            for (id, tab) in tabs.drain() {
+                let _ = state.close(&id, tab).await;
+            }
+        });
+    }
+}
+
+impl Preview {
+    pub(crate) async fn configured(dir: &Path, origin: &str) -> Result<Option<Arc<Self>>> {
+        let relay = relay::Relay::configured().await?;
+        let obscura = obscura_client::configured_executable();
+        if relay.is_none() && obscura.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            url: format!("{origin}/mcp"),
+            artifacts: dir.join("browser-artifacts"),
+            relay,
+            obscura,
+            headless_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            runs: Mutex::new(HashMap::new()),
+            runtime: tokio::runtime::Handle::current(),
+        })))
+    }
+
+    pub(crate) fn authorize(self: &Arc<Self>) -> Credential {
+        let token = format!(
+            "{TOKEN_PREFIX}{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        self.runs
+            .lock()
+            .unwrap()
+            .insert(token.clone(), Arc::new(Run::default()));
+        Credential {
+            state: self.clone(),
+            token,
+        }
+    }
+
+    fn run(&self, token: &str) -> Option<Arc<Run>> {
+        self.runs.lock().unwrap().get(token).cloned()
+    }
+
+    pub(super) async fn handle(self: &Arc<Self>, token: &str, request: Request) -> Response {
+        let Some(run) = self.run(token) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if request.method() != Method::POST {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        if request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            != Some("application/json")
+        {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        let Ok(body) = to_bytes(request.into_body(), 64 * 1024).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let message: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return rpc_error(Value::Null, -32700, "Parse error"),
+        };
+        let id = message["id"].clone();
+        if message["jsonrpc"] != "2.0" || !message["method"].is_string() {
+            return rpc_error(id, -32600, "Invalid request");
+        }
+        if message.get("id").is_none() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let mut backend = None;
+        let result = match message["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                "serverInfo":{"name":"t3-preview","version":env!("CARGO_PKG_VERSION")}
+            }),
+            Some("ping") => json!({}),
+            Some("tools/list") => json!({"tools":TOOLS.iter().map(|(name, description)| json!({
+                "name":name,"description":description,"inputSchema":schema(name)
+            })).collect::<Vec<_>>()}),
+            Some("tools/call") => match {
+                let state = self.clone();
+                tokio::spawn(async move { state.call(&run, &message).await }).await
+            } {
+                Ok(Ok((value, used))) => {
+                    backend = used;
+                    json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
+                }
+                Ok(Err(error)) => {
+                    let message: String = error.to_string().chars().take(1024).collect();
+                    json!({"isError":true,"content":[{"type":"text","text":message}]})
+                }
+                Err(_) => return rpc_error(id, -32603, "Internal error"),
+            },
+            _ => return rpc_error(id, -32601, "Method not found"),
+        };
+        let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
+        if let Some(backend) = backend {
+            response.headers_mut().insert(
+                "x-t3-preview-backend",
+                header::HeaderValue::from_static(backend),
+            );
+        }
+        response
+    }
+
+    async fn call(
+        self: &Arc<Self>,
+        run: &Run,
+        message: &Value,
+    ) -> Result<(Value, Option<&'static str>)> {
+        let empty = json!({});
+        let args = message["params"].get("arguments").unwrap_or(&empty);
+        let tool = message["params"]["name"].as_str().unwrap_or("");
+        let mut tabs = run.tabs.lock().await;
+        if run.closed.load(Ordering::Acquire) {
+            return Err("This provider run ended.".into());
+        }
+        if (tool == "preview_open" || (tool == "preview_status" && args["tabId"].is_null()))
+            && let Some(relay) = &self.relay
+        {
+            let visible: Vec<_> = tabs
+                .iter()
+                .filter_map(|(id, tab)| matches!(tab, Tab::Visible).then_some(id.clone()))
+                .collect();
+            for id in visible {
+                if matches!(relay.exists(&id).await, Ok(false)) {
+                    tabs.remove(&id);
+                }
+            }
+        }
+        if tool == "preview_open" {
+            if tabs.len() >= MAX_TABS {
+                return Err("Close a Preview tab before opening another.".into());
+            }
+            let id = Uuid::new_v4().simple().to_string();
+            let (tab, value) = self.open(&id, args).await?;
+            let backend = tab.backend();
+            tabs.insert(id, tab);
+            return Ok((value, Some(backend)));
+        }
+        if tool == "preview_status" && args["tabId"].is_null() {
+            let tabs: Vec<_> = tabs
+                .iter()
+                .map(|(id, tab)| {
+                    json!({
+                        "tabId":id,"url":null,"owner":"agent","ownedByCaller":true,
+                        "visible":matches!(tab, Tab::Visible),
+                    })
+                })
+                .collect();
+            return Ok((
+                json!({
+                    "available":true,"visible":false,"tabId":null,"url":null,"title":null,"loading":false,"tabs":tabs
+                }),
+                None,
+            ));
+        }
+        let id = args["tabId"].as_str().ok_or("Supply a Preview tabId.")?;
+        let tab = tabs
+            .get_mut(id)
+            .ok_or("This run does not own that Preview tab.")?;
+        let backend = tab.backend();
+        let shown = matches!(tab, Tab::Visible);
+        if tool == "t3_preview_close" {
+            let tab = tabs.remove(id).unwrap();
+            self.close(id, tab).await?;
+            return Ok((json!({"tabId":id,"closed":true}), Some(backend)));
+        }
+        let mut visible;
+        let cdp = match tab {
+            Tab::Headless { cdp, .. } => cdp.as_mut(),
+            Tab::Visible => {
+                visible = self
+                    .relay
+                    .as_ref()
+                    .ok_or("WebView2 Preview is unavailable.")?
+                    .attach(id)
+                    .await?;
+                &mut visible
+            }
+        };
+        let value = tokio::time::timeout(BUDGET, async {
+            if tool == "preview_status" {
+                return status(id, cdp, shown).await;
+            }
+            let operation = engine::operation(message)
+                .ok_or("Unsupported native Preview operation or arguments.")?;
+            let value = engine::operate(cdp, &operation, &self.artifacts)
+                .await?
+                .ok_or("Native Preview cannot snapshot this document.")?;
+            if matches!(operation, Operation::Navigate { .. }) {
+                return status(id, cdp, shown).await;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(value)
+        })
+        .await??;
+        Ok((value, Some(backend)))
+    }
+
+    async fn open(self: &Arc<Self>, id: &str, args: &Value) -> Result<(Tab, Value)> {
+        let args_map = args.as_object().ok_or("Supply Preview open arguments.")?;
+        if args_map
+            .keys()
+            .any(|key| !matches!(key.as_str(), "open" | "reuseExistingTab" | "url"))
+            || args
+                .get("reuseExistingTab")
+                .is_some_and(|value| value != false)
+        {
+            return Err("Native Preview opens new tabs only.".into());
+        }
+        let url = match args.get("url") {
+            None => None,
+            Some(value) if engine::safe_url(value) => Some(
+                value
+                    .as_str()
+                    .filter(|s| s.len() <= 2048 && s.trim() == *s)
+                    .ok_or("Invalid Preview URL.")?,
+            ),
+            _ => return Err("Use an HTTP(S) Preview URL.".into()),
+        };
+        let shown = match args.get("open") {
+            Some(Value::Bool(shown)) => *shown,
+            None => self.relay.is_some(),
+            _ => return Err("open must be a boolean.".into()),
+        };
+        match shown {
+            true => {
+                let relay = self
+                    .relay
+                    .as_ref()
+                    .ok_or("Visible Preview requires the Tauri WebView2 relay.")?;
+                relay.command(json!({"type":"open","tabId":id})).await?;
+                let setup = async {
+                    let mut cdp = relay.attach(id).await?;
+                    self.initial_status(id, &mut cdp, url, shown).await
+                };
+                let value = tokio::time::timeout(Duration::from_secs(20), setup)
+                    .await
+                    .map_err(Into::into)
+                    .and_then(|value| value);
+                if value.is_err() {
+                    let _ = self.close(id, Tab::Visible).await;
+                }
+                Ok((Tab::Visible, value?))
+            }
+            false => {
+                let executable = self
+                    .obscura
+                    .as_ref()
+                    .ok_or("Install the native Obscura executable to use headless Preview.")?;
+                let slot = self
+                    .headless_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| "Headless Preview is full.")?;
+                let (cdp, value) = tokio::time::timeout(Duration::from_secs(20), async {
+                    let mut cdp = Cdp::Obscura(
+                        obscura_client::Client::start(executable, |mut command| {
+                            let mut child = crate::provider_run::Tree::new(&mut command)?;
+                            Ok(move || child.try_wait())
+                        })
+                        .await?,
+                    );
+                    let value = self.initial_status(id, &mut cdp, url, shown).await?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((cdp, value))
+                })
+                .await??;
+                Ok((
+                    Tab::Headless {
+                        cdp: Box::new(cdp),
+                        _slot: slot,
+                    },
+                    value,
+                ))
+            }
+        }
+    }
+
+    async fn initial_status(
+        &self,
+        id: &str,
+        cdp: &mut Cdp,
+        url: Option<&str>,
+        shown: bool,
+    ) -> Result<Value> {
+        if let Some(url) = url {
+            engine::operate(
+                cdp,
+                &Operation::Navigate {
+                    url,
+                    dom_ready: false,
+                },
+                &self.artifacts,
+            )
+            .await?;
+        }
+        status(id, cdp, shown).await
+    }
+
+    async fn close(&self, id: &str, tab: Tab) -> Result<()> {
+        if let Tab::Visible = tab {
+            self.relay
+                .as_ref()
+                .ok_or("WebView2 Preview is unavailable.")?
+                .command(json!({"type":"close","tabId":id}))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Tab {
+    fn backend(&self) -> &'static str {
+        match self {
+            Self::Visible => "chromiumoxide",
+            Self::Headless { .. } => "obscura",
+        }
+    }
+}
+
+async fn status(id: &str, cdp: &mut Cdp, shown: bool) -> Result<Value> {
+    let page = engine::evaluate(
+        cdp,
+        "({url:location.href,title:document.title,loading:document.readyState!=='complete'})",
+    )
+    .await?;
+    Ok(
+        json!({"available":true,"visible":shown,"tabId":id,"url":page["url"],"title":page["title"],
+        "loading":page["loading"],"control":{"owner":"agent","ownedByCaller":true,"generation":1}}),
+    )
+}
+
+fn rpc_error(id: Value, code: i32, message: &str) -> Response {
+    Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})).into_response()
+}
+
+fn schema(tool: &str) -> Value {
+    let tab = json!({"type":"string"});
+    let string = json!({"type":"string"});
+    let boolean = json!({"type":"boolean"});
+    let (properties, required) = match tool {
+        "preview_open" => (
+            json!({"url":string,"open":boolean,"reuseExistingTab":{"const":false}}),
+            vec![],
+        ),
+        "preview_status" => (json!({"tabId":tab}), vec![]),
+        "preview_navigate" => (
+            json!({"tabId":tab,"url":string,
+            "readiness":{"enum":["load","domContentLoaded"]}}),
+            vec!["tabId", "url"],
+        ),
+        "preview_act" => (
+            json!({"tabId":tab,"action":{"const":"click"},
+            "x":{"type":"number"},"y":{"type":"number"},"locator":string,"selector":string,
+            "button":{"enum":["left","middle","right"]},"clickCount":{"type":"integer","minimum":1,"maximum":3}}),
+            vec!["tabId", "action"],
+        ),
+        "preview_snapshot" => (
+            json!({"tabId":tab,"save":boolean,"includeImage":{"const":false}}),
+            vec!["tabId"],
+        ),
+        _ => (json!({"tabId":tab}), vec!["tabId"]),
+    };
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_credentials_isolate_tabs_and_expire_on_drop() {
+        let state = Arc::new(Preview {
+            url: "http://127.0.0.1/mcp".into(),
+            artifacts: PathBuf::new(),
+            relay: None,
+            obscura: None,
+            headless_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            runs: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let first = state.authorize();
+        let second = state.authorize();
+        let first_run = state.run(&first.token).unwrap();
+        first_run
+            .tabs
+            .lock()
+            .await
+            .insert("mine".into(), Tab::Visible);
+        let call = json!({"params":{"name":"t3_preview_close","arguments":{"tabId":"mine"}}});
+        let second_run = state.run(&second.token).unwrap();
+        let denied = state.call(&second_run, &call).await.unwrap_err();
+        assert_eq!(
+            denied.to_string(),
+            "This run does not own that Preview tab."
+        );
+        assert!(first_run.tabs.lock().await.contains_key("mine"));
+        let token = first.token.clone();
+        drop(first);
+        assert!(state.run(&token).is_none());
+        assert_eq!(
+            state.call(&first_run, &call).await.unwrap_err().to_string(),
+            "This provider run ended."
+        );
+    }
+}

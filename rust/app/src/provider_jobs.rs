@@ -16,6 +16,7 @@ use std::{
     thread,
     time::Duration,
 };
+mod catalog;
 mod control;
 mod edit;
 mod fork;
@@ -23,6 +24,9 @@ mod handoff;
 mod merge_back;
 mod projection;
 mod worker;
+pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
+    catalog::load(dir, checked_at)
+}
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Nothing was created, so the client may retry with a new thread id.
@@ -77,7 +81,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
     let cfg = &item["config"];
     if cfg.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| {
-            !matches!(k.as_str(), "enabled" | "binaryPath")
+            !matches!(k.as_str(), "enabled" | "binaryPath" | "customModels")
                 && !v.is_null()
                 && v.as_str() != Some("")
                 && !v.as_array().is_some_and(Vec::is_empty)

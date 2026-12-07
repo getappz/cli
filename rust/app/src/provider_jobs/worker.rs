@@ -29,7 +29,10 @@ impl Drop for Workers {
         }
     }
 }
-pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
+pub(crate) fn prepare(
+    dir: &Path,
+    preview: Option<Arc<crate::serve::preview::Preview>>,
+) -> std::result::Result<Workers, String> {
     let mut db = open(dir).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -62,6 +65,7 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
         let dir = dir.to_owned();
         let stop = workers.stop.clone();
         let activation = workers.activation.clone();
+        let preview = preview.clone();
         workers.handles.push(
             thread::Builder::new()
                 .name("t3-provider-turn".into())
@@ -70,7 +74,7 @@ pub(crate) fn prepare(dir: &Path) -> std::result::Result<Workers, String> {
                     while !stop.load(Ordering::Acquire) {
                         match take(&dir) {
                             Ok(Some((rid, tid))) => {
-                                let result = execute(&dir, &rid, &tid, &stop);
+                                let result = execute(&dir, &rid, &tid, &stop, preview.as_ref());
                                 let status = if stop.load(Ordering::Acquire) {
                                     "interrupted"
                                 } else if result.is_ok() {
@@ -148,7 +152,13 @@ struct Compaction {
     transfers: Vec<(Value, Value)>,
 }
 
-fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Option<Compaction>> {
+fn execute(
+    dir: &Path,
+    rid: &str,
+    tid: &str,
+    stop: &AtomicBool,
+    preview: Option<&Arc<crate::serve::preview::Preview>>,
+) -> Result<Option<Compaction>> {
     let db = open(dir)?;
     let (raw,mode,prompt,workspace,resume):(String,String,String,String,Option<String>)=db.query_row("SELECT j.selection,j.mode,j.prompt,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),n.native_session FROM native_provider_jobs j JOIN native_provider_threads n ON n.thread_id=j.thread_id
         JOIN projection_projects p ON p.project_id=j.project_id JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
@@ -255,6 +265,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Option
         resume: if compact || automatic || switching || !transfers.is_empty() { None } else { resume.clone() },
         images,
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
+        preview: preview.filter(|_| !compact).map(|service| service.authorize()),
     };
     if compact || automatic || switching || !transfers.is_empty() {
         // Keep the original session until the replacement and its run commit together.

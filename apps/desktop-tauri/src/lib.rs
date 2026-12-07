@@ -3,6 +3,7 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 mod activation;
 mod bridge;
+mod project_view;
 mod sidecar;
 
 pub struct DesktopState {
@@ -39,6 +40,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .manage(project_view::Session::new())
+        .register_asynchronous_uri_scheme_protocol(project_view::SCHEME, project_view::protocol)
+        .on_menu_event(project_view::on_menu)
         .manage(DesktopState {
             home: home.clone(),
             sidecar: Mutex::new(None),
@@ -121,6 +125,7 @@ pub fn run() {
                 .initialization_script(init_script)
                 .build()
                 .expect("main window");
+            project_view::install_menu(app.handle())?;
             let _ = window.set_focus();
             activation.attach(app.handle().clone());
             activation.start(&home);

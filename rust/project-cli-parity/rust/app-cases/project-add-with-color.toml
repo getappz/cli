@@ -1,0 +1,5 @@
+bin.name = "t3-project"
+args = ["project", "add", "workspace"]
+env.add.T3_PROJECT_PARITY_COLOR = "1"
+status.code = 0
+fs.sandbox = true

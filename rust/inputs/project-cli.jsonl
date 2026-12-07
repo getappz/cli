@@ -1,0 +1,13 @@
+{"name":"project-add-empty-path","args":["project","add"," "]}
+{"name":"project-add-empty-track","args":["project","add","workspace","--track"," "]}
+{"name":"project-add-empty-title","args":["project","add","workspace","--title"," "]}
+{"name":"project-unarchive-empty-title","args":["project","add","workspace","--title"," "],"env":{"T3_PROJECT_PARITY_SEED":"Sample","T3_PROJECT_PARITY_ARCHIVED":"1"}}
+{"name":"project-add-empty-path-precedence","args":["project","add"," ","--track"," ","--title"," "]}
+{"name":"project-rename-empty-id","args":["project","rename"," ","Fresh"]}
+{"name":"project-remove-empty-id","args":["project","remove"," "]}
+{"name":"project-rename-empty-title","args":["project","rename","workspace"," "],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}
+{"name":"project-add-tracked-folder","args":["project","add","workspace","--title","  Sample  ","--track","external"]}
+{"name":"project-add-with-color","args":["project","add","workspace"],"env":{"T3_PROJECT_PARITY_COLOR":"1"}}
+{"name":"project-rename","args":["project","rename","workspace","Renamed"],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}
+{"name":"project-rename-same-title","args":["project","rename","workspace","Sample"],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}
+{"name":"project-remove","args":["project","remove","workspace"],"env":{"T3_PROJECT_PARITY_SEED":"Sample"}}

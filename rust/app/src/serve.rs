@@ -715,6 +715,13 @@ fn assets() -> Option<PathBuf> {
 }
 
 pub(crate) fn bootstrap(dir: &Path) -> Result<(String, i64)> {
+    bootstrap_with_report(dir, |_| Ok(()))
+}
+
+pub(crate) fn bootstrap_with_report(
+    dir: &Path,
+    report: impl Fn(serde_json::Value) -> std::io::Result<()>,
+) -> Result<(String, i64)> {
     let db = dir.join("statev2.sqlite");
     let legacy = dir.join("state.sqlite");
     if !db.try_exists()? && legacy.try_exists()? {
@@ -725,7 +732,7 @@ pub(crate) fn bootstrap(dir: &Path) -> Result<(String, i64)> {
         }
         fs::rename(snapshot, &db)?;
     }
-    let head = crate::migrations::startup::standalone(&db)?;
+    let head = crate::migrations::startup::standalone(&db, report)?;
     Ok((
         crate::environment_id::load(&dir.join("environment-id"))?,
         head,

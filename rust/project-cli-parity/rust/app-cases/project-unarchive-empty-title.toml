@@ -1,0 +1,6 @@
+bin.name = "t3-project"
+args = ["project", "add", "workspace", "--title", " "]
+env.add.T3_PROJECT_PARITY_ARCHIVED = "1"
+env.add.T3_PROJECT_PARITY_SEED = "Sample"
+status.code = 1
+fs.sandbox = true

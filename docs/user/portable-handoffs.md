@@ -18,3 +18,9 @@ If the target session doesn't have enough context room, T3 Code automatically st
 - **History budget**: Operators can set `T3CODE_CONTEXT_HANDOFF_TOKEN_CAP` (default `16000`, range `1024`–`64000`) to adjust the initial history allowance. Imported history has a separate 64,000-byte ceiling.
 - **Fallback estimates**: When a model doesn't report capacity, T3 Code assumes a 128,000-token window, reserves at least 16,000 tokens (or 25%) for instructions/tools/work, and conservatively estimates 1 token per UTF-8 byte, 8,192 tokens per image, and 4,096 tokens per other attachment.
 - Running background work stays intact during recovery—let it finish or stop it before retrying a handoff.
+
+## Compaction on the standalone Rust server
+
+Send `/compact` in an existing thread to start a fresh session for the same provider. The CLI equivalent is `t3 thread send <thread-id> /compact --wait`. The full conversation stays in the T3 thread.
+
+The standalone Codex and Claude adapters also compact before the next ordinary message when the current session reports at least 100,000 context tokens. Set `T3CODE_AUTO_COMPACT_TOKENS` on the server to change that threshold, or set it to `0` to disable automatic compaction. A turn without a usage report leaves automatic compaction inactive until usage is available again.

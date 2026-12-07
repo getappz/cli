@@ -29,8 +29,17 @@ pub(super) fn create_thread(
     at: &str,
 ) -> Result<()> {
     let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":null,"worktreePath":null,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
-    tx.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,'default',?7,?7,?8)",params![tid,project,title,driver,selection["instanceId"].as_str(),mode,at,thread.to_string()])?;
-    event(tx, tid, None, "thread.created", &thread, at)
+    insert_thread(tx, &thread, driver, at)
+}
+
+pub(super) fn insert_thread(tx: &Transaction, thread: &Value, driver: &str, at: &str) -> Result<()> {
+    let tid = thread["id"].as_str().ok_or("Missing thread id")?;
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",
+        params![tid,thread["projectId"].as_str(),thread["title"].as_str(),driver,thread["providerInstanceId"].as_str(),
+                thread["runtimeMode"].as_str(),thread["interactionMode"].as_str(),at,thread.to_string()])?;
+    event(tx, tid, None, "thread.created", thread, at)
 }
 
 pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
@@ -42,6 +51,7 @@ pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<(
              FROM native_provider_jobs AS job
              WHERE job.run_id=?1 AND thread.thread_id=job.thread_id
                AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
+               AND thread.provider_instance_id=json_extract(job.selection,'$.instanceId')
                AND json_extract(thread.payload_json,'$.modelSelection.model') IS NOT json_extract(job.selection,'$.model')
              RETURNING thread_id,payload_json",
             params![rid, at],
@@ -54,6 +64,55 @@ pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<(
         )?;
     }
     Ok(())
+}
+
+pub(super) fn select_model(tx: &Transaction, tid: &str, selection: &Value, provider: Provider, at: &str) -> Result<()> {
+    let (old, raw): (String, String) = tx.query_row(
+        "SELECT t.provider_instance_id,t.payload_json FROM orchestration_v2_projection_threads t
+         JOIN projection_projects p ON p.project_id=t.project_id
+         WHERE t.thread_id=?1 AND t.archived_at IS NULL AND t.deleted_at IS NULL
+           AND p.archived_at IS NULL AND p.deleted_at IS NULL",
+        [tid], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    let mut payload: Value = serde_json::from_str(&raw)?;
+    if payload["modelSelection"] == *selection {
+        return Ok(());
+    }
+    let instance = selection["instanceId"].as_str().ok_or("Invalid provider instance")?;
+    tx.execute(
+        "INSERT OR IGNORE INTO native_provider_owner(thread_id,instance)
+         SELECT thread_id,?2 FROM native_provider_threads WHERE thread_id=?1 AND native_session IS NOT NULL",
+        params![tid,old])?;
+    payload["modelSelection"] = selection.clone();
+    payload["providerInstanceId"] = instance.into();
+    payload["updatedAt"] = at.into();
+    let driver = if provider == Provider::Codex { "codex" } else { "claudeAgent" };
+    tx.execute("UPDATE orchestration_v2_projection_threads SET provider_instance_id=?2,default_provider=?3,
+         payload_json=?4,updated_at=?5 WHERE thread_id=?1", params![tid,instance,driver,payload.to_string(),at])?;
+    event(tx, tid, None, if old == instance { "thread.model-selection-updated" } else { "thread.provider-switched" }, &payload, at)
+}
+
+pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, at: &str) -> Result<()> {
+    let ordinal: i64 = tx.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
+        [tid],
+        |row| row.get(0),
+    )?;
+    let item = id();
+    let node = format!("node:{rid}");
+    let payload = json!({
+        "id":item,"threadId":tid,"runId":rid,"nodeId":node,
+        "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+        "ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,
+        "type":"compaction","driver":driver,
+        "summary":"Started a fresh session with retained conversation history."
+    });
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items
+         (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,'compaction','completed',?6,?7)",
+        params![item, tid, rid, node, ordinal, at, payload.to_string()],
+    )?;
+    event(tx, tid, Some(rid), "turn-item.updated", &payload, at)
 }
 
 pub(super) fn create_run(

@@ -37,6 +37,7 @@ pub(crate) enum Event {
 pub(crate) struct Completed {
     pub session_id: String,
     pub text: String,
+    pub context_tokens: Option<u64>,
 }
 /// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
@@ -247,6 +248,7 @@ struct Transcript {
     messages: Vec<String>,
     final_text: Option<String>,
     complete: bool,
+    context_tokens: Option<u64>,
 }
 impl Transcript {
     fn record(
@@ -258,6 +260,22 @@ impl Transcript {
         let kind = row["type"]
             .as_str()
             .ok_or("Provider returned an invalid event")?;
+        let usage = match (provider, kind) {
+            (Provider::Codex, "turn.completed") => &row["usage"],
+            (Provider::Claude, "assistant") => &row["message"]["usage"],
+            (Provider::Claude, "result") if self.context_tokens.is_none() => &row["usage"],
+            _ => &Value::Null,
+        };
+        if let Some(input) = usage["input_tokens"].as_u64() {
+            let cache = if provider == Provider::Claude {
+                usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                    .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))
+            } else {
+                0
+            };
+            self.context_tokens = Some(input.saturating_add(cache)
+                .saturating_add(usage["output_tokens"].as_u64().unwrap_or(0)));
+        }
         let id = match (provider, kind) {
             (Provider::Codex, "thread.started") => Some(&row["thread_id"]),
             (Provider::Claude, "system") if row["subtype"] == "init" => Some(&row["session_id"]),
@@ -373,6 +391,7 @@ pub(crate) fn run(
         messages: vec![],
         final_text: None,
         complete: false,
+        context_tokens: None,
     };
     let end = Instant::now() + Duration::from_secs(60 * 60);
     let mut closed = false;
@@ -420,6 +439,7 @@ pub(crate) fn run(
     Ok(Completed {
         session_id: state.session.ok_or("Missing native session id")?,
         text,
+        context_tokens: state.context_tokens,
     })
 }
 

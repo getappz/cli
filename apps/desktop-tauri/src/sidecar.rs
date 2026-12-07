@@ -277,12 +277,17 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
             return None;
         }
     };
+    let executable = env::current_exe().ok()?;
+    let resolved_home = std::path::absolute(home).ok()?;
     let mut child: Child = match Command::new("node")
         .arg(&entry)
         .arg("serve")
         .current_dir(entry.parent().unwrap_or(home.as_path()))
-        .env("T3CODE_HOME", home)
+        .env("T3CODE_HOME", &resolved_home)
         .env("T3CODE_BOOTSTRAP_FD", "0")
+        .env("T3CODE_RUST_HTTP_FRONTEND", &executable)
+        .env("T3CODE_RUST_HTTP_CONFIG_V2_CLI", &executable)
+        .env("T3CODE_TAURI_DELIVERIES", resolved_home.join("userdata"))
         .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
@@ -312,7 +317,7 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
         ws_base_url: format!("ws://127.0.0.1:{port}"),
         bootstrap_token: token,
         bearer_token: None,
-        native_rust: false,
+        native_rust: true,
     };
     runtime.bearer_token = exchange_bearer(port, &runtime.bootstrap_token);
     sidecar_debug(

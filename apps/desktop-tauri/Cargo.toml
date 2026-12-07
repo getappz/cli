@@ -3,7 +3,7 @@ name = "t3-desktop-tauri"
 version = "0.1.13"
 description = "Tauri shell for T3 Code, reusing the Electron app's web frontend"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 publish = false
 
 [lib]
@@ -24,6 +24,7 @@ sha2 = "0.10"
 hmac = "0.12"
 getrandom = "0.3"
 tokio = { version = "1", features = ["net", "io-util", "rt", "time", "sync"] }
+t3-native-http = { package = "t3-migration-baseline", path = "../../../t3code/rust/http-baseline/rust/app" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

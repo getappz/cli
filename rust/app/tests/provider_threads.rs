@@ -250,6 +250,77 @@ fn codex_items_reach_the_thread_while_the_turn_runs(){
         let n:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE json_extract(metadata_json,'$.runId')=?1 AND event_type=?2",params![rid,kind],|r|r.get(0)).unwrap();
         assert!(n>0,"no {kind} event reached subscribers");
     }
+    // The browser receives the work items as Node sends them, with bodies fetched on demand.
+    let tid=start["threadId"].as_str().unwrap();
+    let mut rpc=read_rpc(home,&bin);
+    let projection=rpc("orchestration.getThreadProjection",&json!({"threadId":tid}));
+    let items=projection["value"]["turnItems"].as_array().unwrap_or_else(||panic!("{projection}"));
+    let sent=|kind:&str|items.iter().find(|i|i["type"]==kind).cloned().unwrap_or_else(||panic!("no {kind} in {projection}"));
+    let command=sent("command_execution");
+    assert_eq!((command["outputOmitted"].as_bool(),command.get("output")),(Some(true),None),"{command}");
+    let tool=sent("dynamic_tool");
+    assert_eq!((tool["outputOmitted"].as_bool(),tool.get("output")),(Some(true),None),"{tool}");
+    for kind in ["file_change","web_search","todo_list","reasoning"]{sent(kind);}
+    let detail=rpc("orchestration.getTurnItem",&json!({"threadId":tid,"itemId":command["id"]}));
+    assert_eq!(detail["value"]["item"]["output"],"workspace\n","{detail}");
+    let missing=rpc("orchestration.getTurnItem",&json!({"threadId":tid,"itemId":"turn-item:missing"}));
+    assert_eq!(missing["value"]["item"],Value::Null,"{missing}");
+}
+
+fn read_rpc(home:&Path,bin:&Path)->impl FnMut(&str,&Value)->Value{
+    use tungstenite::{Message,connect,stream::MaybeTlsStream};
+    let runtime:Value=serde_json::from_slice(&fs::read(home.join("userdata/server-runtime.json")).unwrap()).unwrap();
+    let origin=format!("http://127.0.0.1:{}",runtime["port"]);
+    let pairing=command(home,bin,&["pair","--scope","orchestration:read"]);
+    let credential=pairing.lines().find_map(|line|line.strip_prefix("Token: ")).unwrap().to_owned();
+    let agent=ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let redeemed=agent.post(&format!("{origin}/api/auth/browser-session")).set("Content-Type","application/json")
+        .send_string(&json!({"credential":credential}).to_string()).unwrap();
+    let cookie=redeemed.header("Set-Cookie").unwrap().split(';').next().unwrap().to_owned();
+    let ticket:Value=serde_json::from_str(&agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc")).set("Cookie",&cookie).call().unwrap().into_string().unwrap()).unwrap();
+    let (mut ws,_)=connect(format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2&wsTicket={}",runtime["port"],ticket["ticket"].as_str().unwrap())).unwrap();
+    if let MaybeTlsStream::Plain(stream)=ws.get_mut(){stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();}
+    let mut next=0;
+    move|tag,input|{
+        next+=1;
+        ws.send(Message::Text(json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]}).to_string().into())).unwrap();
+        let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        response["exit"].clone()
+    }
+}
+
+/// A turn that moves the conversation to a fresh session (automatic compaction, a provider switch
+/// or a handoff) still shows its work while it runs, and its reply once.
+#[test]
+fn handoff_turns_show_codex_progress(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture huge context","--json"])).unwrap();
+    let tid=start["threadId"].as_str().unwrap();wait(&db,start["runId"].as_str().unwrap(),"completed");
+    let sent:Value=serde_json::from_str(&command(home,&bin,&["thread","send",tid,"fixture automatic tool progress","--json"])).unwrap();
+    let rid=sent["runId"].as_str().unwrap();
+    let running=||db.query_row("SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='command_execution' AND status='running'",[rid],|r|r.get::<_,i64>(0)).unwrap();
+    let end=Instant::now()+Duration::from_secs(20);
+    while running()==0{assert!(Instant::now()<end,"no progress during the handoff turn");thread::sleep(Duration::from_millis(60));}
+    let turn:String=db.query_row("SELECT t.status FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_turns t
+        ON t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId') WHERE r.run_id=?1",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(turn,"running");
+    let session=||db.query_row("SELECT native_session FROM native_provider_threads WHERE thread_id=?1",[tid],|r|r.get::<_,String>(0)).unwrap();
+    assert_eq!(session(),"12345678-1234-4abc-8123-123456789abc","the old session stays until the handoff commits");
+    fs::write(cwd.join("release-tool"),"").unwrap();
+    wait(&db,rid,"completed");
+    assert_eq!(session(),"12345678-1234-4abc-8123-123456789abd");
+    let replies:i64=db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='assistant'",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(replies,1);
+    let ended:String=db.query_row("SELECT t.status FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_turns t
+        ON t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId') WHERE r.run_id=?1",[rid],|r|r.get(0)).unwrap();
+    assert_eq!(ended,"completed");
 }
 
 fn browser_turns(home: &Path, bin: &Path, db: &Connection) {

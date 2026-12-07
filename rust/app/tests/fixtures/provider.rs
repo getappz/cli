@@ -61,6 +61,8 @@ fn main() {
     let automatic = prompt.starts_with("Provider context handoff.")
         && prompt.ends_with("fixture automatic continuation");
     let switching = prompt.ends_with("fixture switch provider");
+    let handoff_progress = prompt.starts_with("Provider context handoff.")
+        && prompt.ends_with("fixture automatic tool progress");
     let forked = prompt.ends_with("fixture fork delta") && prompt.starts_with("Provider context handoff.");
     if forked {
         assert_eq!(args[0], "exec");
@@ -101,10 +103,10 @@ fn main() {
         assert!(args.iter().any(|arg| arg == replacement));
     }
     let session = if merging { "12345678-1234-4abc-8123-123456789abe" }
-        else if switching || compact || prompt == "fixture compact continuation" { replacement }
+        else if switching || compact || handoff_progress || prompt == "fixture compact continuation" { replacement }
         else { SESSION };
     let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
-    assert!(forked || switching || merging || compact || prompt.starts_with("fixture ") || prompt.is_empty());
+    assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt.is_empty());
     assert!(std::path::Path::new("workspace").is_file());
     assert!(prompt.is_empty() || !args.iter().any(|a| a == &prompt));
     if prompt == "fixture cancellation" {
@@ -167,7 +169,7 @@ fn main() {
             }
         }
         println!(r#"{{"type":"thread.started","thread_id":"{session}"}}"#);
-        if prompt == "fixture tool progress" {
+        if prompt == "fixture tool progress" || handoff_progress {
             // `codex exec --json` 0.13x item events, paused mid-turn until the test releases them.
             println!(r#"{{"type":"turn.started"}}"#);
             println!(r#"{{"type":"item.completed","item":{{"id":"item_0","type":"reasoning","text":"**Checking files**"}}}}"#);

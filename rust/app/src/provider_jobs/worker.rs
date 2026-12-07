@@ -303,7 +303,25 @@ fn execute(
     };
     if compact || automatic || switching || !transfers.is_empty() {
         // Keep the original session until the replacement and its run commit together.
-        let result = provider_run::run(&turn, active, |_| Ok(()))?;
+        // Show the work while it runs; the session and the reply commit with the run.
+        let mut native: Option<provider_turn::Native> = None;
+        let result = provider_run::run(&turn, active, |event| {
+            let mut apply = || -> Result<()> {
+                let mut writer = open(dir)?;
+                let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match event {
+                    provider_run::Event::Started(session) =>
+                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?),
+                    provider_run::Event::Item(item) => if let Some(native) = &native {
+                        provider_turn::item(&tx, rid, native, item, &now())?;
+                    },
+                    provider_run::Event::AssistantText(_) => {}
+                }
+                tx.commit()?;
+                Ok(())
+            };
+            apply().map_err(|e| e.to_string())
+        })?;
         if !switching && resume.as_deref() == Some(result.session_id.as_str()) {
             return Err("Provider returned the existing session during a portable handoff".into());
         }

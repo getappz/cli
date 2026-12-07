@@ -119,6 +119,7 @@ struct BrowserIds<'a> {
     source: &'a str,
     command_id: &'a str,
     input: &'a Value,
+    worktree: Option<(&'a Path, &'a str)>,
 }
 
 pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
@@ -167,6 +168,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         source,
         command_id: &launch.command_id,
         input,
+        worktree: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
         .into_iter()
@@ -260,9 +262,99 @@ pub(crate) fn dispatch_browser_command(
         source: &command.creation_source,
         command_id: &command.command_id,
         input,
+        worktree: None,
     };
     let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
+}
+
+pub(crate) fn project_submission(
+    tx: &Transaction, dir: &Path, args: &Value, key: &str, thread: &str,
+    launch: bool, workspace: Option<(&Path, &str, &str)>,
+) -> Result<Value> {
+    let tool = if launch { "t3_thread_launch" } else { "t3_thread_send" };
+    let browser = BrowserIds {
+        thread: launch.then_some(thread),
+        message: None,
+        attachments: &[],
+        model_selection: None,
+        source: "mcp",
+        command_id: key,
+        input: args,
+        worktree: workspace.map(|(path, branch, _)| (path, branch)),
+    };
+    let scopes = ["orchestration:operate".into()];
+    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser))? {
+        PreparedSubmission::Replay(result) => return Ok(result),
+        PreparedSubmission::New(_) => (),
+    }
+    if let Some((path, branch, base)) = workspace {
+        let root: String = tx.query_row("SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [args["projectId"].as_str()], |row| row.get(0))?;
+        create_project_worktree(Path::new(&root), path, branch, base)?;
+    }
+    submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
+        &mut ClaimedAttachments::default())
+}
+
+pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
+    let (_, executable) = driver(&settings(dir)?, instance)?;
+    provider_run::binary(&executable)?;
+    Ok(())
+}
+
+pub(crate) fn project_worktree_base(root: &Path) -> Result<String> {
+    checkpoint::root(root)?.ok_or("Project workspace must be a Git checkout root")?;
+    git_project_value(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+fn git_project_value(root: &Path, args: &[&str]) -> Result<String> {
+    let output = checkpoint::git(root).args(args).output()?;
+    if !output.status.success() {
+        return Err("Could not resolve the project worktree".into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn create_project_worktree(root: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    if !path.try_exists()? {
+        fs::create_dir_all(path.parent().ok_or("Missing worktree parent")?)?;
+        let mut checkout = checkpoint::git(root);
+        checkout
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-track", "-b", branch])
+            .arg(path).arg(base);
+        let mut checkout = provider_run::Tree::new(&mut checkout)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(status) = checkout.try_wait()? {
+                if !status.success() {
+                    return Err("Could not create the project worker worktree".into());
+                }
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Project worker worktree creation timed out".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let common = |cwd: &Path| -> Result<PathBuf> {
+        Ok(fs::canonicalize(git_project_value(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?)?)
+    };
+    if common(root)? != common(path)?
+        || git_project_value(path, &["symbolic-ref", "--short", "HEAD"])? != branch
+        || git_project_value(path, &["rev-parse", "HEAD"])? != base
+        || !git_project_value(path, &["status", "--porcelain", "--untracked-files=no"])?.is_empty()
+    {
+        return Err("Project worker worktree does not match its launch intent".into());
+    }
+    let pinned_base = format!("branch.{branch}.t3-project-base");
+    git_project_value(path, &["config", "--local", &pinned_base, base])?;
+    Ok(())
 }
 
 fn valid_browser_id(id: &str) -> bool {
@@ -613,7 +705,7 @@ fn submit_tx(
     let at = now();
     if let Some(title) = &title {
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
-            browser.map_or("mcp", |b| b.source), &at)?;
+            browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.worktree), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);

@@ -320,7 +320,9 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         }
         if local
             && request.method() == Method::POST
-            && (path == "/api/projects/mutate" || crate::auth_cli::access_path(path))
+            && (path == "/api/projects/mutate"
+                || path == crate::project_coordination::PATH
+                || crate::auth_cli::access_path(path))
         {
             let path = path.to_owned();
             let deny = rejection(&request);
@@ -351,10 +353,10 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             }
             let a = authority.clone();
             return match tokio::task::spawn_blocking(move || {
-                if path == "/api/projects/mutate" {
-                    a.mutate_project(&token, &payload)
-                } else {
-                    a.manage_access(&token, &path, &payload)
+                match path.as_str() {
+                    "/api/projects/mutate" => a.mutate_project(&token, &payload),
+                    crate::project_coordination::PATH => a.coordinate_project(&token, payload),
+                    _ => a.manage_access(&token, &path, &payload),
                 }
             })
             .await

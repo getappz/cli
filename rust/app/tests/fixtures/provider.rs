@@ -21,6 +21,22 @@ fn main() {
     if matches!(prompt.as_str(), "fixture skill launch" | "fixture skill resume") {
         fs::write("provider-args", args.join("\n")).unwrap();
     }
+    if let Some((context, request)) = prompt.split_once("\n\nProject request:\n")
+        && context.starts_with("Project coordination context\n")
+    {
+        assert!(context.contains("Keep tests local"));
+        if request != "fixture propose a task" {
+            assert!(context.contains("Inspect the worktree"));
+        }
+        if request.starts_with("fixture approved worker") {
+            assert!(env::current_dir().unwrap().parent().unwrap().ends_with("project-worktrees"));
+        }
+        if request == "fixture review the result" {
+            assert!(!args.iter().any(|arg| arg == "resume" || arg == "--resume"));
+            assert!(!context.contains("fixture propose a task"));
+        }
+        prompt = request.to_owned();
+    }
     if let Some(path) = prompt.strip_prefix("[Attached file \"notes.TXT\" is saved at: \"")
         .and_then(|path| path.strip_suffix("\"]"))
     {
@@ -140,7 +156,8 @@ fn main() {
         panic!("fixture provider was not stopped");
     }
     if args[0] == "exec" {
-        assert!(args.windows(2).any(|a| a == ["--sandbox", "read-only"]));
+        let sandbox = if prompt.starts_with("fixture approved worker") { "workspace-write" } else { "read-only" };
+        assert!(args.windows(2).any(|a| a == ["--sandbox", sandbox]));
         assert!(
             args.windows(2)
                 .any(|a| a == ["-c", "approval_policy=\"never\""])

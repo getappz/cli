@@ -26,9 +26,11 @@ pub(super) fn create_thread(
     driver: &str,
     mode: &str,
     source:&str,
+    worktree: Option<(&Path, &str)>,
     at: &str,
 ) -> Result<()> {
-    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":null,"worktreePath":null,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let (path, branch) = worktree.unzip();
+    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
     insert_thread(tx, &thread, driver, at)
 }
 

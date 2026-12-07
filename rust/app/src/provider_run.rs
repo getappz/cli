@@ -51,7 +51,7 @@ pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this con
     The next message starts a new session without the earlier conversation.";
 pub(crate) const FORK_CURSOR_UNAVAILABLE: &str = "Claude cannot open the selected native message";
 
-fn binary(name: &Path) -> Result<PathBuf, String> {
+pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     let candidate = if name.is_absolute() {
         name.to_owned()
     } else {

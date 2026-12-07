@@ -1119,3 +1119,99 @@ fn wait(db:&Connection,rid:&str,expected:&str){
         thread::sleep(Duration::from_millis(60));
     }
 }
+
+#[test]
+fn project_coordinator_dispatches_once_and_switches_with_saved_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let cwd = home.join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    let fixture = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    assert!(Command::new("rustc").args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
+        .arg("-o").arg(&fixture).status().unwrap().success());
+    fs::copy(&fixture, bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git").current_dir(&cwd).args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(cwd.join("workspace"), "test").unwrap();
+    git(&["add", "workspace"]);
+    git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "Initial"]);
+    command(home, &bin, &["project", "add", cwd.to_str().unwrap()]);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let project: String = db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+    let coord = |mut input: Value, ok: bool| {
+        input["projectId"] = json!(project);
+        let mut child = cli(home, &bin)
+            .args(["project", "coordinate"])
+            .env("PATH", std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.success(), ok, "{input}: {result:?}");
+        if ok { serde_json::from_slice(&result.stdout).unwrap() } else { Value::Null }
+    };
+    coord(json!({"operation":"instructions","expectedRevision":0,"text":"Keep tests local"}), true);
+    let start = || {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let mut server = Server(cli(home, &bin).env("PATH", path).args(["serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--no-browser"]).stdout(Stdio::null()).spawn().unwrap());
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(bytes) = fs::read(home.join("userdata/server-runtime.json"))
+                && serde_json::from_slice::<Value>(&bytes).unwrap()["pid"] == server.0.id() {
+                return server;
+            }
+            assert!(Instant::now() < end && server.0.try_wait().unwrap().is_none());
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let server = start();
+    let claude = coord(json!({"operation":"send","expectedRevision":1,"idempotencyKey":"claude-first","providerInstanceId":"claudeAgent","model":"fixture-model","text":"fixture propose a task"}), true);
+    wait(&db, claude["runId"].as_str().unwrap(), "completed");
+    let decision = coord(json!({"operation":"remember","expectedRevision":2,"sourceThreadId":claude["threadId"],"text":"Inspect the worktree"}), true);
+    assert_eq!(decision["decisions"][0]["text"], "Inspect the worktree");
+    let state = coord(json!({"operation":"createTask","expectedRevision":3,"text":"fixture approved worker task"}), true);
+    let task = &state["tasks"][0]["id"];
+    coord(json!({"operation":"launch","expectedRevision":4,"idempotencyKey":"unsupported","taskId":task,"providerInstanceId":"unavailable","model":"fixture-model"}), false);
+    let launch = json!({"operation":"launch","expectedRevision":4,"idempotencyKey":"approved-worker","taskId":task,"providerInstanceId":"codex","model":"fixture-model"});
+    db.execute_batch("CREATE TRIGGER interrupt_project_enqueue BEFORE INSERT ON native_provider_jobs
+        BEGIN SELECT RAISE(ABORT, 'fixture interruption after worktree creation'); END;").unwrap();
+    coord(launch.clone(), false);
+    let worktrees = home.join("userdata/project-worktrees");
+    let reserved_path = fs::read_dir(&worktrees).unwrap().next().unwrap().unwrap().path();
+    assert!(reserved_path.join("workspace").is_file());
+    db.execute_batch("DROP TRIGGER interrupt_project_enqueue").unwrap();
+    drop(server);
+    let server = start();
+    let worker = coord(launch.clone(), true);
+    wait(&db, worker["runId"].as_str().unwrap(), "completed");
+    drop(server);
+    let _server = start();
+    assert_eq!(coord(launch, true), worker);
+    let cwd_for_worker: String = db.query_row("SELECT json_extract(payload_json,'$.worktreePath') FROM orchestration_v2_projection_threads WHERE thread_id=?1", [worker["threadId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert_ne!(Path::new(&cwd_for_worker), cwd);
+    assert_eq!(fs::canonicalize(&cwd_for_worker).unwrap(), fs::canonicalize(reserved_path).unwrap());
+    assert_eq!(fs::read_dir(worktrees).unwrap().count(), 1);
+    assert!(Path::new(&cwd_for_worker).join("workspace").is_file());
+    let overview = coord(json!({"operation":"overview"}), true);
+    assert_eq!(overview["tasks"][0]["status"], "completed");
+    assert_eq!(overview["tasks"][0]["threadId"], worker["threadId"]);
+    let switched = coord(json!({"operation":"send","expectedRevision":5,"idempotencyKey":"codex-switch","providerInstanceId":"codex","model":"fixture-model","text":"fixture review the result"}), true);
+    assert_ne!(claude["threadId"], switched["threadId"]);
+    wait(&db, switched["runId"].as_str().unwrap(), "completed");
+    let prompt: String = db.query_row("SELECT prompt FROM native_provider_jobs WHERE run_id=?1", [switched["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    for part in ["Keep tests local", "Inspect the worktree", "approved worker task"] {
+        assert!(prompt.contains(part), "{prompt}");
+    }
+    let jobs: i64 = db.query_row("SELECT count(*) FROM native_provider_jobs WHERE thread_id=?1", [worker["threadId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+    assert_eq!(jobs, 1);
+    let follow_up = coord(json!({"operation":"send","expectedRevision":6,"idempotencyKey":"worker-follow-up","taskId":task,"providerInstanceId":"codex","model":"fixture-model","text":"fixture approved worker follow-up"}), true);
+    assert_eq!(follow_up["threadId"], worker["threadId"]);
+    wait(&db, follow_up["runId"].as_str().unwrap(), "completed");
+}

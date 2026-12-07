@@ -119,3 +119,64 @@ cargo test --locked --manifest-path rust/app/Cargo.toml --test provider_threads 
 The original [merge-back recording](../apps/server/src/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts) runs two sibling forks for each provider and checks that the original native thread survives both consumed transfers. The [Rust fixture](app/tests/provider_threads.rs) switches from Codex to Claude, forks through browser dispatch, and confirms that a rejected merge turn preserves the target's previous session and pending transfer. A successful retry consumes the transfer and records a new native session.
 
 The Rust worker opens a fresh provider session for merge-back. Matching the Node recording requires retaining the target session and testing both sibling transfers with the same provider fixtures. Coverage also remains open for the transfer's committed state after a provider turn starts and then fails, and for the exact WebSocket receipt and event sequence against Node.
+
+## Project coordination parity baseline
+
+Run on Windows against checkout `4df4e18dfe3feea3d2b2db0d6ebbd24e73e61470`. The historical source pin remains `22f4ae05`. These runs used the unchanged TypeScript CLI and server at the current checkout as the reference, with Rust Anything 5.1.1, Node 26.10.0, pnpm 12.14.0, and Rust/Cargo 1.98.0. The recorded corpora were replayed from scratch copies with isolated state. Reports and additional recordings are under `.t3/project-parity-4df4e18/`.
+
+| Surface | Reference result | Rust result |
+| --- | --- | --- |
+| Existing CLI corpus | 9/9 | 9/9, zero fallback |
+| Existing HTTP corpus | 24/24 | 24/24 through the HTTP relay, 6/24 fallback |
+| Fresh CLI recording with project validation | Eleven cases recorded | 9/11, zero fallback. Both additional cases exit 1 and reject the blank argument. The original writes timestamped errors and stack traces to stdout. Rust writes a concise message to stderr. The two reference recordings also contain generated wildcards, so they remain exploratory. |
+| Project mutations and local bearer | Existing Rust cases exercise the original receipt and event formats | 6/6 in `project_cli` |
+| Provider process and worktree behavior | Existing provider fixtures are the reference | 2/2 in `provider_threads`. Covers fixture-backed switching, browser-dispatched fork, retry after rejected merge-back, queue recovery, and Claude invalid-session recovery. |
+| Standalone server | Node reference WebSocket smoke passed | 1/1 in `standalone_serve`, using the packaged asset fixture without Node. The legacy `websocket.test.mjs --serve` harness stops first at its assertion that discovery was proxied. Standalone Rust serves discovery directly. |
+| Authenticated HTTP relay | Original WebSocket smoke passed its bound-client flow | The relay smoke reaches the DPoP bootstrap-token exchange and receives HTTP 401 instead of 200. Full authenticated relay parity remains open. |
+
+The original provider-switch fixture passed the queued Codex-to-Claude case. The two sibling merge-back fixtures and the leading-space project path passed on a targeted rerun with a 60-second test timeout. The original Windows worktree suite still has one baseline failure where its literal path comparison expects a slash and the implementation returns a backslash.
+
+To rerun the focused Rust gates, build both manifests in the handoff above, use the corresponding binaries with `app replay`, and run the existing fixture suites:
+
+```powershell
+cargo test --locked --manifest-path rust/app/Cargo.toml --test project_cli --test provider_threads --test standalone_serve -- --test-threads=1
+node rust/http-baseline/websocket.test.mjs
+node rust/http-baseline/websocket.test.mjs $t3HttpBuild
+rust-anything obligations . --evidence --json
+```
+
+Rust Anything executed the obligations inventory. Its root evidence covers nine CLI cases and does not associate the separately nested HTTP corpus. Treat the inventory as coverage evidence, with the replay and integration suites supplying the observed behavior. The existing merge-back gap remains outside the first project slice, which uses fresh provider sessions. The new project flow still needs a single end-to-end Rust acceptance case for context delivery, a worker worktree, and coordinator switching. Keep the legacy relay authentication and CLI formatting differences in the migration ledger. The native project flow needs its own authorization and transport assertions.
+
+### Project coordination storage
+
+The Rust CLI accepts a JSON request on stdin. Use the existing T3 project ID. A write includes the revision returned by the last overview. An out-of-date revision returns a conflict and leaves the stored state intact.
+
+```powershell
+'{"operation":"overview","projectId":"<project-id>"}' | t3 project coordinate
+'{"operation":"instructions","projectId":"<project-id>","expectedRevision":0,"text":"Use fixture providers"}' | t3 project coordinate
+```
+
+The other operations are `remember`, `editDecision`, `forget`, `createTask`, `updateTask`, and `selectCoordinator`. When the Rust server owns the state directory, the CLI sends requests through the local bearer-authorized endpoint. State lives in `userdata/project-coordination.sqlite`. The store follows [Recall's explicit, source-linked memories](https://github.com/Thelost77/recall#explicit-memory-commands) and [Beads' durable task IDs](https://github.com/gastownhall/beads). T3 uses its existing project and thread IDs to verify ownership and SQLite transactions to serialize updates.
+
+### Project coordinator and worker dispatch
+
+Run these requests against a running Rust T3 server. Fetch the current revision with `overview` before a new request. To retry the same request after an interruption, reuse the original revision and idempotency key.
+
+```powershell
+'{"operation":"send","projectId":"<project-id>","expectedRevision":1,"idempotencyKey":"propose-tests","providerInstanceId":"claudeAgent","model":"<model>","text":"Propose a task for the test changes."}' | t3 project coordinate
+'{"operation":"launch","projectId":"<project-id>","expectedRevision":3,"idempotencyKey":"approved-tests","taskId":"<task-id>","providerInstanceId":"codex","model":"<model>"}' | t3 project coordinate
+```
+
+The coordinator proposes work in its thread. Use `createTask` to record an approved task and `launch` to run it. Include `taskId` on a later `send` to continue the existing worker. A coordinator provider or model change opens a fresh thread once the preceding turn finishes. The new thread receives bounded project instructions, decisions, and task summaries.
+
+The worker starts in an isolated worktree from the primary checkout's current commit. Subsequent turns verify that the branch still contains that commit. The dispatch intent persists the thread ID and worktree before native job submission. The native receipt lets an identical retry return the same run. The current CLI flow uses a single local Git checkout, installed Rust-supported providers, and explicit user approval for each launch.
+
+Reference patterns include [Gas Town's isolated worker lifecycle](https://github.com/gastownhall/gastown/blob/main/docs/concepts/polecat-lifecycle.md), [the OpenAI Agents SDK's filtered handoff context](https://github.com/openai/openai-agents-python/blob/main/docs/handoffs.md), and [Temporal's independent child execution identity](https://github.com/temporalio/documentation/blob/main/docs/design-patterns/child-workflows.mdx). T3 uses its own native jobs, receipts, worktree metadata, and provider adapters.
+
+The Windows dispatch fixture exercised an interrupted enqueue after worktree creation, restarted the server, and verified a single worker run and an identical replay receipt. The focused Rust suites passed 11 tests. Rust Anything replay passed 9 CLI cases with zero fallback and 24 HTTP relay cases with six fallbacks. A live smoke completed with Claude Haiku as coordinator and GPT-6.2 Sol as the Codex worker. The first attempt using GPT-5.4 mini was rejected by the connected Codex account. A new launch key retried the approved task successfully.
+
+### Tauri Projects view
+
+Run the Tauri migration app with `T3CODE_TAURI_RUST_SERVER` set to the absolute path of the Rust `t3` executable. Choose **Projects → Open Projects**. The view uses Tauri's asynchronous protocol with Rust-rendered forms. The desktop keeps the sidecar bearer in Rust and opens worker approvals in the existing thread window. A sidecar without project coordination displays an unavailable message.
+
+The Windows desktop smoke used the native menu and the real Rust sidecar with fixture providers. It covered the coordinator conversation, a saved decision, task approval and worktree dispatch, a linked pull request in the task view, switching to Codex, native worker-thread navigation, and reading the same project after restarting the desktop and sidecar. The Tauri test suite passed eight tests. Rust Anything replay passed 9 CLI cases without fallback and 24 HTTP relay cases with the existing six fallbacks.

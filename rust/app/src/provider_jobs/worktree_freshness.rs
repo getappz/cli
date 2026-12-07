@@ -121,6 +121,15 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
             _ => Err(format!("Could not read Git configuration for {key}.").into()),
         }
     };
+    if let Some(base) = config(&format!("branch.{branch}.t3-project-base"))? {
+        if !matches!(base.len(), 40 | 64)
+            || !base.bytes().all(|b| b.is_ascii_hexdigit())
+            || !git(&["merge-base", "--is-ancestor", &base, "HEAD"])?.status.success()
+        {
+            return Err("The project worker branch no longer contains its approved base commit.".into());
+        }
+        return Ok(());
+    }
     let base = match config(&format!("branch.{branch}.t3-merge-base-ref"))? {
         Some(base) => base,
         None => config(&format!("branch.{branch}.t3-merge-base"))?

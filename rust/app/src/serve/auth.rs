@@ -663,6 +663,31 @@ impl Authority {
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(project)
     }
+    pub fn coordinate_project(
+        &self,
+        token: &str,
+        payload: Value,
+    ) -> std::result::Result<Value, StatusCode> {
+        let mut db = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let read = crate::project_coordination::is_overview(&payload);
+        let (behavior, scope) = if read {
+            (rusqlite::TransactionBehavior::Deferred, "orchestration:read")
+        } else {
+            (rusqlite::TransactionBehavior::Immediate, "orchestration:operate")
+        };
+        let tx = db
+            .transaction_with_behavior(behavior)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let grants = self
+            .bearer_grants(&tx, token)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if !grants.iter().any(|grant| grant == scope) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let result = crate::project_coordination::apply(self.dir(), &tx, payload)?;
+        tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(result)
+    }
     pub fn ticket(&self, session: &Value, audience: Option<&str>) -> Result<Value> {
         let now = millis();
         let exp = now + 300_000;

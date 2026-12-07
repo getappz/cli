@@ -1,15 +1,17 @@
-import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { on, once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
 
 const args = process.argv.slice(2);
+// ".exe" on Windows: the fixtures are built for the platform running this script.
+const executableSuffix = NodePath.extname(process.execPath);
 const scenarios = [
   "daily",
   "hourly",
@@ -22,46 +24,48 @@ const scenarios = [
   "muse",
 ];
 if (args[0] === "--compare") {
-  assert.ok(args[1], "pass the path to the Rust t3 binary");
+  NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
   for (const scenario of args.slice(2).length ? args.slice(2) : scenarios) {
-    const script = fileURLToPath(import.meta.url);
+    const script = NodeURL.fileURLToPath(import.meta.url);
     const run = (...args) =>
       JSON.parse(
-        execFileSync(process.execPath, [script, ...args, scenario], {
+        NodeChildProcess.execFileSync(process.execPath, [script, ...args, scenario], {
           encoding: "utf8",
           timeout: 110_000,
           windowsHide: true,
         }),
       );
-    assert.deepEqual(run("--native", args[1]), run(), scenario);
+    NodeAssert.default.deepEqual(run("--native", args[1]), run(), scenario);
     console.log(`${scenario}: matched`);
   }
   process.exit(0);
 }
-const native = args[0] === "--native" ? resolve(args.splice(0, 2)[1]) : null;
+const native = args[0] === "--native" ? NodePath.resolve(args.splice(0, 2)[1]) : null;
 const [scenario] = args;
 if (![...scenarios, "limits"].includes(scenario)) process.exit(2);
 
-const original = fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
-const base = await mkdtemp(join(tmpdir(), "t3-usage-parity-"));
-const reservation = createServer().listen(0, "127.0.0.1");
-await once(reservation, "listening");
+const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
+const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-parity-"));
+const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
+await NodeEvents.once(reservation, "listening");
 const { port } = reservation.address();
 await new Promise((done) => reservation.close(done));
 const origin = `http://127.0.0.1:${port}`;
-const userdata = join(base, "userdata");
-const claude = join(base, "claude", "projects");
-const codex = join(base, "codex", "sessions");
+const userdata = NodePath.join(base, "userdata");
+const claude = NodePath.join(base, "claude", "projects");
+const codex = NodePath.join(base, "codex", "sessions");
 const day = new Date().toISOString().slice(0, 10);
 const date = (time) => `${day}T${time}.000Z`;
 const model = "fixture-model";
-const fallback = join(base, "fallback.log");
-const museBinary = join(base, process.platform === "win32" ? "muse-fixture.exe" : "muse-fixture");
+const fallback = NodePath.join(base, "fallback.log");
+const museBinary = NodePath.join(base, `muse-fixture${executableSuffix}`);
 let credential = "usage-parity-fixture-credential-0000";
 let child;
 let socket;
 try {
-  await Promise.all([userdata, claude, codex].map((dir) => mkdir(dir, { recursive: true })));
+  await Promise.all(
+    [userdata, claude, codex].map((dir) => NodeFSP.mkdir(dir, { recursive: true })),
+  );
   const instances = Object.fromEntries(
     ["claudeAgent", "codex", "pi", "openCode", "muse", "antigravity", "cursor"].map((driver) => [
       driver,
@@ -73,11 +77,11 @@ try {
     ["claudeAgent", claude],
     ["codex", codex],
   ]) {
-    instances[driver] = { driver, config: { homePath: resolve(home, "..") }, ...access };
+    instances[driver] = { driver, config: { homePath: NodePath.resolve(home, "..") }, ...access };
   }
   if (scenario === "pi") {
-    const pi = join(base, "pi sessions");
-    const launch = join(base, "pi launch");
+    const pi = NodePath.join(base, "pi sessions");
+    const launch = NodePath.join(base, "pi launch");
     instances.pi = {
       driver: "pi",
       enabled: true,
@@ -86,9 +90,9 @@ try {
       environment: [{ name: "PI_CODING_AGENT_SESSION_DIR", value: pi, sensitive: false }],
     };
     for (const [index, path] of [launch, pi].entries()) {
-      await mkdir(path);
-      await writeFile(
-        join(path, "session.jsonl"),
+      await NodeFSP.mkdir(path);
+      await NodeFSP.writeFile(
+        NodePath.join(path, "session.jsonl"),
         [
           { type: "session", id: `pi-session-${index}` },
           {
@@ -109,18 +113,18 @@ try {
     }
   }
   if (scenario === "limits") {
-    const fake = join(base, process.platform === "win32" ? "codex-fixture.exe" : "codex-fixture");
-    const source = fileURLToPath(new URL("./fixtures/usage_codex.rs", import.meta.url));
-    execFileSync("rustc", ["--edition", "2024", "-o", fake, source], {
+    const fake = NodePath.join(base, `codex-fixture${executableSuffix}`);
+    const source = NodeURL.fileURLToPath(new URL("./fixtures/usage_codex.rs", import.meta.url));
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", fake, source], {
       windowsHide: true,
       timeout: 15_000,
     });
     instances.codex.config.binaryPath = fake;
   }
   if (scenario === "muse") {
-    const home = join(base, "muse home");
-    const source = fileURLToPath(new URL("./fixtures/usage_muse.rs", import.meta.url));
-    execFileSync("rustc", ["--edition", "2024", "-o", museBinary, source], {
+    const home = NodePath.join(base, "muse home");
+    const source = NodeURL.fileURLToPath(new URL("./fixtures/usage_muse.rs", import.meta.url));
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", museBinary, source], {
       windowsHide: true,
       timeout: 15_000,
     });
@@ -134,7 +138,7 @@ try {
         { name: "META_API_KEY", value: "fixture-key", sensitive: false },
       ],
     };
-    const otherHome = join(base, "other muse home");
+    const otherHome = NodePath.join(base, "other muse home");
     instances.otherMuse = {
       ...instances.muse,
       environment: [{ name: "MUSE_USAGE_FIXTURE_HOME", value: otherHome, sensitive: false }],
@@ -175,21 +179,21 @@ try {
         ],
       ],
     ]) {
-      const path = join(home, "sessions", dir);
-      await mkdir(path, { recursive: true });
-      await writeFile(
-        join(path, "session.jsonl"),
+      const path = NodePath.join(home, "sessions", dir);
+      await NodeFSP.mkdir(path, { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(path, "session.jsonl"),
         rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
       );
-      await writeFile(
-        join(path, "unrelated.jsonl"),
+      await NodeFSP.writeFile(
+        NodePath.join(path, "unrelated.jsonl"),
         JSON.stringify(entry("unrelated", "unrelated", event, 1)) + "\n",
       );
     }
-    const other = join(otherHome, "sessions");
-    await mkdir(other, { recursive: true });
-    await writeFile(
-      join(other, "session.jsonl"),
+    const other = NodePath.join(otherHome, "sessions");
+    await NodeFSP.mkdir(other, { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(other, "session.jsonl"),
       JSON.stringify(
         entry(
           "other-copy",
@@ -201,20 +205,20 @@ try {
       ) + "\n",
     );
   }
-  await writeFile(
-    join(userdata, "settings.json"),
+  await NodeFSP.writeFile(
+    NodePath.join(userdata, "settings.json"),
     JSON.stringify({ providerInstances: instances }),
   );
-  await writeFile(
-    join(userdata, "usage-model-rates.json"),
+  await NodeFSP.writeFile(
+    NodePath.join(userdata, "usage-model-rates.json"),
     JSON.stringify({
       // Keep the fixture offline even if startup outlasts the rate-refresh floor.
       fetchedAtMs: Date.now() + 3_600_000,
       document: { [model]: { input_cost_per_token: 0.01, output_cost_per_token: 0.02 } },
     }),
   );
-  await writeFile(
-    join(claude, "first.jsonl"),
+  await NodeFSP.writeFile(
+    NodePath.join(claude, "first.jsonl"),
     [1, 2]
       .map((input) =>
         JSON.stringify({
@@ -234,8 +238,8 @@ try {
     reasoning_output_tokens: 2,
     total_tokens: 15,
   };
-  await writeFile(
-    join(codex, "rollout.jsonl"),
+  await NodeFSP.writeFile(
+    NodePath.join(codex, "rollout.jsonl"),
     [
       { type: "session_meta", payload: { id: "codex-session" } },
       { type: "turn_context", payload: { model } },
@@ -281,12 +285,16 @@ try {
     "--dev-url",
     "http://127.0.0.1:1",
   ];
-  child = spawn(native ?? process.execPath, native ? flags : [original, ...flags], {
-    env,
-    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
+  child = NodeChildProcess.spawn(
+    native ?? process.execPath,
+    native ? flags : [original, ...flags],
+    {
+      env,
+      cwd: NodeURL.fileURLToPath(new URL("../../../", import.meta.url)),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    },
+  );
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (data) => {
     stderr = (stderr + data).slice(-3000);
@@ -301,11 +309,11 @@ try {
     }).catch(() => null);
     await response?.body?.cancel();
     if (response?.ok) break;
-    assert(
+    NodeAssert.default(
       child.exitCode === null && child.signalCode === null && Date.now() < deadline,
       stderr || `server did not start (code ${child.exitCode}, signal ${child.signalCode})`,
     );
-    await delay(100);
+    await NodeTimersPromises.setTimeout(100);
   }
   if (native) {
     const scopes =
@@ -320,33 +328,33 @@ try {
             "providers:manage",
           ];
     const pair = ["pair", ...scopes, "--base-dir", base];
-    const paired = execFileSync(native, pair, {
+    const paired = NodeChildProcess.execFileSync(native, pair, {
       encoding: "utf8",
       env,
       windowsHide: true,
       timeout: 15_000,
     });
     credential = /^Token: (.+)$/m.exec(paired)?.[1];
-    assert.ok(credential);
+    NodeAssert.default.ok(credential);
   }
   const session = await fetch(`${origin}/api/auth/browser-session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ credential }),
   });
-  assert.equal(session.status, 200);
+  NodeAssert.default.equal(session.status, 200);
   const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
   await session.body.cancel();
   if (!native && scenario === "scope") {
     const response = await fetch(`${origin}/api/auth/session`, { headers: { cookie } });
     const { sessionId } = await response.json();
-    assert.ok(sessionId);
-    const db = new DatabaseSync(join(userdata, "statev2.sqlite"));
+    NodeAssert.default.ok(sessionId);
+    const db = new NodeSqlite.DatabaseSync(NodePath.join(userdata, "statev2.sqlite"));
     try {
       const updated = db
         .prepare("UPDATE auth_sessions SET scopes = ? WHERE session_id = ?")
         .run(JSON.stringify(["orchestration:read"]), sessionId);
-      assert.equal(updated.changes, 1);
+      NodeAssert.default.equal(updated.changes, 1);
     } finally {
       db.close();
     }
@@ -355,12 +363,12 @@ try {
     method: "POST",
     headers: { cookie },
   });
-  assert.equal(ticketResponse.status, 200);
+  NodeAssert.default.equal(ticketResponse.status, 200);
   const { ticket } = await ticketResponse.json();
   socket = new WebSocket(
     `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
   );
-  await once(socket, "open", { signal: AbortSignal.timeout(5_000) });
+  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5_000) });
   let payload = { sinceDay: day, untilDay: day, timeZone: "Asia/Kolkata", awaitRefresh: true };
   if (scenario === "hourly") {
     payload = {
@@ -374,7 +382,7 @@ try {
   let request = 0;
   async function rpc(tag, payload) {
     const id = String(++request);
-    const replies = on(socket, "message", { signal: AbortSignal.timeout(25_000) });
+    const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(25_000) });
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
     for await (const [event] of replies) {
       const frame = JSON.parse(event.data);
@@ -385,8 +393,8 @@ try {
   }
   if (scenario === "grant") {
     const config = await rpc("server.getConfig", {});
-    assert.equal(config._tag, "Success");
-    assert.ok(config.value.settings.providerInstances.claudeAgent);
+    NodeAssert.default.equal(config._tag, "Success");
+    NodeAssert.default.ok(config.value.settings.providerInstances.claudeAgent);
     const grant = await rpc("server.updateSettings", {
       patch: {},
       providerInstanceMutation: {
@@ -399,28 +407,36 @@ try {
         },
       },
     });
-    assert.equal(grant._tag, "Success", JSON.stringify(grant));
-    assert.equal(grant.value.providerInstances.claudeAgent.usageAccess, "allowed");
-    const stored = JSON.parse(await readFile(join(userdata, "settings.json"), "utf8"));
-    assert.equal(stored.providerInstances.claudeAgent.config.homePath, resolve(claude, ".."));
+    NodeAssert.default.equal(grant._tag, "Success", JSON.stringify(grant));
+    NodeAssert.default.equal(grant.value.providerInstances.claudeAgent.usageAccess, "allowed");
+    const stored = JSON.parse(
+      await NodeFSP.readFile(NodePath.join(userdata, "settings.json"), "utf8"),
+    );
+    NodeAssert.default.equal(
+      stored.providerInstances.claudeAgent.config.homePath,
+      NodePath.resolve(claude, ".."),
+    );
   }
   let exit;
   if (scenario === "muse") {
     const cold = await rpc("server.getUsageSummary", { ...payload, awaitRefresh: false });
-    assert.equal(cold._tag, "Success", JSON.stringify(cold));
+    NodeAssert.default.equal(cold._tag, "Success", JSON.stringify(cold));
     const source = cold.value.sources.find((source) => source.fingerprint.provider === "muse");
-    assert.ok(source?.refreshing || source?.scannedFiles === 2, JSON.stringify(cold.value.sources));
+    NodeAssert.default.ok(
+      source?.refreshing || source?.scannedFiles === 2,
+      JSON.stringify(cold.value.sources),
+    );
   }
   if (scenario === "limits") {
     if (!native) await rpc("server.refreshProviders", { instanceId: "codex" });
     const refresh = await rpc("server.refreshProviders", { limitsOnly: true, instanceId: "codex" });
-    assert.deepEqual(refresh, { _tag: "Success", value: { providers: [] } });
+    NodeAssert.default.deepEqual(refresh, { _tag: "Success", value: { providers: [] } });
     const config = await rpc("server.getConfig", {});
-    assert.equal(config._tag, "Success");
+    NodeAssert.default.equal(config._tag, "Success");
     const codex = config.value.providers.find((provider) => provider.instanceId === "codex");
-    assert.ok(codex?.usageLimits, JSON.stringify(codex));
+    NodeAssert.default.ok(codex?.usageLimits, JSON.stringify(codex));
     const { checkedAt, ...limits } = codex.usageLimits;
-    assert.ok(Number.isFinite(Date.parse(checkedAt)));
+    NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)));
     exit = { _tag: "Success", value: { status: codex.auth.status, limits } };
   } else {
     exit =
@@ -428,8 +444,8 @@ try {
         ? await rpc("server.refreshUsageRates", {})
         : await rpc("server.getUsageSummary", payload);
   }
-  assert.ok(exit);
-  assert.equal(
+  NodeAssert.default.ok(exit);
+  NodeAssert.default.equal(
     exit._tag,
     ["invalid-window", "scope"].includes(scenario) ? "Failure" : "Success",
     JSON.stringify(exit),
@@ -437,18 +453,18 @@ try {
   const value = exit.value;
   if (scenario === "muse") {
     const buckets = value.buckets.filter((bucket) => bucket.provider === "muse");
-    assert.equal(buckets.length, 1, JSON.stringify(value.sources));
-    assert.deepEqual(buckets[0].totals, {
+    NodeAssert.default.equal(buckets.length, 1, JSON.stringify(value.sources));
+    NodeAssert.default.deepEqual(buckets[0].totals, {
       uncachedInputTokens: 6,
       cachedInputTokens: 8,
       cacheCreationTokens: 6,
       outputTokens: 14,
       reasoningTokens: 4,
     });
-    if (native) await rm(museBinary);
+    if (native) await NodeFSP.rm(museBinary);
     const warm = await rpc("server.getUsageSummary", payload);
-    assert.equal(warm._tag, "Success");
-    assert.deepEqual(
+    NodeAssert.default.equal(warm._tag, "Success");
+    NodeAssert.default.deepEqual(
       warm.value.buckets.filter((bucket) => bucket.provider === "muse"),
       buckets,
     );
@@ -463,11 +479,11 @@ try {
     }
   }
   if (native) {
-    const log = await readFile(fallback, "utf8").catch((error) => {
+    const log = await NodeFSP.readFile(fallback, "utf8").catch((error) => {
       if (error.code !== "ENOENT") throw error;
       return "";
     });
-    assert.equal(log, "");
+    NodeAssert.default.equal(log, "");
   }
   const normalized = JSON.stringify(exit, (_, field) =>
     field && typeof field === "object" && !Array.isArray(field)
@@ -482,9 +498,9 @@ try {
 } finally {
   socket?.close();
   if (child && child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, "exit");
+    const exited = NodeEvents.once(child, "exit");
     child.kill();
     await exited;
   }
-  await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

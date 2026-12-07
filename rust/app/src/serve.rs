@@ -304,7 +304,13 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                     principal.scopes.retain(|s| s == "orchestration:read");
                 }
             }
-            return crate::mcp_server::handle(authority.dir(), principal, request).await;
+            let expires = principal.link_expires_at.take();
+            let mut response =
+                crate::mcp_server::handle(authority.dir(), principal, request).await;
+            if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
+                response.headers_mut().insert("t3-link-expires-at", expires);
+            }
+            return response;
         }
         if local
             && request.method() == Method::POST
@@ -776,7 +782,11 @@ async fn run(config: Config) -> Result<()> {
     });
     let data = dir.clone();
     let (id, head) =
-        tokio::task::spawn_blocking(move || bootstrap(&data).map_err(|e| e.to_string())).await??;
+        tokio::task::spawn_blocking(move || {
+            crate::migrations::replace_stale(&data);
+            bootstrap(&data).map_err(|e| e.to_string())
+        })
+        .await??;
     let remote = !address.ip().is_loopback();
     let identity = if remote {
         id.as_str()

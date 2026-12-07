@@ -297,6 +297,8 @@ impl Drop for OpenSocket {
 }
 pub(crate) struct McpPrincipal {
     pub peer_link: bool,
+    /// When a peer link now ends, for the linking side to record.
+    pub link_expires_at: Option<String>,
     pub session_id: String,
     pub scopes: Vec<String>,
     pub runtime_mode_ceiling: String,
@@ -353,6 +355,10 @@ impl Authority {
             let id = session["sessionId"].as_str().unwrap_or_default().to_owned();
             session["connected"] = open.contains(&id).into();
             session["current"] = (id == current).into();
+            // `scopes` is what older clients read; `permissions` is the full grant.
+            let granted: Vec<String> = serde_json::from_value(session["scopes"].take())?;
+            session["scopes"] = json!(legacy(&granted));
+            session["permissions"] = json!(granted);
         }
         Ok(sessions.into())
     }
@@ -465,9 +471,9 @@ impl Authority {
         let v: Value = serde_json::from_slice(&B64.decode(payload)?)?;
         let now = millis();
         let iat = v["iat"].as_i64().ok_or("Missing issue time")?;
-        // A browser session renews while used and its cookie is never re-signed,
-        // so the session row holds its deadline, not the token.
-        let row_holds_deadline = kind == "session" && v["method"] == COOKIE;
+        // A browser session and a peer link renew while used and their tokens are
+        // never re-signed, so the session row holds their deadline, not the token.
+        let row_holds_deadline = kind == "session" && (v["method"] == COOKIE || v["plk"] == 1);
         if v["v"] != 1
             || v["kind"] != kind
             || v["sid"].as_str().is_none()
@@ -504,8 +510,15 @@ impl Authority {
         {
             return Err("Invalid MCP grant".into());
         }
+        let mut link_expires_at = None;
+        if peer {
+            let mut session = json!({"sessionId":sid,"expiresAt":expires});
+            self.renew(&mut session)?;
+            link_expires_at = session["expiresAt"].as_str().map(str::to_owned);
+        }
         Ok(McpPrincipal {
             peer_link: peer,
+            link_expires_at,
             session_id: sid.to_owned(),
             scopes,
             runtime_mode_ceiling: ceiling.into(),
@@ -606,8 +619,8 @@ impl Authority {
         self.renew(&mut session)?;
         Ok(session)
     }
-    /// A used browser session does not lapse: its deadline moves back out to the
-    /// full window once it is a day short, so a busy one writes once a day.
+    /// A used browser session or peer link does not lapse: its deadline moves back
+    /// out to the full window once it is a day short, so a busy one writes once a day.
     fn renew(&self, session: &mut Value) -> Result<()> {
         let expires = session["expiresAt"].as_str().ok_or("Invalid session")?;
         let renewed = millis() + BROWSER_SESSION_MS;
@@ -729,6 +742,23 @@ mod tests {
             .to_owned();
         (dir, authority, token, sid)
     }
+    #[test]
+    fn a_listed_client_shows_legacy_scopes_and_every_permission() {
+        let (dir, a, _, sid) = paired();
+        let scopes = ["orchestration:read", "settings:write"].map(str::to_owned);
+        let (code, _) = issue_code(dir.path(), &scopes, "one-time-token", None, 60_000).unwrap();
+        a.redeem(&code, None, None).unwrap();
+        let listed = a.clients(&sid).unwrap();
+        let client = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["sessionId"] != sid.as_str())
+            .unwrap();
+        // As the TypeScript server answers: older clients read `scopes`.
+        assert_eq!(client["scopes"], json!(["orchestration:read"]));
+        assert_eq!(client["permissions"], json!(scopes));
+    }
     fn expire_at(a: &Authority, sid: &str, ms: i64) {
         db(&a.path)
             .unwrap()
@@ -770,16 +800,14 @@ mod tests {
     }
 
     #[test]
-    fn the_row_holds_a_browser_deadline_and_no_other_token_s() {
-        let (_dir, a, token, sid) = paired();
+    fn the_row_holds_a_browser_deadline_and_no_plain_bearer_s() {
+        let (_dir, a, token, _) = paired();
         let mut claims = a.verify(&token, "session").unwrap();
         claims["iat"] = (millis() - 31 * DAY).into();
         claims["exp"] = (millis() - DAY).into();
         assert!(a.session(&a.sign(&claims)).is_ok());
         claims["method"] = "bearer-access-token".into();
         assert!(a.verify(&a.sign(&claims), "session").is_err());
-        expire_at(&a, &sid, millis() + 5 * DAY);
-        assert!(a.session(&a.sign(&claims)).is_err());
     }
 
     #[test]
@@ -798,5 +826,55 @@ mod tests {
             )
             .unwrap();
         assert!(a.session(&token).is_err());
+    }
+
+    fn linked() -> (tempfile::TempDir, Authority, String, String) {
+        let (dir, a, _, _) = paired();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"linkedEnvironmentsEnabled":true}"#,
+        )
+        .unwrap();
+        let mut conn = db(&a.path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let scopes = ["orchestration:read"];
+        let grant = a.peer_token(&tx, "peer", "read-only", &scopes).unwrap();
+        tx.commit().unwrap();
+        let token = grant["access_token"].as_str().unwrap().to_owned();
+        let sid = a.mcp_principal(&token).unwrap().session_id;
+        (dir, a, token, sid)
+    }
+    /// The same link, as it looks once its signed expiry has passed.
+    fn aged(a: &Authority, token: &str) -> String {
+        let mut claims = a.verify_claims(token, "session", true).unwrap();
+        claims["iat"] = (millis() - 31 * DAY).into();
+        claims["exp"] = (millis() - DAY).into();
+        a.sign(&claims)
+    }
+
+    #[test]
+    fn using_a_peer_link_moves_its_deadline_back_out() {
+        let (_dir, a, token, sid) = linked();
+        let before = millis();
+        expire_at(&a, &sid, before + 5 * DAY);
+        a.mcp_principal(&token).unwrap();
+        let renewed = expiry(&a, &sid);
+        assert!(renewed >= iso(before + 30 * DAY).unwrap(), "{renewed}");
+    }
+
+    #[test]
+    fn a_renewed_peer_link_outlives_its_signed_expiry() {
+        let (_dir, a, token, sid) = linked();
+        let old = aged(&a, &token);
+        assert!(a.mcp_principal(&old).is_ok());
+        expire_at(&a, &sid, millis() - 1000);
+        assert!(a.mcp_principal(&old).is_err());
+    }
+
+    #[test]
+    fn unlinking_ends_a_link_past_its_signed_expiry() {
+        let (_dir, a, token, _) = linked();
+        a.revoke_peer(&aged(&a, &token)).unwrap();
+        assert!(a.mcp_principal(&token).is_err());
     }
 }

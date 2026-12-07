@@ -378,6 +378,8 @@ fn open(
         };
         let db = Connection::open_with_flags(file, flags)?;
         db.busy_timeout(Duration::from_millis(busy_timeout_ms.into()))?;
+        // Readers get no pragmas from callers; without this their sorts and temp tables spill to files.
+        db.pragma_update(None, "temp_store", "MEMORY")?;
         db.set_prepared_statement_cache_capacity(200);
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -476,6 +478,26 @@ pub fn run(file: &Path, role: &std::ffi::OsStr, busy_timeout_ms: u32) -> ExitCod
         Err(error) => {
             eprintln!("SQLite worker: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_role_keeps_sorts_and_temp_tables_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.sqlite");
+        Connection::open(&file)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x)")
+            .unwrap();
+        for (read_only, reader) in [(true, true), (true, false), (false, false)] {
+            let db = open(&file, read_only, reader, 5000).unwrap();
+            let store: i64 = db.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+            assert_eq!(store, 2, "read_only={read_only} reader={reader}");
         }
     }
 }

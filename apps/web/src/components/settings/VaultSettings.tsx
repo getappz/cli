@@ -27,25 +27,26 @@ export function VaultSettings({ environmentId }: { readonly environmentId: Envir
   const [secret, setSecret] = useState("");
   const [confirmation, setConfirmation] = useState("");
 
+  async function perform(input: VaultOperation) {
+    const response = await command({ environmentId, input });
+    if (response._tag !== "Success") {
+      setMessage(gt`Vault operation failed.`);
+      return;
+    }
+    if (response.value.status === "error") {
+      if (input.action === "create") refreshStatus();
+      setMessage(response.value.message);
+      return;
+    }
+    refreshStatus();
+    if (input.action === "set") setName("");
+  }
+
   async function send(input: VaultOperation) {
     setBusy(true);
     setMessage("");
-    try {
-      const response = await command({ environmentId, input });
-      if (response._tag !== "Success") {
-        setMessage(gt`Vault operation failed.`);
-        return;
-      }
-      if (response.value.status === "error") {
-        if (input.action === "create") refreshStatus();
-        setMessage(response.value.message);
-        return;
-      }
-      refreshStatus();
-      if (input.action === "set") setName("");
-    } finally {
-      setBusy(false);
-    }
+    // React Compiler does not support `try`/`finally` without `catch`.
+    await perform(input).finally(() => setBusy(false));
   }
 
   const ready = status?.status === "ready";

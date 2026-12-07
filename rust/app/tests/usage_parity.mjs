@@ -23,6 +23,7 @@ const scenarios = [
   "pi",
   "muse",
   "providers",
+  "keybindings",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -105,6 +106,35 @@ try {
       driver: "codex",
       config: { binaryPath: process.execPath, customModels: ["fixture-codex"] },
     };
+  }
+  if (scenario === "keybindings") {
+    if (!native) {
+      // The Rust crate embeds Node's keybinding defaults and issue messages.
+      NodeChildProcess.execFileSync(
+        process.execPath,
+        [
+          NodeURL.fileURLToPath(new URL("../scripts/gen_config_defaults.mjs", import.meta.url)),
+          "--check",
+          NodeURL.fileURLToPath(new URL("../../../", import.meta.url)),
+        ],
+        { stdio: ["ignore", "ignore", "inherit"], timeout: 60_000, windowsHide: true },
+      );
+    }
+    const entries = [
+      { key: " mod+j ", command: "chat.new", when: "!terminalFocus && (a || b)" },
+      { key: "mod+shift+b", command: "script.build.run" },
+      { key: "a", command: "not.a.command" },
+      { key: "a+b", command: "chat.new" },
+      { key: "mod+k", command: "chat.find", when: "x &&" },
+      { key: "\u{1F600}".repeat(33), command: "chat.find" },
+      7,
+    ];
+    // Comments and a trailing comma are accepted. Node skips its startup default sync when the
+    // file has issues, so it stays as written.
+    await NodeFSP.writeFile(
+      NodePath.join(userdata, "keybindings.json"),
+      `// custom shortcuts\n${JSON.stringify(entries, null, 2).replace(/\n\]$/, ",\n]")}\n`,
+    );
   }
   if (scenario === "pi") {
     const pi = NodePath.join(base, "pi sessions");
@@ -465,6 +495,13 @@ try {
     const { checkedAt, ...limits } = codex.usageLimits;
     NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)));
     exit = { _tag: "Success", value: { status: codex.auth.status, limits } };
+  } else if (scenario === "keybindings") {
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));
+    const { keybindings, issues } = config.value;
+    NodeAssert.default.ok(keybindings.some((rule) => rule.command === "script.build.run"));
+    NodeAssert.default.equal(issues.length, 5, JSON.stringify(issues));
+    exit = { _tag: "Success", value: { keybindings, issues } };
   } else if (scenario === "providers") {
     const config = await rpc("server.getConfig", {});
     NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));

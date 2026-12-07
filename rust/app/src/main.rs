@@ -5,6 +5,7 @@ mod auth_cli;
 mod browser_cli;
 mod codex_install;
 mod desktop_app;
+mod dev_install;
 mod doctor_cli;
 mod environment_cli;
 mod environment_id;
@@ -58,6 +59,9 @@ fn main() -> ExitCode {
         && command == "__document-text"
     {
         return serve::attachments::extract_document_text(path.as_ref(), extension);
+    }
+    if let Some(code) = dev_install::dispatch(&argv[1..]) {
+        return code;
     }
     if let Some(code) = mcp_client::dispatch(&argv[1..]) {
         return code;

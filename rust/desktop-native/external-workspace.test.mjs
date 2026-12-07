@@ -505,32 +505,45 @@ async function runFixture() {
   if (sidebarOnly) {
     const token = await issue(home, "orchestration:read", "orchestration:operate");
     const rpc = await openRpc(origin, http(origin, { authorization: "Bearer " + token }), () => {});
-    const first = await fixture.next("sidebar");
-    assert.ok(first?.combined.includes(firstThread), "Initial active thread from the real shell");
-    assert.ok(first.groups.some((g) => g.members.includes(workspace.projects[0].id)));
-    await rpc("orchestration.dispatchCommand", {
-      type: "thread.settle",
-      commandId: randomUUID(),
-      threadId: firstThread,
+    const reader = launchBridge({
+      ...environment,
+      T3_NATIVE_SERVER_URL: origin,
+      T3_NATIVE_SESSION_TOKEN: await issue(home, "orchestration:read"),
     });
-    const settled = await fixture.next("sidebar", (v) => v?.settled.includes(firstThread));
-    assert.ok(!settled.combined.includes(firstThread));
-    fixture.send("refresh");
-    assert.equal(
-      (await fixture.next("workspace")).selectedThreadId,
-      firstThread,
-      "repository enrichment and live shelf movement preserve thread selection",
-    );
-    await rpc("orchestration.dispatchCommand", {
-      type: "thread.unsettle",
-      commandId: randomUUID(),
-      threadId: firstThread,
-      reason: "user",
-    });
-    await fixture.next(
-      "sidebar",
-      (v) => v?.combined.includes(firstThread) && !v.settled.includes(firstThread),
-    );
+    try {
+      await reader.next("ready");
+      await reader.next("workspace");
+      const first = await reader.next("sidebar");
+      assert.ok(first?.combined.includes(firstThread), "Initial active thread from the real shell");
+      assert.ok(first.groups.some((g) => g.members.includes(workspace.projects[0].id)));
+      reader.send("select", firstThread);
+      await reader.next("workspace", (value) => value.selectedThreadId === firstThread);
+      await rpc("orchestration.dispatchCommand", {
+        type: "thread.settle",
+        commandId: randomUUID(),
+        threadId: firstThread,
+      });
+      const settled = await reader.next("sidebar", (v) => v?.settled.includes(firstThread));
+      assert.ok(!settled.combined.includes(firstThread));
+      reader.send("refresh");
+      assert.equal(
+        (await reader.next("workspace")).selectedThreadId,
+        firstThread,
+        "repository enrichment and live shelf movement preserve thread selection",
+      );
+      await rpc("orchestration.dispatchCommand", {
+        type: "thread.unsettle",
+        commandId: randomUUID(),
+        threadId: firstThread,
+        reason: "user",
+      });
+      await reader.next(
+        "sidebar",
+        (v) => v?.combined.includes(firstThread) && !v.settled.includes(firstThread),
+      );
+    } finally {
+      await reader.stop();
+    }
     return;
   }
   if (previewOnly) {

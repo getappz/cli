@@ -10,7 +10,12 @@ name = "t3-migration-baseline"
 path = "src/main.rs"
 
 [dependencies]
-async-compression = { version = "0.4", default-features = false, features = ["brotli", "gzip", "tokio", "zlib"] }
+async-compression = { version = "0.4", default-features = false, features = [
+  "brotli",
+  "gzip",
+  "tokio",
+  "zlib",
+] }
 axum = "0.8"
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false }
@@ -26,6 +31,22 @@ sha1 = "0.10"
 socket2 = "0.6"
 url = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
+uuid = "1"
+tokio-util = { version = "0.7", features = ["io"] }
+tokio = { version = "1", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [workspace]

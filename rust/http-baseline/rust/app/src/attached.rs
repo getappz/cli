@@ -88,14 +88,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .then(crate::trace_pipe::TracePipe::open)
         .and_then(Result::ok);
     let trace_sender = trace.as_ref().map(|trace| trace.sender.clone());
-    let app = crate::router(
+    let mut app = crate::router(
         original.clone(),
         assets,
         Some(session.clone()),
         origins.clone(),
         browser.dev_redirect,
-    )
-    .layer(middleware::from_fn_with_state(
+    );
+    if let Some(dir) = std::env::var_os("T3CODE_TAURI_DELIVERIES").map(std::path::PathBuf::from).filter(|path| path.is_absolute()) {
+        app = app.layer(middleware::from_fn_with_state((original.clone(), dir), crate::delivery::handle));
+    }
+    let app = app.layer(middleware::from_fn_with_state(
         (original.clone(), status),
         wait_for_backend,
     ));

@@ -397,6 +397,25 @@ async fn process(
                             None => failure(&request_id, json!({"_tag":"AssetAttachmentNotFoundError","resource":resource})),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getTurnItem" {
+                    match (thread_id(&input), input["payload"]["itemId"].as_str()) {
+                        (Some(thread_id), Some(item_id)) => {
+                            let a = authority.clone();
+                            let session = sid.clone();
+                            let (request_id, thread_id, item_id) = (id.to_owned(), thread_id.to_owned(), item_id.to_owned());
+                            tokio::task::spawn_blocking(move || {
+                                if !a.has_scope(&session, READ_SCOPE) {
+                                    return read_denied(&request_id);
+                                }
+                                match thread_detail::turn_item(a.dir(), &thread_id, &item_id) {
+                                    Ok(item) if a.has_scope(&session, READ_SCOPE) => exit(&request_id, Some(item)),
+                                    Ok(_) => read_denied(&request_id),
+                                    Err(_) => missing_thread(&request_id, &thread_id),
+                                }
+                            }).await.unwrap_or_else(|_| exit(id, None))
+                        }
+                        _ => exit(id, None),
+                    }
                 } else if input["tag"] == "orchestration.getThreadProjection" {
                     if let Some(thread_id) = thread_id(&input) {
                         let a = authority.clone();

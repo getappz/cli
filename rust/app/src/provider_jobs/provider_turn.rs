@@ -1,0 +1,263 @@
+//! The provider side of a run, as the Node orchestrator projects it: a provider thread for the
+//! native session, a run attempt, a provider turn on that attempt, and one node and turn item per
+//! native work item. The web client shows "Starting <provider>" until the run's active attempt
+//! has a running provider turn.
+use super::*;
+
+pub(super) struct Native {
+    thread: String,
+    turn: String,
+    driver: &'static str,
+}
+
+fn root(rid: &str) -> String {
+    format!("node:{rid}")
+}
+
+fn native_ref(driver: &str, id: Option<&str>, strength: &str) -> Value {
+    json!({"driver":driver,"nativeId":id,"strength":strength})
+}
+
+/// Opens the attempt and provider turn once the provider names its session.
+pub(super) fn start(tx: &Transaction, rid: &str, provider: Provider, instance: &str, session: &str, at: &str) -> Result<Native> {
+    let driver = if provider == Provider::Codex { "codex" } else { "claudeAgent" };
+    let (tid, ordinal, raw): (String, i64, String) = tx.query_row(
+        "SELECT thread_id,ordinal,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let thread = format!("provider-thread:provider:{driver}:native-thread:{session}");
+    let existing: Option<String> = tx.query_row(
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1",
+        [&thread], |r| r.get(0)).optional()?;
+    let mut provider_thread = match existing {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => json!({"id":thread,"driver":driver,"providerInstanceId":instance,"providerSessionId":null,
+            "appThreadId":tid,"ownerNodeId":null,"nativeThreadRef":native_ref(driver, Some(session), "strong"),
+            "nativeConversationHeadRef":null,"firstRunOrdinal":ordinal,"handoffIds":[],"forkedFrom":null,
+            "pendingBackgroundTasks":[],"contextUsage":null,"createdAt":at}),
+    };
+    provider_thread["status"] = "active".into();
+    provider_thread["lastRunOrdinal"] = ordinal.into();
+    provider_thread["updatedAt"] = at.into();
+    tx.execute("INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,owner_node_id,provider,
+            provider_session_id,status,first_run_ordinal,last_run_ordinal,updated_at,payload_json)
+        VALUES (?1,?2,NULL,?3,NULL,'active',?4,?4,?5,?6)
+        ON CONFLICT(provider_thread_id) DO UPDATE SET status='active',last_run_ordinal=?4,updated_at=?5,payload_json=?6",
+        params![thread, tid, driver, ordinal, at, provider_thread.to_string()])?;
+    projection::event(tx, &tid, Some(rid), "provider-thread.updated", &provider_thread, at)?;
+
+    let attempt_ordinal: i64 = tx.query_row(
+        "SELECT count(*)+1 FROM orchestration_v2_projection_run_attempts WHERE run_id=?1", [rid], |r| r.get(0))?;
+    let attempt = format!("run-attempt:run:{rid}:attempt:{attempt_ordinal}");
+    let (runtime_mode, interaction_mode): (String, String) = tx.query_row(
+        "SELECT runtime_mode,interaction_mode FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [&tid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let attempt_payload = json!({"id":attempt,"nativeThreadId":session,"runId":rid,"attemptOrdinal":attempt_ordinal,
+        "rootNodeId":root(rid),"providerInstanceId":instance,"providerThreadId":thread,"providerTurnId":null,
+        "reason":"initial","status":"running","startedAt":at,"completedAt":null,
+        "startedModes":{"runtimeMode":runtime_mode,"interactionMode":interaction_mode}});
+    tx.execute("INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,
+            provider,provider_thread_id,provider_turn_id,status,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,'running',?8)",
+        params![attempt, tid, rid, attempt_ordinal, root(rid), driver, thread, attempt_payload.to_string()])?;
+    projection::event(tx, &tid, Some(rid), "run-attempt.updated", &attempt_payload, at)?;
+
+    let mut run: Value = serde_json::from_str(&raw)?;
+    run["activeAttemptId"] = attempt.clone().into();
+    run["providerThreadId"] = thread.clone().into();
+    tx.execute("UPDATE orchestration_v2_projection_runs SET payload_json=?2,provider_thread_id=?3 WHERE run_id=?1",
+        params![rid, run.to_string(), thread])?;
+    projection::event(tx, &tid, Some(rid), "run.updated", &run, at)?;
+
+    // `codex exec` and Claude's print mode do not name their turns.
+    let turn = format!("provider-turn:provider:{driver}:native-turn:{rid}:attempt:{attempt_ordinal}");
+    let turn_ordinal: i64 = tx.query_row(
+        "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1",
+        [&thread], |r| r.get(0))?;
+    let turn_payload = json!({"id":turn,"providerThreadId":thread,"nodeId":root(rid),"runAttemptId":attempt,
+        "nativeTurnRef":native_ref(driver, None, "none"),"ordinal":turn_ordinal,"status":"running","startedAt":at,"completedAt":null});
+    tx.execute("INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,
+            run_attempt_id,ordinal,status,started_at,completed_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,'running',?7,NULL,?8)",
+        params![turn, tid, thread, root(rid), attempt, turn_ordinal, at, turn_payload.to_string()])?;
+    projection::event(tx, &tid, Some(rid), "provider-turn.updated", &turn_payload, at)?;
+    Ok(Native { thread, turn, driver })
+}
+
+/// Marks an assistant item as written on the provider turn, as Node's items are.
+pub(super) fn claim(tx: &Transaction, native: &Native, mid: &str, at: &str) -> Result<()> {
+    let claimed: Option<(String, Option<String>, String)> = tx.query_row(
+        "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,
+            '$.providerThreadId',?2,'$.providerTurnId',?3) WHERE turn_item_id=?1 RETURNING thread_id,run_id,payload_json",
+        params![format!("item:{mid}"), native.thread, native.turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    if let Some((tid, rid, payload)) = claimed {
+        projection::event(tx, &tid, rid.as_deref(), "turn-item.updated", &serde_json::from_str(&payload)?, at)?;
+    }
+    Ok(())
+}
+
+/// Projects one Codex `exec --json` item in the shape Node gives the same item from the app server.
+pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, at: &str) -> Result<()> {
+    let Some(native_id) = item["id"].as_str() else { return Ok(()) };
+    let status = match item["status"].as_str() {
+        Some("in_progress") | None => "running",
+        Some("completed") => "completed",
+        Some(_) => "failed",
+    };
+    let mut entries: Vec<(String, &str, &str, Value)> = Vec::new();
+    match item["type"].as_str() {
+        Some("command_execution") => {
+            let mut fields = json!({"input":item["command"].as_str().unwrap_or("")});
+            if let Some(output) = item["aggregated_output"].as_str().filter(|o| !o.is_empty()) {
+                fields["output"] = output.into();
+            }
+            if let Some(code) = item["exit_code"].as_i64() {
+                fields["exitCode"] = code.into();
+            }
+            entries.push((native_id.into(), "command_execution", "tool_call", fields));
+        }
+        Some("reasoning") => {
+            let text = item["text"].as_str().unwrap_or("");
+            entries.push((native_id.into(), "reasoning", "reasoning", json!({"text":text,"streaming":status == "running"})));
+        }
+        Some("file_change") => {
+            for (index, change) in item["changes"].as_array().into_iter().flatten().enumerate() {
+                let Some(path) = change["path"].as_str() else { continue };
+                let operation = change["kind"].as_str().unwrap_or("update");
+                let id = if index == 0 { native_id.to_owned() } else { format!("{native_id}:{index}") };
+                entries.push((id, "file_change", "tool_call",
+                    json!({"fileName":path,"changes":[{"operation":operation,"path":path}]})));
+            }
+        }
+        Some("mcp_tool_call") => {
+            let (server, tool) = (item["server"].as_str().unwrap_or("").trim(), item["tool"].as_str().unwrap_or("").trim());
+            let mut fields = json!({"toolName":format!("{server}.{tool}"),"title":tool.replace('_', " "),
+                "input":item["arguments"].clone()});
+            // The contract needs a non-empty source name.
+            if !server.is_empty() {
+                fields["toolSource"] = json!({"key":format!("mcp:{server}"),"name":server.replace(['-', '_'], " "),"kind":"integration"});
+            }
+            let output = if item["error"].is_null() { &item["result"] } else { &item["error"] };
+            if !output.is_null() {
+                fields["output"] = output.clone();
+            }
+            entries.push((native_id.into(), "dynamic_tool", "tool_call", fields));
+        }
+        Some("web_search") => {
+            let patterns: Vec<&str> = item["query"].as_str().into_iter().collect();
+            entries.push((native_id.into(), "web_search", "tool_call", json!({"patterns":patterns})));
+        }
+        Some("todo_list") => {
+            let steps: Vec<Value> = item["items"].as_array().into_iter().flatten().enumerate()
+                .filter_map(|(index, step)| Some(json!({"id":format!("step-{}", index + 1),"text":step["text"].as_str().map(str::trim).filter(|t| !t.is_empty())?,
+                    "status":if step["completed"] == true { "completed" } else { "pending" }})))
+                .collect();
+            entries.push((native_id.into(), "todo_list", "todo_list",
+                json!({"planId":format!("plan:{rid}:{native_id}"),"steps":steps})));
+        }
+        _ => return Ok(()),
+    }
+    let tid: String = tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
+    let ended = (status != "running").then_some(at);
+    for (native_item, kind, node_kind, fields) in entries {
+        let key = format!("{rid}:{native_item}");
+        let node = format!("node:provider:{}:native-item:{key}", native.driver);
+        let item_id = format!("turn-item:provider:{}:native-item:{key}", native.driver);
+        let item_ref = native_ref(native.driver, Some(&native_item), "strong");
+        let previous: Option<(i64, String)> = tx.query_row(
+            "SELECT ordinal,payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1",
+            [&item_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (ordinal, started) = match &previous {
+            Some((ordinal, raw)) => (*ordinal, serde_json::from_str::<Value>(raw)?["startedAt"].clone()),
+            None => (tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
+                [&tid], |r| r.get(0))?, at.into()),
+        };
+        let node_payload = json!({"id":node,"threadId":tid,"runId":rid,"parentNodeId":root(rid),"rootNodeId":root(rid),
+            "kind":node_kind,"status":status,"countsForRun":false,"providerThreadId":native.thread,"providerTurnId":native.turn,
+            "nativeItemRef":item_ref,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":ended});
+        tx.execute("INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,
+            completed_at=excluded.completed_at,payload_json=excluded.payload_json",
+            params![node, tid, rid, root(rid), node_kind, status, started.as_str(), ended, node_payload.to_string()])?;
+        projection::event(tx, &tid, Some(rid), "node.updated", &node_payload, at)?;
+        let mut payload = json!({"id":item_id,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":native.thread,
+            "providerTurnId":native.turn,"nativeItemRef":item_ref,"parentItemId":null,"ordinal":ordinal,"status":status,
+            "title":null,"startedAt":started,"completedAt":ended,"updatedAt":at,"type":kind});
+        for (key, value) in fields.as_object().into_iter().flatten() {
+            payload[key] = value.clone();
+        }
+        tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET status=excluded.status,
+            updated_at=excluded.updated_at,payload_json=excluded.payload_json",
+            params![item_id, tid, rid, node, ordinal, kind, status, at, payload.to_string()])?;
+        projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)?;
+    }
+    Ok(())
+}
+
+/// Ends the run's active attempt and its provider turn with the run, and idles the provider thread.
+pub(super) fn end(tx: &Transaction, rid: &str, status: &str, at: &str) -> Result<()> {
+    // Work the provider never finished (a stop, a crash) ends with the run instead of spinning.
+    let open: Vec<(String, String, String)> = tx.prepare(
+        "SELECT 'node',node_id,payload_json FROM orchestration_v2_projection_nodes
+           WHERE run_id=?1 AND node_id LIKE 'node:provider:%:native-item:%' AND status IN ('pending','running','waiting')
+         UNION ALL SELECT 'item',turn_item_id,payload_json FROM orchestration_v2_projection_turn_items
+           WHERE run_id=?1 AND turn_item_id LIKE 'turn-item:provider:%:native-item:%' AND status IN ('pending','running','waiting')")?
+        .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (kind, id, raw) in open {
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        payload["status"] = status.into();
+        payload["completedAt"] = at.into();
+        if payload.get("streaming").is_some() {
+            payload["streaming"] = false.into();
+        }
+        let tid = payload["threadId"].as_str().unwrap_or_default().to_owned();
+        if kind == "node" {
+            tx.execute("UPDATE orchestration_v2_projection_nodes SET status=?2,completed_at=?3,payload_json=?4 WHERE node_id=?1",
+                params![id, status, at, payload.to_string()])?;
+            projection::event(tx, &tid, Some(rid), "node.updated", &payload, at)?;
+        } else {
+            payload["updatedAt"] = at.into();
+            tx.execute("UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,payload_json=?4 WHERE turn_item_id=?1",
+                params![id, status, at, payload.to_string()])?;
+            projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)?;
+        }
+    }
+    let Some((tid, attempt)): Option<(String, String)> = tx.query_row(
+        "SELECT thread_id,json_extract(payload_json,'$.activeAttemptId') FROM orchestration_v2_projection_runs
+         WHERE run_id=?1 AND json_extract(payload_json,'$.activeAttemptId') IS NOT NULL",
+        [rid], |r| Ok((r.get(0)?, r.get(1)?))).optional()? else { return Ok(()) };
+    let open = |sql: &str, update: &str, kind: &str| -> Result<Vec<String>> {
+        let rows: Vec<(String, String)> = tx.prepare(sql)?.query_map([&attempt], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut threads = Vec::new();
+        for (id, raw) in rows {
+            let mut payload: Value = serde_json::from_str(&raw)?;
+            payload["status"] = status.into();
+            payload["completedAt"] = at.into();
+            tx.execute(update, params![id, status, payload.to_string(), at])?;
+            projection::event(tx, &tid, Some(rid), kind, &payload, at)?;
+            threads.extend(payload["providerThreadId"].as_str().map(str::to_owned));
+        }
+        Ok(threads)
+    };
+    let mut threads = open("SELECT provider_turn_id,payload_json FROM orchestration_v2_projection_provider_turns
+            WHERE run_attempt_id=?1 AND status IN ('pending','running')",
+        "UPDATE orchestration_v2_projection_provider_turns SET status=?2,payload_json=?3,completed_at=?4 WHERE provider_turn_id=?1",
+        "provider-turn.updated")?;
+    threads.extend(open("SELECT attempt_id,payload_json FROM orchestration_v2_projection_run_attempts
+            WHERE attempt_id=?1 AND status IN ('pending','running')",
+        "UPDATE orchestration_v2_projection_run_attempts SET status=?2,payload_json=?3 WHERE attempt_id=?1 AND ?4 IS NOT NULL",
+        "run-attempt.updated")?);
+    threads.sort();
+    threads.dedup();
+    for thread in threads {
+        let Some(raw): Option<String> = tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1 AND status='active'",
+            [&thread], |r| r.get(0)).optional()? else { continue };
+        let mut payload: Value = serde_json::from_str(&raw)?;
+        payload["status"] = "idle".into();
+        payload["updatedAt"] = at.into();
+        tx.execute("UPDATE orchestration_v2_projection_provider_threads SET status='idle',updated_at=?2,payload_json=?3
+            WHERE provider_thread_id=?1", params![thread, at, payload.to_string()])?;
+        projection::event(tx, &tid, Some(rid), "provider-thread.updated", &payload, at)?;
+    }
+    Ok(())
+}

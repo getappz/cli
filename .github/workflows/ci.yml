@@ -291,7 +291,8 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # Passing runs take ~8.5 min; 10 cancelled slower runners with no failing test.
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -607,7 +608,8 @@ jobs:
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.mobile_native != 'false' }}
+    # The xcode-27 runner exists only upstream; elsewhere the job waits for one and fails.
+    if: ${{ !cancelled() && github.repository == 'pingdotgg/t3code' && needs.changes.outputs.mobile_native != 'false' }}
     runs-on: xcode-27
     timeout-minutes: 10
     steps:

@@ -450,8 +450,12 @@ pub(super) fn render_project(
             )
         {
             if !linked {
-                form(page, project_id, csrf, "launch", Some(revision));
+                let operation = if needs_revision { "send" } else { "launch" };
+                form(page, project_id, csrf, operation, Some(revision));
                 hidden(page, "taskId", task_id);
+                if needs_revision {
+                    hidden(page, "text", "Revise the result using the review feedback.");
+                }
                 fields(
                     page,
                     worker.map_or("codex", |w| text(w, "instanceId")),

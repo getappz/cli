@@ -293,3 +293,31 @@ fn review_forms_pin_the_run_and_require_revision_feedback() {
         "Try again"
     );
 }
+
+#[test]
+fn local_revision_continues_the_worker_and_keeps_dependents_blocked() {
+    let mut html = String::new();
+    render_project(
+        &mut html,
+        &json!({"id":"p","title":"Project"}),
+        &json!({
+            "revision":4,
+            "tasks":[
+                {"id":"first","text":"First task","threadId":"thread","status":"completed",
+                    "taskStatus":"pending","workerReview":{"runId":"old","feedback":"Revise this"}},
+                {"id":"next","text":"Dependent task","status":"pending","blockedBy":["first"]}
+            ]
+        }),
+        &Value::Null,
+        &Value::Null,
+        "csrf",
+    );
+    let revision = html
+        .split("</form>")
+        .find(|form| form.contains("Launch revision"))
+        .unwrap();
+    assert!(revision.contains(r#"name="operation" value="send""#));
+    assert!(revision.contains(r#"name="taskId" value="first""#));
+    assert!(html.contains("Waiting for prerequisite"));
+    assert!(!html.contains("Approve and launch"));
+}

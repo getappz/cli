@@ -12,6 +12,7 @@
     "help-takes-precedence-over-version",
     "help",
     "serve-help",
-    "serve-invalid-port"
+    "serve-invalid-port",
+    "theme-list"
   ]
 }

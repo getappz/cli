@@ -4,6 +4,8 @@ use std::{fmt, path::Path};
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Blank {
     AddPath,
+    AddTrack,
+    AddTitle { restoring: bool },
     RenameId,
     RemoveId,
     RenameTitle,
@@ -14,22 +16,19 @@ pub(super) fn trim(value: &str) -> &str {
     value.trim_matches(|ch: char| ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{0085}'))
 }
 
-pub(super) fn identifier(raw: &str, error: Blank) -> Result<String, Blank> {
-    let value = trim(raw);
-    if value.is_empty() {
-        return Err(error);
-    }
-    Ok(value.into())
-}
-
 impl fmt::Display for Blank {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::AddPath => "ProjectPathEmptyError: Project path cannot be empty.",
+            Self::AddTrack => {
+                "ProjectTrackedFolderEmptyError: --track folder path cannot be empty."
+            }
             Self::RenameId | Self::RemoveId => {
                 "ProjectIdentifierEmptyError: Project identifier cannot be empty."
             }
-            Self::RenameTitle => "ProjectTitleEmptyError: Project title cannot be empty.",
+            Self::AddTitle { .. } | Self::RenameTitle => {
+                "ProjectTitleEmptyError: Project title cannot be empty."
+            }
         })
     }
 }
@@ -56,20 +55,32 @@ impl Blank {
         );
 
         // shortcut: pinned Node stack locations, refresh them when rebasing the CLI reference.
-        if matches!(self, Self::AddPath) {
+        if matches!(self, Self::AddPath | Self::AddTrack) {
             let effect = location("apps/server/node_modules/effect/dist/cli");
-            println!("    at Object.handle ({project}:415:26)");
+            let line = if matches!(self, Self::AddPath) {
+                415
+            } else {
+                418
+            };
+            println!("    at Object.handle ({project}:{line}:26)");
             println!("    at Object.handle ({effect}/internal/command.js:55:93)");
             println!("    at Object.<anonymous> ({effect}/Command.js:506:27)");
             return;
         }
         let (helper, failure, call, definition) = match self {
+            Self::AddTitle { restoring } => (
+                "resolveProjectTitle",
+                "265:19",
+                if restoring { "452:22" } else { "489:30" },
+                "256:36",
+            ),
             Self::RenameTitle => ("resolveProjectTitle", "265:19", "582:34", "256:36"),
             Self::RenameId => ("findActiveProjectTarget", "282:19", "578:32", "276:40"),
             Self::RemoveId => ("findActiveProjectTarget", "282:19", "542:32", "276:40"),
-            Self::AddPath => unreachable!(),
+            Self::AddPath | Self::AddTrack => unreachable!(),
         };
         let (mutation, mutation_definition, handler) = match self {
+            Self::AddTitle { .. } => ("projectAddMutation", "422:14", "420:12"),
             Self::RemoveId => ("projectRemoveMutation", "533:14", "531:5"),
             _ => ("projectRenameMutation", "569:14", "567:5"),
         };

@@ -7,13 +7,18 @@
     "--project-capture",
     "original"
   ],
-  "timeout_secs": 200,
+  "timeout_secs": 250,
   "recorded": [
     "project-add-empty-path",
+    "project-add-empty-track",
+    "project-add-empty-title",
+    "project-unarchive-empty-title",
+    "project-add-empty-path-precedence",
     "project-rename-empty-id",
     "project-remove-empty-id",
     "project-rename-empty-title",
     "project-add-tracked-folder",
+    "project-add-with-color",
     "project-rename",
     "project-rename-same-title",
     "project-remove"

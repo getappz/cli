@@ -172,6 +172,7 @@ fn run(base: &Path, args: &[&str]) -> Output {
         .env("HOME", base)
         .env("USERPROFILE", base)
         .env("PATH", "")
+        .env_remove("T3CODE_LOG_LEVEL")
         .output()
         .unwrap()
 }
@@ -185,12 +186,27 @@ fn blank_project_arguments_use_the_node_error_stream() {
     let workspace = home.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     let path = workspace.to_str().unwrap();
-    ok(run(home.path(), &["add", path]));
+    let cold_home = tempdir().unwrap();
+    let cold = run(cold_home.path(), &["rename", " ", "New"]);
+    assert_eq!(cold.status.code(), Some(1));
+    assert!(cold.stderr.is_empty(), "{cold:?}");
+    let stdout = String::from_utf8(cold.stdout).unwrap();
+    assert!(stdout.contains("INFO (#31): Running database migrations"));
+    assert!(stdout.contains("... 27 more items\n  ]\n}\n"));
+    assert!(stdout.contains("ERROR (#2): ProjectIdentifierEmptyError"));
+
+    let added = ok(run(home.path(), &["add", path]));
+    assert!(added.contains("INFO (#31): Migrations ran successfully"));
 
     for (args, diagnostic, frame) in [
         (
-            &["add", " \u{feff}"][..],
+            &["add", " \u{feff}", "--track", " "][..],
             "ProjectPathEmptyError: Project path cannot be empty.",
+            "at Object.handle",
+        ),
+        (
+            &["add", path, "--track", " ", "--title", " "],
+            "ProjectTrackedFolderEmptyError: --track folder path cannot be empty.",
             "at Object.handle",
         ),
         (
@@ -213,6 +229,7 @@ fn blank_project_arguments_use_the_node_error_stream() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("INFO (#31)"), "{stdout}");
         assert!(
             stdout.contains(&format!("] ERROR (#2): {diagnostic}\n")),
             "{stdout}"
@@ -220,6 +237,32 @@ fn blank_project_arguments_use_the_node_error_stream() {
         assert!(stdout.contains(frame), "{stdout}");
     }
     assert!(ok(run(home.path(), &["rename", path, "workspace"])).contains("already named"));
+}
+
+#[test]
+fn project_upgrade_logs_the_reference_migrations() {
+    let home = tempdir().unwrap();
+    let userdata = home.path().join("userdata");
+    fs::create_dir(&userdata).unwrap();
+    let database = userdata.join("statev2.sqlite");
+    let migrated = Command::new(env!("CARGO_BIN_EXE_t3"))
+        .arg("__migrate-database")
+        .arg(&database)
+        .args(["125", "setup"])
+        .output()
+        .unwrap();
+    assert!(migrated.status.success(), "{migrated:?}");
+
+    let workspace = home.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let output = ok(run(home.path(), &["add", workspace.to_str().unwrap()]));
+    assert!(output.contains("Upgrading database (1 of 2) { migration: '126_ScheduledTaskPendingOutcome', progress: '1 of 2' }"));
+    assert!(output.contains("Upgrading database (2 of 2) { migration: '127_ScheduledRunPromptIndex', progress: '2 of 2' }"));
+    assert!(output.contains(concat!(
+        "Migrations ran successfully {\n",
+        "  migrations: [ '126_ScheduledTaskPendingOutcome', '127_ScheduledRunPromptIndex' ]\n",
+        "}\nAdded project ",
+    )));
 }
 
 #[test]

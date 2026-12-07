@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 mod deletion;
 mod folders;
+mod migration_log;
 mod validation;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -26,12 +27,10 @@ pub(crate) enum Mutation {
     },
     Rename {
         identifier: String,
-        path: PathBuf,
         title: String,
     },
     Remove {
         identifier: String,
-        path: PathBuf,
         force: bool,
     },
 }
@@ -87,22 +86,8 @@ fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
                     .ok_or_else(|| format!("Missing value for {flag}"))?;
                 match flag {
                     "--base-dir" => base = Some(v.to_string()),
-                    "--title" if command == "add" => {
-                        let trimmed = validation::trim(v);
-                        if trimmed.is_empty() {
-                            return Err("Project title cannot be empty.".into());
-                        }
-                        name = Some(trimmed.to_string());
-                    }
-                    "--track" if command == "add" => {
-                        if v.trim().is_empty() {
-                            return Err("--track folder path cannot be empty.".into());
-                        }
-                        let p = normalized(&expand(v))?;
-                        if !track.contains(&p) {
-                            track.push(p)
-                        }
-                    }
+                    "--title" if command == "add" => name = Some(validation::trim(v).to_string()),
+                    "--track" if command == "add" => track.push(v),
                     _ => return Err(format!("Unknown option {flag}").into()),
                 }
             }
@@ -116,26 +101,34 @@ fn decode(args: &[OsString]) -> Result<(Option<String>, Mutation)> {
             if validation::trim(raw).is_empty() {
                 return Err(validation::Blank::AddPath.into());
             }
+            if track.iter().any(|folder| validation::trim(folder).is_empty()) {
+                return Err(validation::Blank::AddTrack.into());
+            }
             let root = target_path(raw)?;
             if !root.is_dir() {
                 return Err(
                     format!("Workspace root is not a directory: {}", root.display()).into(),
                 );
             }
+            let mut tracked = Vec::new();
+            for folder in track {
+                let path = normalized(&expand(folder))?;
+                if !tracked.contains(&path) {
+                    tracked.push(path);
+                }
+            }
             Mutation::Add {
                 root,
                 title: name,
-                track,
+                track: tracked,
             }
         }
         ("rename", [id, t]) => Mutation::Rename {
-            identifier: validation::identifier(id, validation::Blank::RenameId)?,
-            path: target_path(id)?,
+            identifier: (*id).into(),
             title: validation::trim(t).into(),
         },
         ("remove", [id]) => Mutation::Remove {
-            identifier: validation::identifier(id, validation::Blank::RemoveId)?,
-            path: target_path(id)?,
+            identifier: (*id).into(),
             force,
         },
         _ => return Err(format!("Invalid arguments for project {command}.").into()),
@@ -207,6 +200,12 @@ fn plan(db: &Connection, m: &Mutation) -> Result<Planned> {
                     format!("An active project already exists for '{}'.", root.display()).into(),
                 );
             }
+            if title.as_deref() == Some("") {
+                return Err(validation::Blank::AddTitle {
+                    restoring: found.is_some(),
+                }
+                .into());
+            }
             let mut named: Vec<_> = track
                 .iter()
                 .map(|p| folders::entry(p, None, false))
@@ -272,14 +271,17 @@ fn plan(db: &Connection, m: &Mutation) -> Result<Planned> {
                 }
             }
         }
-        Mutation::Rename {
-            identifier, path, ..
-        }
-        | Mutation::Remove {
-            identifier, path, ..
-        } => {
-            let r = row(db, Some(identifier), path)?
-                .ok_or_else(|| format!("No active project found for '{identifier}'."))?;
+        Mutation::Rename { identifier, .. } | Mutation::Remove { identifier, .. } => {
+            let id = validation::trim(identifier);
+            if id.is_empty() {
+                let validation = match m {
+                    Mutation::Rename { .. } => validation::Blank::RenameId,
+                    _ => validation::Blank::RemoveId,
+                };
+                return Err(validation.into());
+            }
+            let r = row(db, Some(id), &target_path(identifier)?)?
+                .ok_or_else(|| format!("No active project found for '{id}'."))?;
             request["projectId"] = json!(r.id);
             if let Mutation::Rename { title, .. } = m {
                 if title.is_empty() {
@@ -547,7 +549,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         }
         let owner = crate::serve::ownership(&dir);
         let live = if owner.is_ok() {
-            crate::serve::bootstrap(&dir).map_err(|e| e.to_string())?;
+            crate::serve::bootstrap_with_report(&dir, migration_log::reporter())
+                .map_err(|e| e.to_string())?;
             None
         } else {
             Some(

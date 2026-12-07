@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import * as NodeTest from "node:test";
 import * as NodeURL from "node:url";
 
@@ -57,8 +58,14 @@ function captureProject(subject, argv) {
   const env = {
     ...referenceEnv,
     T3CODE_HOME: NodePath.join(cwd, "home"),
-    T3CODE_LOG_LEVEL: "Warn",
   };
+  for (const name of Object.keys(env)) {
+    if (/^(T3CODE_LOG_LEVEL|FORCE_COLOR)$/i.test(name)) delete env[name];
+  }
+  if (process.env.T3_PROJECT_PARITY_COLOR === "1") {
+    delete env.NO_COLOR;
+    env.FORCE_COLOR = "1";
+  }
   const isOriginal = subject === "original";
   if (!isOriginal && process.env.RUST_ANYTHING_FALLBACK_LOG) {
     env.RUST_ANYTHING_FALLBACK_LOG = NodePath.resolve(process.env.RUST_ANYTHING_FALLBACK_LOG);
@@ -75,6 +82,13 @@ function captureProject(subject, argv) {
     const setup = run(["project", "add", "workspace", "--title", seed]);
     NodeAssert.default.equal(setup.status, 0, JSON.stringify(setup));
   }
+  if (process.env.T3_PROJECT_PARITY_ARCHIVED === "1") {
+    using db = new DatabaseSync(NodePath.join(env.T3CODE_HOME, "userdata/statev2.sqlite"));
+    NodeAssert.default.equal(
+      db.prepare("UPDATE projection_projects SET archived_at = updated_at").run().changes,
+      1,
+    );
+  }
 
   const result = run(argv);
   const normalize = (output) =>
@@ -82,7 +96,7 @@ function captureProject(subject, argv) {
       .replaceAll(cwd, "<WORKSPACE_ROOT>")
       .replace(/^(\[)\d{2}:\d{2}:\d{2}\.\d{3}(\] )/gm, "$1<TIME>$2")
       .replace(
-        /^(Added project |Renamed project |Removed project |Project )[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?= )/gm,
+        /^(Added project |Unarchived project |Renamed project |Removed project |Project )[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?= )/gm,
         "$1<PROJECT_ID>",
       )
       .replace(/file:\/\/\/[^\r\n]*?\/apps\/server\/src\/cli\//g, "<CHECKOUT>/apps/server/src/cli/")

@@ -1,4 +1,4 @@
-# Native desktop archive
+# Desktop archive
 
 Each parent of this commit is the tip of a former `archive/*` branch. Restore one with:
 
@@ -14,3 +14,4 @@ Each parent of this commit is the tip of a former `archive/*` branch. Restore on
 | archive/native-scratch | a117f56dba7e775330a41d7e595b24b7532f4e42 | 2026-12-05 test(desktop): exercise first scratch send against Replay |
 | archive/native-sidebar-shelves | 2e3220e22ec16a1ab55e2962a9af8fffec5271be | 2026-12-07 wip(native): uncommitted work from the t3code-native-sidebar-shelves worktree |
 | archive/native-timeline | 635d431dc66051e9b02c2ae93701edee63f214af | 2026-12-05 fix(desktop): show scratch action in the empty chat dock |
+| archive/t3code-tauri | b7edf6caf25285de887bf1063ce84a35e3c01dd0 | 2026-12-07 wip(tauri): Design Mode and Preview in Projects from the standalone t3code-tauri repo |

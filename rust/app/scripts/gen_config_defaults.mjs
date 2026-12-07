@@ -36,10 +36,10 @@
 //   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 //   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //   SOFTWARE.
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
 const args = process.argv.slice(2);
 const check = args[0] === "--check";
@@ -50,13 +50,17 @@ if (!rootArg) {
   process.exit(2);
 }
 const outputs = {
-  data: fileURLToPath(new URL("../data/config-defaults.json", import.meta.url)),
-  fixtures: fileURLToPath(new URL("../tests/fixtures/keybindings-node.json", import.meta.url)),
+  data: NodeURL.fileURLToPath(new URL("../data/config-defaults.json", import.meta.url)),
+  fixtures: NodeURL.fileURLToPath(
+    new URL("../tests/fixtures/keybindings-node.json", import.meta.url),
+  ),
 };
-const root = path.resolve(rootArg);
-const load = (p) => import(pathToFileURL(path.join(root, p)));
-const require = createRequire(path.join(root, "apps/server/package.json"));
-const { Schema, Cause, Effect, Exit } = await import(pathToFileURL(require.resolve("effect")));
+const root = NodePath.resolve(rootArg);
+const load = (p) => import(NodeURL.pathToFileURL(NodePath.join(root, p)));
+const require = NodeModule.createRequire(NodePath.join(root, "apps/server/package.json"));
+const { Schema, Cause, Effect, Exit } = await import(
+  NodeURL.pathToFileURL(require.resolve("effect"))
+);
 const {
   DEFAULT_KEYBINDINGS,
   DEFAULT_RESOLVED_KEYBINDINGS,
@@ -272,9 +276,12 @@ const stale = [];
 for (const [name, value] of Object.entries(files)) {
   const json = JSON.stringify(value, null, 2) + "\n";
   if (!check) {
-    fs.writeFileSync(outputs[name], json);
-  } else if (!fs.existsSync(outputs[name]) || fs.readFileSync(outputs[name], "utf8") !== json) {
-    stale.push(path.relative(process.cwd(), outputs[name]));
+    NodeFS.writeFileSync(outputs[name], json);
+  } else if (
+    !NodeFS.existsSync(outputs[name]) ||
+    NodeFS.readFileSync(outputs[name], "utf8") !== json
+  ) {
+    stale.push(NodePath.relative(process.cwd(), outputs[name]));
   }
 }
 if (stale.length > 0) {

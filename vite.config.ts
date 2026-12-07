@@ -206,6 +206,9 @@ export default defineConfig({
       "packages/source-control-github/schema/**",
       "apps/server/schema/**",
       "apps/desktop-tauri/gen/schemas/**",
+      // Written by rust/app/scripts/gen_config_defaults.mjs, whose --check compares them byte for byte.
+      "rust/app/data/config-defaults.json",
+      "rust/app/tests/fixtures/keybindings-node.json",
       "apps/mobile/android/**",
       "apps/mobile/ios/**",
       "apps/mobile/uniwind-types.d.ts",

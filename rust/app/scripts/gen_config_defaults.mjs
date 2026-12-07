@@ -161,7 +161,10 @@ function nodeConfigState(text) {
 // Every message that lists the static commands gets a placeholder instead of the ~3 KB list.
 const commandList = STATIC_KEYBINDING_COMMANDS.map((command) => `"${command}"`).join(" | ");
 const compact = (issues) =>
-  issues.map((issue) => ({ ...issue, message: issue.message.replaceAll(commandList, "{commands}") }));
+  issues.map((issue) => ({
+    ...issue,
+    message: issue.message.replaceAll(commandList, "{commands}"),
+  }));
 
 const ok = { key: "a", command: "chat.new" };
 const badEntries = [

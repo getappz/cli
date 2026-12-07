@@ -143,6 +143,16 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.guestShareCreate) {
     return [AuthAccessWriteScope, AuthOrchestrationReadScope];
   }
+  // The vault status query runs outside the client command boundary. The server still checks its scope.
+  if (
+    method === WS_METHODS.serverManageVault &&
+    typeof input === "object" &&
+    input !== null &&
+    "action" in input &&
+    input.action === "status"
+  ) {
+    return [];
+  }
   // Checking a secret source resolves a caller-named reference and applies it to providers.
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];

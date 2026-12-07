@@ -37,6 +37,51 @@ fn home_dir() -> PathBuf {
 pub fn run() {
     let home = home_dir();
     let activation = activation::Activation::new();
+    let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        bridge::get_client_settings,
+        bridge::set_client_settings,
+        bridge::get_connection_catalog,
+        bridge::set_connection_catalog,
+        bridge::get_local_environment_bearer_token,
+        bridge::get_local_environment_enabled,
+        bridge::set_local_environment_enabled,
+        bridge::get_local_environment_bootstraps,
+        bridge::get_host_environment_id,
+        bridge::get_database_migration_progress,
+        bridge::get_relay_telemetry_enabled,
+        bridge::set_notification_badge,
+        bridge::get_app_branding,
+        bridge::reveal_window,
+        bridge::sync_html_fullscreen,
+        bridge::get_window_fullscreen_state,
+        bridge::get_window_zoom_factor,
+        bridge::pick_folder,
+        bridge::pick_project_favicon,
+        bridge::pick_theme_files,
+        bridge::open_external,
+        bridge::open_system_settings,
+        bridge::show_context_menu,
+        bridge::read_media,
+        bridge::probe_remote_editors,
+        bridge::paste_as_text,
+        bridge::get_update_state,
+        bridge::set_update_channel,
+        bridge::check_for_update,
+        bridge::download_update,
+        bridge::install_update,
+        bridge::get_server_exposure_state,
+        bridge::get_wsl_state,
+        bridge::get_snap_shot_state,
+        bridge::request_snap_shot_permissions,
+        bridge::get_cli_command_state,
+        bridge::bridge_preview_noop,
+        activation::activation_set_ready,
+        activation::activation_complete,
+        activation::activation_status,
+        sidecar::sidecar_start,
+        sidecar::sidecar_stop,
+        sidecar::sidecar_status,
+    ];
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
@@ -49,51 +94,15 @@ pub fn run() {
             server: Mutex::new(None),
         })
         .manage(activation.clone())
-        .invoke_handler(tauri::generate_handler![
-            bridge::get_client_settings,
-            bridge::set_client_settings,
-            bridge::get_connection_catalog,
-            bridge::set_connection_catalog,
-            bridge::get_local_environment_bearer_token,
-            bridge::get_local_environment_enabled,
-            bridge::set_local_environment_enabled,
-            bridge::get_local_environment_bootstraps,
-            bridge::get_host_environment_id,
-            bridge::get_database_migration_progress,
-            bridge::get_relay_telemetry_enabled,
-            bridge::set_notification_badge,
-            bridge::get_app_branding,
-            bridge::reveal_window,
-            bridge::sync_html_fullscreen,
-            bridge::get_window_fullscreen_state,
-            bridge::get_window_zoom_factor,
-            bridge::pick_folder,
-            bridge::pick_project_favicon,
-            bridge::pick_theme_files,
-            bridge::open_external,
-            bridge::open_system_settings,
-            bridge::show_context_menu,
-            bridge::read_media,
-            bridge::probe_remote_editors,
-            bridge::paste_as_text,
-            bridge::get_update_state,
-            bridge::set_update_channel,
-            bridge::check_for_update,
-            bridge::download_update,
-            bridge::install_update,
-            bridge::get_server_exposure_state,
-            bridge::get_wsl_state,
-            bridge::get_snap_shot_state,
-            bridge::request_snap_shot_permissions,
-            bridge::get_cli_command_state,
-            bridge::bridge_preview_noop,
-            activation::activation_set_ready,
-            activation::activation_complete,
-            activation::activation_status,
-            sidecar::sidecar_start,
-            sidecar::sidecar_stop,
-            sidecar::sidecar_status,
-        ])
+        .invoke_handler(move |request| {
+            if request.message.webview().label() == project_view::PREVIEW {
+                request
+                    .resolver
+                    .reject("T3 commands are unavailable in Design preview.");
+                return true;
+            }
+            invoke(request)
+        })
         .setup(move |app| {
             let runtime = sidecar::start_blocking(app.handle(), &home);
             let url = runtime

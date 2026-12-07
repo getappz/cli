@@ -6,6 +6,7 @@ mod browser_cli;
 mod codex_install;
 mod desktop_app;
 mod dev_install;
+mod launcher_watch;
 mod doctor_cli;
 mod environment_cli;
 mod environment_id;

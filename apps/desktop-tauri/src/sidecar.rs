@@ -381,6 +381,24 @@ fn register(app: &AppHandle, child: Child, runtime: ServerRuntime) -> ServerRunt
     runtime
 }
 
+// Node's `HOME_OWNERSHIP_RELEASE_GRACE`: the backend's quit stop timeout (7 s) plus 3 s.
+#[cfg(windows)]
+const HOME_OWNERSHIP_RELEASE_GRACE: Duration = Duration::from_secs(10);
+
+/// Node's `homeOwnedMessage` for a server that still owns the T3 home after the grace.
+#[cfg(windows)]
+fn home_owned_message(runtime: &std::path::Path) -> String {
+    let owner = std::fs::read(runtime)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    match owner.as_ref().and_then(|o| Some((o["pid"].as_u64()?, o["port"].as_u64()?))) {
+        Some((pid, port)) => format!(
+            "Another T3 Code server is using this T3 home (PID {pid}, port {port}). Stop that server, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
+        ),
+        None => "Another T3 Code server is using this data directory. Stop that server, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server.".into(),
+    }
+}
+
 #[cfg(windows)]
 fn native_port(ready: &Value, pid: u32) -> Option<u16> {
     let port = u16::try_from(ready["port"].as_u64()?).ok()?;
@@ -419,28 +437,45 @@ fn start_native(
     let secret = random_secret();
     let relay = crate::preview_relay::start_standalone(app.clone(), secret.clone())?;
     let gates = crate::native_preview::start(app.clone())?;
-    let mut child = command()
-        .env("T3_STANDALONE_PREVIEW_RELAY", relay.to_string())
-        .env("T3_STANDALONE_PREVIEW_SECRET", secret)
-        .env("T3_STANDALONE_PREVIEW_GATES", gates.to_string())
-        .args([
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port,
-            "--no-browser",
-        ])
-        .stdout(File::create(home.join("tauri-server.log"))?)
-        .stderr(File::create(home.join("tauri-server.err"))?)
-        .spawn()?;
+    let spawn = || -> std::io::Result<Child> {
+        command()
+            .env("T3_STANDALONE_PREVIEW_RELAY", relay.to_string())
+            .env("T3_STANDALONE_PREVIEW_SECRET", &secret)
+            .env("T3_STANDALONE_PREVIEW_GATES", gates.to_string())
+            // The server stops itself once this app is gone, like Node's launcher watch.
+            .env("T3CODE_LAUNCHER_PID", std::process::id().to_string())
+            .args([
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port,
+                "--no-browser",
+            ])
+            .stdout(File::create(home.join("tauri-server.log"))?)
+            .stderr(File::create(home.join("tauri-server.err"))?)
+            .spawn()
+    };
+    let mut child = spawn()?;
 
     let mut initialize = || -> Result<ServerRuntime, Box<dyn std::error::Error>> {
         let path = home.join("userdata/server-runtime.json");
+        // A quitting app's server holds the lock until it exits; wait for it like Node does.
+        let release = Instant::now() + HOME_OWNERSHIP_RELEASE_GRACE;
         let deadline = Instant::now() + READINESS_TIMEOUT;
         let (port, environment_id) = loop {
             if child.try_wait()?.is_some() {
-                return Err("The standalone Rust server exited during startup".into());
+                let owned = std::fs::read_to_string(home.join("tauri-server.err"))
+                    .is_ok_and(|err| err.contains("already owns"));
+                if !owned {
+                    return Err("The standalone Rust server exited during startup".into());
+                }
+                if Instant::now() >= release {
+                    return Err(home_owned_message(&path).into());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                child = spawn()?;
+                continue;
             }
             if let Some(port) = std::fs::read(&path)
                 .ok()
@@ -573,6 +608,7 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
             ])
             .env("T3CODE_HOME", home)
             .env("T3CODE_DESKTOP_CLIENT_DIR", client)
+            .env("T3CODE_LAUNCHER_PID", std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(File::create(home.join("tauri-server.log")).map_err(|e| e.to_string())?)
             .stderr(File::create(home.join("tauri-server.err")).map_err(|e| e.to_string())?);

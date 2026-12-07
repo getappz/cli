@@ -779,6 +779,7 @@ async fn run(config: Config) -> Result<()> {
             tokio::select! {
                 () = shutdown() => {},
                 () = crate::service_update::shutdown_requested() => {},
+                () = crate::launcher_watch::lost() => {},
             }
             let _ = stop_notice.send(());
         });

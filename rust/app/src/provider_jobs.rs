@@ -24,6 +24,7 @@ mod handoff;
 mod merge_back;
 mod projection;
 mod worker;
+mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Nothing was created, so the client may retry with a new thread id.

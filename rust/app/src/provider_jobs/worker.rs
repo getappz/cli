@@ -163,9 +163,23 @@ struct Replacement {
 
 fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw,mode,prompt,workspace,resume):(String,String,String,String,Option<String>)=db.query_row("SELECT j.selection,j.mode,j.prompt,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),n.native_session FROM native_provider_jobs j JOIN native_provider_threads n ON n.thread_id=j.thread_id
-        JOIN projection_projects p ON p.project_id=j.project_id JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
-        WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL AND t.archived_at IS NULL AND t.deleted_at IS NULL",[rid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    let (raw, mode, prompt, workspace, resume, check_worktree, branch):
+        (String, String, String, String, Option<String>, bool, Option<String>) = db.query_row(
+        "SELECT j.selection,j.mode,j.prompt,
+                coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
+                n.native_session,
+                json_type(t.payload_json,'$.worktreePath') IS 'text'
+                    AND (r.ordinal>1 OR n.native_session IS NOT NULL),
+                json_extract(t.payload_json,'$.branch')
+         FROM native_provider_jobs j
+         JOIN native_provider_threads n ON n.thread_id=j.thread_id
+         JOIN projection_projects p ON p.project_id=j.project_id
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
+         JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
+         WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
+           AND t.archived_at IS NULL AND t.deleted_at IS NULL",
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )?;
     let selection: Value = serde_json::from_str(&raw)?;
     if crate::policy_cli::installed_policy()?.is_some() {
         return Err("Managed provider execution is unavailable".into());
@@ -173,6 +187,9 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
     let cfg = settings(dir)?;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
     let (provider, executable) = driver(&cfg, instance)?;
+    if check_worktree {
+        worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), stop)?;
+    }
     let owner: String = db.query_row(
         "SELECT coalesce((SELECT instance FROM native_provider_owner WHERE thread_id=?1),
           (SELECT json_extract(selection,'$.instanceId') FROM native_provider_jobs

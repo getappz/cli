@@ -1,7 +1,7 @@
 use super::*;
 use std::process::Command;
 
-fn git(cwd: &Path) -> Command {
+pub(super) fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(cwd)
@@ -24,7 +24,7 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn root(cwd: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn root(cwd: &Path) -> Result<Option<PathBuf>> {
     let output = match git(cwd).args(["rev-parse", "--show-toplevel"]).output() {
         Ok(output) if output.status.success() => output,
         Ok(_) => return Ok(None),

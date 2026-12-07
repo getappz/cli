@@ -21,7 +21,7 @@ Image attachments, complex documents, and non-CSS locators use Playwright.
 
 On Windows, new headless Preview tabs use Obscura when its executable is
 available. Extract the [render-enabled Windows ZIP](https://github.com/h4ckf0r0day/obscura/releases/tag/v0.2.8)
-to `%LOCALAPPDATA%\T3 Code\tools\obscura`, keeping its DLLs next to
+to `%LOCALAPPDATA%\T3 Code\tools\obscura`, keeping the worker and DLLs next to
 `obscura.exe`. You can also put `obscura.exe` on `PATH` or set
 `T3_OBSCURA_EXE` to its absolute path. This installation uses a native binary
 and needs no npm tooling. Restart Tauri after installing it.
@@ -59,10 +59,24 @@ data in the `rust-desktop` subdirectory of the Tauri home. It has no Node
 fallback. For a portable build, put the prebuilt web client in a `client`
 directory beside the standalone `t3.exe`.
 
-The desktop can load projects and threads in this mode. Start provider turns
-with the Rust CLI using the same state directory. The standalone server
-doesn't yet expose a provider catalog for the desktop composer or support
-Preview automation. Provider executables have their own runtime requirements.
+The desktop composer lists enabled Codex and Claude Code instances whose
+native executables it can find. Put `codex.exe` or `claude.exe` on `PATH`, or set
+`providerInstances.<id>.config.binaryPath` in
+`rust-desktop/userdata/settings.json` to an absolute path to the executable.
+The Provider default entry uses the CLI's own model choice. The catalog also
+includes configured `customModels`, the local Codex model cache, and Claude
+Code's Sonnet, Opus, and Haiku aliases. Restart the desktop after changing
+the installed providers or model catalog. Sign in using the provider's own CLI.
+
+The standalone Rust server gives each provider run its own Preview MCP
+credential and tabs. Use `preview_open` with `open: true` for a separate visible
+WebView2 window, or `open: false` for an Obscura tab with the native executable
+installed as described above. Pass the returned `tabId` to navigate, check
+status, click by coordinates or `css=` locator, read an accessibility snapshot,
+save a PNG, or close the tab. Tabs close when the run ends. PNGs saved with
+`preview_snapshot` and `save: true` are in `rust-desktop/userdata/browser-artifacts`.
+Use the hybrid mode for in-panel agent tabs, image attachments, reusable
+profiles, and broader browser automation.
 
 ## Dev
 

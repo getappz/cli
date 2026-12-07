@@ -415,7 +415,13 @@ fn start_native(
         .local_addr()?
         .port()
         .to_string();
+    let secret = random_secret();
+    let relay = crate::preview_relay::start_standalone(app.clone(), secret.clone())?;
+    let gates = crate::native_preview::start(app.clone())?;
     let mut child = command()
+        .env("T3_STANDALONE_PREVIEW_RELAY", relay.to_string())
+        .env("T3_STANDALONE_PREVIEW_SECRET", secret)
+        .env("T3_STANDALONE_PREVIEW_GATES", gates.to_string())
         .args([
             "serve",
             "--host",

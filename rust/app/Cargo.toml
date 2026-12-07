@@ -22,8 +22,10 @@ tokio = { version = "1", features = [
   "io-util",
   "macros",
   "net",
+  "process",
   "rt-multi-thread",
   "signal",
+  "sync",
   "time",
 ] }
 tower-http = { version = "0.6", features = ["fs"] }
@@ -31,6 +33,9 @@ tower = { version = "0.5", features = ["util"] }
 clap = "4"
 icu_collator = "2.3.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+chromiumoxide = { version = "=0.9.1", default-features = false }
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
 percent-encoding = "2"
 regex = "1"
 rusqlite = { version = "0.42", features = ["bundled", "backup"] }

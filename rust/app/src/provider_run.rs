@@ -29,6 +29,7 @@ pub(crate) struct Turn {
     pub prompt: String,
     pub resume: Option<String>,
     pub images: Vec<PathBuf>,
+    pub preview: Option<crate::serve::preview::Credential>,
 }
 pub(crate) enum Event {
     Started(String),
@@ -43,7 +44,7 @@ pub(crate) struct Completed {
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
     The next message starts a new session without the earlier conversation.";
 
-fn binary(name: &Path) -> Result<PathBuf, String> {
+pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     let candidate = if name.is_absolute() {
         name.to_owned()
     } else {
@@ -87,6 +88,10 @@ fn binary(name: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub(crate) fn valid_model(model: &str) -> bool {
+    !model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
+}
+
 impl Turn {
     fn command(&self) -> Result<(Command, Option<tempfile::TempDir>), String> {
         if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
@@ -106,10 +111,12 @@ impl Turn {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for key in crate::serve::preview::RELAY_ENV {
+            cmd.env_remove(key);
+        }
+        cmd.env_remove(crate::serve::preview::TOKEN_ENV);
         if let Some(model) = &self.model
-            && (model.trim().is_empty()
-                || model.starts_with('-')
-                || model.chars().any(char::is_control))
+            && !valid_model(model)
         {
             return Err("Invalid provider model".into());
         }
@@ -133,8 +140,11 @@ impl Turn {
                     cmd.args(["resume", id]);
                 }
                 cmd.args(["--json", "--skip-git-repo-check"]);
-                if let Some(model) = &self.model {
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
+                }
+                if let Some(preview) = &self.preview {
+                    preview.configure(&mut cmd, self.provider);
                 }
                 // An explicit empty prompt keeps image-only turns out of the CLI's required stdin path.
                 cmd.arg(if self.prompt.trim().is_empty() { "" } else { "-" });
@@ -178,8 +188,11 @@ impl Turn {
                 if let Some(id) = &self.resume {
                     cmd.args(["--resume", id]);
                 }
-                if let Some(model) = &self.model {
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
+                }
+                if let Some(preview) = &self.preview {
+                    preview.configure(&mut cmd, self.provider);
                 }
             }
         }
@@ -473,6 +486,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             images: Vec::new(),
+            preview: None,
         };
         for (provider, expected) in [
             (Provider::Codex, "Codex response"),

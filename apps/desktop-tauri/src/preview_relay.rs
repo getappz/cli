@@ -84,16 +84,29 @@ fn cdp(app: &AppHandle, tab_id: &str, response: Value) {
 }
 
 pub fn start(app: AppHandle, secret: String) -> std::io::Result<u16> {
+    start_relay(app, secret, false)
+}
+
+pub fn start_standalone(app: AppHandle, secret: String) -> std::io::Result<u16> {
+    start_relay(app, secret, true)
+}
+
+fn start_relay(app: AppHandle, secret: String, standalone: bool) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     tauri::async_runtime::spawn(async move {
-        let _ = run(app, listener, secret).await;
+        let _ = run(app, listener, secret, standalone).await;
     });
     Ok(port)
 }
 
-async fn run(app: AppHandle, listener: TcpListener, secret: String) -> std::io::Result<()> {
+async fn run(
+    app: AppHandle,
+    listener: TcpListener,
+    secret: String,
+    standalone: bool,
+) -> std::io::Result<()> {
     let listener = AsyncListener::from_std(listener)?;
     let reader = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -112,6 +125,9 @@ async fn run(app: AppHandle, listener: TcpListener, secret: String) -> std::io::
         }
     })
     .await??;
+    if standalone {
+        return run_standalone(app, reader).await;
+    }
     let (send, mut receive) = mpsc::channel(128);
     let weak = send.downgrade();
     app.state::<RelayState>()
@@ -179,6 +195,113 @@ async fn run(app: AppHandle, listener: TcpListener, secret: String) -> std::io::
         slot.take();
     }
     result
+}
+
+async fn run_standalone(
+    app: AppHandle,
+    mut stream: BufReader<tokio::net::TcpStream>,
+) -> std::io::Result<()> {
+    struct Windows(AppHandle, HashSet<String>);
+    impl Drop for Windows {
+        fn drop(&mut self) {
+            for label in &self.1 {
+                if let Some(window) = self.0.get_webview_window(label) {
+                    let _ = window.destroy();
+                }
+            }
+        }
+    }
+    let mut windows = Windows(app.clone(), HashSet::new());
+    let mut line = String::new();
+    while (&mut stream).take(4096).read_line(&mut line).await? > 0 {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let ok = match serde_json::from_str::<Value>(&line) {
+            Ok(request) => standalone_command(&app, &mut windows.1, &request).await,
+            Err(_) => false,
+        };
+        stream
+            .write_all(if ok { b"true\n" } else { b"false\n" })
+            .await?;
+        line.clear();
+    }
+    Ok(())
+}
+
+async fn standalone_command(
+    app: &AppHandle,
+    windows: &mut HashSet<String>,
+    request: &Value,
+) -> bool {
+    let Some(id) = request["tabId"]
+        .as_str()
+        .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    let label = format!("native-preview-{id}");
+    windows.retain(|label| app.get_webview_window(label).is_some());
+    match request["type"].as_str() {
+        Some("open") if windows.len() < 16 && !windows.contains(&label) => {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let handle = app.clone();
+            let window_label = label.clone();
+            if app
+                .run_on_main_thread(move || {
+                    let result = tauri::WebviewWindowBuilder::new(
+                        &handle,
+                        window_label,
+                        tauri::WebviewUrl::External("about:blank".parse().unwrap()),
+                    )
+                    .title("T3 Code Preview")
+                    .inner_size(1000.0, 700.0)
+                    .incognito(true)
+                    .on_navigation(|url| {
+                        matches!(url.scheme(), "http" | "https") || url.as_str() == "about:blank"
+                    })
+                    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                    .build();
+                    if let Err(Ok(window)) = send.send(result) {
+                        let _ = window.destroy();
+                    }
+                })
+                .is_err()
+                || !matches!(receive.await, Ok(Ok(_)))
+            {
+                return false;
+            }
+            windows.insert(label);
+            true
+        }
+        Some("exists") => windows.contains(&label),
+        Some("close") => {
+            if windows.remove(&label)
+                && let Some(window) = app.get_webview_window(&label)
+            {
+                let _ = window.destroy();
+            }
+            true
+        }
+        Some("gate") if windows.contains(&label) => {
+            let Some(webview) = app.get_webview(&label) else {
+                return false;
+            };
+            let Some(gate) = request["gate"].as_str().filter(|gate| {
+                gate.len() == 32 && gate.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) else {
+                return false;
+            };
+            crate::native_preview::try_gate(
+                app,
+                &label,
+                &webview,
+                &json!({"params":{"expression":format!("/*t3-chromiumoxide:{gate}*/0")}}),
+                |_, _| {},
+            )
+        }
+        _ => false,
+    }
 }
 
 fn handle(app: &AppHandle, command: Value) {

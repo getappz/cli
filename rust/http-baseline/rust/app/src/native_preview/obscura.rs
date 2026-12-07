@@ -28,13 +28,18 @@ struct Tab {
 
 impl Backend {
     pub(super) fn configured() -> Option<Self> {
-        if std::env::var("T3_TAURI_PREVIEW_BACKEND").as_deref() != Ok("obscura") {
+        if std::env::var("T3_TAURI_PREVIEW_BACKEND").as_deref() == Ok("playwright") {
             return None;
         }
-        let executable = PathBuf::from(std::env::var_os("T3_OBSCURA_EXE")?);
-        if !executable.is_absolute() || !executable.is_file() {
-            return None;
-        }
+        let executable = find_executable(
+            std::env::var_os("T3_OBSCURA_EXE")
+                .as_deref()
+                .map(std::path::Path::new),
+            std::env::var_os("LOCALAPPDATA")
+                .as_deref()
+                .map(std::path::Path::new),
+            std::env::var_os("PATH").as_deref(),
+        )?;
         Some(Self {
             executable,
             slots: Arc::new(Semaphore::new(8)),
@@ -263,6 +268,34 @@ impl Backend {
             "isError":false,"structuredContent":result,"content":[{"type":"text","text":result.to_string()}]
         }})))
     }
+}
+
+fn executable_name() -> &'static str {
+    if cfg!(windows) {
+        "obscura.exe"
+    } else {
+        "obscura"
+    }
+}
+
+fn find_executable(
+    override_path: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let valid = |path: &std::path::Path| path.is_absolute() && path.is_file();
+    if let Some(executable) = override_path {
+        return valid(executable).then(|| executable.to_path_buf());
+    }
+    local_app_data
+        .map(|dir| dir.join("T3 Code/tools/obscura").join(executable_name()))
+        .into_iter()
+        .chain(
+            path.into_iter()
+                .flat_map(std::env::split_paths)
+                .map(|dir| dir.join(executable_name())),
+        )
+        .find(|candidate| valid(candidate))
 }
 
 fn headless_open_url(args: &Value) -> Option<&str> {
@@ -523,6 +556,36 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_native_install_and_accepts_an_explicit_override() {
+        let root = tempfile::tempdir().unwrap();
+        let bundled = root
+            .path()
+            .join("T3 Code/tools/obscura")
+            .join(executable_name());
+        let override_path = root.path().join("custom.exe");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, "").unwrap();
+        std::fs::write(&override_path, "").unwrap();
+        assert_eq!(
+            find_executable(None, Some(root.path()), None),
+            Some(bundled)
+        );
+        assert_eq!(
+            find_executable(Some(&override_path), Some(root.path()), None),
+            Some(override_path)
+        );
+        assert_eq!(
+            find_executable(
+                Some(std::path::Path::new("relative.exe")),
+                Some(root.path()),
+                None
+            ),
+            None
+        );
+        assert_eq!(find_executable(None, None, None), None);
+    }
 
     #[test]
     fn only_explicit_new_headless_http_tabs_use_obscura() {

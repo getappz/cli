@@ -270,7 +270,7 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
     });
 
     #[cfg(windows)]
-    if env::var("T3_TAURI_PREVIEW_BACKEND").as_deref() != Ok("obscura") {
+    {
         let secret = random_secret();
         match crate::preview_relay::start(app.clone(), secret.clone()) {
             Ok(port) => envelope["desktopBrowserSocket"] = json!({"port": port, "secret": secret}),

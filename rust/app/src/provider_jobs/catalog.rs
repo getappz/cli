@@ -26,9 +26,10 @@ fn codex_home() -> Option<PathBuf> {
         .or_else(|| env::home_dir().map(|home| home.join(".codex")))
 }
 
-/// The manifest Node bundles, so both servers offer the same Claude models and options.
-const MODEL_MANIFEST: &str =
-    include_str!("../../../../apps/server/src/provider/model-manifest.json");
+/// A copy of the manifest Node bundles (apps/server/src/provider/model-manifest.json), so both
+/// servers offer the same Claude models and options. The Rust job checks out only `rust/`;
+/// the `providers` scenario of tests/usage_parity.mjs fails when the copies differ.
+const MODEL_MANIFEST: &str = include_str!("model-manifest.json");
 const NEW_BADGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Node's bundled Claude catalog: `resolveProviderCatalog`, then `catalogServerModel` and

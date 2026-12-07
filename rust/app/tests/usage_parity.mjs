@@ -81,6 +81,14 @@ try {
     instances[driver] = { driver, config: { homePath: NodePath.resolve(home, "..") }, ...access };
   }
   if (scenario === "providers") {
+    // The Rust crate embeds a copy of Node's model manifest.
+    const manifest = (path) =>
+      NodeFSP.readFile(NodeURL.fileURLToPath(new URL(path, import.meta.url)), "utf8");
+    NodeAssert.default.equal(
+      await manifest("../src/provider_jobs/model-manifest.json"),
+      await manifest("../../../apps/server/src/provider/model-manifest.json"),
+      "copy apps/server/src/provider/model-manifest.json to rust/app/src/provider_jobs/",
+    );
     // Runnable, without a home override: the instances the Rust catalog lists.
     instances.claudeAgent = {
       driver: "claudeAgent",

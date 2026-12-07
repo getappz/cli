@@ -400,6 +400,15 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "theme" {
         return None;
     }
+    if let Some(command) = args.get(1).and_then(|arg| arg.to_str())
+        && !command.starts_with('-')
+        && !crate::cli::known_command(&format!("theme {command}"))
+    {
+        return Some(crate::cli::emit_usage_error(
+            "theme",
+            &format!("Unknown subcommand {command:?} for \"t3 theme\""),
+        ));
+    }
     let args: Vec<_> = args[1..]
         .iter()
         .map(|v| v.to_string_lossy().into_owned())

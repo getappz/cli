@@ -7,3 +7,4 @@
 {"name":"help","args":["--help"]}
 {"name":"serve-help","args":["serve","--help"]}
 {"name":"serve-invalid-port","args":["serve","--port","invalid"]}
+{"name":"theme-list","args":["theme","list"]}

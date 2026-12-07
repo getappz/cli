@@ -247,9 +247,74 @@ fn codex_exec_cursor(
         .map(str::to_owned)
 }
 
+pub(crate) fn codex_limits(
+    executable: &Path,
+    home: &Path,
+) -> Result<Option<(Value, Value)>, String> {
+    let mut command = Command::new(binary(executable)?);
+    command.env("CODEX_HOME", home);
+    run_app_server(
+        command,
+        Duration::from_secs(8),
+        || true,
+        |request| {
+            let account = request(
+                json!({"id":1,"method":"account/read","params":{"refreshToken":false}}),
+                Some(1),
+            )?;
+            if account["requiresOpenaiAuth"] != true || account["account"]["type"] != "chatgpt" {
+                return Ok(None);
+            }
+            let config = request(
+                json!({"id":2,"method":"config/read","params":{"includeLayers":false}}),
+                Some(2),
+            )?;
+            let config = config
+                .get("config")
+                .filter(|config| config.is_object())
+                .ok_or("Missing Codex routing config")?;
+            let provider = config["model_provider"].as_str().unwrap_or("openai");
+            let endpoint = if provider == "openai" {
+                config["openai_base_url"].as_str().filter(|s| !s.is_empty())
+            } else {
+                let route = config["model_providers"]
+                    .get(provider)
+                    .ok_or("Missing Codex route")?;
+                route["base_url"].as_str()
+            };
+            if endpoint.is_some_and(|endpoint| {
+                !url::Url::parse(endpoint).ok().is_some_and(|url| {
+                    url.scheme() == "https"
+                        && matches!(url.host_str(), Some("api.openai.com" | "chatgpt.com"))
+                })
+            }) {
+                return Ok(None);
+            }
+            let limits = request(
+                json!({"id":3,"method":"account/rateLimits/read","params":null}),
+                Some(3),
+            )?;
+            Ok(Some((account["account"].clone(), limits)))
+        },
+    )
+}
+
 fn with_app_server<T>(
     executable: &Path,
     cwd: &Path,
+    active: impl FnMut() -> bool,
+    operation: impl FnOnce(
+        &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut command = Command::new(binary(executable)?);
+    command.current_dir(cwd);
+    run_app_server(command, Duration::from_secs(25), active, operation)
+}
+
+fn run_app_server<T>(
+    mut command: Command,
+    timeout: Duration,
     mut active: impl FnMut() -> bool,
     operation: impl FnOnce(
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
@@ -258,9 +323,7 @@ fn with_app_server<T>(
     if !active() {
         return Err("Codex app-server request was cancelled".into());
     }
-    let mut command = Command::new(binary(executable)?);
     command
-        .current_dir(cwd)
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -294,7 +357,7 @@ fn with_app_server<T>(
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + timeout;
     let mut request = |message: Value, id: Option<u64>| -> Result<Value, String> {
         serde_json::to_writer(&mut input, &message).map_err(|error| error.to_string())?;
         writeln!(input)

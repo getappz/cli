@@ -526,7 +526,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSelfUpdateError");
     assert_eq!(fs::read(state).unwrap(), before);
     let settings_path = base.join("userdata").join("settings.json");
-    fs::write(&settings_path, r#"{"workflowsEnabled":true,"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
+    fs::write(&settings_path, r#"{"workflowsEnabled":true,"usageModelAliases":{"old":"model","keep":"other"},"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
     ws.send(Message::Text(r#"{"_tag":"Request","id":98,"tag":"subscribeServerConfig","payload":{"workspaceSnapshotsOnDemand":true},"headers":[]}"#.into())).unwrap();
     let snapshot: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(snapshot["_tag"], "Chunk");
@@ -546,7 +546,28 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let unary: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(unary["exit"]["value"]["environment"], config["environment"]);
     assert!(!unary.to_string().contains("fixture-secret"));
-    fs::write(&settings_path, r#"{"workflowsEnabled":false}"#).unwrap();
+    let settings_patch = |id, patch: Value| Message::Text(serde_json::json!({
+        "_tag":"Request", "id":id, "tag":"server.updateSettings", "headers":[],
+        "payload":{"patch":patch},
+    }).to_string().into());
+    ws.send(settings_patch("settings-save", serde_json::json!({
+        "workflowsEnabled":false,
+        "usageHistoryRetentionDays":30,
+        "usageModelAliases":{"old":null,"new":"model"},
+        "usagePriceOverrides":{"model":{"inputCostPerMillionTokens":1,"outputCostPerMillionTokens":2}},
+    }))).unwrap();
+    let saved: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(saved["requestId"], "settings-save");
+    assert_eq!(saved["exit"]["_tag"], "Success", "{saved}");
+    assert_eq!(saved["exit"]["value"]["workflowsEnabled"], false);
+    assert!(!saved.to_string().contains("fixture-secret"));
+    let written = fs::read(&settings_path).unwrap();
+    let on_disk: Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(on_disk["workflowsEnabled"], false);
+    assert_eq!(on_disk["usageHistoryRetentionDays"], 30);
+    assert_eq!(on_disk["usageModelAliases"], serde_json::json!({"keep":"other","new":"model"}));
+    assert_eq!(on_disk["usagePriceOverrides"]["model"]["outputCostPerMillionTokens"], 2);
+    assert_eq!(on_disk["providerInstances"]["private"]["config"]["apiKey"], "fixture-secret");
     ws.send(Message::Text(r#"{"_tag":"Ack","requestId":98}"#.into())).unwrap();
     let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(update["requestId"], 98);
@@ -555,6 +576,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["requestId"], 98);
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
+    ws.send(settings_patch("settings-invalid", serde_json::json!({
+        "workflowsEnabled":true, "usageHistoryRetentionDays":0,
+    }))).unwrap();
+    let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSettingsError");
+    assert_eq!(fs::read(&settings_path).unwrap(), written);
     fs::write(settings_path, r#"{"workflowsEnabled":true}"#).unwrap();
     let shell_db = rusqlite::Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
     let at = "2026-12-05T01:02:03.000Z";

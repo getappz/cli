@@ -1,12 +1,7 @@
 {
   "schema": "rust-anything/app-cases@1",
   "name": "t3-project",
-  "run": [
-    "node",
-    "../app/tests/node_cli_parity.mjs",
-    "--project-capture",
-    "original"
-  ],
+  "run": ["node", "../app/tests/node_cli_parity.mjs", "--project-capture", "original"],
   "timeout_secs": 250,
   "recorded": [
     "project-add-empty-path",

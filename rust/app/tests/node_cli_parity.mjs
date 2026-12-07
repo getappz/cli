@@ -53,7 +53,9 @@ function capture(program, args, cwd, env) {
 }
 
 function captureProject(subject, argv) {
-  using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-project-parity-"));
+  using scratch = NodeFS.mkdtempDisposableSync(
+    NodePath.join(NodeOS.tmpdir(), "t3-project-parity-"),
+  );
   const cwd = scratch.path;
   const env = {
     ...referenceEnv,

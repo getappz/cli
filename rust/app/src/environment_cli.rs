@@ -140,6 +140,18 @@ pub(crate) fn access(s: &str) -> Option<Vec<&'static str>> {
     }
     Some(scopes)
 }
+/// Not a control character, nor an invisible one that hides or reorders text.
+fn printable(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
 fn register(addr: &str, name: &str) -> Result<Value> {
     let request = json!({"client_name":format!("T3 Code · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"});
     let reply = agent()
@@ -156,7 +168,7 @@ fn register(addr: &str, name: &str) -> Result<Value> {
                 // The peer's text goes to a terminal.
                 Some(why) => format!(
                     "The peer refused to register this environment: {}",
-                    why.chars().filter(|c| !c.is_control()).collect::<String>()
+                    why.chars().filter(|c| printable(*c)).collect::<String>()
                 ),
                 None => format!("The peer refused the request (HTTP {code})."),
             }
@@ -661,5 +673,39 @@ mod tests {
         ] {
             assert!(super::origin(url).is_err(), "{url} was accepted");
         }
+    }
+
+    #[test]
+    fn a_peer_s_refusal_cannot_reorder_or_hide_terminal_text() {
+        use std::io::{Read, Write};
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", peer.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = peer.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            // The request body is a JSON object, so its closing brace ends it.
+            while !request.ends_with(b"}") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body = serde_json::json!({
+                "error_description": "Off \u{202e}gnp\u{200b}.exe \u{2066}x\u{2069}\u{feff}\u{61c}\u{1b}\u{7} in Settings → Labs"
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let refusal = super::register(&url, "test").unwrap_err().to_string();
+        served.join().unwrap();
+        assert_eq!(
+            refusal,
+            "The peer refused to register this environment: Off gnp.exe x in Settings → Labs"
+        );
     }
 }

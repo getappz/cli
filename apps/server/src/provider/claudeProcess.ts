@@ -1,10 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - The SDK requires Node streams and Windows executable paths.
 import type { SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { EventEmitter } from "node:events";
-import { constants } from "node:os";
-import { win32 } from "node:path";
-import { Readable, Writable } from "node:stream";
+import * as NodeEvents from "node:events";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { loadRustAddon, recordRustFallback } from "../rustAddon.ts";
 
@@ -37,7 +37,9 @@ const addon = loadRustAddon<{
   ): Promise<NativeChild>;
   NativeCodexProcess?: { prototype: Partial<NativeChild> };
   spawnClaudeWatchedProcess?(
-    watchdog: string, args: string[], environment: Record<string, string>,
+    watchdog: string,
+    args: string[],
+    environment: Record<string, string>,
   ): Promise<NativeChild & { releaseClaudeGate(): void }>;
   spawnClaudeUnixProcess?(
     shellArgs: string[],
@@ -59,14 +61,14 @@ const addon = loadRustAddon<{
 export const readClaudeLinuxProcessTable = addon?.claudeLinuxProcessTable;
 
 // The SDK needs its streams synchronously, even while the OS is still starting the CLI.
-class ClaudeChild extends EventEmitter {
+class ClaudeChild extends NodeEvents.EventEmitter {
   pid?: number;
   killed = false;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
-  readonly stdin: Writable;
-  readonly stdout: Readable;
-  readonly stderr: Readable;
+  readonly stdin: NodeStream.Writable;
+  readonly stdout: NodeStream.Readable;
+  readonly stderr: NodeStream.Readable;
 
   private readonly launch: Promise<NativeChild>;
   private ended = false;
@@ -75,7 +77,7 @@ class ClaudeChild extends EventEmitter {
     super();
     this.launch = launch;
     const read = (method: "readStdout" | "readStderr") =>
-      Readable.from(
+      NodeStream.Readable.from(
         (async function* () {
           const child = await launch.catch(() => undefined);
           if (!child) return;
@@ -89,7 +91,7 @@ class ClaudeChild extends EventEmitter {
       );
     this.stdout = read("readStdout");
     this.stderr = read("readStderr");
-    this.stdin = new Writable({
+    this.stdin = new NodeStream.Writable({
       write(chunk: Buffer, _encoding, done) {
         void launch.then((child) => child.writeStdin(chunk)).then(() => done(), done);
       },
@@ -109,8 +111,8 @@ class ClaudeChild extends EventEmitter {
         if (child.signalLeader) {
           if (code < 0) {
             this.signalCode =
-              (Object.keys(constants.signals) as NodeJS.Signals[]).find(
-                (key) => constants.signals[key] === -code,
+              (Object.keys(NodeOS.constants.signals) as NodeJS.Signals[]).find(
+                (key) => NodeOS.constants.signals[key] === -code,
               ) ?? null;
           } else {
             this.exitCode = code;
@@ -136,7 +138,7 @@ class ClaudeChild extends EventEmitter {
       .then(
         (child) => {
           if (child.signalLeader) {
-            child.signalLeader(constants.signals[signal]);
+            child.signalLeader(NodeOS.constants.signals[signal]);
             return;
           }
           this.signalCode = signal;
@@ -151,7 +153,7 @@ class ClaudeChild extends EventEmitter {
 
 export function spawnClaudeWindowsProcess({ command, args, env, cwd, signal }: SpawnOptions) {
   const spawn = addon?.spawnClaudeWindowsProcess;
-  if (!spawn || !win32.isAbsolute(command) || !command.toLowerCase().endsWith(".exe")) {
+  if (!spawn || !NodePath.win32.isAbsolute(command) || !command.toLowerCase().endsWith(".exe")) {
     recordRustFallback("provider.claude.windows-launch");
     return SpawnWorker.spawnPiped(command, args, { cwd, env, signal, windowsHide: true });
   }
@@ -208,9 +210,14 @@ export function spawnClaudeUnixProcess(
   const watchdog = HostProcess.Environment.defaultValue().T3CODE_RUST_CLAUDE_WATCHDOG;
   const nativeWatch = addon?.spawnClaudeWatchedProcess;
   if (!watchdog || !nativeWatch) recordRustFallback("provider.claude.shell-watchdog");
-  const started = watchdog && nativeWatch
-    ? nativeWatch(watchdog, ["__claude-watch-exec", options.cwd ?? ".", options.command, ...options.args], environment)
-    : spawn(claudeGroupArgs(options), environment);
+  const started =
+    watchdog && nativeWatch
+      ? nativeWatch(
+          watchdog,
+          ["__claude-watch-exec", options.cwd ?? ".", options.command, ...options.args],
+          environment,
+        )
+      : spawn(claudeGroupArgs(options), environment);
   const launch = started.then(async (proc) => {
     try {
       forget = register?.(proc.pid);

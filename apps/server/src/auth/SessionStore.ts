@@ -1390,7 +1390,10 @@ const make = Effect.gen(function* () {
               continue;
             }
             if (result.state !== "legacy")
-              return yield* new SessionCredentialVerificationError({sessionId, cause: new Error("Invalid session watch response")});
+              return yield* new SessionCredentialVerificationError({
+                sessionId,
+                cause: new Error("Invalid session watch response"),
+              });
           }
           const rows = yield* Effect.forEach(chain, readRow);
           if (rows.some((row) => Option.isNone(row) || row.value.revokedAt !== null)) return;

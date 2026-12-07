@@ -162,7 +162,25 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
             .set("Accept", "application/json, text/event-stream")
             .send_bytes(&serde_json::to_vec(&payload).unwrap())
     };
+    // Nearly spent, as after weeks of use: this call renews it and says until when.
+    let session = "SELECT expires_at FROM auth_sessions WHERE subject='mcp-client'";
+    let soon: String = peer_db
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 days')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    peer_db
+        .execute(
+            "UPDATE auth_sessions SET expires_at=? WHERE subject='mcp-client'",
+            [&soon],
+        )
+        .unwrap();
     let response = mcp(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})).unwrap();
+    let renewed: String = peer_db.query_row(session, [], |r| r.get(0)).unwrap();
+    assert!(renewed > soon, "{renewed}");
+    assert_eq!(response.header("t3-link-expires-at"), Some(renewed.as_str()));
     let tools = response.into_string().unwrap();
     assert!(tools.contains("t3_project_list"));
     assert!(!tools.contains("t3_thread_new"));

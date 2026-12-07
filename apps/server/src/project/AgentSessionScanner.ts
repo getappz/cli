@@ -1674,22 +1674,27 @@ export const make = Effect.gen(function* () {
     const rootsByThread = new Map<string, Array<string>>();
     const databasePath = path.join(homePath, CODEX_STATE_DATABASE);
     return yield* readProviderDatabase(databasePath, 100, (sql) =>
-        Effect.gen(function* () {
-          const rows = yield* sql<{id: string; path: string}>`SELECT threads.id AS id, project_roots.path AS path
+      Effect.gen(function* () {
+        const rows = yield* sql<{
+          id: string;
+          path: string;
+        }>`SELECT threads.id AS id, project_roots.path AS path
                FROM threads JOIN project_roots ON project_roots.project_id = threads.project_id
                ORDER BY threads.rowid DESC, project_roots.position LIMIT ${MAX_CODEX_PROJECT_ROOT_ROWS}`;
-          for (const { id, path: root } of rows) {
-            if (typeof id !== "string" || typeof root !== "string" || root.trim().length === 0) {
-              continue;
-            }
-            const roots = rootsByThread.get(id);
-            if (roots === undefined) rootsByThread.set(id, [root]);
-            else roots.push(root);
+        for (const { id, path: root } of rows) {
+          if (typeof id !== "string" || typeof root !== "string" || root.trim().length === 0) {
+            continue;
           }
-          return rootsByThread;
-        }),
-    ).pipe(Effect.mapError((cause) => new CodexStateReadError({ databasePath, cause })),
-      Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()));
+          const roots = rootsByThread.get(id);
+          if (roots === undefined) rootsByThread.set(id, [root]);
+          else roots.push(root);
+        }
+        return rootsByThread;
+      }),
+    ).pipe(
+      Effect.mapError((cause) => new CodexStateReadError({ databasePath, cause })),
+      Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()),
+    );
   });
 
   // Only chats left in a scratch folder, such as Codex's, take their project's root; T3's own stay excluded.

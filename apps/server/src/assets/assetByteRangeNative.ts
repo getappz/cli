@@ -9,9 +9,15 @@ import { loadRustAddon } from "../rustAddon.ts";
 const native = loadRustAddon<{
   assetByteRange(header: string, size: string): string;
   sweepStalePendingAttachments?(directory: string, nowMs: number): number;
-  prepareServerDirectories?(state: string, database: string, directories: string[]): Promise<{
-    path: string; tag: "PermissionDenied" | "AlreadyExists" | "NotFound" | "TimedOut" | "Unknown";
-    message: string; warning: boolean;
+  prepareServerDirectories?(
+    state: string,
+    database: string,
+    directories: string[],
+  ): Promise<{
+    path: string;
+    tag: "PermissionDenied" | "AlreadyExists" | "NotFound" | "TimedOut" | "Unknown";
+    message: string;
+    warning: boolean;
   } | null>;
   readWorkspaceMetadata?(
     path: string,

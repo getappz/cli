@@ -97,7 +97,9 @@ fn check(db: &Connection, force: bool) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     if !force && log - before < 1000 {
-        return Ok(true);
+        // Idle catch-up exists for frames a checkpoint left behind. Before the first checkpoint,
+        // wait for the threshold, as SQLite's own autocheckpoint does.
+        return Ok(before > 0);
     }
     db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
     let (log, after) = frames(db)?;
@@ -125,8 +127,8 @@ mod tests {
             .execute_batch("INSERT INTO messages VALUES(1)")
             .unwrap();
         let db = Connection::open(&file).unwrap();
-        assert!(check(&db, false).unwrap());
-        check(&db, true).unwrap();
+        assert!(!check(&db, false).unwrap());
+        assert!(check(&db, true).unwrap());
         assert!(!check(&db, true).unwrap());
         let (log, checkpointed) = frames(&db).unwrap();
         assert!(log > checkpointed);
@@ -142,5 +144,23 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn short_pause_before_the_first_checkpoint_does_not_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wal.sqlite");
+        let writer = Connection::open(&file).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE messages(id);")
+            .unwrap();
+        let worker = Checkpointer::start(&writer, &file).unwrap();
+        writer.execute_batch("INSERT INTO messages VALUES(1)").unwrap();
+        worker.notify();
+        thread::sleep(IDLE * 5);
+        let probe = Connection::open(&file).unwrap();
+        let (log, checkpointed) = frames(&probe).unwrap();
+        assert!(log > 0);
+        assert_eq!(checkpointed, 0);
     }
 }

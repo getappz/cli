@@ -187,38 +187,57 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   const path = yield* Path.Path;
 
   const directories = [
-    derivedPaths.logsDir, derivedPaths.providerLogsDir, derivedPaths.terminalLogsDir,
-    derivedPaths.attachmentsDir, derivedPaths.worktreesDir, path.dirname(derivedPaths.keybindingsConfigPath),
-    path.dirname(derivedPaths.settingsPath), derivedPaths.providerStatusCacheDir,
-    path.dirname(derivedPaths.anonymousIdPath), path.dirname(derivedPaths.serverRuntimeStatePath),
+    derivedPaths.logsDir,
+    derivedPaths.providerLogsDir,
+    derivedPaths.terminalLogsDir,
+    derivedPaths.attachmentsDir,
+    derivedPaths.worktreesDir,
+    path.dirname(derivedPaths.keybindingsConfigPath),
+    path.dirname(derivedPaths.settingsPath),
+    derivedPaths.providerStatusCacheDir,
+    path.dirname(derivedPaths.anonymousIdPath),
+    path.dirname(derivedPaths.serverRuntimeStatePath),
   ];
   const nativePrepare = prepareDirectoriesWithRust;
-  if (nativePrepare && [derivedPaths.stateDir, derivedPaths.dbPath, ...directories].every((value) => value.isWellFormed())) {
-    const issue = yield* Effect.promise(() => nativePrepare(derivedPaths.stateDir, derivedPaths.dbPath, directories));
+  if (
+    nativePrepare &&
+    [derivedPaths.stateDir, derivedPaths.dbPath, ...directories].every((value) =>
+      value.isWellFormed(),
+    )
+  ) {
+    const issue = yield* Effect.promise(() =>
+      nativePrepare(derivedPaths.stateDir, derivedPaths.dbPath, directories),
+    );
     if (issue) {
       const cause = PlatformError.systemError({
-        _tag: issue.tag, module: "FileSystem", method: issue.warning ? "chmod" : "makeDirectory",
-        description: issue.message, pathOrDescriptor: issue.path,
+        _tag: issue.tag,
+        module: "FileSystem",
+        method: issue.warning ? "chmod" : "makeDirectory",
+        description: issue.message,
+        pathOrDescriptor: issue.path,
       });
       if (!issue.warning) return yield* cause;
       yield* Effect.logWarning("Could not restrict state directory permissions.", { cause });
     }
   } else {
-  yield* fs.makeDirectory(derivedPaths.stateDir, { recursive: true });
-  // Only before the database exists: a No_COW WAL beside an existing copy-on-write database
-  // could not be reflinked into one backup folder with it. When unsure, leave the folder as is.
-  if (!(yield* fs.exists(derivedPaths.dbPath).pipe(Effect.orElseSucceed(() => true)))) {
-    yield* Effect.promise(() => markNoCopyOnWrite(derivedPaths.stateDir));
-  }
-  yield* Effect.forEach(directories, (dir) => fs.makeDirectory(dir, { recursive: true }), { concurrency: "unbounded", discard: true });
-  // Logs, traces and the database are written with the process umask; keep them owner-only.
-  yield* fs
-    .chmod(derivedPaths.stateDir, 0o700)
-    .pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Could not restrict state directory permissions.", { cause }),
-      ),
-    );
+    yield* fs.makeDirectory(derivedPaths.stateDir, { recursive: true });
+    // Only before the database exists: a No_COW WAL beside an existing copy-on-write database
+    // could not be reflinked into one backup folder with it. When unsure, leave the folder as is.
+    if (!(yield* fs.exists(derivedPaths.dbPath).pipe(Effect.orElseSucceed(() => true)))) {
+      yield* Effect.promise(() => markNoCopyOnWrite(derivedPaths.stateDir));
+    }
+    yield* Effect.forEach(directories, (dir) => fs.makeDirectory(dir, { recursive: true }), {
+      concurrency: "unbounded",
+      discard: true,
+    });
+    // Logs, traces and the database are written with the process umask; keep them owner-only.
+    yield* fs
+      .chmod(derivedPaths.stateDir, 0o700)
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not restrict state directory permissions.", { cause }),
+        ),
+      );
   }
 
   const swept = sweepStalePendingAttachments({

@@ -218,12 +218,12 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    pub(super) fn read(
+    pub(super) fn read<K: Clone + Ord>(
         &mut self,
         dir: &Path,
         active: &BTreeSet<Selection>,
-        requested: &BTreeMap<String, (Selection, Option<u64>)>,
-    ) -> Result<BTreeMap<String, Option<Update>>> {
+        requested: &BTreeMap<K, (Selection, Option<u64>)>,
+    ) -> Result<BTreeMap<K, Option<Update>>> {
         self.snapshots.retain(|id, _| active.contains(id));
         if requested.is_empty() {
             return Ok(BTreeMap::new());

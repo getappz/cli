@@ -1,4 +1,4 @@
-use super::{Arc, Value, auth, exit, failure, json, scope_denied};
+use super::{Arc, RpcId, Value, auth, exit, failure, json, scope_denied};
 use serde::Deserialize;
 use tokio::sync::{Semaphore, mpsc};
 
@@ -15,7 +15,7 @@ struct Input {
 }
 
 pub(super) struct Update {
-    pub(super) id: String,
+    pub(super) id: RpcId,
     events: mpsc::Receiver<Event>,
     streaming: bool,
     waiting_for_ack: bool,
@@ -31,7 +31,7 @@ impl Update {
     pub(super) async fn start(
         authority: &Arc<auth::Authority>,
         session: &str,
-        id: &str,
+        id: &RpcId,
         request: &Value,
         busy: bool,
     ) -> Result<(Self, Option<Value>), Value> {
@@ -111,7 +111,7 @@ impl Update {
             streaming.then(|| chunk(id, json!({"type": "progress", "stage": "downloading"})));
         Ok((
             Self {
-                id: id.into(),
+                id: id.clone(),
                 events,
                 streaming,
                 waiting_for_ack: streaming,
@@ -161,11 +161,11 @@ impl Update {
     }
 }
 
-fn chunk(id: &str, value: Value) -> Value {
+fn chunk(id: &RpcId, value: Value) -> Value {
     json!({"_tag": "Chunk", "requestId": id, "values": [value]})
 }
 
-fn rejected(id: &str, reason: impl Into<String>) -> Value {
+fn rejected(id: &RpcId, reason: impl Into<String>) -> Value {
     failure(
         id,
         json!({"_tag": "ServerSelfUpdateError", "reason": reason.into()}),

@@ -785,19 +785,6 @@ async fn run(config: Config) -> Result<()> {
     let shared = Shared::default();
     let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
-    let app = if env::var_os("T3_PROJECT_SMOKE_TRACE").is_some() {
-        app.layer(axum::middleware::from_fn(|request: Request, next: axum::middleware::Next| async move {
-            let path = request.uri().path().to_owned();
-            let method = request.method().clone();
-            let response = next.run(request).await;
-            if path.starts_with("/api") || path.starts_with("/ws") || path.starts_with("/.well-known") {
-                eprintln!("T3 smoke HTTP {method} {path} {}", response.status());
-            }
-            response
-        }))
-    } else {
-        app
-    };
     let app = if let Some(development) = &development {
         app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
     } else {

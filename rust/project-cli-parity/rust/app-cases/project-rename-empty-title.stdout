@@ -1,0 +1,10 @@
+[<TIME>] ERROR (#2): ProjectTitleEmptyError: Project title cannot be empty.
+    at <CHECKOUT>/apps/server/src/cli/project.ts:265:19
+    at resolveProjectTitle (<CHECKOUT>/apps/server/src/cli/project.ts:582:34)
+    at resolveProjectTitle (definition) (<CHECKOUT>/apps/server/src/cli/project.ts:256:36)
+    at projectRenameMutation (<CHECKOUT>/apps/server/src/cli/project.ts:369:27)
+    at projectRenameMutation (definition) (<CHECKOUT>/apps/server/src/cli/project.ts:569:14)
+    at RunningServer.changeState (<CHECKOUT>/apps/server/src/cli/project.ts:354:41)
+    at RunningServer.changeState (definition) (<CHECKOUT>/apps/server/src/cli/runningServer.ts:91:35)
+    at runProjectMutation (<CHECKOUT>/apps/server/src/cli/project.ts:567:5)
+    at runProjectMutation (definition) (<CHECKOUT>/apps/server/src/cli/project.ts:332:35)

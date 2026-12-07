@@ -1,0 +1,60 @@
+{
+  "schema": "rust-anything-cases/1",
+  "original": {
+    "runtime": "node v26.10.0"
+  },
+  "cases": {
+    "project-add-empty-path": {
+      "digest": "e405327703ac5a6a2266ade14976167268a63198385f42e9e70ad872c103702b",
+      "wild": []
+    },
+    "project-add-empty-path-precedence": {
+      "digest": "e67739278ad4a604625ce8dfd4306feb69b2d22b70508be7334d4f7c4caad3d0",
+      "wild": []
+    },
+    "project-add-empty-title": {
+      "digest": "02b38432049cbb719fda41a52e4096172f7d3d74536a133e12042c2078579b91",
+      "wild": []
+    },
+    "project-add-empty-track": {
+      "digest": "4b4ca3b998731410c6611cdfe79e711ba894272bc327f5c4ab5fe0acf958164e",
+      "wild": []
+    },
+    "project-add-tracked-folder": {
+      "digest": "2ad857de96d3c349f3fc790c617c593a35f9856e53c0314106ac359b320e6fba",
+      "wild": []
+    },
+    "project-add-with-color": {
+      "digest": "719f7f09fe962ced58ed356df3510d4e4fe6ea3025a63dd9b63b3d744e6ca8ee",
+      "wild": []
+    },
+    "project-remove": {
+      "digest": "d93c14bd8445bcbd11d5c0e7c901d4ac675740397b0db6f0918f3c1d53dc6a2b",
+      "wild": []
+    },
+    "project-remove-empty-id": {
+      "digest": "8f23c9cef3cced0b3d4bd21330ce3e5230ccc54b25bf5884e28e0ed83b887c55",
+      "wild": []
+    },
+    "project-rename": {
+      "digest": "5b10b18843e95d2d1358bb0d66546191cb4bbccc94490cee31bd96a2d46a9052",
+      "wild": []
+    },
+    "project-rename-empty-id": {
+      "digest": "8729203d62e35b0c1f6940e4fb9f751b4f3c89d0f5c144d83d6f1d13fc21395d",
+      "wild": []
+    },
+    "project-rename-empty-title": {
+      "digest": "b8d5536b359cacab872b6e5d9954e879814196341dd15585125e4ca48ad780cb",
+      "wild": []
+    },
+    "project-rename-same-title": {
+      "digest": "6c129bd815f7456a682c919f23710d973205c55c38e2d09614d3c449cd28ecd8",
+      "wild": []
+    },
+    "project-unarchive-empty-title": {
+      "digest": "393fc2f10583d503eaf94708e8fb610426c9f90546ca703b0b31d2af872f58ea",
+      "wild": []
+    }
+  }
+}

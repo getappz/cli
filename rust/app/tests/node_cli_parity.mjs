@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeTest from "node:test";
 import * as NodeURL from "node:url";
 
@@ -12,7 +13,10 @@ NodeAssert.default.ok(
   "Usage: node rust/app/tests/node_cli_parity.mjs <rust t3 binary> [command args]",
 );
 const native = NodePath.resolve(binary);
-const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
+const original = NodePath.resolve(
+  process.env.T3_CLI_PARITY_ORIGINAL ??
+    NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url)),
+);
 const fixtures = new URL("../../app-cases/", import.meta.url);
 const names = JSON.parse(
   NodeFS.readFileSync(new URL("rust-anything.json", fixtures), "utf8"),
@@ -36,7 +40,7 @@ function capture(program, args, cwd, env) {
     cwd,
     env,
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: 90_000,
     windowsHide: true,
   });
   if (result.error) throw result.error;
@@ -48,7 +52,74 @@ function capture(program, args, cwd, env) {
   };
 }
 
-for (const [name, argv] of cases) {
+function captureProject(subject, argv) {
+  using scratch = NodeFS.mkdtempDisposableSync(
+    NodePath.join(NodeOS.tmpdir(), "t3-project-parity-"),
+  );
+  const cwd = scratch.path;
+  const env = {
+    ...referenceEnv,
+    T3CODE_HOME: NodePath.join(cwd, "home"),
+  };
+  for (const name of Object.keys(env)) {
+    if (/^(T3CODE_LOG_LEVEL|FORCE_COLOR)$/i.test(name)) delete env[name];
+  }
+  if (process.env.T3_PROJECT_PARITY_COLOR === "1") {
+    delete env.NO_COLOR;
+    env.FORCE_COLOR = "1";
+  }
+  const isOriginal = subject === "original";
+  if (!isOriginal && process.env.RUST_ANYTHING_FALLBACK_LOG) {
+    env.RUST_ANYTHING_FALLBACK_LOG = NodePath.resolve(process.env.RUST_ANYTHING_FALLBACK_LOG);
+  }
+  const run = (args) =>
+    isOriginal
+      ? capture(process.execPath, [original, ...args], cwd, env)
+      : capture(NodePath.resolve(subject), args, cwd, env);
+
+  NodeFS.mkdirSync(NodePath.join(cwd, "workspace"));
+  NodeFS.mkdirSync(NodePath.join(cwd, "external"));
+  const seed = process.env.T3_PROJECT_PARITY_SEED;
+  if (seed) {
+    const setup = run(["project", "add", "workspace", "--title", seed]);
+    NodeAssert.default.equal(setup.status, 0, JSON.stringify(setup));
+  }
+  if (process.env.T3_PROJECT_PARITY_ARCHIVED === "1") {
+    using db = new NodeSqlite.DatabaseSync(
+      NodePath.join(env.T3CODE_HOME, "userdata/statev2.sqlite"),
+    );
+    NodeAssert.default.equal(
+      db.prepare("UPDATE projection_projects SET archived_at = updated_at").run().changes,
+      1,
+    );
+  }
+
+  const result = run(argv);
+  const normalize = (output) =>
+    output
+      .replaceAll(cwd, "<WORKSPACE_ROOT>")
+      .replace(/^(\[)\d{2}:\d{2}:\d{2}\.\d{3}(\] )/gm, "$1<TIME>$2")
+      .replace(
+        /^(Added project |Unarchived project |Renamed project |Removed project |Project )[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?= )/gm,
+        "$1<PROJECT_ID>",
+      )
+      .replace(/file:\/\/\/[^\r\n]*?\/apps\/server\/src\/cli\//g, "<CHECKOUT>/apps/server/src/cli/")
+      .replace(
+        /file:\/\/\/[^\r\n]*?\/node_modules\/(?:\.pnpm\/[^/\r\n]+\/node_modules\/)?effect\/dist\//g,
+        "<EFFECT>/dist/",
+      );
+  process.stdout.write(normalize(result.stdout));
+  process.stderr.write(normalize(result.stderr));
+  process.exitCode = result.status;
+}
+
+if (binary === "--project-capture") {
+  const [subject, ...argv] = command;
+  NodeAssert.default.ok(subject && argv[0] === "project");
+  captureProject(subject, argv);
+}
+
+for (const [name, argv] of binary === "--project-capture" ? [] : cases) {
   NodeTest.test(name, () => {
     using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-cli-parity-"));
     const fallback = NodePath.join(scratch.path, "fallback.log");

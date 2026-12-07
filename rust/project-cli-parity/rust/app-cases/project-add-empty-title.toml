@@ -1,0 +1,4 @@
+bin.name = "t3-project"
+args = ["project", "add", "workspace", "--title", " "]
+status.code = 1
+fs.sandbox = true

@@ -1,0 +1,4 @@
+[<TIME>] ERROR (#2): ProjectPathEmptyError: Project path cannot be empty.
+    at Object.handle (<CHECKOUT>/apps/server/src/cli/project.ts:415:26)
+    at Object.handle (<EFFECT>/dist/cli/internal/command.js:55:93)
+    at Object.<anonymous> (<EFFECT>/dist/cli/Command.js:506:27)

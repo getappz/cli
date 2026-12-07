@@ -54,15 +54,25 @@ $env:T3CODE_TAURI_RUST_SERVER = (Resolve-Path rust/app/target/debug/t3.exe).Path
 & apps/desktop-tauri/target/debug/t3-desktop-tauri.exe
 ```
 
-This launch mode starts the standalone Rust server on loopback and stores its
-data in the `rust-desktop` subdirectory of the Tauri home. It has no Node
-fallback. For a portable build, put the prebuilt web client in a `client`
-directory beside the standalone `t3.exe`.
+The standalone Rust server listens on loopback and uses the existing T3 home
+(`T3CODE_HOME` if set, or `%USERPROFILE%\.t3`). Quit the previous T3 Code app
+before opening this app on the same home. Put the web client in a `client`
+directory beside `t3.exe` when running it manually.
+
+To build the Windows installer with the Rust CLI and web client bundled, build
+the web assets and run the following from the repository root.
+
+```powershell
+cargo build --locked --release --manifest-path rust/app/Cargo.toml --bin t3
+Push-Location apps/desktop-tauri
+cargo tauri build --bundles nsis --config tauri.rust-bundle.conf.json -- --locked
+Pop-Location
+```
 
 The desktop composer lists enabled Codex and Claude Code instances whose
 native executables it can find. Put `codex.exe` or `claude.exe` on `PATH`, or set
 `providerInstances.<id>.config.binaryPath` in
-`rust-desktop/userdata/settings.json` to an absolute path to the executable.
+`userdata/settings.json` to an absolute path to the executable.
 The Provider default entry uses the CLI's own model choice. The catalog also
 includes configured `customModels`, the local Codex model cache, and Claude
 Code's Sonnet, Opus, and Haiku aliases. Restart the desktop after changing

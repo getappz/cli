@@ -211,7 +211,7 @@ fn exchange_bearer(port: u16, credential: &str) -> Option<String> {
     value.get("access_token")?.as_str().map(str::to_owned)
 }
 
-fn sidecar_debug(home: &PathBuf, msg: &str) {
+fn sidecar_debug(home: &std::path::Path, msg: &str) {
     let _ = std::fs::create_dir_all(home);
     let _ = std::fs::OpenOptions::new()
         .create(true)
@@ -403,11 +403,10 @@ fn start_native(
     if !executable.is_absolute() || !executable.is_file() {
         return Err("T3CODE_TAURI_RUST_SERVER must name an absolute path to t3.exe".into());
     }
-    let home = home.join("rust-desktop");
-    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(home)?;
     let command = || {
         let mut command = Command::new(executable);
-        command.env("T3CODE_HOME", &home);
+        command.env("T3CODE_HOME", home);
         command.env_remove("VITE_DEV_SERVER_URL");
         command.creation_flags(0x08000000);
         command.stdin(Stdio::null());
@@ -489,7 +488,7 @@ fn start_native(
     match initialize() {
         Ok(runtime) => {
             sidecar_debug(
-                &home,
+                home,
                 &format!("standalone Rust server ready port={}", runtime.port),
             );
             Ok(register(app, child, runtime))
@@ -508,8 +507,18 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
         return None;
     }
     #[cfg(windows)]
-    if let Some(executable) = env::var_os("T3CODE_TAURI_RUST_SERVER") {
-        return match start_native(app, home, std::path::Path::new(&executable)) {
+    if let Some(executable) = env::var_os("T3CODE_TAURI_RUST_SERVER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let bundled = app
+                .path()
+                .resource_dir()
+                .ok()?
+                .join("standalone-rust/t3.exe");
+            bundled.is_file().then_some(bundled)
+        })
+    {
+        return match start_native(app, home, &executable) {
             Ok(runtime) => Some(runtime),
             Err(error) => {
                 sidecar_debug(

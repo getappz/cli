@@ -58,7 +58,7 @@ fn retain(root: &Path, name: &str, tree: &str) -> Result<()> {
     Ok(())
 }
 
-fn restore(root: &Path, reference: &str) -> Result<()> {
+fn prepare_restore(root: &Path, reference: &str) -> Result<Option<tempfile::TempDir>> {
     let target = String::from_utf8(run(git(root).args([
         "rev-parse",
         "--verify",
@@ -67,7 +67,7 @@ fn restore(root: &Path, reference: &str) -> Result<()> {
     let current = snapshot(root)?;
     let target = target.trim();
     if current == target {
-        return Ok(());
+        return Ok(None);
     }
     // Keep a recoverable copy even if Git or the server stops during application.
     let backup = format!("refs/t3/orchestration-v2/restore-backups/{}", id());
@@ -96,8 +96,7 @@ fn restore(root: &Path, reference: &str) -> Result<()> {
         return Err("Restoring a submodule checkout requires the Node backend.".into());
     }
     run(git(root).args(["apply", "--check", "--"]).arg(&diff))?;
-    run(git(root).args(["apply", "--binary", "--"]).arg(&diff))?;
-    Ok(())
+    Ok(Some(temp))
 }
 
 fn require_isolated_worktree(tx: &Transaction, thread: &str, root: &Path) -> Result<()> {
@@ -276,9 +275,9 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     if let Some(result) = request_receipt(&tx, &key, input)? {
         return Ok(result);
     }
-    let (project,workspace,captured,reference,ordinal): (String,String,String,String,i64) = tx.query_row(
+    let (project,workspace,captured,reference,ordinal,run_id): (String,String,String,String,i64,Option<String>) = tx.query_row(
         "SELECT t.project_id,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
-                json_extract(s.payload_json,'$.cwd'),json_extract(c.payload_json,'$.ref'),c.app_run_ordinal
+                json_extract(s.payload_json,'$.cwd'),json_extract(c.payload_json,'$.ref'),c.app_run_ordinal,c.run_id
          FROM orchestration_v2_projection_checkpoints c
          JOIN orchestration_v2_projection_checkpoint_scopes s ON s.scope_id=c.scope_id AND s.thread_id=c.thread_id
          JOIN orchestration_v2_projection_threads t ON t.thread_id=c.thread_id
@@ -286,14 +285,14 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
          WHERE c.thread_id=?1 AND c.scope_id=?2 AND c.checkpoint_id=?3 AND c.status='ready'
            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.run_id=c.run_id AND r.status='rolled_back')
            AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL",
-        params![thread,scope,checkpoint], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
+        params![thread,scope,checkpoint], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))
         .optional()?.ok_or("Checkpoint is not available for this thread")?;
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE project_id=?1 AND state IN ('queued','running'))",
         [&project], |row| row.get::<_,bool>(0))? {
         return Err("Finish active project runs and clear their queues before restoring a checkpoint.".into());
     }
-    if restore_files {
+    let files = if restore_files {
         let root =
             root(Path::new(&workspace))?.ok_or("Checkpoint workspace is no longer a Git root")?;
         if root != fs::canonicalize(captured)?
@@ -307,8 +306,10 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             return Err("Checkpoint workspace or reference changed".into());
         }
         require_isolated_worktree(&tx, thread, &root)?;
-        restore(&root, &reference)?;
-    }
+        prepare_restore(&root, &reference)?.map(|patch| (root, patch))
+    } else {
+        None
+    };
     let at = now();
     let mut query = tx.prepare(
         "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND ordinal>?2
@@ -318,23 +319,74 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         .query_map(params![thread, ordinal], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(query);
+    let codex_rewound = !newer.is_empty()
+        && rewind_conversation(&tx, dir, thread, Path::new(&workspace), run_id.as_deref())?;
+    let mut restore_error = None;
+    if let Some((root, patch)) = files {
+        if let Err(error) = run(
+            git(&root).args(["apply", "--binary", "--"]).arg(patch.path().join("restore.patch")),
+        ) {
+            if !codex_rewound {
+                return Err(error);
+            }
+            restore_error = Some(error);
+        }
+    }
     for rid in &newer {
         projection::rollback_run(&tx, rid, &at)?;
     }
-    if !newer.is_empty() {
-        tx.execute(
-            "UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1",
-            [thread],
-        )?;
-        tx.execute(
-            "DELETE FROM native_provider_context WHERE thread_id=?1",
-            [thread],
-        )?;
+    if let Some(error) = restore_error {
+        // Codex already discarded those turns. Keep the projection aligned and allow retrying files.
+        tx.commit()?;
+        return Err(format!("Conversation rolled back; files could not be restored: {error}").into());
     }
     let result = command_result(&tx, thread)?;
     save_receipt(&tx, &key, input, &result)?;
     tx.commit()?;
     Ok(result)
+}
+
+fn rewind_conversation(
+    tx: &Transaction,
+    dir: &Path,
+    thread: &str,
+    workspace: &Path,
+    run: Option<&str>,
+) -> Result<bool> {
+    let boundary: Option<(String, String, String)> = tx.query_row(
+        "SELECT b.session,b.cursor,owner.instance
+         FROM native_provider_boundaries b
+         JOIN orchestration_v2_projection_runs r ON r.run_id=b.run_id
+         JOIN native_provider_threads n ON n.thread_id=r.thread_id AND n.native_session=b.session
+         JOIN native_provider_owner owner ON owner.thread_id=n.thread_id AND owner.instance=r.provider_instance_id
+         WHERE r.thread_id=?1 AND b.run_id=?2",
+        params![thread, run],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [thread])?;
+    tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [thread])?;
+    if let Some((session, cursor, instance)) = boundary {
+        let (provider, executable) = driver(&settings(dir)?, &instance)?;
+        match provider {
+            Provider::Codex => {
+                if crate::policy_cli::installed_policy()?.is_some() {
+                    return Err("Managed provider execution is unavailable".into());
+                }
+                provider_run::rewind_codex(&executable, workspace, &session, &cursor)?;
+                return Ok(true);
+            }
+            Provider::Claude => {
+                // Claude retains the transcript and opens a new branch on the next same-session resume.
+                tx.execute(
+                    "INSERT INTO native_provider_resume_cursors(thread_id,session,cursor) VALUES (?1,?2,?3)",
+                    params![thread, session, cursor],
+                )?;
+            }
+        }
+    } else {
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -356,7 +408,8 @@ mod tests {
         let index = run(git(path).args(["ls-files", "--stage"])).unwrap();
         fs::write(path.join("added"), "new\n").unwrap();
         fs::write(path.join("ignored"), "keep\n").unwrap();
-        restore(path, reference).unwrap();
+        let patch = prepare_restore(path, reference).unwrap().unwrap();
+        run(git(path).args(["apply", "--binary", "--"]).arg(patch.path().join("restore.patch"))).unwrap();
         assert_eq!(fs::read_to_string(path.join("marker")).unwrap(), "first\n");
         assert!(!path.join("added").exists());
         assert_eq!(fs::read_to_string(path.join("ignored")).unwrap(), "keep\n");

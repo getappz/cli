@@ -10,7 +10,7 @@ use std::{
 };
 mod claude_input;
 mod codex_fork;
-pub(crate) use codex_fork::fork_codex;
+pub(crate) use codex_fork::{fork_codex, rewind_codex};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 #[cfg(windows)]
 mod windows;
@@ -31,7 +31,7 @@ pub(crate) struct Turn {
     pub prompt: String,
     pub resume: Option<String>,
     pub fork_session: bool,
-    pub fork_cursor: Option<String>,
+    pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
 }
 pub(crate) enum Event {
@@ -185,12 +185,12 @@ impl Turn {
                     cmd.args(["--resume", id]);
                     if self.fork_session {
                         cmd.arg("--fork-session");
-                        if let Some(cursor) = &self.fork_cursor {
-                            if uuid::Uuid::parse_str(cursor).is_err() {
-                                return Err(FORK_CURSOR_UNAVAILABLE.into());
-                            }
-                            cmd.args(["--resume-session-at", cursor]);
+                    }
+                    if let Some(cursor) = &self.resume_cursor {
+                        if uuid::Uuid::parse_str(cursor).is_err() {
+                            return Err(FORK_CURSOR_UNAVAILABLE.into());
                         }
+                        cmd.args(["--resume-session-at", cursor]);
                     }
                 }
                 if let Some(model) = &self.model {
@@ -260,6 +260,7 @@ const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const MAX_LINE: usize = 1024 * 1024;
 struct Transcript {
     session: Option<String>,
+    started: bool,
     cursor: Option<String>,
     messages: Vec<String>,
     final_text: Option<String>,
@@ -306,6 +307,7 @@ impl Transcript {
                 return Err("Provider returned a different session".into());
             }
             self.session = Some(id.into());
+            self.started = true;
             emit(&Event::Started(id.into()))?;
         }
         if provider == Provider::Claude
@@ -338,7 +340,7 @@ impl Transcript {
             (Provider::Codex, "turn.completed") => self.complete = true,
             (Provider::Codex, "turn.failed") => return Err("Codex reported a failed turn".into()),
             (Provider::Claude, "result") => {
-                if self.session.is_none() && row["errors"].as_array().is_some_and(|errors| {
+                if !self.started && row["errors"].as_array().is_some_and(|errors| {
                     errors.iter().filter_map(Value::as_str)
                         .any(|e| e.starts_with("No message found with message.uuid of:"))
                 }) {
@@ -394,9 +396,9 @@ pub(crate) fn run(
         let _ = stdin.write_all(&input);
     });
     let (stderr_result, stderr_rx) = mpsc::channel();
-    let historical_fork = turn.fork_cursor.is_some();
+    let historical_resume = turn.resume_cursor.is_some();
     thread::spawn(move || {
-        if historical_fork {
+        if historical_resume {
             let mut prefix = Vec::new();
             let _ = (&mut stderr).take(4096).read_to_end(&mut prefix);
             let has_unknown_option = String::from_utf8_lossy(&prefix).lines()
@@ -430,6 +432,7 @@ pub(crate) fn run(
     let mut total = 0;
     let mut state = Transcript {
         session: if turn.fork_session { None } else { turn.resume.clone() },
+        started: false,
         cursor: None,
         messages: vec![],
         final_text: None,
@@ -448,7 +451,7 @@ pub(crate) fn run(
         if closed {
             if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
                 if !status.success() {
-                    if historical_fork && state.session.is_none()
+                    if historical_resume && !state.started
                         && stderr_rx.recv_timeout(Duration::from_millis(100)) == Ok(true)
                     {
                         return Err(FORK_CURSOR_UNAVAILABLE.into());
@@ -510,6 +513,7 @@ mod tests {
         let cursor = "68baa075-b7d4-4689-866b-96bd51e570c3";
         let mut state = Transcript {
             session: Some(session.into()),
+            started: true,
             cursor: None,
             messages: Vec::new(),
             final_text: None,
@@ -557,7 +561,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
-            fork_cursor: None,
+            resume_cursor: None,
             images: Vec::new(),
         };
         for (provider, expected) in [

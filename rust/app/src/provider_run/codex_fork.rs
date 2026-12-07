@@ -5,6 +5,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_revert_uses_the_exclusive_boundary_and_is_safe_to_retry() {
+        let mut pages = [
+            serde_json::json!({"data":[{"id":"latest"}],"nextCursor":"older"}),
+            serde_json::json!({"data":[{"id":"first-removed"},{"id":"kept"}],"nextCursor":null}),
+        ]
+        .into_iter();
+        assert_eq!(
+            revert_boundary("kept", |_| Ok(pages.next().unwrap()))
+                .unwrap()
+                .as_deref(),
+            Some("first-removed")
+        );
+        let head = serde_json::json!({"data":[{"id":"kept"}],"nextCursor":null});
+        assert_eq!(revert_boundary("kept", |_| Ok(head.clone())).unwrap(), None);
+        assert!(revert_boundary("missing", |_| Ok(head.clone())).is_err());
+        let repeated = serde_json::json!({"data":[{"id":"other"}],"nextCursor":"again"});
+        assert!(revert_boundary("missing", |_| Ok(repeated.clone())).is_err());
+    }
+
+    #[test]
     fn codex_cursor_requires_the_completed_exec_turn() {
         const ID: &str = "019dd6ba-268b-7f82-8f4c-9fde0edcfd55";
         let turn = serde_json::json!({
@@ -74,6 +94,87 @@ pub(crate) fn fork_codex(
         }
         Ok(fork.to_owned())
     })
+}
+
+pub(crate) fn rewind_codex(
+    executable: &Path,
+    cwd: &Path,
+    session: &str,
+    kept: &str,
+) -> Result<(), String> {
+    use serde_json::json;
+    if [session, kept]
+        .iter()
+        .any(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("Invalid Codex rollback session or turn".into());
+    }
+    with_app_server(
+        executable,
+        cwd,
+        || true,
+        |request| {
+            let thread = request(
+                json!({"id":1,"method":"thread/read","params":{"threadId":session,"includeTurns":false}}),
+                Some(1),
+            )?;
+            if thread["thread"]["historyMode"] != "paginated" {
+                return Err("Codex conversation rollback requires paginated history".into());
+            }
+            let Some(before) = revert_boundary(kept, |cursor| {
+                let mut page = turns_request(session, 100, "notLoaded");
+                page["params"]["cursor"] = json!(cursor);
+                request(page, Some(2))
+            })?
+            else {
+                return Ok(());
+            };
+            if thread["thread"]["status"]["type"] == "notLoaded" {
+                request(
+                    json!({"id":3,"method":"thread/resume","params":{"threadId":session,"excludeTurns":true}}),
+                    Some(3),
+                )?;
+            }
+            let result = request(
+                json!({"id":4,"method":"thread/revert","params":{"threadId":session,"beforeTurnId":before}}),
+                Some(4),
+            )?;
+            let head = request(turns_request(session, 1, "notLoaded"), Some(2))?;
+            if result["thread"]["id"] != session || head["data"][0]["id"] != kept {
+                return Err("Codex did not confirm the requested rollback boundary".into());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn revert_boundary(
+    kept: &str,
+    mut list: impl FnMut(Option<&str>) -> Result<Value, String>,
+) -> Result<Option<String>, String> {
+    let mut previous = None;
+    let mut cursor: Option<String> = None;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        let page = list(cursor.as_deref())?;
+        for turn in page["data"]
+            .as_array()
+            .ok_or("Invalid Codex turn history")?
+        {
+            let id = turn["id"].as_str().ok_or("Missing Codex turn ID")?;
+            if id == kept {
+                return Ok(previous);
+            }
+            previous = Some(id.to_owned());
+        }
+        let next = page["nextCursor"]
+            .as_str()
+            .ok_or("Checkpoint turn is no longer in Codex history")?;
+        if !visited.insert(next.to_owned()) {
+            return Err("Codex turn history repeated a cursor".into());
+        }
+        cursor = Some(next.to_owned());
+    }
 }
 
 fn turns_request(session: &str, limit: u32, view: &str) -> Value {

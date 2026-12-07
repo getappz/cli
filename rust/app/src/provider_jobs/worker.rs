@@ -6,6 +6,7 @@ const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_owner(thread_id TEXT PRIMARY KEY,instance TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_context(thread_id TEXT PRIMARY KEY,session TEXT NOT NULL,tokens INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_boundaries(run_id TEXT PRIMARY KEY,session TEXT NOT NULL,cursor TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS native_provider_resume_cursors(thread_id TEXT PRIMARY KEY,session TEXT NOT NULL,cursor TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_jobs(run_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,project_id TEXT NOT NULL,
    selection TEXT NOT NULL,mode TEXT NOT NULL,prompt TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
  CREATE INDEX IF NOT EXISTS native_provider_pending ON native_provider_jobs(state,thread_id);
@@ -234,7 +235,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
         prompt,
         resume: None,
         fork_session: false,
-        fork_cursor: None,
+        resume_cursor: None,
         images,
     };
     let mut transfers = Vec::new();
@@ -258,7 +259,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
                     if let Some(cursor) = source.cursor {
                         turn.resume = Some(source.session.clone());
                         turn.fork_session = true;
-                        turn.fork_cursor = Some(cursor);
+                        turn.resume_cursor = Some(cursor);
                         match provider_run::run(&turn, active, |_| Ok(())) {
                             Ok(result) => historical_claude = Some(result),
                             Err(error)
@@ -269,7 +270,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
                                 ) => {}
                             Err(error) => return Err(error.into()),
                         }
-                        turn.fork_cursor = None;
+                        turn.resume_cursor = None;
                         historical_claude.as_ref().map(|_| source.session)
                     } else {
                         Some(source.session)
@@ -314,6 +315,13 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
     turn.fork_session = native_fork.is_some() && provider == Provider::Claude;
     if turn.resume.is_none() && !(compact || automatic || switching || !transfers.is_empty()) {
         turn.resume = resume.clone();
+        if provider == Provider::Claude && turn.resume.is_some() {
+            turn.resume_cursor = db.query_row(
+                "SELECT cursor FROM native_provider_resume_cursors WHERE thread_id=?1 AND session=?2",
+                params![tid, turn.resume],
+                |row| row.get(0),
+            ).optional()?;
+        }
     }
     if compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
         // Keep the original session until the replacement and its run commit together.
@@ -372,6 +380,9 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
         Ok(())
     });
     if result.as_ref().is_err_and(|error| error == provider_run::CONVERSATION_LOST) {
+        if turn.resume_cursor.is_some() {
+            return Err("Claude no longer has the session for the selected checkpoint".into());
+        }
         db.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid])?;
     }
     let result = result?;
@@ -452,6 +463,7 @@ fn end(
             params![result.session_id, tid],
         )?;
         save_context(tx, &tid, result)?;
+        tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [&tid])?;
         checkpoint::record_boundary(tx, rid, result)?;
         if let Some(replacement) = &execution.replacement {
             let instance = replacement.selection["instanceId"].as_str().ok_or("Missing provider instance")?;

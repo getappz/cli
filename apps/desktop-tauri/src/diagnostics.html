@@ -1,107 +1,286 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>T3 Code Diagnostics</title>
-<style>
-  :root {
-    --bg: #f6f6f4; --panel: #ffffff; --line: #e3e2de; --text: #1c1c1a; --muted: #6d6c67;
-    --ok: #1f7a4d; --bad: #b3261e; --warn: #9a6a00; --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
-    color-scheme: light dark;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg: #161615; --panel: #1f1f1d; --line: #2e2e2b; --text: #ecebe7; --muted: #9a9993;
-            --ok: #5cc98f; --bad: #f08a80; --warn: #e0b54a; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-         font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: baseline; gap: 12px; padding: 18px 20px 8px; }
-  h1 { font-size: 15px; font-weight: 600; margin: 0; }
-  #stamp { color: var(--muted); font-size: 12px; margin-left: auto; }
-  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; padding: 8px 20px 20px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
-  section.wide { grid-column: 1 / -1; }
-  h2 { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
-  dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; }
-  dt { color: var(--muted); }
-  dd { margin: 0; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; font-family: inherit; font-weight: 600; }
-  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 500; border-top: 0; }
-  td.url { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
-  .empty { color: var(--muted); }
-  pre { margin: 0; max-height: 280px; overflow: auto; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-  #error { display: none; margin: 0 20px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--bad); color: var(--bad); }
-</style>
-</head>
-<body>
-<header><h1>T3 Code Diagnostics</h1><span id="stamp">Loading…</span></header>
-<div id="error"></div>
-<main>
-  <section><h2>Server</h2><dl id="sidecar"></dl></section>
-  <section><h2>App</h2><dl id="app"></dl></section>
-  <section><h2>Activation</h2><dl id="activation"></dl></section>
-  <section class="wide"><h2>Preview tabs</h2><div id="tabs"></div></section>
-  <section class="wide"><h2>Server log <span id="logpath" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2><pre id="log"></pre></section>
-</main>
-<script>
-  const $ = (id) => document.getElementById(id);
-  const esc = (v) => String(v ?? "—").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-  const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
-  const rows = (pairs) => pairs.map(([k, v, raw]) => `<dt>${esc(k)}</dt><dd>${raw ? v : esc(v)}</dd>`).join("");
-  const uptime = (s) => s == null ? "—" : [[86400, "d"], [3600, "h"], [60, "m"], [1, "s"]]
-    .reduce((out, [n, u]) => { const q = Math.floor(s / n); s %= n; return q || (u === "s" && !out) ? out + q + u + " " : out; }, "").trim();
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>T3 Code Diagnostics</title>
+    <style>
+      :root {
+        --bg: #f6f6f4;
+        --panel: #ffffff;
+        --line: #e3e2de;
+        --text: #1c1c1a;
+        --muted: #6d6c67;
+        --ok: #1f7a4d;
+        --bad: #b3261e;
+        --warn: #9a6a00;
+        --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+        color-scheme: light dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #161615;
+          --panel: #1f1f1d;
+          --line: #2e2e2b;
+          --text: #ecebe7;
+          --muted: #9a9993;
+          --ok: #5cc98f;
+          --bad: #f08a80;
+          --warn: #e0b54a;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          13px/1.45 system-ui,
+          "Segoe UI",
+          sans-serif;
+      }
+      header {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        padding: 18px 20px 8px;
+      }
+      h1 {
+        font-size: 15px;
+        font-weight: 600;
+        margin: 0;
+      }
+      #stamp {
+        color: var(--muted);
+        font-size: 12px;
+        margin-left: auto;
+      }
+      main {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 12px;
+        padding: 8px 20px 20px;
+      }
+      section {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 14px 16px;
+        min-width: 0;
+      }
+      section.wide {
+        grid-column: 1 / -1;
+      }
+      h2 {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+        margin: 0 0 10px;
+      }
+      dl {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: 6px 14px;
+        margin: 0;
+      }
+      dt {
+        color: var(--muted);
+      }
+      dd {
+        margin: 0;
+        font-family: var(--mono);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-family: inherit;
+        font-weight: 600;
+      }
+      .pill::before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      .ok {
+        color: var(--ok);
+      }
+      .bad {
+        color: var(--bad);
+      }
+      .warn {
+        color: var(--warn);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 6px 8px;
+        border-top: 1px solid var(--line);
+        vertical-align: top;
+      }
+      th {
+        color: var(--muted);
+        font-weight: 500;
+        border-top: 0;
+      }
+      td.url {
+        font-family: var(--mono);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      .empty {
+        color: var(--muted);
+      }
+      pre {
+        margin: 0;
+        max-height: 280px;
+        overflow: auto;
+        font: 12px/1.5 var(--mono);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      #error {
+        display: none;
+        margin: 0 20px;
+        padding: 10px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--bad);
+        color: var(--bad);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>T3 Code Diagnostics</h1>
+      <span id="stamp">Loading…</span>
+    </header>
+    <div id="error"></div>
+    <main>
+      <section>
+        <h2>Server</h2>
+        <dl id="sidecar"></dl>
+      </section>
+      <section>
+        <h2>App</h2>
+        <dl id="app"></dl>
+      </section>
+      <section>
+        <h2>Activation</h2>
+        <dl id="activation"></dl>
+      </section>
+      <section class="wide">
+        <h2>Preview tabs</h2>
+        <div id="tabs"></div>
+      </section>
+      <section class="wide">
+        <h2>
+          Server log
+          <span
+            id="logpath"
+            style="text-transform: none; letter-spacing: 0; font-weight: 400"
+          ></span>
+        </h2>
+        <pre id="log"></pre>
+      </section>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const esc = (v) =>
+        String(v ?? "—").replace(
+          /[&<>"]/g,
+          (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c],
+        );
+      const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
+      const rows = (pairs) =>
+        pairs.map(([k, v, raw]) => `<dt>${esc(k)}</dt><dd>${raw ? v : esc(v)}</dd>`).join("");
+      const uptime = (s) =>
+        s == null
+          ? "—"
+          : [
+              [86400, "d"],
+              [3600, "h"],
+              [60, "m"],
+              [1, "s"],
+            ]
+              .reduce((out, [n, u]) => {
+                const q = Math.floor(s / n);
+                s %= n;
+                return q || (u === "s" && !out) ? out + q + u + " " : out;
+              }, "")
+              .trim();
 
-  function render(d) {
-    const s = d.sidecar;
-    const status = s.alive ? pill("ok", "Running") : s.pid ? pill("bad", "Exited") : pill("warn", "Not started");
-    $("sidecar").innerHTML = rows([
-      ["Status", status, true], ["PID", s.pid], ["Port", s.port], ["HTTP", s.httpBaseUrl], ["WebSocket", s.wsBaseUrl],
-      ["Auth", s.authenticated ? pill("ok", "Bearer token") : pill("warn", "None"), true],
-      ...(s.exit ? [["Exit", s.exit]] : []),
-    ]);
-    const a = d.app;
-    $("app").innerHTML = rows([
-      ["Version", `${a.name} ${a.version}`], ["PID", a.pid], ["Uptime", uptime(a.uptimeSecs)],
-      ["Platform", `${a.os} / ${a.arch}`], ["Home", a.home],
-    ]);
-    const act = d.activation;
-    $("activation").innerHTML = rows([
-      ["Renderer", act.ready ? pill("ok", "Ready") : pill("warn", "Not ready"), true],
-      ["Pending requests", act.pending],
-    ]);
-    const tabs = d.preview.tabs;
-    $("tabs").innerHTML = tabs.length
-      ? `<table><thead><tr><th>Tab</th><th>Title</th><th>URL</th><th>Visible</th><th>Zoom</th></tr></thead><tbody>${
-          tabs.map((t) => `<tr><td>${esc(t.id)}</td><td>${esc(t.title || "—")}</td><td class="url">${esc(t.url)}</td><td>${t.shown ? "Yes" : "No"}</td><td>${Math.round(t.zoom * 100)}%</td></tr>`).join("")
-        }</tbody></table>`
-      : `<p class="empty">No preview tabs open.</p>`;
-    $("logpath").textContent = d.log.path;
-    const log = $("log");
-    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
-    log.textContent = d.log.tail.length ? d.log.tail.join("\n") : "Log is empty.";
-    if (atBottom) log.scrollTop = log.scrollHeight;
-  }
+      function render(d) {
+        const s = d.sidecar;
+        const status = s.alive
+          ? pill("ok", "Running")
+          : s.pid
+            ? pill("bad", "Exited")
+            : pill("warn", "Not started");
+        $("sidecar").innerHTML = rows([
+          ["Status", status, true],
+          ["PID", s.pid],
+          ["Port", s.port],
+          ["HTTP", s.httpBaseUrl],
+          ["WebSocket", s.wsBaseUrl],
+          ["Auth", s.authenticated ? pill("ok", "Bearer token") : pill("warn", "None"), true],
+          ...(s.exit ? [["Exit", s.exit]] : []),
+        ]);
+        const a = d.app;
+        $("app").innerHTML = rows([
+          ["Version", `${a.name} ${a.version}`],
+          ["PID", a.pid],
+          ["Uptime", uptime(a.uptimeSecs)],
+          ["Platform", `${a.os} / ${a.arch}`],
+          ["Home", a.home],
+        ]);
+        const act = d.activation;
+        $("activation").innerHTML = rows([
+          ["Renderer", act.ready ? pill("ok", "Ready") : pill("warn", "Not ready"), true],
+          ["Pending requests", act.pending],
+        ]);
+        const tabs = d.preview.tabs;
+        $("tabs").innerHTML = tabs.length
+          ? `<table><thead><tr><th>Tab</th><th>Title</th><th>URL</th><th>Visible</th><th>Zoom</th></tr></thead><tbody>${tabs
+              .map(
+                (t) =>
+                  `<tr><td>${esc(t.id)}</td><td>${esc(t.title || "—")}</td><td class="url">${esc(t.url)}</td><td>${t.shown ? "Yes" : "No"}</td><td>${Math.round(t.zoom * 100)}%</td></tr>`,
+              )
+              .join("")}</tbody></table>`
+          : `<p class="empty">No preview tabs open.</p>`;
+        $("logpath").textContent = d.log.path;
+        const log = $("log");
+        const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+        log.textContent = d.log.tail.length ? d.log.tail.join("\n") : "Log is empty.";
+        if (atBottom) log.scrollTop = log.scrollHeight;
+      }
 
-  async function tick() {
-    try {
-      const res = await fetch("/api/state", { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      render(await res.json());
-      $("error").style.display = "none";
-      $("stamp").textContent = `Updated ${new Date().toLocaleTimeString()} · refreshes every 2s`;
-    } catch (err) {
-      $("error").style.display = "block";
-      $("error").textContent = `Could not read diagnostics: ${err.message}`;
-    }
-  }
-  tick();
-  setInterval(tick, 2000);
-</script>
-</body>
+      async function tick() {
+        try {
+          const res = await fetch("/api/state", { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          render(await res.json());
+          $("error").style.display = "none";
+          $("stamp").textContent =
+            `Updated ${new Date().toLocaleTimeString()} · refreshes every 2s`;
+        } catch (err) {
+          $("error").style.display = "block";
+          $("error").textContent = `Could not read diagnostics: ${err.message}`;
+        }
+      }
+      tick();
+      setInterval(tick, 2000);
+    </script>
+  </body>
 </html>

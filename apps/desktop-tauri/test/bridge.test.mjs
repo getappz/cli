@@ -161,5 +161,8 @@ NodeTest.test("the combined bridge scopes delivered files to its local Rust gate
   NodeAssert.deepEqual(requests, [
     ["http://127.0.0.1:3000/api/delivered-files?threadId=thread%3Aa%2Fb", "Bearer fixture-token"],
   ]);
-  await NodeAssert.rejects(bridge.getDeliveredFiles("https://other.invalid", "thread"), /local environment/);
+  await NodeAssert.rejects(
+    bridge.getDeliveredFiles("https://other.invalid", "thread"),
+    /local environment/,
+  );
 });

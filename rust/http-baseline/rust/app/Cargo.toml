@@ -10,12 +10,7 @@ name = "t3-migration-baseline"
 path = "src/main.rs"
 
 [features]
-native-preview = [
-  "dep:chromiumoxide",
-  "dep:tokio-tungstenite",
-  "tokio/fs",
-  "tokio/process",
-]
+native-preview = ["dep:chromiumoxide", "dep:tokio-tungstenite", "tokio/fs", "tokio/process"]
 
 [dependencies]
 tokio-tungstenite = { version = "0.28", optional = true }

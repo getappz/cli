@@ -33,6 +33,7 @@ pub(crate) struct Turn {
     pub fork_session: bool,
     pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
+    pub delivery_scope: Option<(PathBuf, String)>,
 }
 pub(crate) enum Event {
     Started(String),
@@ -139,6 +140,11 @@ impl Turn {
                     cmd.args(["resume", id]);
                 }
                 cmd.args(["--json", "--skip-git-repo-check"]);
+                if let Some((dir, run)) = &self.delivery_scope {
+                    let exe = env::current_exe().map_err(|e| e.to_string())?;
+                    cmd.arg("-c").arg(format!("mcp_servers.t3_delivered_files.command={}", serde_json::json!(exe)))
+                        .arg("-c").arg(format!("mcp_servers.t3_delivered_files.args={}", serde_json::json!(["__deliver-files-mcp", &dir.to_string_lossy(), run])));
+                }
                 if let Some(model) = &self.model {
                     cmd.args(["--model", model]);
                 }
@@ -195,6 +201,12 @@ impl Turn {
                 }
                 if let Some(model) = &self.model {
                     cmd.args(["--model", model]);
+                }
+                if let Some((dir, run)) = &self.delivery_scope {
+                    let exe = env::current_exe().map_err(|e| e.to_string())?;
+                    cmd.arg("--mcp-config").arg(serde_json::json!({"mcpServers":{"t3_delivered_files":{
+                        "command":exe, "args":["__deliver-files-mcp", &dir.to_string_lossy(), run]
+                    }}}).to_string());
                 }
             }
         }
@@ -561,6 +573,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            delivery_scope: None,
             resume_cursor: None,
             images: Vec::new(),
         };

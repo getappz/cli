@@ -46,6 +46,14 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     service_update::load_context();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let [command, dir, run] = &argv[1..]
+        && command == "__deliver-files-mcp"
+    {
+        return match run.to_str().and_then(|run| serve::attachments::delivery::run(dir.as_ref(), run).ok()) {
+            Some(()) => ExitCode::SUCCESS,
+            None => ExitCode::FAILURE,
+        };
+    }
     if let [command, path, extension] = &argv[1..]
         && command == "__document-text"
     {

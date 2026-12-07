@@ -287,6 +287,26 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
         .unwrap();
     assert_eq!(unrevoked, 0);
     paired_workflow(&executable, &base, port, &descriptor, &outcome);
+
+    drop(server);
+    let restarted = Server(launch(&executable).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while serde_json::from_slice::<Value>(&fs::read(&runtime).unwrap_or_default())
+        .ok().is_none_or(|value| value["pid"] != restarted.0.id())
+    {
+        assert!(Instant::now() < deadline, "restarted server did not publish readiness");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let session = Command::new(&executable)
+        .args(["auth", "session", "issue", "--scope", "orchestration:read", "--token-only", "--base-dir"])
+        .arg(&base).output().unwrap();
+    assert!(session.status.success());
+    let token = std::str::from_utf8(&session.stdout).unwrap().trim();
+    let header = format!("Authorization: Bearer {token}\r\n");
+    let (status, _, delivered) = auth_request(port, "/api/delivered-files?threadId=shell-thread", "GET", &header, "");
+    assert_eq!(status, 200);
+    let download = delivered["files"][0]["downloadUrl"].as_str().unwrap();
+    assert_eq!(request(port, download, "GET"), (200, b"fixture report".to_vec()));
 }
 
 fn auth_request(
@@ -573,6 +593,32 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["activeRunId"], "shell-run");
     assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["status"], "running");
     assert!(updated["values"][0]["snapshot"]["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+    let present = |path: &str| {
+        let mut mcp = Command::new(env!("CARGO_BIN_EXE_t3"))
+            .arg("__deliver-files-mcp").arg(base.join("userdata")).arg("shell-run")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(mcp.stdin.take().unwrap(), "{}", serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"present_files","arguments":{"path":path}}
+        })).unwrap();
+        let output = mcp.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    fs::write(base.join("report.md"), b"fixture report").unwrap();
+    assert_eq!(present("../report.md")["result"]["isError"], true);
+    let delivered = present("report.md");
+    assert_eq!(delivered["result"]["structuredContent"]["name"], "report.md", "{delivered}");
+    fs::remove_file(base.join("report.md")).unwrap();
+    let deliveries = "/api/delivered-files?threadId=shell-thread";
+    assert_eq!(auth_request(port, deliveries, "GET", "", "").0, 401);
+    let (status, _, list) = auth_request(port, deliveries, "GET", &header, "");
+    assert_eq!(status, 200);
+    assert_eq!(list["files"][0]["runId"], "shell-run");
+    let download = list["files"][0]["downloadUrl"].as_str().unwrap();
+    assert_eq!(request(port, download, "GET"), (200, b"fixture report".to_vec()));
+    let (_, _, other) = auth_request(port, "/api/delivered-files?threadId=archive-thread", "GET", &header, "");
+    assert_eq!(other["files"], serde_json::json!([]));
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"101"}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");

@@ -254,6 +254,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
         fork_session: false,
         resume_cursor: None,
         images,
+        delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
     };
     let mut transfers = Vec::new();
     let mut native_fork = None;

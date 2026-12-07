@@ -8,6 +8,9 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 mod claims;
+pub(crate) mod delivery;
+#[cfg(test)]
+mod delivery_tests;
 pub(crate) use claims::{ClaimedAttachments, provider_inputs};
 pub(super) mod inline;
 mod document_text;

@@ -23,6 +23,8 @@ tower = { version = "0.5", features = ["util"] }
 clap = "4"
 icu_collator = "2.3.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+designflare-format = { path = "../vendor/designflare/crates/format" }
+designflare-tokens = { path = "../vendor/designflare/crates/tokens" }
 percent-encoding = "2"
 regex = "1"
 rusqlite = { version = "0.42", features = ["bundled"] }

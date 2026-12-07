@@ -76,6 +76,7 @@ fn original_turn_resumes_after_resolving_a_rebase_conflict() {
          SET payload_json=json_set(payload_json,'$.worktreePath',?2,'$.branch','thread')
          WHERE thread_id=?1", params![tid, worktree.to_str().unwrap()]
     ).unwrap();
+    design_worktree_turns(&home, search, &db, &repo, &worktree, tid, first["projectId"].as_str().unwrap());
     for scenario in ["live", "restart", "abort"] {
         for (cwd, side) in [(&worktree, "thread"), (&remote, "upstream")] {
             let edit = format!("{side} edit for {scenario}");
@@ -160,6 +161,51 @@ fn original_turn_resumes_after_resolving_a_rebase_conflict() {
         ).unwrap();
         assert_eq!(replies, i64::from(scenario != "abort"));
     }
+}
+
+fn design_worktree_turns(home: &Path, search: &Path, db: &Connection, repo: &Path, worktree: &Path, tid: &str, project: &str) {
+    let select = |path| { command(home, search, &["design", "select", path, "--project", project]); };
+    let send = |text, design| {
+        let mut args = vec!["thread", "send", tid, text, "--json"];
+        if design { args.push("--design"); }
+        let response: Value = serde_json::from_str(&command(home, search, &args)).unwrap();
+        response["runId"].as_str().unwrap().to_owned()
+    };
+    fs::write(repo.join("DESIGN.md"), "ROOT-RULE").unwrap();
+    select("DESIGN.md");
+    let start: Value = serde_json::from_str(&command(home, search, &[
+        "thread", "start", project, "fixture design ROOT-RULE", "--provider", "codex",
+        "--model", "fixture-model", "--design", "--json",
+    ])).unwrap();
+    wait(db, start["runId"].as_str().unwrap(), "completed");
+    let marker = home.join("design-provider-ran");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ROOT-RULE");
+    fs::write(worktree.join("DESIGN.md"), "WORKTREE-RULE").unwrap();
+    wait(db, &send("fixture design WORKTREE-RULE", true), "completed");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "WORKTREE-RULE");
+    wait(db, &send("fixture continuation", false), "completed");
+    let gate = send("fixture design gate", false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !home.join("design-gate-ready").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(30));
+    }
+    let queued = send("fixture design UPDATED-RULE", true);
+    fs::write(worktree.join("DESIGN.md"), "UPDATED-RULE").unwrap();
+    fs::write(repo.join("other.md"), "WRONG-RULE").unwrap();
+    select("other.md");
+    fs::write(home.join("design-gate-open"), "").unwrap();
+    wait(db, &gate, "completed");
+    wait(db, &queued, "completed");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "UPDATED-RULE");
+    let recorded: String = db.query_row("SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='user'", [&queued], |r| r.get(0)).unwrap();
+    assert_eq!(recorded, "fixture design UPDATED-RULE");
+    let missing = send("fixture design MISSING-RULE", true);
+    wait(db, &missing, "failed");
+    let error: String = db.query_row("SELECT error FROM native_provider_jobs WHERE run_id=?1", [&missing], |r| r.get(0)).unwrap();
+    assert!(error.contains("other.md"), "{error}");
+    assert!(!home.join("unexpected-design-provider").exists());
+    fs::remove_file(worktree.join("DESIGN.md")).unwrap();
 }
 
 fn resume_rebase_test_queue(home: &Path, search: &Path, thread: &str, stopped_run: &str) {
@@ -255,7 +301,7 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         assert_eq!(rows,2);
         let events:i64=db.query_row("SELECT count(*) FROM orchestration_events WHERE stream_id=?1 AND event_type='message.updated' AND application_event_version=2",[tid],|r|r.get(0)).unwrap();assert_eq!(events,4);
         let compact = || {
-            let result = command(home, &bin, &["thread", "send", tid, "/compact", "--json"]);
+            let result = command(home, &bin, &["thread", "send", tid, "/compact", "--design", "--json"]);
             serde_json::from_str::<Value>(&result).unwrap()["runId"].as_str().unwrap().to_owned()
         };
         let native = || db.query_row(

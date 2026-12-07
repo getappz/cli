@@ -5,6 +5,9 @@ mod auth_cli;
 mod browser_cli;
 mod codex_install;
 mod desktop_app;
+mod design;
+mod design_cli;
+mod design_import;
 mod doctor_cli;
 mod environment_cli;
 mod environment_id;
@@ -205,6 +208,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if let Some(result) = design_cli::dispatch(&argv[1..]) {
+        return result;
     }
     if let Some(help) = cli::help(&argv[1..]) {
         print!("{help}");

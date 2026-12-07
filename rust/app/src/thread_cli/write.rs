@@ -23,6 +23,7 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
     let mut as_json = false;
     let mut wait = false;
     let mut generate = false;
+    let mut design = false;
     while let Some(arg) = args.next() {
         if arg == "--" {
             positionals.extend(args);
@@ -35,7 +36,7 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
         let (k, v) = option
             .split_once('=')
             .map_or((option, None), |(k, v)| (k, Some(v)));
-        if matches!(k, "wait" | "json") || k == "generate-title" && action == "start" {
+        if matches!(k, "wait" | "json" | "design") || k == "generate-title" && action == "start" {
             let yes = match v {
                 None | Some("true") => true,
                 Some("false") => false,
@@ -43,6 +44,7 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
             };
             match k {
                 "wait" => wait = yes,
+                "design" => design = yes,
                 "json" => as_json = yes,
                 _ => generate = yes,
             }
@@ -81,6 +83,9 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
         return Err("The message is empty.".into());
     }
     let mut input = json!({"message":message});
+    if design {
+        input["design"] = true.into();
+    }
     if let Some(&file) = flags.get("output-schema") {
         let schema: Value = fs::read(crate::policy_cli::expand(file))
             .ok()

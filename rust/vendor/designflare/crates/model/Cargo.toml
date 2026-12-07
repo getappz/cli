@@ -1,0 +1,14 @@
+[package]
+name = "designflare-model"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Designflare design-token data model, normalization, error and version types."
+license = "MIT"
+publish.workspace = true
+
+[dependencies]
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }

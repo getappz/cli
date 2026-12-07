@@ -14,6 +14,7 @@ const SCHEMA:&str="
    selection TEXT NOT NULL,mode TEXT NOT NULL,prompt TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
  CREATE INDEX IF NOT EXISTS native_provider_pending ON native_provider_jobs(state,thread_id);
  CREATE UNIQUE INDEX IF NOT EXISTS native_provider_running ON native_provider_jobs(thread_id) WHERE state='running';
+ CREATE TABLE IF NOT EXISTS native_provider_design(run_id TEXT PRIMARY KEY,selection TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_rebase_waits(run_id TEXT PRIMARY KEY, details TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_receipts(request_key TEXT PRIMARY KEY,args TEXT NOT NULL,result TEXT NOT NULL);";
 pub(crate) struct Workers {
@@ -232,22 +233,23 @@ struct Replacement {
 
 fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, branch):
-        (String, String, String, String, Option<String>, bool, Option<String>) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design):
+        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 n.native_session,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
-                json_extract(t.payload_json,'$.branch')
+                json_extract(t.payload_json,'$.branch'), d.selection
          FROM native_provider_jobs j
+         LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
          JOIN projection_projects p ON p.project_id=j.project_id
          JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
     if crate::policy_cli::installed_policy()?.is_some() {
@@ -276,6 +278,7 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
     ).optional()?.flatten();
     let attachments = raw_attachments.as_deref().map(serde_json::from_str::<Vec<Value>>)
         .transpose()?.unwrap_or_default();
+    let design = design.filter(|_| !prompt.trim_start().starts_with('/'));
     let compact = attachments.is_empty() && prompt.trim().eq_ignore_ascii_case("/compact");
     let merge = merge_back::pending(&db, tid)?.map(|transfer| {
         let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
@@ -326,6 +329,11 @@ fn execute(dir: &Path, rid: &str, tid: &str, stop: &AtomicBool) -> Result<Execut
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
     };
+    if let Some(snapshot) = design {
+        let selected: crate::design::DesignSelection = serde_json::from_str(&snapshot)?;
+        let context = selected.context(&turn.cwd)?;
+        turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
+    }
     let mut transfers = Vec::new();
     let mut native_fork = None;
     let mut historical_claude = None;

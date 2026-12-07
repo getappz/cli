@@ -324,6 +324,8 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         if local
             && request.method() == Method::POST
             && (path == "/api/projects/mutate"
+                || path == "/api/design/turn"
+                || path == crate::design::PATH
                 || path == crate::project_coordination::PATH
                 || path == crate::project_coordination::linked::PATH
                 || crate::auth_cli::access_path(path))
@@ -356,6 +358,15 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
                 return StatusCode::FORBIDDEN.into_response();
             }
             let a = authority.clone();
+            if path == crate::design::PATH || path == "/api/design/turn" {
+                let turn = path == "/api/design/turn";
+                return match tokio::task::spawn_blocking(move || a.design_request(&token, &payload, turn)).await {
+                    Ok(Ok(value)) => Json(value).into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
+                    Ok(Err((status, message))) => (status, Json(json!({"error":message}))).into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             return match tokio::task::spawn_blocking(move || {
                 match path.as_str() {
                     "/api/projects/mutate" => a.mutate_project(&token, &payload),

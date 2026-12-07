@@ -178,6 +178,16 @@ fn bearer_authenticates_and_live_revocation_prevents_ticket_use() {
         serde_json::from_str(&raw).unwrap()
     };
     assert_eq!(get()["authenticated"], true);
+    for (path, body) in [
+        ("/api/projects/design", serde_json::json!({"action":"clear","projectId":"unused"})),
+        ("/api/design/turn", serde_json::json!({"design":true,"type":"message.dispatch"})),
+    ] {
+        let response = ureq::post(&format!("http://127.0.0.1:{port}{path}"))
+            .set("Authorization", &bearer)
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        assert!(matches!(response, Err(ureq::Error::Status(403, _))));
+    }
     let ticket = format!("http://127.0.0.1:{port}/api/auth/websocket-ticket/rpc");
     assert_eq!(
         ureq::post(&ticket)

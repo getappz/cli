@@ -139,6 +139,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         runtime_mode: String,
         interaction_mode: String,
         workspace_strategy: Value,
+        design: Option<bool>,
         initial_message: Option<Message>,
     }
 
@@ -180,7 +181,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
     }
     let args = json!({"projectId":launch.project_id,"title":launch.title,
         "modelSelection":launch.model_selection,"runtimeMode":launch.runtime_mode,
-        "interactionMode":launch.interaction_mode,"message":message.map(|message| &message.text)});
+        "interactionMode":launch.interaction_mode,"design":launch.design,"message":message.map(|message| &message.text)});
     submit_browser(dir, "t3_thread_launch", &args, &browser, authorized)
 }
 
@@ -220,6 +221,7 @@ pub(crate) fn dispatch_browser_command(
         text: String,
         attachments: Vec<Value>,
         model_selection: Option<Value>,
+        design: Option<bool>,
         delivery_intent: Option<String>,
         dispatch_mode: Value,
         manual_continuation_of_run_id: Option<String>,
@@ -264,7 +266,7 @@ pub(crate) fn dispatch_browser_command(
         input,
         worktree: None,
     };
-    let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode});
+    let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode,"design":command.design});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
 }
 
@@ -524,7 +526,7 @@ fn prepare_submission(
         if v.is_null() {
             continue;
         }
-        let supported = matches!(k.as_str(), "message" | "clientRequestId" | "environmentId")
+        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId")
             || (launch
                 && matches!(
                     k.as_str(),
@@ -539,6 +541,9 @@ fn prepare_submission(
         if !supported {
             return Err(format!("Standalone provider execution does not support {k}").into());
         }
+    }
+    if !args["design"].is_null() && !args["design"].is_boolean() {
+        return Err("design must be a boolean".into());
     }
     if args["environmentId"].as_str().is_some_and(|s| {
         s != "local"
@@ -732,6 +737,12 @@ fn submit_tx(
         projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
         projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,text])?;
+        if args["design"] == true && !text.trim_start().starts_with('/') {
+            let selected = crate::design::selection(dir, &project)?
+                .ok_or("Select a design system for this project before sending a design turn.")?;
+            tx.execute("INSERT INTO native_provider_design(run_id,selection) VALUES (?1,?2)",
+                params![rid, serde_json::to_string(&selected)?])?;
+        }
         out["runId"] = rid.into();
         out["status"] = status.into();
         if title.is_none() {

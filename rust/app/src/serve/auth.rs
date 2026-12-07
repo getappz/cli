@@ -663,6 +663,62 @@ impl Authority {
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(project)
     }
+    pub fn design_request(
+        &self,
+        token: &str,
+        payload: &Value,
+        turn: bool,
+    ) -> std::result::Result<Value, (StatusCode, String)> {
+        let internal = |_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not access server state".into(),
+            )
+        };
+        let denied = || (StatusCode::FORBIDDEN, "Missing required permission".into());
+        let unauthorized = |_| (StatusCode::UNAUTHORIZED, "Invalid session".into());
+        let mut conn = db(&self.path).map_err(internal)?;
+        if turn {
+            let granted = || {
+                self.bearer_grants(&conn, token)
+                    .map(|grants| grants.iter().any(|g| g == "orchestration:operate"))
+            };
+            if !granted().map_err(unauthorized)? {
+                return Err(denied());
+            }
+            if payload["type"] != "message.dispatch" || payload["design"] != true {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Expected a design message dispatch".into(),
+                ));
+            }
+            return crate::provider_jobs::dispatch_browser_command(self.dir(), payload, || {
+                granted().unwrap_or(false)
+            })
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()));
+        }
+        let behavior = if payload["action"] == "status" {
+            rusqlite::TransactionBehavior::Deferred
+        } else {
+            rusqlite::TransactionBehavior::Immediate
+        };
+        let tx = conn.transaction_with_behavior(behavior).map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server state is busy".into(),
+            )
+        })?;
+        let grants = self.bearer_grants(&tx, token).map_err(unauthorized)?;
+        let scopes = crate::design::scopes(payload["action"].as_str().unwrap_or(""));
+        if !scopes
+            .iter()
+            .all(|scope| grants.iter().any(|grant| grant == *scope))
+        {
+            return Err(denied());
+        }
+        crate::design::apply(self.dir(), &tx, payload)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    }
     pub fn coordinate_project(
         &self,
         token: &str,

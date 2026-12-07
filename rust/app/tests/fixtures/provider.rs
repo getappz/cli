@@ -21,6 +21,30 @@ fn main() {
     if matches!(prompt.as_str(), "fixture skill launch" | "fixture skill resume") {
         fs::write("provider-args", args.join("\n")).unwrap();
     }
+    let fixture_home = || std::path::PathBuf::from(env::var_os("HOME").unwrap());
+    if prompt.contains("fixture design MISSING-RULE") {
+        fs::write(fixture_home().join("unexpected-design-provider"), "").unwrap();
+    }
+    if let Some((context, request)) = prompt.rsplit_once("\n\nCurrent user request:\n")
+        && let Some(expected) = request.strip_prefix("fixture design ")
+    {
+        assert!(context.contains(expected), "{context}");
+        assert!(!context.contains("WRONG-RULE"));
+        assert!(context.contains("Prefer existing components and tokens"));
+        fs::write(fixture_home().join("design-provider-ran"), expected).unwrap();
+        prompt = "fixture first".into();
+    }
+    if prompt == "fixture design gate" {
+        let home = fixture_home();
+        fs::write(home.join("design-gate-ready"), "").unwrap();
+        for _ in 0..600 {
+            if home.join("design-gate-open").exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(home.join("design-gate-open").exists());
+    }
     if let Some((context, request)) = prompt.split_once("\n\nProject request:\n")
         && context.starts_with("Project coordination context\n")
     {

@@ -31,6 +31,9 @@ mod service_trial;
 mod service_update;
 mod service_version;
 mod session_authority;
+mod skills;
+mod skills_cli;
+mod skills_mcp;
 mod sqlite_checkpoint;
 mod sqlite_worker;
 mod ssh_port;
@@ -46,6 +49,24 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     service_update::load_context();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let [command, args @ ..] = &argv[1..]
+        && command == "__skills-mcp"
+    {
+        let [dir] = args else {
+            return ExitCode::FAILURE;
+        };
+        let dir = std::path::Path::new(dir);
+        if !dir.is_absolute() {
+            return ExitCode::FAILURE;
+        }
+        return match skills_mcp::run(dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Skill MCP: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [command, dir, run] = &argv[1..]
         && command == "__deliver-files-mcp"
     {
@@ -173,6 +194,17 @@ fn main() -> ExitCode {
     if let Some(code) = ssh_port::dispatch(&argv[1..]) {
         return code;
     }
+    if let [command, args @ ..] = &argv[1..]
+        && command == "skills"
+    {
+        return match run_skills(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(help) = cli::help(&argv[1..]) {
         print!("{help}");
         return ExitCode::SUCCESS;
@@ -261,6 +293,22 @@ fn main() -> ExitCode {
     }
     eprintln!("This invocation is not implemented in the standalone Rust t3 CLI.");
     ExitCode::FAILURE
+}
+
+fn run_skills(args: &[OsString]) -> Result<(), String> {
+    let (base, args) = match args {
+        [flag, dir, rest @ ..] if flag == "--base-dir" && !dir.is_empty() => {
+            (Some(dir.clone()), rest)
+        }
+        [flag, ..] if flag == "--base-dir" => return Err("Missing value for --base-dir".into()),
+        _ => (None, args),
+    };
+    let state = serve::skills_state_dir(base).map_err(|error| error.to_string())?;
+    let args = args
+        .iter()
+        .map(|arg| arg.clone().into_string().map_err(|_| "Invalid skills argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    skills_cli::run(&state, &args)
 }
 
 fn is_version_request(args: &[OsString]) -> bool {

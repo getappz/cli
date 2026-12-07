@@ -18,6 +18,9 @@ fn main() {
     }
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();
+    if matches!(prompt.as_str(), "fixture skill launch" | "fixture skill resume") {
+        fs::write("provider-args", args.join("\n")).unwrap();
+    }
     if let Some(path) = prompt.strip_prefix("[Attached file \"notes.TXT\" is saved at: \"")
         .and_then(|path| path.strip_suffix("\"]"))
     {
@@ -91,6 +94,9 @@ fn main() {
         assert!(prompt.contains(if automatic { "fixture huge context" } else { "fixture first" }));
         assert!(prompt.contains(if automatic { "fixture automatic continuation" } else { "fixture continuation" }));
         assert!(!args.iter().any(|arg| arg == "resume" || arg == "--resume"));
+        if !automatic {
+            assert!(!args.iter().any(|arg| arg.contains("t3_skills") || arg.contains("t3_delivered_files")));
+        }
         if std::path::Path::new("reject-compaction").exists() {
             if args[0] == "exec" {
                 println!(r#"{{"type":"thread.started","thread_id":"{replacement}"}}"#);

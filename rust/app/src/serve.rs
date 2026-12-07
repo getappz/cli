@@ -105,19 +105,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
             _ => return Err(format!("Standalone serve does not support {raw}").into()),
         }
     }
-    let explicit_base = base.as_ref().is_some_and(|path| !path.to_string_lossy().trim().is_empty());
-    let base = match base {
-        Some(base) if !base.to_string_lossy().trim().is_empty() => match base.to_str() {
-            Some(base) => crate::policy_cli::expand(base.trim()),
-            None => PathBuf::from(base),
-        },
-        _ => PathBuf::from(
-            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .ok_or("Missing home directory")?,
-        )
-        .join(".t3"),
-    };
-    let base = std::path::absolute(base)?;
+    let state_dir = state_directory(base, dev_url.is_some())?;
     if let Some(cwd) = cwd {
         let cwd = cwd.to_str().map(normalize_cwd).unwrap_or(cwd);
         if !cwd.as_os_str().is_empty() {
@@ -126,12 +114,36 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         }
     }
     Ok(Config {
-        state_dir: base.join(if dev_url.is_some() && !explicit_base { "dev" } else { "userdata" }),
+        state_dir,
         host,
         port,
         browser: root && !no_browser,
         dev_url,
     })
+}
+
+pub(crate) fn skills_state_dir(base: Option<OsString>) -> Result<PathBuf> {
+    state_directory(
+        base.or_else(|| env::var_os("T3CODE_HOME")),
+        env::var_os("VITE_DEV_SERVER_URL").is_some(),
+    )
+}
+
+fn state_directory(base: Option<OsString>, development: bool) -> Result<PathBuf> {
+    let base = base.filter(|path| !path.to_string_lossy().trim().is_empty());
+    let state = if development && base.is_none() { "dev" } else { "userdata" };
+    let base = match base {
+        Some(base) => match base.to_str() {
+            Some(base) => crate::policy_cli::expand(base.trim()),
+            None => PathBuf::from(base),
+        },
+        None => PathBuf::from(
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok_or("Missing home directory")?,
+        )
+        .join(".t3"),
+    };
+    Ok(std::path::absolute(base)?.join(state))
 }
 
 fn boolean_literal(value: &str) -> Option<bool> {

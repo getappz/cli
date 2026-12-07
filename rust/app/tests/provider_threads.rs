@@ -306,6 +306,128 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
 }
 
 #[test]
+fn native_turns_expose_the_same_skill_library_on_launch_and_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("T3 state with spaces");
+    let bin = home.join("bin");
+    let cwd = home.join("project");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("workspace"), "test").unwrap();
+    let codex = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    let claude = bin.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+    assert!(Command::new("rustc").args(["--edition", "2024"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
+        .arg("-o").arg(&codex).status().unwrap().success());
+    fs::copy(&codex, claude).unwrap();
+    command(&home, &bin, &["project", "add", cwd.to_str().unwrap()]);
+    fs::write(home.join("userdata/settings.json"),
+        json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let bundle = temp.path().join("Provider fixture source");
+    fs::create_dir_all(bundle.join("references")).unwrap();
+    fs::write(bundle.join("SKILL.md"),
+        "---\nname: provider-fixture\ndescription: Locate an MCP fixture.\n---\nRead the bundled reference.\n",
+    ).unwrap();
+    fs::write(bundle.join("references/check value.txt"), "fixture-reference-value").unwrap();
+    command(&home, &bin, &["skills", "add", bundle.to_str().unwrap()]);
+    let _server = server(&home, &bin);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let inspect = |run: &Value, provider: &str, prompt: &str, resumed: bool| {
+        let rid = run["runId"].as_str().unwrap();
+        wait(&db, rid, "completed");
+        let stored: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+             WHERE run_id=?1 AND role='user'", [rid], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, prompt);
+        let args_path = cwd.join("provider-args");
+        let args = fs::read_to_string(&args_path).unwrap();
+        fs::remove_file(args_path).unwrap();
+        let argv: Vec<_> = args.lines().collect();
+        let is_codex = provider == "codex";
+        let resume_flag = if is_codex { "resume" } else { "--resume" };
+        assert_eq!(argv.windows(2).any(|pair| pair == [
+            resume_flag, "12345678-1234-4abc-8123-123456789abc",
+        ]), resumed);
+        let config = if is_codex {
+            let mut servers = json!({});
+            for pair in argv.windows(2).filter(|pair| pair[0] == "-c") {
+                if let Some((key, value)) = pair[1].strip_prefix("mcp_servers.")
+                    .and_then(|arg| arg.split_once('='))
+                {
+                    let (server, field) = key.split_once('.').unwrap();
+                    servers[server][field] = serde_json::from_str::<Value>(value).unwrap();
+                }
+            }
+            servers
+        } else {
+            let mut configurations = argv.windows(2).filter(|pair| pair[0] == "--mcp-config");
+            let config: Value = serde_json::from_str(configurations.next().unwrap()[1]).unwrap();
+            assert!(configurations.next().is_none());
+            let tools = argv.iter().position(|arg| *arg == "--allowedTools").unwrap();
+            assert_eq!(argv[tools + 1..], [
+                "mcp__t3_skills__t3_skill_list",
+                "mcp__t3_skills__t3_skill_load",
+                "mcp__t3_skills__t3_skill_read_file",
+            ]);
+            config["mcpServers"].clone()
+        };
+        assert_eq!(config["t3_delivered_files"]["args"][0], "__deliver-files-mcp");
+        assert_eq!(config["t3_delivered_files"]["args"][2], rid);
+        assert_eq!(config["t3_skills"]["args"][0], "__skills-mcp", "{config}");
+        assert_eq!(Path::new(config["t3_skills"]["args"][1].as_str().unwrap()), home.join("userdata"));
+        let server = &config["t3_skills"];
+        let mut child = Command::new(server["command"].as_str().unwrap())
+            .args(server["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()))
+            .current_dir(&cwd)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            for (index, (method, params)) in [
+                ("initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},
+                    "clientInfo":{"name":"provider-fixture","version":"1"}})),
+                ("tools/call", json!({"name":"t3_skill_list","arguments":{"query":"fixture"}})),
+                ("tools/call", json!({"name":"t3_skill_load","arguments":{"name":"provider-fixture"}})),
+                ("tools/call", json!({"name":"t3_skill_read_file","arguments":{
+                    "name":"provider-fixture","path":"references/check value.txt"}})),
+            ].into_iter().enumerate() {
+                writeln!(input, "{}", json!({"jsonrpc":"2.0","id":index,"method":method,"params":params})).unwrap();
+                if index == 0 {
+                    writeln!(input, "{}", json!({"jsonrpc":"2.0","method":"notifications/initialized"})).unwrap();
+                }
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "skill MCP exited with {}", output.status);
+        let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert!(replies[0]["result"]["instructions"].as_str().unwrap().contains("t3_skill_list"));
+        assert_eq!(replies[1]["result"]["structuredContent"]["skills"][0]["name"], "provider-fixture");
+        assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("Read the bundled reference."));
+        assert_eq!(replies[3]["result"]["content"][0]["text"], "fixture-reference-value");
+    };
+    for provider in ["codex", "claudeAgent"] {
+        let prompt = "fixture skill launch";
+        let start: Value = serde_json::from_str(&command(&home, &bin, &[
+            "thread", "start", cwd.to_str().unwrap(), prompt, "--provider", provider,
+            "--model", "fixture-model", "--json",
+        ])).unwrap();
+        inspect(&start, provider, prompt, false);
+        let prompt = "fixture skill resume";
+        let sent: Value = serde_json::from_str(&command(&home, &bin, &[
+            "thread", "send", start["threadId"].as_str().unwrap(), prompt, "--json",
+        ])).unwrap();
+        inspect(&sent, provider, prompt, true);
+    }
+    for path in [home.join(".codex/skills"), home.join(".claude/skills"),
+        cwd.join(".agents/skills"), cwd.join(".claude/skills")] {
+        assert!(!path.exists(), "unexpected provider skill directory {}", path.display());
+    }
+}
+
+#[test]
 fn claude_session_that_cannot_be_resumed_is_not_asked_for_again(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();

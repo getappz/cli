@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -34,6 +34,7 @@ pub(crate) struct Turn {
     pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
     pub delivery_scope: Option<(PathBuf, String)>,
+    pub skill_state_dir: Option<PathBuf>,
 }
 pub(crate) enum Event {
     Started(String),
@@ -120,6 +121,23 @@ impl Turn {
         {
             return Err("Invalid provider model".into());
         }
+        let mut mcp_servers = Map::new();
+        if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
+            let exe = env::current_exe().map_err(|error| error.to_string())?;
+            if let Some((dir, run)) = &self.delivery_scope {
+                mcp_servers.insert("t3_delivered_files".into(), json!({
+                    "command": exe,
+                    "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
+                }));
+            }
+            if let Some(dir) = &self.skill_state_dir {
+                let dir = std::path::absolute(dir).map_err(|error| error.to_string())?;
+                mcp_servers.insert("t3_skills".into(), json!({
+                    "command": exe,
+                    "args": ["__skills-mcp", &dir.to_string_lossy()],
+                }));
+            }
+        }
         let mut image_dir = None;
         match self.provider {
             Provider::Codex => {
@@ -140,10 +158,9 @@ impl Turn {
                     cmd.args(["resume", id]);
                 }
                 cmd.args(["--json", "--skip-git-repo-check"]);
-                if let Some((dir, run)) = &self.delivery_scope {
-                    let exe = env::current_exe().map_err(|e| e.to_string())?;
-                    cmd.arg("-c").arg(format!("mcp_servers.t3_delivered_files.command={}", serde_json::json!(exe)))
-                        .arg("-c").arg(format!("mcp_servers.t3_delivered_files.args={}", serde_json::json!(["__deliver-files-mcp", &dir.to_string_lossy(), run])));
+                for (name, config) in &mcp_servers {
+                    cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
+                        .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
                 }
                 if let Some(model) = &self.model {
                     cmd.args(["--model", model]);
@@ -202,11 +219,17 @@ impl Turn {
                 if let Some(model) = &self.model {
                     cmd.args(["--model", model]);
                 }
-                if let Some((dir, run)) = &self.delivery_scope {
-                    let exe = env::current_exe().map_err(|e| e.to_string())?;
-                    cmd.arg("--mcp-config").arg(serde_json::json!({"mcpServers":{"t3_delivered_files":{
-                        "command":exe, "args":["__deliver-files-mcp", &dir.to_string_lossy(), run]
-                    }}}).to_string());
+                if !mcp_servers.is_empty() {
+                    cmd.arg("--mcp-config").arg(json!({"mcpServers": mcp_servers}).to_string());
+                }
+                if self.skill_state_dir.is_some() {
+                    // Print mode has no approval prompt for read-only skill tools.
+                    cmd.args([
+                        "--allowedTools",
+                        "mcp__t3_skills__t3_skill_list",
+                        "mcp__t3_skills__t3_skill_load",
+                        "mcp__t3_skills__t3_skill_read_file",
+                    ]);
                 }
             }
         }
@@ -574,6 +597,7 @@ mod tests {
             resume: None,
             fork_session: false,
             delivery_scope: None,
+            skill_state_dir: None,
             resume_cursor: None,
             images: Vec::new(),
         };

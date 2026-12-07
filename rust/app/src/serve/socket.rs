@@ -93,7 +93,7 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "diagnostics:read" => READ_SCOPE,
-        "providers:manage" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" => OPERATE_SCOPE,
         _ => scope,
     };
     failure(id, json!({
@@ -538,4 +538,24 @@ async fn process(
         }
     }
     let _ = socket.send(Message::Close(None)).await;
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scopes_map_to_the_operate_scope_like_the_node_contract() {
+        for scope in ["settings:write", "providers:manage"] {
+            let denied = scope_denied(&RpcId::Unsigned(1), scope);
+            let error = &denied["exit"]["cause"][0]["error"];
+            assert_eq!(error["requiredScope"], OPERATE_SCOPE, "{scope}");
+            assert_eq!(error["requiredPermission"], scope);
+        }
+        let denied = scope_denied(&RpcId::Unsigned(1), "diagnostics:read");
+        assert_eq!(
+            denied["exit"]["cause"][0]["error"]["requiredScope"],
+            READ_SCOPE
+        );
+    }
 }

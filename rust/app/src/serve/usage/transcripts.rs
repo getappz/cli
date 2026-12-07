@@ -23,6 +23,10 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
+fn trimmed(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn tokens(value: &Value) -> u64 {
     value
         .as_f64()
@@ -113,14 +117,11 @@ fn pi(row: &Value, session: &mut String) -> Option<Record> {
         return None;
     }
     let model = if row["type"] == "usage" || source["role"] == "assistant" {
-        let provider = source["provider"].as_str().filter(|p| !p.is_empty())?;
-        let model = source["model"].as_str().filter(|m| !m.is_empty())?;
+        let provider = trimmed(&source["provider"])?;
+        let model = trimmed(&source["model"])?;
         format!(
             "{provider}/{}",
-            source["responseModel"]
-                .as_str()
-                .filter(|m| !m.is_empty())
-                .unwrap_or(model)
+            trimmed(&source["responseModel"]).unwrap_or(model)
         )
     } else {
         "Tools/summaries".to_owned()
@@ -158,6 +159,7 @@ fn muse(row: &Value) -> Option<Record> {
     let model = event["model"]
         .as_str()
         .or_else(|| event["model"]["model_id"].as_str())
+        .map(str::trim)
         .filter(|model| !model.is_empty())?;
     let usage = &event["usage"];
     let version = row["payload_schema_version"].as_i64();
@@ -648,4 +650,50 @@ pub(super) fn volume_id(path: &Path) -> String {
     let info = unsafe { info.assume_init() };
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     format!("{}:{}", info.dwVolumeSerialNumber, index as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pi_row(provider: &str, model: &str, response_model: &str) -> Value {
+        json!({
+            "type":"usage","id":"u1","timestamp":"2026-12-05T01:02:03.000Z",
+            "provider":provider,"model":model,"responseModel":response_model,
+            "usage":{"input":1,"output":2},
+        })
+    }
+
+    #[test]
+    fn pi_model_names_are_trimmed_and_blank_ones_are_skipped() {
+        let mut session = String::new();
+        let record = pi(&pi_row(" acme ", " base ", " fancy "), &mut session).unwrap();
+        assert_eq!(record.model, "acme/fancy");
+        let record = pi(&pi_row("acme", " base ", "  "), &mut session).unwrap();
+        assert_eq!(record.model, "acme/base");
+        assert!(pi(&pi_row("acme", "  ", ""), &mut session).is_none());
+        assert!(pi(&pi_row("  ", "base", ""), &mut session).is_none());
+    }
+
+    fn muse_row(model: Value) -> Value {
+        json!({
+            "schema_version":1,"record_type":"event","payload_type":"runtime.session",
+            "payload_schema_version":1,"id":"r1","recorded_at":1_700_000_000_000_u64,
+            "stream":{"kind":"session","id":"s1"},
+            "payload":{"event":{"kind":"model_completed","model":model,
+                "usage":{"input_tokens":3,"output_tokens":4}}},
+        })
+    }
+
+    #[test]
+    fn muse_model_names_are_trimmed_and_blank_ones_are_skipped() {
+        assert_eq!(muse(&muse_row(json!(" m1 "))).unwrap().model, "m1");
+        assert_eq!(
+            muse(&muse_row(json!({"model_id":" m2 "}))).unwrap().model,
+            "m2"
+        );
+        assert!(muse(&muse_row(json!("   "))).is_none());
+        assert!(muse(&muse_row(json!({"model_id":" "}))).is_none());
+    }
 }

@@ -194,3 +194,23 @@ pub(super) fn snapshot(base: &Value, mut state: Value) -> Value {
     config["serverTime"] = server_time().into();
     config
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_over_a_non_object_settings_file_is_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["[]", "\"text\"", "7"] {
+            fs::write(dir.path().join("settings.json"), text).unwrap();
+            let patch = json!({"patch":{"workflowsEnabled":true}});
+            let error = save_settings(dir.path(), &patch, || true).unwrap_err();
+            assert_eq!(error["_tag"], "ServerSettingsError", "{text}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+                text
+            );
+        }
+    }
+}

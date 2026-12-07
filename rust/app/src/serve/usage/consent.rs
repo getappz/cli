@@ -30,28 +30,24 @@ pub(in crate::serve) fn client_providers(
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(id, entry)| {
-            let enabled = entry["enabled"] == true;
+        .filter_map(|(id, entry)| {
+            // Only instances with real data are sent: a placeholder would read as a warning.
+            if !(entry["enabled"] == true && diagnostics && entry["driver"] == "codex") {
+                return None;
+            }
+            let limits = super::limits::get(dir, id, &saved["providerInstances"][id])?;
             let mut provider = json!({
-                "instanceId":id,"driver":entry["driver"],"enabled":enabled,"installed":false,
-                "status":if enabled { "warning" } else { "disabled" },"version":null,
-                "auth":{"status":"unknown"},"checkedAt":"1970-01-01T00:00:00.000Z","models":[],
+                "instanceId":id,"driver":entry["driver"],"enabled":true,"installed":true,
+                "status":"ready","version":null,"auth":limits["auth"],
+                "checkedAt":limits["usageLimits"]["checkedAt"],
+                "usageLimits":limits["usageLimits"],"models":[],
             });
             for key in ["displayName", "accentColor"] {
                 if let Some(value) = entry.get(key) {
                     provider[key] = value.clone();
                 }
             }
-            if enabled && diagnostics && entry["driver"] == "codex" {
-                if let Some(limits) = super::limits::get(dir, id, &saved["providerInstances"][id]) {
-                    provider["installed"] = true.into();
-                    provider["status"] = "ready".into();
-                    provider["auth"] = limits["auth"].clone();
-                    provider["checkedAt"] = limits["usageLimits"]["checkedAt"].clone();
-                    provider["usageLimits"] = limits["usageLimits"].clone();
-                }
-            }
-            provider
+            Some(provider)
         })
         .collect();
     json!(providers)
@@ -100,6 +96,11 @@ pub(in crate::serve) fn save_consent(
             {
                 return Err(error());
             }
+            if !settings["providerInstances"].is_null()
+                && !settings["providerInstances"].is_object()
+            {
+                return Err(error());
+            }
             if existing.is_none() {
                 settings["providerInstances"][id] = json!({"driver":driver});
             }
@@ -108,4 +109,46 @@ pub(in crate::serve) fn save_consent(
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn providers_without_resolved_data_are_not_sent_as_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = json!({"providerInstances":{"codex":{"driver":"codex"},"claudeAgent":{"driver":"claudeAgent"}}});
+        let settings = crate::serve::rpc_config::client_settings(&saved);
+        assert!(
+            !settings["providerInstances"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        for diagnostics in [false, true] {
+            let providers = client_providers(dir.path(), &saved, &settings, diagnostics);
+            assert_eq!(providers, json!([]));
+        }
+    }
+
+    #[test]
+    fn consent_over_malformed_provider_instances_is_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mutation =
+            json!({"instanceId":"codex","instance":{"driver":"codex","usageAccess":"allowed"}});
+        for text in [
+            r#"{"providerInstances":"text"}"#,
+            r#"{"providerInstances":[]}"#,
+        ] {
+            fs::write(dir.path().join("settings.json"), text).unwrap();
+            let error = save_consent(dir.path(), &mutation, || true).unwrap_err();
+            assert_eq!(error["_tag"], "ServerSettingsError", "{text}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+                text
+            );
+        }
+    }
 }

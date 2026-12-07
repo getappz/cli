@@ -1,6 +1,7 @@
 mod attached;
 mod cors;
 mod dev_redirect;
+mod delivery;
 mod network_listener;
 #[cfg(feature = "native-preview")]
 mod native_preview;

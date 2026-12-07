@@ -279,6 +279,10 @@ pub fn run() {
                     "window.__T3_BOOTSTRAPS__ = {};\n",
                     serde_json::to_string(&vec![runtime.bootstrap()]).expect("bootstrap json")
                 ));
+                init_script.push_str(&format!(
+                    "window.__T3_NATIVE_SERVER__ = {};\n",
+                    serde_json::to_string(&runtime.http_base_url).expect("server URL")
+                ));
                 init_script.push_str("window.__T3_DESKTOP_MANAGED__ = true;\n");
                 if runtime.preview_relay {
                     init_script.push_str("window.__T3_TAURI_PREVIEW_RELAY__ = true;\n");

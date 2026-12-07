@@ -8,7 +8,7 @@ const source = NodeFS.readFileSync(new URL("../src/bridge/init.js", import.meta.
 function install(platform, browserGlobals = {}) {
   const calls = [];
   const callbacks = new Map();
-  const window = { addEventListener() {}, removeEventListener() {} };
+  const window = { addEventListener() {}, removeEventListener() {}, ...browserGlobals.window };
   const navigator = {
     userAgent: "Mozilla/5.0",
     platform,
@@ -25,6 +25,7 @@ function install(platform, browserGlobals = {}) {
   window.__TAURI_INTERNALS__ = {
     invoke(command, args) {
       calls.push([command, args]);
+      if (command === "get_local_environment_bearer_token") return Promise.resolve("fixture-token");
       if (command === "preview_read_artifact") {
         return Promise.resolve(Uint8Array.of(137, 80, 78, 71).buffer);
       }
@@ -45,8 +46,10 @@ function install(platform, browserGlobals = {}) {
     document,
     console,
     Event,
+    URL,
     queueMicrotask,
     ...browserGlobals,
+    window,
   };
   NodeVM.createContext(sandbox);
   NodeVM.runInContext(source, sandbox);
@@ -143,4 +146,20 @@ NodeTest.test("event subscriptions return an unsubscribe function", () => {
   const unsubscribe = bridge.onMenuAction(() => {});
   NodeAssert.equal(typeof unsubscribe, "function");
   unsubscribe();
+});
+
+NodeTest.test("the combined bridge scopes delivered files to its local Rust gateway", async () => {
+  const requests = [];
+  const { bridge } = install("Win32", {
+    window: { __T3_NATIVE_SERVER__: "http://127.0.0.1:3000/" },
+    fetch: async (url, options) => {
+      requests.push([url.toString(), options.headers.Authorization]);
+      return { ok: true, json: async () => ({ files: [] }) };
+    },
+  });
+  await bridge.getDeliveredFiles("http://127.0.0.1:3000", "thread:a/b");
+  NodeAssert.deepEqual(requests, [
+    ["http://127.0.0.1:3000/api/delivered-files?threadId=thread%3Aa%2Fb", "Bearer fixture-token"],
+  ]);
+  await NodeAssert.rejects(bridge.getDeliveredFiles("https://other.invalid", "thread"), /local environment/);
 });

@@ -270,7 +270,31 @@
       transcribe: () => Promise.reject(new Error("speech is not ported yet")),
     },
   };
+  async function getDeliveredFiles(origin, threadId) {
+    const local = window.__T3_NATIVE_SERVER__;
+    if (!local || new URL(local).origin !== origin) throw new Error("Select a thread in the local environment.");
+    const url = new URL("/api/delivered-files", local);
+    url.searchParams.set("threadId", threadId);
+    const bearer = await invoke("get_local_environment_bearer_token");
+    const response = await fetch(url, { headers: { Authorization: `Bearer ${bearer}` }, redirect: "error" });
+    if (!response.ok) throw new Error("Could not load delivered files.");
+    return response.json();
+  }
+
+  async function saveDeliveredFile(file) {
+    const bearer = await invoke("get_local_environment_bearer_token");
+    const response = await fetch(file.downloadUrl, { headers: { Authorization: `Bearer ${bearer}` }, redirect: "error" });
+    if (!response.ok) throw new Error("Could not download the delivered file.");
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = file.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   const bridge = {
+    getDeliveredFiles,
     getAppBranding: () => appBranding,
     getDatabaseMigrationProgress: () => invoke("get_database_migration_progress"),
     getRelayTelemetryEnabled: () => null,
@@ -382,4 +406,95 @@
     preview,
   };
   Object.defineProperty(window, "desktopBridge", { value: bridge, configurable: true });
+  if (window.__T3_NATIVE_SERVER__ && window.location) {
+    document.addEventListener("DOMContentLoaded", () => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Delivered files";
+      button.hidden = true;
+      button.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:40;padding:6px 12px;border:1px solid var(--border);border-radius:8px;background:var(--background);color:var(--foreground)";
+      const dialog = document.createElement("dialog");
+      dialog.setAttribute("aria-label", "Delivered files");
+      dialog.style.cssText = "position:fixed;inset:0;margin:auto;width:min(480px,90vw);max-height:75vh;padding:20px;border:1px solid var(--border);border-radius:12px;background:var(--background);color:var(--foreground)";
+      const header = document.createElement("div");
+      header.style.cssText = "display:flex;justify-content:space-between;align-items:center;margin-bottom:12px";
+      const title = document.createElement("h2");
+      title.textContent = "Delivered files";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "Close";
+      close.onclick = () => dialog.close();
+      header.append(title, close);
+      const body = document.createElement("div");
+      body.setAttribute("aria-live", "polite");
+      dialog.append(header, body);
+      document.body.append(button, dialog);
+
+      let environmentId;
+      const selected = () => {
+        const route = /^\/threads\/([^/]+)\/([^/]+)\/?$/.exec(window.location.pathname)
+          ?? /^#\/(?:threads\/)?([^/]+)\/([^/]+)\/?$/.exec(window.location.hash);
+        return route && route[1] === encodeURIComponent(environmentId) ? route : null;
+      };
+      const sync = () => {
+        button.hidden = !selected();
+        if (dialog.open) dialog.close();
+      };
+      window.addEventListener("popstate", sync);
+      window.addEventListener("hashchange", sync);
+      window.navigation?.addEventListener("currententrychange", sync);
+      void fetch("/.well-known/t3/environment", { redirect: "error" })
+        .then((response) => response.ok ? response.json() : null)
+        .then((descriptor) => {
+          environmentId = descriptor?.environmentId;
+          sync();
+        }).catch(() => {});
+      button.onclick = async () => {
+        const route = selected();
+        if (!route) return;
+        const path = window.location.href;
+        body.textContent = "Loading…";
+        dialog.showModal();
+        try {
+          const { files } = await getDeliveredFiles(window.location.origin, decodeURIComponent(route[2]));
+          if (!dialog.open || window.location.href !== path) return;
+          body.textContent = files.length ? "" : "No files have been delivered in this thread.";
+          const groups = new Map();
+          for (const file of files) {
+            let list = groups.get(file.runId);
+            if (!list) {
+              const heading = document.createElement("h3");
+              heading.textContent = `Turn ${file.runOrdinal}`;
+              list = document.createElement("ul");
+              list.style.cssText = "padding:4px 0 12px;overflow-wrap:anywhere";
+              groups.set(file.runId, list);
+              body.append(heading, list);
+            }
+            const row = document.createElement("li");
+            const link = document.createElement("a");
+            link.textContent = file.name;
+            if (file.downloadUrl?.startsWith("/api/assets/")) {
+              link.href = file.downloadUrl;
+              link.download = file.name;
+              link.style.textDecoration = "underline";
+              row.append(link);
+            } else if (file.downloadUrl?.startsWith("/api/delivered-files/download?")) {
+              link.href = file.downloadUrl;
+              link.style.textDecoration = "underline";
+              link.onclick = (event) => {
+                event.preventDefault();
+                void saveDeliveredFile(file).catch((error) => { row.textContent = error.message; });
+              };
+              row.append(link);
+            } else {
+              row.textContent = `${file.name} (unavailable)`;
+            }
+            list.append(row);
+          }
+        } catch (error) {
+          body.textContent = error.message;
+        }
+      };
+    }, { once: true });
+  }
 })();

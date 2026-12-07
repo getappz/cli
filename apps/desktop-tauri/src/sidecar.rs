@@ -292,6 +292,7 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
             return None;
         }
     };
+    let resolved_home = std::path::absolute(home).ok()?;
     let executable = match env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -317,7 +318,8 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
         .arg(&entry)
         .arg("serve")
         .current_dir(entry.parent().unwrap_or(home.as_path()))
-        .env("T3CODE_HOME", home)
+        .env("T3CODE_HOME", &resolved_home)
+        .env("T3CODE_TAURI_DELIVERIES", resolved_home.join("userdata"))
         .env("T3CODE_BOOTSTRAP_FD", "0")
         .env("T3CODE_RUST_HTTP_FRONTEND", &executable)
         .env("T3CODE_RUST_HTTP_CONFIG_V2_CLI", &executable)
@@ -512,6 +514,10 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
             }
         };
     }
+    #[cfg(not(windows))]
+    if let Some(executable) = env::var_os("T3CODE_TAURI_RUST_SERVER") {
+        return start_rust(app, home, PathBuf::from(executable));
+    }
     for attempt in 0..3 {
         if let Some(runtime) = start_blocking_once(app, home) {
             return Some(runtime);
@@ -528,6 +534,93 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
         }
     }
     None
+}
+
+#[cfg(not(windows))]
+fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<ServerRuntime> {
+    let start = || -> Result<ServerRuntime, String> {
+        let executable = executable.canonicalize().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let client = env::var_os("T3CODE_DESKTOP_CLIENT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web/dist"));
+        let mut command = Command::new(&executable);
+        command
+            .args([
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--no-browser",
+            ])
+            .env("T3CODE_HOME", home)
+            .env("T3CODE_DESKTOP_CLIENT_DIR", client)
+            .stdin(Stdio::null())
+            .stdout(File::create(home.join("tauri-server.log")).map_err(|e| e.to_string())?)
+            .stderr(File::create(home.join("tauri-server.err")).map_err(|e| e.to_string())?);
+        drop(listener);
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        let origin = format!("http://127.0.0.1:{port}");
+        let bearer = (|| -> Result<String, String> {
+            if !wait_for_ready(port, &mut child) {
+                return Err("Rust server did not become ready".into());
+            }
+            let session = Command::new(&executable)
+                .args([
+                    "auth",
+                    "session",
+                    "issue",
+                    "--label",
+                    "T3 Code Desktop",
+                    "--subject",
+                    "tauri-desktop",
+                    "--token-only",
+                ])
+                .env("T3CODE_HOME", home)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !session.status.success() {
+                return Err("Could not create a Rust server desktop session".into());
+            }
+            let token = String::from_utf8(session.stdout)
+                .map_err(|_| "Invalid desktop session encoding")?;
+            let token = token.trim();
+            if token.is_empty() || token.chars().any(char::is_whitespace) {
+                return Err("Rust server returned an invalid desktop session".into());
+            }
+            Ok(token.to_owned())
+        })();
+        let bearer_token = match bearer {
+            Ok(token) => token,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let runtime = ServerRuntime {
+            port,
+            http_base_url: format!("{origin}/"),
+            ws_base_url: format!("ws://127.0.0.1:{port}"),
+            bootstrap_token: String::new(),
+            bearer_token: Some(bearer_token),
+            preview_relay: false,
+        };
+        let state = app.state::<DesktopState>();
+        *state.sidecar.lock().expect("sidecar lock") = Some(child);
+        *state.server.lock().expect("server lock") = Some(runtime.clone());
+        Ok(runtime)
+    };
+    match start() {
+        Ok(runtime) => Some(runtime),
+        Err(error) => {
+            sidecar_debug(home, &error);
+            None
+        }
+    }
 }
 
 #[tauri::command]

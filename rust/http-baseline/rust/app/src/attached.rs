@@ -105,6 +105,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             app
         };
+    let app = match std::env::var_os("T3CODE_TAURI_DELIVERIES").map(std::path::PathBuf::from).filter(|path| path.is_absolute()) {
+        Some(dir) => app.layer(middleware::from_fn_with_state((original.clone(), dir), crate::delivery::handle)),
+        None => app,
+    };
     let app = app.layer(middleware::from_fn_with_state(
         (original.clone(), status),
         wait_for_backend,

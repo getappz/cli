@@ -238,7 +238,7 @@ fn read_settings(path: &Path) -> Result<(String, Value)> {
     })?;
     Ok((raw, v))
 }
-fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
     let mut tmp = NamedTempFile::new_in(dir)?;

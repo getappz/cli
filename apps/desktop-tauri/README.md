@@ -59,6 +59,10 @@ The standalone Rust server listens on loopback and uses the existing T3 home
 before opening this app on the same home. Put the web client in a `client`
 directory beside `t3.exe` when running it manually.
 
+Project actions marked **Run on settle** run in the thread's worktree through
+the standalone Rust server. The scripts use a non-interactive shell and write
+their output to `userdata/logs/settle-scripts` under the T3 home.
+
 To build the Windows installer with the Rust CLI and web client bundled, build
 the web assets and run the following from the repository root.
 

@@ -1,32 +1,32 @@
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import { runServicePreflight } from "../../../apps/server/src/cloud/servicePreflight.ts";
 import { migrationManifest } from "../../../apps/server/src/persistence/Migrations.ts";
 
-const binary = resolve(process.argv[2]);
-const dir = mkdtempSync(join(tmpdir(), "t3-native-preflight-"));
-const dbPath = join(dir, "state v2.sqlite");
-const fallback = join(dir, "fallback.log");
+const binary = NodePath.resolve(process.argv[2]);
+const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-native-preflight-"));
+const dbPath = NodePath.join(dir, "state v2.sqlite");
+const fallback = NodePath.join(dir, "fallback.log");
 delete process.env.T3CODE_RUST_CLI;
 function compare(label, protocol = 4) {
   const expected = runServicePreflight({ databasePath: dbPath, launcherProtocol: protocol });
-  const stdout = execFileSync(
+  const stdout = NodeChildProcess.execFileSync(
     binary,
     ["__service-preflight", "--database-path", dbPath, "--launcher-protocol", String(protocol)],
     { encoding: "utf8", env: { ...process.env, PATH: "", RUST_ANYTHING_FALLBACK_LOG: fallback } },
   );
-  assert.deepEqual(JSON.parse(stdout), expected, label);
-  assert.equal(readFileSync(fallback, "utf8"), "", label);
+  NodeAssert.default.deepEqual(JSON.parse(stdout), expected, label);
+  NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "", label);
 }
 
 try {
   for (const protocol of [1, 3, 4, 5]) compare("missing database", protocol);
-  assert.equal(existsSync(dbPath), false);
-  const db = new DatabaseSync(dbPath);
+  NodeAssert.default.equal(NodeFS.existsSync(dbPath), false);
+  const db = new NodeSqlite.DatabaseSync(dbPath);
   try {
     compare("no migration table");
     db.exec("CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
@@ -59,9 +59,9 @@ try {
   } finally {
     db.close();
   }
-  writeFileSync(dbPath, "invalid SQLite");
+  NodeFS.writeFileSync(dbPath, "invalid SQLite");
   compare("unreadable database");
   console.log("Native preflight matched the server with no Node fallback.");
 } finally {
-  rmSync(dir, { recursive: true, force: true });
+  NodeFS.rmSync(dir, { recursive: true, force: true });
 }

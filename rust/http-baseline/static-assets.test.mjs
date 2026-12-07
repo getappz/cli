@@ -1,31 +1,21 @@
-import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
-import {
-  appendFile,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rmdir,
-  stat,
-  unlink,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
-import { request as sendRequest } from "node:http";
-import { createServer } from "node:net";
-import { join, resolve } from "node:path";
-import { buffer } from "node:stream/consumers";
-import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import * as NodeStreamConsumers from "node:stream/consumers";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
+import * as NodeZlib from "node:zlib";
 
-const repo = fileURLToPath(new URL("../../", import.meta.url));
-const builtServer = resolve(
+const repo = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
+const builtServer = NodePath.resolve(
   process.argv[2] ?? ".t3/migration-http-target/debug/t3-migration-baseline.exe",
 );
-const dist = join(repo, "apps", "web", "dist");
+const dist = NodePath.join(repo, "apps", "web", "dist");
 const modifiedAt = new Date("2001-02-03T04:05:06Z");
 const indexHtml = `<!doctype html><p>${"migration fixture ".repeat(100)}</p>`;
 const settingsHtml = `<!doctype html><p>${"nested settings fixture ".repeat(100)}</p>`;
@@ -66,10 +56,10 @@ const unlistedAssets = [
   ],
   ["/.well-known/assetlinks.json", "application/json", "[]"],
 ];
-const exec = promisify(execFile);
-const indexAtHigherPriority = join(repo, "apps", "server", "src", "client", "index.html");
-assert.equal(
-  await stat(indexAtHigherPriority).then(
+const exec = NodeUtil.promisify(NodeChildProcess.execFile);
+const indexAtHigherPriority = NodePath.join(repo, "apps", "server", "src", "client", "index.html");
+NodeAssert.default.equal(
+  await NodeFSP.stat(indexAtHigherPriority).then(
     () => true,
     (error) => {
       if (error.code === "ENOENT") return false;
@@ -83,14 +73,14 @@ assert.equal(
 const files = [];
 const dirs = [];
 async function mkdirFixture(path) {
-  await mkdir(path);
+  await NodeFSP.mkdir(path);
   dirs.push(path);
 }
 async function writeFixture(relative, content) {
-  const path = join(dist, relative);
-  await writeFile(path, content, { flag: "wx" });
+  const path = NodePath.join(dist, relative);
+  await NodeFSP.writeFile(path, content, { flag: "wx" });
   files.push(path);
-  await utimes(path, modifiedAt, modifiedAt);
+  await NodeFSP.utimes(path, modifiedAt, modifiedAt);
 }
 
 function replayEnv(context) {
@@ -111,14 +101,14 @@ async function rustAnything(args, context) {
 }
 
 async function checkLiveAssets(replayDir, mode) {
-  const reservation = createServer().listen(0, "127.0.0.1");
-  await once(reservation, "listening");
+  const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
+  await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
   reservation.close();
-  await once(reservation, "close");
+  await NodeEvents.once(reservation, "close");
 
-  const fallbackLog = join(replayDir, `${mode}-live-fallback.log`);
-  const child = spawn(builtServer, {
+  const fallbackLog = NodePath.join(replayDir, `${mode}-live-fallback.log`);
+  const child = NodeChildProcess.spawn(builtServer, {
     cwd: repo,
     env: replayEnv({
       PORT: String(port),
@@ -128,18 +118,18 @@ async function checkLiveAssets(replayDir, mode) {
     stdio: "ignore",
     windowsHide: true,
   });
-  const exited = once(child, "exit");
+  const exited = NodeEvents.once(child, "exit");
   void exited.catch(() => {});
   try {
     const base = `http://127.0.0.1:${port}`;
     const asset = "/assets/migration-large-12345678.js";
     const request = async (path, headers, method = "GET") => {
-      const pending = sendRequest(new URL(path, base), {
+      const pending = NodeHttp.request(new URL(path, base), {
         headers,
         method,
         signal: AbortSignal.timeout(2_000),
       });
-      const received = once(pending, "response");
+      const received = NodeEvents.once(pending, "response");
       pending.end();
       const [response] = await received;
       return response;
@@ -148,9 +138,9 @@ async function checkLiveAssets(replayDir, mode) {
     let gzip;
     while (!gzip && Date.now() < deadline && child.exitCode === null) {
       gzip = await request(asset, { "accept-encoding": "gzip" }).catch(() => undefined);
-      if (!gzip) await sleep(100);
+      if (!gzip) await NodeTimersPromises.setTimeout(100);
     }
-    assert.ok(gzip, "the test server must start");
+    NodeAssert.default.ok(gzip, "the test server must start");
     const expected = Buffer.from(largeAsset);
     const conditional = await request(asset, {
       range: "bytes=0-7",
@@ -159,27 +149,38 @@ async function checkLiveAssets(replayDir, mode) {
       "if-unmodified-since": "Sun, 01 Jan 1995 00:00:00 GMT",
       "accept-encoding": ["gzip", "br"],
     });
-    assert.equal(conditional.statusCode, 200);
-    assert.equal(conditional.headers["content-range"], undefined);
-    assert.equal(conditional.headers["content-encoding"], "br");
-    assert.deepEqual(brotliDecompressSync(await buffer(conditional)), expected);
+    NodeAssert.default.equal(conditional.statusCode, 200);
+    NodeAssert.default.equal(conditional.headers["content-range"], undefined);
+    NodeAssert.default.equal(conditional.headers["content-encoding"], "br");
+    NodeAssert.default.deepEqual(
+      NodeZlib.brotliDecompressSync(await NodeStreamConsumers.buffer(conditional)),
+      expected,
+    );
     for (const [encoding, decode] of Object.entries({
-      gzip: gunzipSync,
-      br: brotliDecompressSync,
-      deflate: inflateSync,
+      gzip: NodeZlib.gunzipSync,
+      br: NodeZlib.brotliDecompressSync,
+      deflate: NodeZlib.inflateSync,
     })) {
       const response =
         encoding === "gzip" ? gzip : await request(asset, { "accept-encoding": encoding });
-      assert.equal(response.statusCode, 200, encoding);
-      assert.equal(response.headers["content-encoding"], encoding);
-      assert.equal(response.headers["content-length"], undefined, encoding);
-      assert.equal(response.headers["vary"], "Accept-Encoding", encoding);
-      assert.equal(
+      NodeAssert.default.equal(response.statusCode, 200, encoding);
+      NodeAssert.default.equal(response.headers["content-encoding"], encoding);
+      NodeAssert.default.equal(response.headers["content-length"], undefined, encoding);
+      NodeAssert.default.equal(response.headers["vary"], "Accept-Encoding", encoding);
+      NodeAssert.default.equal(
         response.headers.etag,
         `W/"${expected.length.toString(16)}-${modifiedAt.getTime().toString(16)}"`,
       );
-      assert.equal(response.headers["last-modified"], modifiedAt.toUTCString(), encoding);
-      assert.deepEqual(decode(await buffer(response)), expected, encoding);
+      NodeAssert.default.equal(
+        response.headers["last-modified"],
+        modifiedAt.toUTCString(),
+        encoding,
+      );
+      NodeAssert.default.deepEqual(
+        decode(await NodeStreamConsumers.buffer(response)),
+        expected,
+        encoding,
+      );
     }
     for (const [path, html, method = "GET"] of [
       ["/index.html", indexHtml],
@@ -203,86 +204,101 @@ async function checkLiveAssets(replayDir, mode) {
         { "accept-encoding": head ? "identity" : "gzip", "if-none-match": "*" },
         method,
       );
-      assert.equal(page.statusCode, 200, path);
-      assert.equal(page.headers["content-type"], "text/html; charset=utf-8");
-      assert.equal(page.headers["content-encoding"], head ? undefined : "gzip");
-      assert.equal(
+      NodeAssert.default.equal(page.statusCode, 200, path);
+      NodeAssert.default.equal(page.headers["content-type"], "text/html; charset=utf-8");
+      NodeAssert.default.equal(page.headers["content-encoding"], head ? undefined : "gzip");
+      NodeAssert.default.equal(
         page.headers["content-length"],
         head ? String(Buffer.byteLength(html)) : undefined,
       );
-      assert.equal(page.headers["cache-control"], "no-cache");
-      assert.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
-      assert.equal(page.headers["x-frame-options"], "DENY");
-      assert.equal(page.headers["access-control-allow-origin"], "*");
-      assert.equal(page.headers.vary, "Accept-Encoding");
-      assert.equal(page.headers.etag, undefined);
-      assert.equal(page.headers["last-modified"], undefined);
-      const body = await buffer(page);
-      assert.deepEqual(head ? body : gunzipSync(body), Buffer.from(head ? "" : html), path);
+      NodeAssert.default.equal(page.headers["cache-control"], "no-cache");
+      NodeAssert.default.equal(page.headers["content-security-policy"], "frame-ancestors 'none'");
+      NodeAssert.default.equal(page.headers["x-frame-options"], "DENY");
+      NodeAssert.default.equal(page.headers["access-control-allow-origin"], "*");
+      NodeAssert.default.equal(page.headers.vary, "Accept-Encoding");
+      NodeAssert.default.equal(page.headers.etag, undefined);
+      NodeAssert.default.equal(page.headers["last-modified"], undefined);
+      const body = await NodeStreamConsumers.buffer(page);
+      NodeAssert.default.deepEqual(
+        head ? body : NodeZlib.gunzipSync(body),
+        Buffer.from(head ? "" : html),
+        path,
+      );
     }
     for (const [path, mime, content] of unlistedAssets) {
       const unlisted = await request(path, { "accept-encoding": "identity" });
       const tag = `W/"${Buffer.byteLength(content).toString(16)}-${modifiedAt.getTime().toString(16)}"`;
-      assert.equal(unlisted.statusCode, 200, path);
-      assert.equal(unlisted.headers["content-type"], mime, path);
-      assert.equal(unlisted.headers["cache-control"], "no-cache", path);
-      assert.equal(unlisted.headers.etag, tag, path);
-      assert.equal(unlisted.headers["last-modified"], modifiedAt.toUTCString(), path);
-      assert.deepEqual(await buffer(unlisted), Buffer.from(content), path);
+      NodeAssert.default.equal(unlisted.statusCode, 200, path);
+      NodeAssert.default.equal(unlisted.headers["content-type"], mime, path);
+      NodeAssert.default.equal(unlisted.headers["cache-control"], "no-cache", path);
+      NodeAssert.default.equal(unlisted.headers.etag, tag, path);
+      NodeAssert.default.equal(unlisted.headers["last-modified"], modifiedAt.toUTCString(), path);
+      NodeAssert.default.deepEqual(
+        await NodeStreamConsumers.buffer(unlisted),
+        Buffer.from(content),
+        path,
+      );
       const unchanged = await request(path, { "if-none-match": tag });
-      assert.equal(unchanged.statusCode, 304, path);
-      assert.equal(unchanged.headers["cache-control"], "no-cache", path);
-      assert.equal(unchanged.headers.etag, tag, path);
-      assert.equal((await buffer(unchanged)).length, 0, path);
+      NodeAssert.default.equal(unchanged.statusCode, 304, path);
+      NodeAssert.default.equal(unchanged.headers["cache-control"], "no-cache", path);
+      NodeAssert.default.equal(unchanged.headers.etag, tag, path);
+      NodeAssert.default.equal((await NodeStreamConsumers.buffer(unchanged)).length, 0, path);
     }
     const acceptGzip = { "accept-encoding": "gzip" };
     for (const method of ["GET", "HEAD"]) {
       const expectedBody = method === "GET" ? binaryFixture : Buffer.alloc(0);
       const wasm = await request(webAssemblyPath, acceptGzip, method);
-      assert.equal(wasm.statusCode, 200, method);
-      assert.equal(wasm.headers["content-type"], "application/wasm", method);
-      assert.equal(wasm.headers["content-encoding"], "gzip", method);
-      assert.equal(wasm.headers.vary, "Accept-Encoding", method);
-      const wasmBody = await buffer(wasm);
-      assert.deepEqual(method === "GET" ? gunzipSync(wasmBody) : wasmBody, expectedBody, method);
+      NodeAssert.default.equal(wasm.statusCode, 200, method);
+      NodeAssert.default.equal(wasm.headers["content-type"], "application/wasm", method);
+      NodeAssert.default.equal(wasm.headers["content-encoding"], "gzip", method);
+      NodeAssert.default.equal(wasm.headers.vary, "Accept-Encoding", method);
+      const wasmBody = await NodeStreamConsumers.buffer(wasm);
+      NodeAssert.default.deepEqual(
+        method === "GET" ? NodeZlib.gunzipSync(wasmBody) : wasmBody,
+        expectedBody,
+        method,
+      );
 
       const png = await request(imagePath, acceptGzip, method);
-      assert.equal(png.statusCode, 200, method);
-      assert.equal(png.headers["content-type"], "image/png", method);
-      assert.equal(png.headers["content-encoding"], undefined, method);
-      assert.equal(png.headers["content-length"], String(binaryFixture.length), method);
-      assert.equal(png.headers["cache-control"], "public, max-age=31536000, immutable");
-      assert.equal(png.headers.vary, undefined, method);
-      assert.deepEqual(await buffer(png), expectedBody, method);
+      NodeAssert.default.equal(png.statusCode, 200, method);
+      NodeAssert.default.equal(png.headers["content-type"], "image/png", method);
+      NodeAssert.default.equal(png.headers["content-encoding"], undefined, method);
+      NodeAssert.default.equal(png.headers["content-length"], String(binaryFixture.length), method);
+      NodeAssert.default.equal(png.headers["cache-control"], "public, max-age=31536000, immutable");
+      NodeAssert.default.equal(png.headers.vary, undefined, method);
+      NodeAssert.default.deepEqual(await NodeStreamConsumers.buffer(png), expectedBody, method);
     }
     const unchangedImage = await request(imagePath, { ...acceptGzip, "if-none-match": "*" });
-    assert.equal(unchangedImage.statusCode, 304);
-    assert.equal(unchangedImage.headers.vary, "Accept-Encoding");
-    assert.equal((await buffer(unchangedImage)).length, 0);
+    NodeAssert.default.equal(unchangedImage.statusCode, 304);
+    NodeAssert.default.equal(unchangedImage.headers.vary, "Accept-Encoding");
+    NodeAssert.default.equal((await NodeStreamConsumers.buffer(unchangedImage)).length, 0);
     if (mode === "rust") {
-      assert.equal(
-        await readFile(fallbackLog, "utf8"),
+      NodeAssert.default.equal(
+        await NodeFSP.readFile(fallbackLog, "utf8"),
         "",
         "live asset requests must be served by Rust",
       );
     }
     const projectFile = await request("/projects/fixture.txt", { "accept-encoding": "identity" });
-    assert.equal(projectFile.statusCode, 200);
-    assert.equal(projectFile.headers["content-type"], "text/plain");
-    assert.equal((await buffer(projectFile)).toString(), "existing project file\n");
+    NodeAssert.default.equal(projectFile.statusCode, 200);
+    NodeAssert.default.equal(projectFile.headers["content-type"], "text/plain");
+    NodeAssert.default.equal(
+      (await NodeStreamConsumers.buffer(projectFile)).toString(),
+      "existing project file\n",
+    );
     const discoveryPaths = [
       "/.well-known/t3/environment",
       "/.well-known/oauth-authorization-server",
     ];
     for (const path of discoveryPaths) {
       const discovery = await request(path, { "accept-encoding": "identity" });
-      assert.equal(discovery.statusCode, 200, path);
-      assert.match(discovery.headers["content-type"], /^application\/json\b/, path);
-      await buffer(discovery);
+      NodeAssert.default.equal(discovery.statusCode, 200, path);
+      NodeAssert.default.match(discovery.headers["content-type"], /^application\/json\b/, path);
+      await NodeStreamConsumers.buffer(discovery);
     }
     if (mode === "rust") {
-      assert.equal(
-        await readFile(fallbackLog, "utf8"),
+      NodeAssert.default.equal(
+        await NodeFSP.readFile(fallbackLog, "utf8"),
         ["/projects/fixture.txt", ...discoveryPaths].map((path) => `GET ${path}\n`).join(""),
       );
     }
@@ -294,17 +310,17 @@ async function checkLiveAssets(replayDir, mode) {
 
 try {
   await mkdirFixture(dist);
-  await mkdirFixture(join(dist, "assets"));
-  await mkdirFixture(join(dist, ".vite"));
-  await mkdirFixture(join(dist, ".well-known"));
-  await mkdirFixture(join(dist, "settings"));
-  await mkdirFixture(join(dist, "settings", "about"));
-  await mkdirFixture(join(dist, "threads"));
-  await mkdirFixture(join(dist, "threads", environmentId));
-  await mkdirFixture(join(dist, "threads", environmentId, nestedThreadId));
-  await mkdirFixture(join(dist, "projects"));
-  await mkdirFixture(join(dist, "projects", projectKey));
-  await mkdirFixture(join(dist, "projects", repositoryKey));
+  await mkdirFixture(NodePath.join(dist, "assets"));
+  await mkdirFixture(NodePath.join(dist, ".vite"));
+  await mkdirFixture(NodePath.join(dist, ".well-known"));
+  await mkdirFixture(NodePath.join(dist, "settings"));
+  await mkdirFixture(NodePath.join(dist, "settings", "about"));
+  await mkdirFixture(NodePath.join(dist, "threads"));
+  await mkdirFixture(NodePath.join(dist, "threads", environmentId));
+  await mkdirFixture(NodePath.join(dist, "threads", environmentId, nestedThreadId));
+  await mkdirFixture(NodePath.join(dist, "projects"));
+  await mkdirFixture(NodePath.join(dist, "projects", projectKey));
+  await mkdirFixture(NodePath.join(dist, "projects", repositoryKey));
   await writeFixture("index.html", indexHtml);
   await writeFixture("epub-preview.html", previewHtml);
   await writeFixture("settings/about/index.html", settingsHtml);
@@ -340,13 +356,13 @@ try {
     }),
   );
 
-  const scratch = join(repo, ".t3");
-  await mkdir(scratch, { recursive: true });
-  const replayDir = await mkdtemp(join(scratch, "migration-static-replay-"));
+  const scratch = NodePath.join(repo, ".t3");
+  await NodeFSP.mkdir(scratch, { recursive: true });
+  const replayDir = await NodeFSP.mkdtemp(NodePath.join(scratch, "migration-static-replay-"));
   // Encoded bytes can differ between compressors for the same asset.
   await checkLiveAssets(replayDir, "rust");
   await checkLiveAssets(replayDir, "original");
-  const launcher = fileURLToPath(new URL("launch-original.mjs", import.meta.url));
+  const launcher = NodeURL.fileURLToPath(new URL("launch-original.mjs", import.meta.url));
   await rustAnything([
     "app",
     "record",
@@ -357,7 +373,7 @@ try {
     "--timeout",
     "8",
     "--inputs",
-    join(repo, "rust", "inputs", "http-static.jsonl"),
+    NodePath.join(repo, "rust", "inputs", "http-static.jsonl"),
     "--no-traps",
     "--",
     "node",
@@ -384,8 +400,8 @@ try {
   ]) {
     const length = Buffer.byteLength(content);
     const lengthHeader = hasLength ? `content-length = "${length}"\n` : "";
-    await appendFile(
-      join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
+    await NodeFSP.appendFile(
+      NodePath.join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
       `\n${lengthHeader}etag = 'W/"${length.toString(16)}-${modifiedAt.getTime().toString(16)}"'\nlast-modified = "${modifiedAt.toUTCString()}"\n`,
     );
   }
@@ -404,20 +420,20 @@ try {
     "static-draft-page",
     "static-linked-page-head",
   ]) {
-    await appendFile(
-      join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
+    await NodeFSP.appendFile(
+      NodePath.join(replayDir, "rust", "app-cases", "http", `${name}.toml`),
       `\ncontent-length = "${Buffer.byteLength(indexHtml)}"\n`,
     );
   }
   const replay = ["app", "replay", replayDir, "--build", builtServer];
   const original = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "original" });
-  assert.match(original, /49\/49 cases passed/);
-  assert.match(original, /\(49\/49\)/);
+  NodeAssert.default.match(original, /49\/49 cases passed/);
+  NodeAssert.default.match(original, /\(49\/49\)/);
   const native = await rustAnything(replay, { RUST_ANYTHING_UNIT_STATIC_ASSETS: "" });
-  assert.match(native, /49\/49 cases passed/);
-  assert.match(native, /\(4\/49\)/);
+  NodeAssert.default.match(native, /49\/49 cases passed/);
+  NodeAssert.default.match(native, /\(4\/49\)/);
   process.stdout.write(native);
 } finally {
-  for (const path of files.reverse()) await unlink(path);
-  for (const path of dirs.reverse()) await rmdir(path);
+  for (const path of files.reverse()) await NodeFSP.unlink(path);
+  for (const path of dirs.reverse()) await NodeFSP.rmdir(path);
 }

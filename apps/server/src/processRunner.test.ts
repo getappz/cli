@@ -92,31 +92,30 @@ const runWith =
     );
 
 describe("runProcess", () => {
-  it.live.skipIf(process.platform !== "win32" || !process.env.T3CODE_RUST_WEBSOCKET_TICKET)(
-    "runs a command to stdin EOF with the native supervisor",
-    () => {
-      const spawner = makeSpawner(() => Effect.die("Command reached the Node spawner"));
-      return runWith(spawner)({
-        command: process.execPath,
-        args: [
-          "-e",
-          "process.stdin.pipe(process.stdout); process.stdin.on('end', () => {process.stderr.write('done');process.exitCode=7})",
-        ],
-        stdin: "workspace café\n",
-      }).pipe(
-        Effect.tap((result) =>
-          Effect.sync(() => {
-            expect(result).toMatchObject({ stdout: "workspace café\n", stderr: "done", code: 7 });
-          }),
-        ),
-        Effect.asVoid,
-        Effect.provideService(ProcessLauncher.ProcessLauncher, {
-          currentPid: Effect.undefined,
-          nativeCommands: true,
+  it.live.skipIf(
+    HostProcess.Platform.defaultValue() !== "win32" || !process.env.T3CODE_RUST_WEBSOCKET_TICKET,
+  )("runs a command to stdin EOF with the native supervisor", () => {
+    const spawner = makeSpawner(() => Effect.die("Command reached the Node spawner"));
+    return runWith(spawner)({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdin.pipe(process.stdout); process.stdin.on('end', () => {process.stderr.write('done');process.exitCode=7})",
+      ],
+      stdin: "workspace café\n",
+    }).pipe(
+      Effect.tap((result) =>
+        Effect.sync(() => {
+          expect(result).toMatchObject({ stdout: "workspace café\n", stderr: "done", code: 7 });
         }),
-      );
-    },
-  );
+      ),
+      Effect.asVoid,
+      Effect.provideService(ProcessLauncher.ProcessLauncher, {
+        currentPid: Effect.undefined,
+        nativeCommands: true,
+      }),
+    );
+  });
   it.effect("resolves and escapes Windows command shims before spawning", () => {
     const spawner = makeSpawner((command) =>
       Effect.sync(() => {

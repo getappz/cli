@@ -403,6 +403,28 @@ export default defineConfig({
         rules: { "t3code/no-global-process-runtime": "off" },
       },
       {
+        // Migration fixtures run real Rust subprocesses and loopback sockets under node:test.
+        // Their host guards and readiness deadlines use the runtime clock.
+        files: [
+          "rust/app/tests/{ownership,provider-database,serve-no-node-sqlite,sqlite-worker}.test.mjs",
+          "rust/asset-byte-range-rs/workspace-file.test.mjs",
+          "rust/http-baseline/{attach,native-traces,static-assets,websocket}.test.mjs",
+          "rust/websocket-ticket-rs/{claude-process,server-integration}.test.mjs",
+        ],
+        rules: {
+          "t3code/no-global-process-runtime": "off",
+          "t3code/no-manual-effect-runtime-in-tests": "off",
+          "t3code/no-real-time-wait-in-tests": "off",
+          "t3code/no-test-timeout-or-unreasoned-skip": "off",
+          "t3code/no-wall-clock-in-tests": "off",
+        },
+      },
+      {
+        // These generated wrappers install the class methods on the prototype after construction.
+        files: ["rust/{asset-byte-range-rs,imagemime-rs}/index.cjs"],
+        rules: { "typescript/no-extraneous-class": "off" },
+      },
+      {
         // The `t3` npm launcher is published as plain, dependency-free Node.
         files: ["scripts/npm-launcher/**"],
         rules: {

@@ -178,7 +178,8 @@ fn handle(app: &AppHandle, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
                 .into(),
         );
     }
-    if !post {
+    // Leaving Design closes its preview; reloads and thread changes within Design keep it.
+    if !post && fields.get("view").is_none_or(|view| view != "design") {
         close_preview(app);
     }
     let notice = match post.then(|| run_action(app, &runtime, &fields)) {

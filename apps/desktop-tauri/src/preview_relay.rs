@@ -251,6 +251,37 @@ fn dispatch(app: AppHandle, tab_id: String, webview: Webview, request: Value) {
         return;
     };
     let method = method.to_owned();
+    if method == "Runtime.evaluate"
+        && crate::native_preview::try_gate(
+            &app,
+            &tab_id,
+            &webview,
+            &request,
+            move |response_app, response_tab| {
+                cdp(
+                    response_app,
+                    response_tab,
+                    json!({"id": id, "result": {"result": {"type": "number", "value": 1}}}),
+                );
+            },
+        )
+    {
+        return;
+    }
+    dispatch_command(webview, request, move |message| cdp(&app, &tab_id, message));
+}
+
+pub(crate) fn dispatch_command(
+    webview: Webview,
+    request: Value,
+    reply: impl Fn(Value) + Send + Sync + 'static,
+) {
+    let Some(id) = request["id"].as_u64() else {
+        return;
+    };
+    let Some(method) = request["method"].as_str().map(str::to_owned) else {
+        return;
+    };
     let params = request
         .get("params")
         .cloned()
@@ -258,8 +289,8 @@ fn dispatch(app: AppHandle, tab_id: String, webview: Webview, request: Value) {
         .to_string();
     let session_id = request["sessionId"].as_str().map(str::to_owned);
     // Copy the command into the WebView2 apartment before making the COM call.
-    let fallback_app = app.clone();
-    let fallback_tab = tab_id.clone();
+    let reply = std::sync::Arc::new(reply);
+    let fallback = reply.clone();
     if webview
         .with_webview(move |view| {
             let send = move |result: Result<Value, String>| {
@@ -269,7 +300,7 @@ fn dispatch(app: AppHandle, tab_id: String, webview: Webview, request: Value) {
                         json!({"id": id, "error": {"code": -32000, "message": message}})
                     }
                 };
-                cdp(&app, &tab_id, message);
+                reply(message);
             };
             let result = unsafe { view.controller().CoreWebView2() };
             let webview = match result {
@@ -316,9 +347,7 @@ fn dispatch(app: AppHandle, tab_id: String, webview: Webview, request: Value) {
         })
         .is_err()
     {
-        cdp(
-            &fallback_app,
-            &fallback_tab,
+        fallback(
             json!({"id": id, "error": {"code": -32000, "message": "Preview webview is closed"}}),
         );
     }

@@ -94,8 +94,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(session.clone()),
         origins.clone(),
         browser.dev_redirect,
-    )
-    .layer(middleware::from_fn_with_state(
+    );
+    #[cfg(feature = "native-preview")]
+    let app =
+        if let Some(native) = crate::native_preview::NativePreview::configured(original.clone()) {
+            app.layer(middleware::from_fn_with_state(
+                native,
+                crate::native_preview::route,
+            ))
+        } else {
+            app
+        };
+    let app = app.layer(middleware::from_fn_with_state(
         (original.clone(), status),
         wait_for_backend,
     ));

@@ -292,12 +292,35 @@ fn start_blocking_once(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime>
             return None;
         }
     };
-    let mut child: Child = match Command::new("node")
+    let executable = match env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            sidecar_debug(home, &format!("locate Rust HTTP frontend: {error}"));
+            return None;
+        }
+    };
+    let mut command = Command::new("node");
+    command.env_remove("T3_NATIVE_PREVIEW_PORT");
+    #[cfg(windows)]
+    if env::var("T3_TAURI_PREVIEW_BACKEND").as_deref() == Ok("chromiumoxide") {
+        match crate::native_preview::start(app.clone()) {
+            Ok(port) => {
+                command.env("T3_NATIVE_PREVIEW_PORT", port.to_string());
+            }
+            Err(error) => {
+                sidecar_debug(home, &format!("start native preview: {error}"));
+                return None;
+            }
+        }
+    }
+    let mut child: Child = match command
         .arg(&entry)
         .arg("serve")
         .current_dir(entry.parent().unwrap_or(home.as_path()))
         .env("T3CODE_HOME", home)
         .env("T3CODE_BOOTSTRAP_FD", "0")
+        .env("T3CODE_RUST_HTTP_FRONTEND", &executable)
+        .env("T3CODE_RUST_HTTP_CONFIG_V2_CLI", &executable)
         .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))

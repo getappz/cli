@@ -9,6 +9,8 @@ mod diagnostics;
 mod preview;
 #[cfg(windows)]
 mod preview_relay;
+#[cfg(windows)]
+mod native_preview;
 mod sidecar;
 mod tray;
 
@@ -138,7 +140,9 @@ pub fn run() {
         .manage(preview::PreviewState::default())
         .manage(activation.clone());
     #[cfg(windows)]
-    let builder = builder.manage(preview_relay::RelayState::default());
+    let builder = builder
+        .manage(preview_relay::RelayState::default())
+        .manage(native_preview::Gates::default());
     builder
         .invoke_handler(tauri::generate_handler![
             bridge::get_client_settings,

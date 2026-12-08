@@ -480,7 +480,7 @@ fn sequence(db: &Connection, id: &str) -> rusqlite::Result<i64> {
 }
 
 fn records(db: &Connection, params: impl rusqlite::Params, sql: &str) -> Result<Vec<Value>> {
-    let mut query = db.prepare(sql)?;
+    let mut query = db.prepare_cached(sql)?;
     let rows = query.query_map(params, |row| row.get::<_, String>(0))?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }

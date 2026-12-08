@@ -380,6 +380,7 @@ fn open(
         db.busy_timeout(Duration::from_millis(busy_timeout_ms.into()))?;
         // Readers get no pragmas from callers; without this their sorts and temp tables spill to files.
         db.pragma_update(None, "temp_store", "MEMORY")?;
+        db.pragma_update(None, "cache_size", -16000)?;
         db.set_prepared_statement_cache_capacity(200);
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -469,6 +470,9 @@ fn serve(file: &Path, role: &str, busy_timeout_ms: u32) -> io::Result<()> {
             checkpoint.notify();
         }
     }
+    if role == "writer" {
+        let _ = db.execute_batch("PRAGMA optimize;");
+    }
     Ok(())
 }
 
@@ -498,6 +502,8 @@ mod tests {
             let db = open(&file, read_only, reader, 5000).unwrap();
             let store: i64 = db.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
             assert_eq!(store, 2, "read_only={read_only} reader={reader}");
+            let cache_size: i64 = db.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            assert_eq!(cache_size, -16000, "read_only={read_only} reader={reader}");
         }
     }
 }

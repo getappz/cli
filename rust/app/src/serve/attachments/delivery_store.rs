@@ -160,7 +160,10 @@ pub(crate) fn index(dir: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(dir.join("delivered-files.sqlite"))?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS delivered_files (
+        "PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        CREATE TABLE IF NOT EXISTS delivered_files (
         id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
         run_ordinal INTEGER NOT NULL, name TEXT NOT NULL, size_bytes INTEGER NOT NULL
     ); CREATE INDEX IF NOT EXISTS delivered_files_thread ON delivered_files(thread_id);",

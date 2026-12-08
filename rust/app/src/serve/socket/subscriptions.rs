@@ -22,6 +22,7 @@ enum Kind {
         completion: bool,
         after_sequence: Option<u64>,
     },
+    Idle,
 }
 
 struct Subscription {
@@ -96,6 +97,7 @@ impl Subscriptions {
                     after_sequence,
                 }
             }
+            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeVcsStatus" | "subscribeWorktreeSetup") => Kind::Idle,
             _ => Kind::Runs { changes },
         };
         self.active.insert(
@@ -176,7 +178,7 @@ impl Subscriptions {
                 Kind::Runs { .. } => runs = true,
                 Kind::Counts => counts = true,
                 Kind::Config => settings = true,
-                Kind::Lifecycle => {}
+                Kind::Lifecycle | Kind::Idle => {}
                 Kind::ResourceTelemetry => wants_telemetry = true,
                 Kind::ScheduledTasks => automations = true,
                 Kind::Shell { .. } => wants_shell = true,
@@ -257,7 +259,7 @@ impl Subscriptions {
                     Ok(details) => details.get(*id).is_some_and(Option::is_none),
                     Err(()) => true,
                 },
-                Kind::Config | Kind::Lifecycle => false,
+                Kind::Config | Kind::Lifecycle | Kind::Idle => false,
                 Kind::ResourceTelemetry => telemetry.is_none(),
             })
             .map(|(id, _)| id.clone())
@@ -297,6 +299,7 @@ impl Subscriptions {
                 Kind::ScheduledTasks => &tasks,
                 Kind::Shell { .. } => &snapshot,
                 Kind::Thread { .. } => &thread_snapshot,
+                Kind::Idle => &None,
             };
             let Some(value) = value else {
                 continue;

@@ -53,3 +53,27 @@ t3 thread list
 
 - Pass `--worktree <base-branch>`, `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.
+
+### Automatic model and effort selection
+
+In the standalone Rust CLI, `t3 thread start . "Summarize this changelog" --auto --json`
+uses local rules to pick a model and reasoning effort for the provider configured for the project.
+The JSON result includes the selection, which also applies to later `thread send` calls. Pass
+`--provider` and `--model` to override routing.
+
+When Codex usage access is enabled, a launch using the project default or automatic routing
+checks the subscription quota before starting. If the quota is exhausted, T3 uses the configured
+fallback model and effort when available. Otherwise it reports the quota reset time when known.
+
+| Tier     | Codex       | Claude Code | Effort |
+| -------- | ----------- | ----------- | ------ |
+| Fast     | GPT-6 Luna  | Haiku       | Low    |
+| Balanced | GPT-6.1 Sol | Sonnet      | Medium |
+| Deep     | GPT-6 Astra | Opus        | High   |
+
+To let TypeSafe Jev classify ambiguous tasks, set `TYPESAFE_API_KEY` in the CLI environment
+and add `--jev` alongside `--auto`. T3 redacts recognized credentials from the prompt and sends
+up to 2,000 characters to TypeSafe in one request with a two-second timeout. Prompts over 8 KiB
+stay local. A missing key, an unavailable service, an abstention, or a selected tier with
+probability below 0.85 falls back to Balanced.
+[TypeSafe API documentation](https://docs.typesafe.ai/introduction/quickstart)

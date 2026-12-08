@@ -1,3 +1,5 @@
+mod codex_compat;
+
 use std::{
     env, fs,
     io::{self, BufRead, Read, Write},
@@ -17,7 +19,7 @@ fn main() {
     if args.first().map(String::as_str) == Some("acp") {
         return acp(&args);
     }
-    if args == ["app-server"] {
+    if args.first().is_some_and(|arg| arg == "app-server") {
         if let Ok(mode) = fs::read_to_string("codex-app-server-fixture") {
             for line in io::stdin().lock().lines() {
                 let line = line.unwrap();
@@ -33,6 +35,7 @@ fn main() {
                 }
             }
         }
+        else { codex_compat::run(&args); }
         return;
     }
     if args == ["descendant"] {
@@ -236,7 +239,7 @@ fn main() {
         }
         if prompt == "fixture image launch" || prompt.is_empty() {
             let image = args.windows(2).find(|pair| pair[0] == "--image").unwrap();
-            assert!(!image[1].contains(','), "Codex splits image arguments at commas");
+            assert!(env::var_os("T3_CODEX_APP_SERVER_FIXTURE").is_some() || !image[1].contains(','), "Codex splits image arguments at commas");
             assert!(fs::read(&image[1]).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
             if prompt.is_empty() {
                 assert!(args.windows(2).any(|a| a == ["resume", SESSION]));

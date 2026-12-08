@@ -1,0 +1,15 @@
+{
+  "statuses": ["completed", "completed", "interrupted"],
+  "prompts": ["parity first", "parity resumed", "parity cancel"],
+  "progress": {
+    "text": "Codex ",
+    "tool": "running"
+  },
+  "toolOutput": "fixture\n",
+  "replies": ["Codex parity", "Codex parity"],
+  "interrupt": {
+    "method": "turn/interrupt",
+    "threadId": "019fcfd6-17bb-72f0-ae12-a1f2dee6e3e5",
+    "turnId": "12345678-1234-4abc-8123-123456789ab2"
+  }
+}

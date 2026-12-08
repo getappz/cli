@@ -346,7 +346,24 @@ fn remove_image(p: &Path) -> Result<()> {
     }
     let dir = p.parent().ok_or("Missing runtime directory")?;
     let pending = dir.join(format!(".t3-remove-{}.exe", uuid::Uuid::new_v4()));
-    fs::rename(p, &pending)?;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match fs::rename(p, &pending) {
+            Ok(()) => break,
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(format!("Could not move {} for removal: {error}", p.display()).into());
+            }
+        }
+    }
     let shell = env::var_os("SystemRoot")
         .map(PathBuf::from)
         .ok_or("Missing SystemRoot")?

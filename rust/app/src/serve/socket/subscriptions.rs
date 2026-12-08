@@ -13,6 +13,7 @@ enum Kind {
     Counts,
     Config,
     Lifecycle,
+    ResourceTelemetry,
     ScheduledTasks,
     Shell {
         completion: bool,
@@ -28,6 +29,7 @@ struct Subscription {
     thread: Option<thread_detail::Selection>,
     waiting_for_ack: bool,
     previous: Option<Arc<Value>>,
+    dirty: bool,
     /// The `provider_status::generation` this stream last sent the providers for.
     statuses: u64,
 }
@@ -69,6 +71,7 @@ impl Subscriptions {
             Some("workflows.counts") => Kind::Counts,
             Some("subscribeServerConfig") => Kind::Config,
             Some("subscribeServerLifecycle") => Kind::Lifecycle,
+            Some("subscribeResourceTelemetry") => Kind::ResourceTelemetry,
             Some("scheduledTasks.subscribe") => Kind::ScheduledTasks,
             Some("orchestration.subscribeShell") => Kind::Shell {
                 completion: input["payload"]["requestCompletionMarker"] == true,
@@ -99,6 +102,7 @@ impl Subscriptions {
             id.clone(),
             Subscription {
                 kind,
+                dirty: thread.is_some(),
                 thread,
                 waiting_for_ack: false,
                 previous: None,
@@ -114,6 +118,22 @@ impl Subscriptions {
         }
     }
 
+    pub(super) fn has_threads(&self) -> bool {
+        self.active.values().any(|stream| stream.thread.is_some())
+    }
+
+    pub(super) fn mark_dirty(&mut self, thread: Option<&str>) {
+        for stream in self.active.values_mut() {
+            if stream.thread.as_ref().is_some_and(|selection| thread.is_none_or(|id| selection.id == id)) {
+                stream.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn needs_refresh(&self) -> bool {
+        self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
+    }
+
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
         self.active.remove(id)?;
         Some(
@@ -127,6 +147,7 @@ impl Subscriptions {
         config: &Value,
         sid: &str,
         socket: &mut WebSocket,
+        dirty_only: bool,
     ) -> bool {
         if self.active.is_empty() {
             self.threads = thread_detail::Feed::default();
@@ -137,6 +158,7 @@ impl Subscriptions {
         let mut counts = false;
         let mut settings = false;
         let mut automations = false;
+        let mut wants_telemetry = false;
         let mut wants_shell = false;
         let active_threads: BTreeSet<_> = self
             .active
@@ -146,14 +168,16 @@ impl Subscriptions {
         let mut requested_threads = BTreeMap::new();
         for (request_id, stream) in self
             .active
-            .iter()
-            .filter(|(_, stream)| !stream.waiting_for_ack)
+            .iter_mut()
+            .filter(|(_, stream)| !stream.waiting_for_ack && (!dirty_only || stream.dirty))
         {
+            stream.dirty = false;
             match stream.kind {
                 Kind::Runs { .. } => runs = true,
                 Kind::Counts => counts = true,
                 Kind::Config => settings = true,
                 Kind::Lifecycle => {}
+                Kind::ResourceTelemetry => wants_telemetry = true,
                 Kind::ScheduledTasks => automations = true,
                 Kind::Shell { .. } => wants_shell = true,
                 Kind::Thread { after_sequence, .. } => {
@@ -185,6 +209,8 @@ impl Subscriptions {
             let settings = settings.then(|| {
                 Arc::new(rpc_config::state(a.dir(), a.has_scope(&sid, "diagnostics:read")))
             });
+            let telemetry = (wants_telemetry && a.has_scope(&sid, "diagnostics:read"))
+                .then(super::super::diagnostics::resource_telemetry_snapshot);
             let tasks = automations
                 .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
                 .transpose();
@@ -195,15 +221,15 @@ impl Subscriptions {
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
             a.has_scope(&sid, READ_SCOPE)
-                .then_some((feed, shell, threads, values, settings, tasks, snapshot, details))
+                .then_some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))
         })
         .await;
-        let (values, settings, tasks, snapshot, details) = match result {
-            Ok(Some((feed, shell, threads, values, settings, tasks, snapshot, details))) => {
+        let (values, settings, telemetry, tasks, snapshot, details) = match result {
+            Ok(Some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))) => {
                 self.feed = feed;
                 self.shell = shell;
                 self.threads = threads;
-                (values, settings, tasks, snapshot, details)
+                (values, settings, telemetry, tasks, snapshot, details)
             }
             failure => {
                 let denied = matches!(failure, Ok(None));
@@ -232,6 +258,7 @@ impl Subscriptions {
                     Err(()) => true,
                 },
                 Kind::Config | Kind::Lifecycle => false,
+                Kind::ResourceTelemetry => telemetry.is_none(),
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -254,6 +281,9 @@ impl Subscriptions {
             .iter_mut()
             .filter(|(_, stream)| !stream.waiting_for_ack)
         {
+            if dirty_only && !details.contains_key(id) {
+                continue;
+            }
             let (thread_snapshot, replay) =
                 details.remove(id).flatten().map_or((None, None), |update| {
                     (Some(update.snapshot), update.replay)
@@ -263,6 +293,7 @@ impl Subscriptions {
                 Kind::Counts => &values[1],
                 Kind::Config => &settings,
                 Kind::Lifecycle => &lifecycle,
+                Kind::ResourceTelemetry => &telemetry,
                 Kind::ScheduledTasks => &tasks,
                 Kind::Shell { .. } => &snapshot,
                 Kind::Thread { .. } => &thread_snapshot,
@@ -273,6 +304,8 @@ impl Subscriptions {
             let unchanged = stream.previous.as_ref().is_some_and(|previous| {
                 Arc::ptr_eq(previous, value)
                     || (matches!(stream.kind, Kind::Config | Kind::ScheduledTasks) && previous == value)
+                    || (matches!(stream.kind, Kind::ResourceTelemetry)
+                        && previous["readAt"] == value["readAt"])
             });
             // A probe that finishes between snapshots arrives as `providerStatuses`, as in Node.
             let probed =
@@ -328,6 +361,34 @@ impl Subscriptions {
             stream.previous = Some(value.clone());
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_threads_refresh_when_ready() {
+        let mut subscriptions = Subscriptions::new(Arc::new(Value::Null));
+        let id = RpcId::Text("request".into());
+        let input = json!({
+            "tag": "orchestration.subscribeThread",
+            "payload": { "threadId": "thread" }
+        });
+        assert!(subscriptions.start(&id, &input));
+        assert!(subscriptions.needs_refresh());
+
+        let stream = subscriptions.active.get_mut(&id).unwrap();
+        stream.dirty = false;
+        stream.waiting_for_ack = true;
+        subscriptions.mark_dirty(Some("unrelated"));
+        assert!(!subscriptions.active[&id].dirty);
+        subscriptions.mark_dirty(Some("thread"));
+        assert!(!subscriptions.needs_refresh());
+
+        subscriptions.ack(&id);
+        assert!(subscriptions.needs_refresh());
     }
 }
 

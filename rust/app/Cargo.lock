@@ -2172,6 +2172,7 @@ dependencies = [
  "iana-time-zone",
  "icu_collator",
  "libc",
+ "memchr",
  "percent-encoding",
  "qrcodegen",
  "regex",
@@ -2192,6 +2193,13 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "t3-test-fixtures"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

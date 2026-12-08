@@ -1,0 +1,24 @@
+[package]
+name = "t3-test-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "provider"
+path = "provider.rs"
+
+[[bin]]
+name = "usage_codex"
+path = "usage_codex.rs"
+
+[[bin]]
+name = "linked_worker"
+path = "linked_worker.rs"
+
+[[bin]]
+name = "scheduled_worker"
+path = "scheduled_worker.rs"

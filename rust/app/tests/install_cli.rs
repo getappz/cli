@@ -262,7 +262,33 @@ fn an_installed_executable_can_uninstall_itself() {
             c.env_remove(key);
         }
     }
-    success(c.args(["uninstall", "--yes"]).output().unwrap());
+    c.args(["uninstall", "--yes"]);
+    #[cfg(not(windows))]
+    success(c.output().unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let image_lock = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(f.image(VERSION))
+            .unwrap();
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.unwrap().starts_with("Removed "))
+        );
+        // Keep delete sharing blocked as the uninstaller advances from the launcher to the image.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(image_lock);
+        success(child.wait_with_output().unwrap());
+    }
     assert!(!f.bin.join(LINK).exists());
     let versions = f.home.join("runtime/standalone");
     for _ in 0..120 {

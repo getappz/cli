@@ -130,9 +130,10 @@ impl Rates {
 pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
     let mut last_attempt = FETCH.lock().unwrap_or_else(|error| error.into_inner());
     let path = dir.join("usage-model-rates.json");
-    let saved: Option<Value> = fs::File::open(&path)
+    // Parse from memory: `from_reader` on an unbuffered file or socket reads a byte per call.
+    let saved: Option<Value> = fs::read(&path)
         .ok()
-        .and_then(|file| serde_json::from_reader(file).ok());
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let previous = saved
         .as_ref()
         .and_then(|value| {
@@ -151,7 +152,9 @@ pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
         return previous;
     }
     *last_attempt = Some(Instant::now());
+    // A short connect timeout moves on quickly from an unreachable address, such as broken IPv6.
     let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
         .build();
     for (url, accept) in [
@@ -161,9 +164,16 @@ pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
         let Ok(response) = agent.get(url).set("accept", accept).call() else {
             continue;
         };
-        let Ok(document) =
-            serde_json::from_reader::<_, Value>(response.into_reader().take(16 * 1024 * 1024))
-        else {
+        let mut body = Vec::new();
+        if response
+            .into_reader()
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut body)
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(document) = serde_json::from_slice::<Value>(&body) else {
             continue;
         };
         let mut rates = Rates::parse(&document, started);

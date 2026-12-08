@@ -18,6 +18,7 @@ mod install_cli;
 mod mcp_client;
 mod mcp_server;
 mod migrations;
+mod model_router;
 mod model_selection;
 mod orchestration_replay;
 mod observability;

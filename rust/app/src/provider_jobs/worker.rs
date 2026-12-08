@@ -96,20 +96,23 @@ pub(crate) fn prepare(
             .name("t3-provider-dispatch".into())
             .spawn(move || {
                 activation.wait();
+                let codex = Arc::new(provider_run::CodexPool::default());
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
                 let mut check_rebases_at = Instant::now();
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
+                        codex.prune();
                         check_rebases_at = Instant::now() + Duration::from_secs(1);
                     }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
                         Ok(Some((rid, tid))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
+                            let codex = codex.clone();
                             let spawned = thread::Builder::new()
                                 .name("t3-provider-turn".into())
-                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref()));
+                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex));
                             match spawned {
                                 Ok(turn) => turns.push(turn),
                                 // The claimed job stays running; the next start marks it interrupted.
@@ -134,8 +137,9 @@ fn run_turn(
     tid: &str,
     stop: &AtomicBool,
     preview: Option<&Arc<crate::serve::preview::Preview>>,
+    codex: &provider_run::CodexPool,
 ) {
-    let result = execute(dir, rid, tid, stop, preview);
+    let result = execute(dir, rid, tid, stop, preview, codex);
     let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
     let status = if stop.load(Ordering::Acquire) {
         "interrupted"
@@ -163,6 +167,7 @@ fn run_turn(
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase)?;
             tx.commit()?;
+            publish_projection(tid);
             Ok(())
         })();
         if saved.is_ok() || stop.load(Ordering::Acquire) {
@@ -255,6 +260,7 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     projection::apply_job_model(&tx, &rid, &at)?;
     projection::status(&tx, &rid, "running", &at)?;
     tx.commit()?;
+    publish_projection(&tid);
     Ok(Some((rid, tid)))
 }
 struct Execution {
@@ -276,6 +282,7 @@ fn execute(
     tid: &str,
     stop: &AtomicBool,
     preview: Option<&Arc<crate::serve::preview::Preview>>,
+    codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
     let (raw, mode, prompt, workspace, resume, check_worktree, branch, design):
@@ -424,7 +431,7 @@ fn execute(
                         turn.resume = Some(source.session.clone());
                         turn.fork_session = true;
                         turn.resume_cursor = Some(cursor);
-                        match provider_run::run(&turn, active, |_| Ok(())) {
+                        match provider_run::run_exec(&turn, active, |_| Ok(())) {
                             Ok(result) => historical_claude = Some(result),
                             Err(error)
                                 if matches!(
@@ -496,7 +503,7 @@ fn execute(
         let mut native: Option<provider_turn::Native> = None;
         let result = match historical_claude {
             Some(result) => result,
-            None => provider_run::run(&turn, active, |event| {
+            None => provider_run::run_exec(&turn, active, |event| {
                 let mut apply = || -> Result<()> {
                     let mut writer = open(dir)?;
                     let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -507,9 +514,10 @@ fn execute(
                         provider_run::Event::Item(item) => if let Some(native) = &native {
                             provider_turn::item(&tx, rid, native, item, &now())?;
                         },
-                        provider_run::Event::AssistantText(_) => {}
+                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. } => {}
                     }
                     tx.commit()?;
+                    publish_projection(tid);
                     Ok(())
                 };
                 // Work items only show progress: a failed write must not fail the provider turn.
@@ -540,7 +548,8 @@ fn execute(
     }
     let mut seen = String::new();
     let mut native: Option<provider_turn::Native> = None;
-    let result = provider_run::run(&turn, active, |event| {
+    let mut assistant_messages = std::collections::HashMap::<String, String>::new();
+    let result = provider_run::run(&turn, (codex, instance), active, |event| {
         let mut apply = || -> Result<()> {
             match event {
                 provider_run::Event::Started(session) => {
@@ -563,6 +572,26 @@ fn execute(
                     }
                     tx.commit()?;
                 }
+                provider_run::Event::AssistantOutput { id: native_id, text, streaming } => {
+                    let mut writer = open(dir)?;
+                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                        [rid], |row| row.get::<_, bool>(0)).optional()? == Some(true)
+                    {
+                        let at = now();
+                        if let Some(mid) = assistant_messages.get(native_id) {
+                            projection::update_assistant(&tx, tid, rid, mid, text, *streaming, &at)?;
+                        } else if !text.is_empty() {
+                            let mid = id();
+                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, &at, *streaming)?;
+                            if let Some(native) = &native {
+                                provider_turn::claim(&tx, native, &mid, &at)?;
+                            }
+                            assistant_messages.insert(native_id.clone(), mid);
+                        }
+                    }
+                    tx.commit()?;
+                }
                 provider_run::Event::Item(item) => {
                     if let Some(native) = &native {
                         let mut writer = open(dir)?;
@@ -572,6 +601,7 @@ fn execute(
                     }
                 }
             }
+            publish_projection(tid);
             Ok(())
         };
         // Work items only show progress: a failed write must not fail the provider turn.
@@ -579,7 +609,7 @@ fn execute(
             Err(error) if !matches!(event, provider_run::Event::Item(_)) => return Err(error.to_string()),
             _ => {}
         }
-        if let provider_run::Event::AssistantText(text) = event {
+        if let provider_run::Event::AssistantText(text) | provider_run::Event::AssistantOutput { text, .. } = event {
             seen = text.clone();
         }
         Ok(())
@@ -591,10 +621,11 @@ fn execute(
         db.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid])?;
     }
     let result = result?;
-    if !result.text.trim().is_empty() && seen.is_empty() {
+    if !result.text.trim().is_empty() && seen.is_empty() && assistant_messages.is_empty() {
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         save_response(&tx, tid, rid, &result.text)?;
         tx.commit()?;
+        publish_projection(tid);
     }
     Ok(Execution {
         result,
@@ -658,6 +689,14 @@ fn end(
     )?;
     if changed != 1 {
         return Ok(());
+    }
+    let open_messages = tx.prepare(
+        "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
+         FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",
+    )?.query_map([rid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (tid, mid, text) in open_messages {
+        projection::update_assistant(tx, &tid, rid, &mid, &text, false, &at)?;
     }
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
     provider_turn::end(tx, rid, status, &at)?;

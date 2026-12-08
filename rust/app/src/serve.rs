@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod development;
+mod diagnostics;
 pub(crate) mod editors;
 mod keybindings;
 pub(crate) use keybindings::parse_lenient_json;
@@ -36,7 +37,7 @@ mod scheduled_tasks;
 mod shell;
 mod socket;
 mod thread_detail;
-mod usage;
+pub(crate) mod usage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OPERATE_SCOPE: &str = "orchestration:operate";

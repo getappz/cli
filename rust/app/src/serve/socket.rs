@@ -98,7 +98,7 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "environment:maintain" | "providers:manage" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" => OPERATE_SCOPE,
         _ => scope,
     };
     failure(id, json!({

@@ -11,6 +11,9 @@ fn main() {
     if args == ["acp"] {
         return fx_acp();
     }
+    if args.iter().any(|arg| arg == "--gemini-dir") {
+        return agy_acp(&args);
+    }
     if args.first().map(String::as_str) == Some("acp") {
         return acp(&args);
     }
@@ -384,6 +387,65 @@ fn fx_acp() {
             writeln!(log, "{answer}").unwrap();
             update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"exitCode":0,"stdout":"hi"}}"#);
             update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fx done"}}"#);
+            reply(r#"{"stopReason":"end_turn"}"#);
+        }
+    }
+}
+
+/// Antigravity's ACP agent (`agy acp --gemini-dir <profile> ...`): it logs its arguments, the
+/// environment it was given and every message to `acp-log` in its working directory, and plays
+/// one turn whose command line asks permission. `agy-version` in that folder names its version;
+/// with `agy-signed-out` there, authenticating prints a sign-in link and waits.
+fn agy_acp(args: &[String]) {
+    let mut log = fs::OpenOptions::new().create(true).append(true).open("acp-log").unwrap();
+    writeln!(log, "args {}", args.join(" ")).unwrap();
+    for key in ["GEMINI_HOME", "AGY_ACP_FORCE_FILE_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE", "GEMINI_API_KEY", "SSH_CONNECTION"] {
+        writeln!(log, "env {key}={}", env::var(key).unwrap_or_default()).unwrap();
+    }
+    writeln!(log, "env BROWSER set={}", env::var("BROWSER").is_ok_and(|b| b.contains("__T3_ANTIGRAVITY_AUTH_URL__"))).unwrap();
+    let settings = fs::read_to_string(std::path::Path::new(&args[2]).join("antigravity-acp/settings.json")).unwrap_or_default();
+    writeln!(log, "settings {}", settings.trim()).unwrap();
+    let version = fs::read_to_string("agy-version").unwrap_or_else(|_| "1.5.22".into());
+    let field = |line: &str, name: &str| {
+        let start = line.find(&format!("\"{name}\":"))? + name.len() + 3;
+        let rest = &line[start..];
+        Some(rest[..rest.find([',', '}'])?].to_owned())
+    };
+    let options = r#"[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-a","options":[{"value":"gemini-a","name":"Gemini A"},{"value":"gemini-b","name":"Gemini B"}]},{"id":"thinking_level","name":"Thinking","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"}]}]"#;
+    let mut lines = io::stdin().lock().lines();
+    while let Some(Ok(line)) = lines.next() {
+        writeln!(log, "{line}").unwrap();
+        let id = field(&line, "id").unwrap_or_default();
+        let reply = |result: &str| println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+        if line.contains(r#""method":"initialize""#) {
+            println!("agy log line before the reply");
+            reply(&format!(r#"{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"{}"}},"agentCapabilities":{{"sessionCapabilities":{{"resume":{{}}}}}}}}"#, version.trim()));
+        } else if line.contains(r#""method":"authenticate""#) {
+            if std::path::Path::new("agy-signed-out").exists() {
+                println!("Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/v2/auth");
+                // agy waits for the browser.
+                while let Some(Ok(next)) = lines.next() {
+                    writeln!(log, "{next}").unwrap();
+                }
+                return;
+            }
+            reply("{}");
+        } else if line.contains(r#""method":"session/new""#) {
+            reply(&format!(r#"{{"sessionId":"ag-session","configOptions":{options}}}"#));
+        } else if line.contains(r#""method":"session/resume""#) {
+            reply(&format!(r#"{{"configOptions":{options}}}"#));
+        } else if line.contains("set_config_option") || line.contains("session/set_mode") {
+            reply("{}");
+        } else if line.contains(r#""method":"session/prompt""#) {
+            let update = |update: &str| println!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag-session","update":{update}}}}}"#);
+            update(r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"goal","description":"Set a goal"}]}"#);
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy response"}}"#);
+            update(r#"{"sessionUpdate":"tool_call","toolCallId":"call-1","status":"pending","title":"Run","rawInput":{"CommandLine":"echo hi"}}"#);
+            println!(r#"{{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{{"sessionId":"ag-session","toolCall":{{"toolCallId":"call-1"}},"options":[{{"optionId":"yes","name":"Allow once","kind":"allow_once"}},{{"optionId":"no","name":"Deny","kind":"reject_once"}}]}}}}"#);
+            let Some(Ok(answer)) = lines.next() else { return };
+            writeln!(log, "{answer}").unwrap();
+            update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"combinedOutput":"hi","exitCode":0}}"#);
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy done"}}"#);
             reply(r#"{"stopReason":"end_turn"}"#);
         }
     }

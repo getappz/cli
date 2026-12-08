@@ -1,5 +1,7 @@
 use super::{Provider, json, provider_run, resolve, settings};
-use crate::provider_status::{self, ClaudeStatus, FxStatus, KiroStatus, Status};
+use crate::provider_status::{
+    self, AntigravityStatus, ClaudeStatus, FxStatus, KiroStatus, Status,
+};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -12,7 +14,7 @@ pub(super) fn load(dir: &Path, checked_at: &str) -> Vec<Value> {
         return Vec::new();
     };
     let claude = claude_models(chrono::Utc::now().timestamp_millis());
-    let mut providers = from_settings(&settings, &claude, checked_at);
+    let mut providers = from_settings(dir, &settings, &claude, checked_at);
     // An instance reports what its last probe found, and lists its models, once there is one.
     provider_status::overlay(dir, &mut providers);
     providers
@@ -83,6 +85,13 @@ pub(crate) fn claude_catalog() -> Vec<ClaudeModel> {
 pub(crate) fn custom_models(dir: &Path, instance: &str) -> Value {
     settings(dir)
         .map(|settings| settings["providerInstances"][instance]["config"]["customModels"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The instance's `config`.
+pub(crate) fn instance_config(dir: &Path, instance: &str) -> Value {
+    settings(dir)
+        .map(|settings| settings["providerInstances"][instance]["config"].clone())
         .unwrap_or(Value::Null)
 }
 
@@ -280,7 +289,9 @@ fn continuation_key(provider: Provider, instance: &str) -> Option<String> {
     let home = env::home_dir()?;
     Some(match provider {
         // Kiro keeps its sessions per instance (`kiro:instance:<id>`).
-        Provider::Kiro | Provider::Fx => format!("{}:instance:{instance}", provider.driver()),
+        Provider::Kiro | Provider::Fx | Provider::Antigravity => {
+            format!("{}:instance:{instance}", provider.driver())
+        }
         Provider::Codex => format!(
             "codex:home:{}",
             std::path::absolute(home.join(".codex")).ok()?.display()
@@ -309,7 +320,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
         .map_or_else(|| path.clone(), PathBuf::from)
 }
 
-fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
+fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
     // An instance is always listed, to say why it cannot run.
     listed(settings).into_iter().map(|(instance, provider, _, enabled)| {
         let kind = provider.driver();
@@ -318,6 +329,7 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
             Provider::Claude => "Claude",
             Provider::Kiro => "Kiro",
             Provider::Fx => "fx",
+            Provider::Antigravity => "Antigravity",
         };
         let item = &settings["providerInstances"][instance];
         let custom = &item["config"]["customModels"];
@@ -329,6 +341,8 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
             }
             Provider::Kiro => KiroStatus::pending(enabled).models(custom),
             Provider::Fx => FxStatus::pending(enabled).models(custom),
+            // Its status brings the models sessions reported.
+            Provider::Antigravity => Vec::new(),
         };
         let mut entry = json!({
             "instanceId":instance,"driver":kind,
@@ -343,8 +357,15 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
             Provider::Claude => ClaudeStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Kiro => KiroStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Fx => FxStatus::pending(enabled).fields(enabled, checked_at),
+            Provider::Antigravity => AntigravityStatus::pending().fields(
+                dir,
+                instance,
+                &item["config"],
+                enabled,
+                checked_at,
+            ),
         };
-        if matches!(provider, Provider::Kiro | Provider::Fx) {
+        if matches!(provider, Provider::Kiro | Provider::Fx | Provider::Antigravity) {
             // Neither has a plan mode or reports a context window; fx's status brings its runtime
             // modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
             entry["showInteractionModeToggle"] = false.into();
@@ -395,7 +416,7 @@ mod tests {
             "3 invalid":{"driver":"codex","config":{"binaryPath":exe}},
             "unsupported":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
         }});
-        let providers = from_settings(&settings, &[], "2026-12-07T00:00:00.000Z");
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-07T00:00:00.000Z");
         // An instance is listed disabled or not runnable, to say so.
         let ids: Vec<_> = providers
             .iter()
@@ -452,7 +473,7 @@ mod tests {
             "fxOff":{"driver":"fx","config":{"binaryPath":exe}},
             "fxArgs":{"driver":"fx","enabled":true,"config":{"binaryPath":exe,"launchArgs":"--x"}}
         }});
-        let providers = from_settings(&settings, &[], "2026-12-08T00:00:00.000Z");
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
         let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
         // Provider-specific options Rust cannot run keep an instance out of the list.
         assert_eq!(ids, ["claudeAgent", "codex", "fx", "fxOff"]);
@@ -471,6 +492,35 @@ mod tests {
         // fx is off unless enabled.
         assert_eq!(providers[3]["status"], "disabled");
         assert_eq!(providers[3]["message"], "fx is disabled in T3 Code settings.");
+    }
+
+    #[test]
+    fn antigravity_is_opt_in_and_keeps_out_keys_it_cannot_read() {
+        let settings = json!({"providerInstances":{
+            "ag":{"driver":"antigravity","enabled":true,
+                "config":{"authMethod":"oauth-business","gcpProject":"p","gcpLocation":"l"}},
+            "agOff":{"driver":"antigravity"},
+            "agKey":{"driver":"antigravity","enabled":true,
+                "config":{"authMethod":"gemini-api-key","apiKey":"literal"}},
+            "agSecret":{"driver":"antigravity","enabled":true,
+                "config":{"authMethod":"gemini-api-key","apiKey":crate::provider_status::ANTIGRAVITY_SECRET_REDACTED}},
+            "agOther":{"driver":"antigravity","enabled":true,"config":{"launchArgs":"--x"}}
+        }});
+        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
+        let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
+        // A key in the secret store, and options Rust cannot run, keep an instance out.
+        assert_eq!(ids, ["ag", "agKey", "agOff", "claudeAgent", "codex"]);
+        let ag = &providers[0];
+        assert_eq!(ag["driver"], "antigravity");
+        assert_eq!(ag["displayName"], "Antigravity");
+        assert_eq!(ag["status"], "warning");
+        assert_eq!(ag["message"], "Checking Antigravity availability.");
+        assert_eq!(ag["auth"], json!({"status":"unknown","type":"oauth-business"}));
+        assert_eq!(ag["supportedRuntimeModes"], json!(["approval-required", "auto-accept-edits", "full-access"]));
+        assert_eq!(ag["models"], json!([]));
+        assert_eq!(ag["continuation"]["groupKey"], "antigravity:instance:ag");
+        assert_eq!(providers[2]["status"], "disabled");
+        assert_eq!(providers[2]["message"], "Antigravity is disabled in T3 Code settings.");
     }
 
     #[test]

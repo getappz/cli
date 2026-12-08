@@ -21,6 +21,10 @@ use std::{
 const MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
 /// The JSON-RPC error for a method the client does not offer.
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
+/// The notification a forwarded line of the agent's output arrives as.
+pub(crate) const OUTPUT: &str = "_t3/output";
+/// The notification a forwarded line of the agent's standard error arrives as.
+pub(crate) const ERROR_OUTPUT: &str = "_t3/stderr";
 
 /// `initialize`'s parameters as Node's ACP client sends them: protocol version 2 with the
 /// version 1 names alongside, and no file system or terminal for the agent.
@@ -37,6 +41,26 @@ pub(crate) fn initialize_params(client: &str) -> Value {
         "info":info,
         "clientInfo":info,
     })
+}
+
+/// One line the agent wrote, at most [`MESSAGE_LIMIT`] long; none once its stream ends or a line
+/// is longer.
+fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    match reader
+        .take(MESSAGE_LIMIT as u64 + 1)
+        .read_until(b'\n', &mut line)
+    {
+        Ok(0) | Err(_) => None,
+        Ok(_) if line.len() > MESSAGE_LIMIT => None,
+        Ok(_) => Some(line),
+    }
+}
+
+/// A forwarded line as the notification `method`.
+fn output_line(method: &str, line: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(line);
+    json!({"jsonrpc":"2.0","method":method,"params":{"line":text.trim_end_matches(['\r', '\n'])}})
 }
 
 /// Why a request got no answer.
@@ -76,6 +100,13 @@ pub(crate) struct Connection {
 impl Connection {
     /// Starts `command` with piped streams. The agent's standard error is read and dropped.
     pub(crate) fn start(command: &mut Command) -> io::Result<Self> {
+        Self::start_with(command, false)
+    }
+
+    /// [`Self::start`]; with `forward_output`, each line of the agent's output that is not a
+    /// JSON-RPC message, and each line of its standard error, reaches the handler as an
+    /// [`OUTPUT`] or [`ERROR_OUTPUT`] notification whose `line` is the text.
+    pub(crate) fn start_with(command: &mut Command, forward_output: bool) -> io::Result<Self> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -87,25 +118,32 @@ impl Connection {
         else {
             return Err(io::Error::other("ACP agent streams unavailable"));
         };
-        // fire-and-forget: ends when the agent closes its standard error.
-        thread::spawn(move || io::copy(&mut stderr, &mut io::sink()));
         let (send, messages) = mpsc::channel();
+        if forward_output {
+            let send = send.clone();
+            // fire-and-forget: ends when the agent closes its standard error.
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                while let Some(line) = read_line(&mut reader) {
+                    if send.send(output_line(ERROR_OUTPUT, &line)).is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            // fire-and-forget: ends when the agent closes its standard error.
+            thread::spawn(move || io::copy(&mut stderr, &mut io::sink()));
+        }
         // fire-and-forget: ends when the agent closes its output or the connection is dropped.
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = Vec::new();
-                match (&mut reader)
-                    .take(MESSAGE_LIMIT as u64 + 1)
-                    .read_until(b'\n', &mut line)
-                {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if line.len() > MESSAGE_LIMIT => break,
-                    Ok(_) => {}
-                }
-                // Anything that is not a JSON-RPC object, such as a log line, is skipped.
-                let Ok(message @ Value::Object(_)) = serde_json::from_slice(&line) else {
-                    continue;
+            while let Some(line) = read_line(&mut reader) {
+                // Anything that is not a JSON-RPC object, such as a log line, is skipped unless
+                // the caller asked for it.
+                let message = match serde_json::from_slice(&line) {
+                    Ok(message @ Value::Object(_)) => message,
+                    _ if forward_output => output_line(OUTPUT, &line),
+                    _ => continue,
                 };
                 if send.send(message).is_err() {
                     break;

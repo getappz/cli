@@ -1347,16 +1347,20 @@ try {
         types: Object.fromEntries(
           Object.entries(span).map(([field, value]) => [field, kind(value)]),
         ),
-        // The port differs per server.
+        // The port differs per server. Node adds `memory.heap_growth_bytes` only when a span grew
+        // the V8 heap by 8 MB or more: a reading of its own heap that varies by run and that
+        // Rust, without that heap, has nothing to report.
         attributes: Object.fromEntries(
-          Object.entries(span.attributes).map(([field, value]) => [
-            field,
-            value === port
-              ? "<port>"
-              : typeof value === "string"
-                ? value.replaceAll(`:${port}`, ":<port>")
-                : value,
-          ]),
+          Object.entries(span.attributes)
+            .filter(([field]) => field !== "memory.heap_growth_bytes")
+            .map(([field, value]) => [
+              field,
+              value === port
+                ? "<port>"
+                : typeof value === "string"
+                  ? value.replaceAll(`:${port}`, ":<port>")
+                  : value,
+            ]),
         ),
         linkKeys: span.links.map((link) => Object.keys(link)),
         exit: span.exit,

@@ -19,6 +19,7 @@ mod mcp_client;
 mod mcp_server;
 mod migrations;
 mod orchestration_replay;
+mod observability;
 mod ownership;
 mod peer_names;
 mod policy_cli;

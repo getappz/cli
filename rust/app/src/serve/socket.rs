@@ -33,6 +33,7 @@ pub(super) async fn upgrade(
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
+    let connection = request.extensions().get::<Handoff>().cloned();
     let headers = request.headers();
     if request.method() != Method::GET
         || !same_origin(headers, &authority.origin)
@@ -64,11 +65,15 @@ pub(super) async fn upgrade(
     const MAX_PAYLOAD: usize = 100 * 1024 * 1024;
     // Counted before the client learns it is connected; a failed upgrade drops it.
     let open = authority.open_socket(&sid);
+    // The `GET /ws` span lasts as long as the connection; a refused upgrade leaves it to `handle`.
+    let span = connection.map_or_else(Span::none, |span| span.take());
     ws.max_message_size(MAX_PAYLOAD)
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
             let _open = open;
-            process(authority, config, lifecycle, sid, socket).await
+            process(authority, config, lifecycle, sid, socket, &span).await;
+            span.set_attribute("http.response.status_code", 101);
+            span.finish(Exit::Success);
         })
 }
 
@@ -223,6 +228,8 @@ struct Pending {
     /// The task's value is the whole reply frame rather than the success value.
     framed: bool,
     task: tokio::task::JoinHandle<Option<Value>>,
+    /// Ends when the task answers, or as interrupted if the call is dropped first.
+    span: Span,
 }
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -241,6 +248,7 @@ async fn process(
     lifecycle: Arc<Value>,
     sid: String,
     mut socket: WebSocket,
+    connection: &Span,
 ) {
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
@@ -263,6 +271,7 @@ async fn process(
                         Some(frame) if active.framed => frame,
                         value => exit(&active.id, value),
                     };
+                    active.span.finish(observability::reply_exit(&reply));
                     if socket.send(reply_frame(reply)).await.is_err(){break}
                 }
                 continue;
@@ -284,6 +293,8 @@ async fn process(
         let Ok(input) = serde_json::from_str::<Value>(&body) else {
             break;
         };
+        // The span of the RPC call this pass of the loop answers.
+        let mut rpc = Span::none();
         let output = match input["_tag"].as_str() {
             Some("Ping") => json!({"_tag":"Pong"}),
             Some("Interrupt") => {
@@ -329,6 +340,9 @@ async fn process(
                 {
                     break;
                 }
+                if let Some(method) = input["tag"].as_str() {
+                    rpc = observability::rpc_span(method, connection);
+                }
                 if input["tag"] == "server.listTextGeneratorModels"
                     && pending.is_none()
                     && let Ok(permit) = MODEL_REQUESTS.try_acquire()
@@ -352,6 +366,7 @@ async fn process(
                         canceled,
                         framed: false,
                         task,
+                        span: std::mem::take(&mut rpc),
                     });
                     continue;
                 }
@@ -373,6 +388,7 @@ async fn process(
                         canceled,
                         framed: true,
                         task,
+                        span: std::mem::take(&mut rpc),
                     });
                     continue;
                 }
@@ -383,6 +399,7 @@ async fn process(
                             if let Some(frame) = initial {
                                 frame
                             } else {
+                                rpc.finish(Exit::Success);
                                 continue;
                             }
                         }
@@ -390,6 +407,8 @@ async fn process(
                     }
                 } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe")) {
                     if streams.start(id, &input) {
+                        // A subscription runs on after this; its span records the request.
+                        rpc.finish(Exit::Success);
                         continue;
                     }
                     exit(id, None)
@@ -620,6 +639,7 @@ async fn process(
             }
             _ => break,
         };
+        rpc.finish(observability::reply_exit(&output));
         if socket.send(reply_frame(output)).await.is_err() {
             break;
         }

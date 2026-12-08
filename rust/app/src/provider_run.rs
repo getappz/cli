@@ -473,6 +473,34 @@ impl Transcript {
 }
 pub(crate) fn run(
     turn: &Turn,
+    active: impl FnMut() -> bool,
+    emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    use crate::observability::{Exit, Kind, Level, Span};
+    let (name, driver) = match turn.provider {
+        Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
+        Provider::Claude => ("ClaudeAdapterV2.startTurn", "claudeAgent"),
+    };
+    let span = Span::start(
+        name,
+        Kind::Internal,
+        json!({"provider.driver": driver, "provider.model": turn.model, "provider.runtimeMode": turn.runtime_mode}),
+        None,
+    );
+    let result = run_turn(turn, active, emit);
+    match &result {
+        Ok(_) => span.finish(Exit::Success),
+        Err(error) if error == CANCELED => span.finish(Exit::Interrupted(error.clone())),
+        Err(error) => {
+            span.log(Level::Error, "Provider turn failed", json!({"error": error}));
+            span.finish(Exit::Failure(error.clone()));
+        }
+    }
+    result
+}
+const CANCELED: &str = "Provider turn canceled";
+fn run_turn(
+    turn: &Turn,
     mut active: impl FnMut() -> bool,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {

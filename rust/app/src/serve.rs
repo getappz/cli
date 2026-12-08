@@ -19,6 +19,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
+use crate::observability::{self, Exit, Handoff, Kind, Span};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
@@ -253,7 +254,75 @@ fn same_origin(headers: &HeaderMap, origin: &str) -> bool {
         })
 }
 
-async fn handle(State(state): State<Shared>, request: Request) -> Response {
+/// The requests that get a `GET`/`POST` span, as Node's native HTTP layer traces them.
+fn traced_http(method: &Method, path: &str) -> bool {
+    (method == Method::GET && path == "/ws")
+        || (method == Method::POST && path.starts_with("/api/auth/websocket-ticket"))
+}
+
+/// The attributes Node's HTTP server puts on a request span. Credentials in the query are
+/// redacted by the trace sink.
+fn http_attributes(request: &Request) -> Value {
+    let uri = request.uri();
+    let header = |name| request.headers().get(name).and_then(|value| value.to_str().ok());
+    let host = header(header::HOST).unwrap_or_default();
+    let (address, port) = match host.rsplit_once(':') {
+        Some((address, port)) if port.parse::<u16>().is_ok() && !address.ends_with(':') => {
+            (address, port.parse::<u16>().ok())
+        }
+        _ => (host, None),
+    };
+    let address = address.trim_start_matches('[').trim_end_matches(']');
+    let path = uri.path();
+    let mut attributes = json!({
+        "http.request.method": request.method().as_str(),
+        "http.route": if path.starts_with("/api/auth/websocket-ticket/") {
+            "/api/auth/websocket-ticket/:use"
+        } else {
+            path
+        },
+        "server.address": address,
+        "url.full": format!("http://{host}{}", uri.path_and_query().map_or(path, |p| p.as_str())),
+        "url.path": path,
+        "url.scheme": "http",
+    });
+    let extra = attributes.as_object_mut().unwrap();
+    // Missing when the router runs without connect info.
+    if let Some(peer) = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        extra.insert("client.address".into(), peer.0.ip().to_string().into());
+    }
+    if let Some(port) = port {
+        extra.insert("server.port".into(), port.into());
+    }
+    if let Some(query) = uri.query() {
+        extra.insert("url.query".into(), query.into());
+    }
+    if let Some(agent) = header(header::USER_AGENT) {
+        extra.insert("user_agent.original".into(), agent.into());
+    }
+    attributes
+}
+
+async fn handle(state: State<Shared>, mut request: Request) -> Response {
+    if !observability::enabled() || !traced_http(request.method(), request.uri().path()) {
+        return route(state, request).await;
+    }
+    // An accepted WebSocket takes the span from here and ends it with the connection.
+    let span = Handoff::new(Span::start(
+        request.method().as_str(),
+        Kind::Server,
+        http_attributes(&request),
+        None,
+    ));
+    request.extensions_mut().insert(span.clone());
+    let response = route(state, request).await;
+    let span = span.take();
+    span.set_attribute("http.response.status_code", response.status().as_u16());
+    span.finish(Exit::Success);
+    response
+}
+
+async fn route(State(state): State<Shared>, request: Request) -> Response {
     let Some(ready) = state.get() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -799,6 +868,7 @@ pub(crate) async fn shutdown() {
 async fn run(config: Config) -> Result<()> {
     let dir = config.state_dir;
     let _ownership = ownership(&dir)?;
+    observability::init(&dir);
     let trial = trial::Trial::open(&dir).await?;
     if trial.is_none()
         && dir.file_name().is_some_and(|name| name == "userdata")
@@ -864,7 +934,7 @@ async fn run(config: Config) -> Result<()> {
             };
             let _ = accepted.send(());
         }
-        axum::serve(listener, app)
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .with_graceful_shutdown(stopping)
             .await
     });
@@ -1049,6 +1119,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
     let result = config(args, root)
         .and_then(|config| tokio::runtime::Runtime::new()?.block_on(run_with_owner(config)));
+    observability::shutdown();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

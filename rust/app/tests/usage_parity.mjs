@@ -29,6 +29,7 @@ const scenarios = [
   "editors",
   "provider-status",
   "provider-status-endpoint",
+  "trace-format",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -610,6 +611,8 @@ try {
     T3CODE_TELEMETRY_ENABLED: "false",
     RUST_ANYTHING_FALLBACK_LOG: fallback,
     NODE_DISABLE_COMPILE_CACHE: "1",
+    // Both servers write their trace file within a tenth of a second.
+    T3CODE_TRACE_BATCH_WINDOW_MS: "100",
   };
   for (const key of Object.keys(env)) {
     if (key.startsWith("T3CODE_RUST_")) delete env[key];
@@ -986,6 +989,91 @@ try {
         });
     }
     exit = { _tag: "Success", value: { providers, spawns } };
+  } else if (scenario === "trace-format") {
+    for (const tag of ["server.getConfig", "server.refreshProviders"]) {
+      const reply = await rpc(tag, {});
+      NodeAssert.default.equal(reply._tag, "Success", JSON.stringify(reply));
+    }
+    // The `GET /ws` span ends, and is written, when its connection closes.
+    const closed = NodeEvents.once(socket, "close", { signal: AbortSignal.timeout(5_000) });
+    socket.close();
+    await closed;
+    const tracePath = NodePath.join(userdata, "logs", "server.trace.ndjson");
+    const spanKey = (span) =>
+      ["GET", "POST"].includes(span.name)
+        ? `${span.name} ${span.attributes["url.path"]}`
+        : span.name;
+    // The spans both servers write for what this scenario does.
+    const shared = [
+      "GET /ws",
+      "POST /api/auth/websocket-ticket/rpc",
+      "ws.rpc.server.getConfig",
+      "ws.rpc.server.refreshProviders",
+    ];
+    let spans = {};
+    for (const end = Date.now() + 15_000; ; await NodeTimersPromises.setTimeout(100)) {
+      const text = await NodeFSP.readFile(tracePath, "utf8").catch(() => "");
+      spans = {};
+      for (const line of text.split(NL).filter(Boolean)) {
+        const span = JSON.parse(line);
+        if (shared.includes(spanKey(span))) spans[spanKey(span)] = span;
+      }
+      if (shared.every((key) => spans[key])) break;
+      NodeAssert.default.ok(
+        Date.now() < end,
+        `trace file lacks ${shared.filter((key) => !spans[key])}: ${text.slice(0, 2000)}`,
+      );
+    }
+    const kind = (value) =>
+      value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    const nanos = (value) => BigInt(value);
+    const connection = spans["GET /ws"];
+    const shapes = {};
+    for (const [key, span] of Object.entries(spans)) {
+      // Ids, times and durations differ by nature: check their form, then compare the rest.
+      NodeAssert.default.match(span.traceId, /^[0-9a-f]{32}$/, key);
+      NodeAssert.default.match(span.spanId, /^[0-9a-f]{16}$/, key);
+      NodeAssert.default.match(span.startTimeUnixNano, /^[0-9]+$/, key);
+      NodeAssert.default.match(span.endTimeUnixNano, /^[0-9]+$/, key);
+      NodeAssert.default.ok(nanos(span.endTimeUnixNano) >= nanos(span.startTimeUnixNano), key);
+      NodeAssert.default.ok(
+        Math.abs(
+          span.durationMs -
+            Number(nanos(span.endTimeUnixNano) - nanos(span.startTimeUnixNano)) / 1e6,
+        ) < 0.01,
+        key,
+      );
+      if (key.startsWith("ws.rpc.")) {
+        // An RPC call is a root span of its own, linked to the connection it came in on.
+        NodeAssert.default.equal(span.parentSpanId, undefined, key);
+        NodeAssert.default.deepEqual(
+          span.links,
+          [{ traceId: connection.traceId, spanId: connection.spanId, attributes: {} }],
+          key,
+        );
+      }
+      shapes[key] = {
+        keys: Object.keys(span),
+        types: Object.fromEntries(
+          Object.entries(span).map(([field, value]) => [field, kind(value)]),
+        ),
+        // The port differs per server.
+        attributes: Object.fromEntries(
+          Object.entries(span.attributes).map(([field, value]) => [
+            field,
+            value === port
+              ? "<port>"
+              : typeof value === "string"
+                ? value.replaceAll(`:${port}`, ":<port>")
+                : value,
+          ]),
+        ),
+        linkKeys: span.links.map((link) => Object.keys(link)),
+        exit: span.exit,
+        kind: span.kind,
+      };
+    }
+    exit = { _tag: "Success", value: { shapes } };
   } else if (scenario === "providers") {
     const config = await rpc("server.getConfig", {});
     NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));

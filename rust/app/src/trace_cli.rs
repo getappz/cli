@@ -331,9 +331,6 @@ fn duration(value: &str) -> Option<i128> {
 }
 
 fn trace_path(base: Option<OsString>) -> PathBuf {
-    if let Some(path) = std::env::var_os("T3CODE_TRACE_FILE") {
-        return path.into();
-    }
     let home = std::env::home_dir().unwrap_or_default();
     let base = base.or_else(|| std::env::var_os("T3CODE_HOME"));
     let base = match base.as_deref().and_then(OsStr::to_str).map(str::trim) {
@@ -353,10 +350,7 @@ fn trace_path(base: Option<OsString>) -> PathBuf {
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
-        .join("userdata")
-        .join("logs")
-        .join("server.trace.ndjson")
+    crate::observability::server_trace_path(&normalized.join("userdata"))
 }
 
 fn read_file(path: &Path, report: &mut Report, cutoff: Option<i128>) -> io::Result<bool> {

@@ -22,8 +22,8 @@ pub(super) fn base(
         "providers": if providers_enabled { crate::provider_jobs::catalog(dir, &server_time()) } else { Vec::new() },
         "availableEditors": [],
         "observability": {
-            "logsDirectoryPath": dir.join("logs"),
-            "localTracingEnabled": false,
+            "logsDirectoryPath": crate::observability::logs_dir(dir),
+            "localTracingEnabled": crate::observability::enabled(),
             "otlpTracesEnabled": false,
             "otlpMetricsEnabled": false,
             "otlpLogsEnabled": false,

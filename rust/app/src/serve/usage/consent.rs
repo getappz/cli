@@ -23,10 +23,9 @@ pub(in crate::serve) fn client_instances(saved: &Value) -> Value {
 pub(in crate::serve) fn client_providers(
     dir: &Path,
     saved: &Value,
-    settings: &Value,
     diagnostics: bool,
 ) -> Value {
-    let providers: Vec<_> = settings["providerInstances"]
+    let providers: Vec<_> = client_instances(saved)
         .as_object()
         .into_iter()
         .flatten()
@@ -128,7 +127,7 @@ mod tests {
                 .is_empty()
         );
         for diagnostics in [false, true] {
-            let providers = client_providers(dir.path(), &saved, &settings, diagnostics);
+            let providers = client_providers(dir.path(), &saved, diagnostics);
             assert_eq!(providers, json!([]));
         }
     }

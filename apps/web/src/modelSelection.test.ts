@@ -24,6 +24,7 @@ import {
   providerInstanceEntriesFor,
 } from "./providerInstances";
 import {
+  AUTO_MODEL_SLUG,
   defaultModelSelectionsAreMixed,
   getAppModelOptionsForInstance,
   getCustomModelOptionsByInstance,
@@ -31,6 +32,7 @@ import {
   resolveAppModelSelectionForInstance,
   resolveAppModelSelectionState,
   resolveEffectiveDefaultModelSelection,
+  withAutoModelOption,
 } from "./modelSelection";
 
 function provider(input: {
@@ -1567,5 +1569,64 @@ describe("composer fallback to another instance of the same driver", () => {
 
     expect(selectedInstanceId).toBe(ProviderInstanceId.make("codex"));
     expect(state.modelOptions?.[selectedInstanceId]).toBeUndefined();
+  });
+
+  it("adds Auto mode to supported composer model choices and preserves it across selection resolution", () => {
+    const codexId = ProviderInstanceId.make("codex");
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const geminiId = ProviderInstanceId.make("gemini");
+    const supportedProviders: ReadonlyArray<ServerProvider> = [
+      provider({ provider: codex, instanceId: codexId, models: ["gpt-6-astra"] }),
+      provider({ provider: claude, instanceId: claudeId, models: ["sonnet"] }),
+      provider({
+        provider: ProviderDriverKind.make("gemini"),
+        instanceId: geminiId,
+        models: ["gemini-2.5-pro"],
+      }),
+    ];
+
+    const codexEntry = deriveProviderInstanceEntries(supportedProviders).find(
+      (entry) => entry.instanceId === codexId,
+    )!;
+    const codexOptions = withAutoModelOption(
+      getAppModelOptionsForInstance(DEFAULT_UNIFIED_SETTINGS, codexEntry),
+      codexEntry.driverKind,
+    );
+    expect(codexOptions[0]).toMatchObject({
+      slug: AUTO_MODEL_SLUG,
+      name: "Auto",
+      shortName: "Auto",
+    });
+
+    const geminiOptions = withAutoModelOption(
+      [{ slug: "gemini-2.5-pro", name: "Gemini 2.5 Pro", isCustom: false }],
+      ProviderDriverKind.make("gemini"),
+    );
+    expect(geminiOptions.some((option) => option.slug === AUTO_MODEL_SLUG)).toBe(false);
+
+    expect(
+      resolveAppModelSelectionForInstance(
+        codexId,
+        DEFAULT_UNIFIED_SETTINGS,
+        supportedProviders,
+        AUTO_MODEL_SLUG,
+      ),
+    ).toBe(AUTO_MODEL_SLUG);
+    expect(
+      resolveAppModelSelectionForInstance(
+        claudeId,
+        DEFAULT_UNIFIED_SETTINGS,
+        supportedProviders,
+        AUTO_MODEL_SLUG,
+      ),
+    ).toBe(AUTO_MODEL_SLUG);
+    expect(
+      resolveAppModelSelectionForInstance(
+        geminiId,
+        DEFAULT_UNIFIED_SETTINGS,
+        supportedProviders,
+        AUTO_MODEL_SLUG,
+      ),
+    ).toBe("gemini-2.5-pro");
   });
 });

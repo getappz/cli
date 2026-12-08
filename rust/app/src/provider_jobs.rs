@@ -831,14 +831,17 @@ fn prepare_submission(
             .unwrap_or_else(|| json!({"instanceId":"codex","model":"gpt-6-astra"}));
         let instance = sel["instanceId"]
             .as_str()
-            .ok_or("Missing provider instance")?;
-        let (mut provider, _) = driver(&settings, instance)?;
+            .ok_or("Missing provider instance")?
+            .to_owned();
+        let (mut provider, _) = driver(&settings, &instance)?;
         if args["modelSelection"].is_null() && !args["routingTier"].is_null() {
             let tier: Tier = serde_json::from_value(args["routingTier"].clone())
                 .map_err(|_| "Invalid routing tier")?;
-            if let Some(routed) = tier.selection(provider, instance) {
+            if let Some(routed) = tier.selection(provider, &instance) {
                 sel = routed;
             }
+        } else {
+            resolve_auto_selection(&mut sel, provider, &instance, prompt, args["design"] == true);
         }
         if !valid_launch_model(&sel) || model_options(&sel).is_err() {
             return Err("Invalid or unsupported model selection".into());
@@ -879,12 +882,12 @@ fn prepare_submission(
         ).optional()? {
             selection = serde_json::from_str::<Value>(&queued_model)?;
         }
-        let (provider, _) = driver(
-            &settings,
-            selection["instanceId"]
-                .as_str()
-                .ok_or("Invalid saved model selection")?,
-        )?;
+        let instance = selection["instanceId"]
+            .as_str()
+            .ok_or("Invalid saved model selection")?
+            .to_owned();
+        let (provider, _) = driver(&settings, &instance)?;
+        resolve_auto_selection(&mut selection, provider, &instance, prompt, args["design"] == true);
         (
             target.to_owned(),
             project,
@@ -908,6 +911,22 @@ fn prepare_submission(
         thread, project, title, selection, mode, provider, prompt: prompt.map(str::to_owned),
         active, request_key,
     }))
+}
+
+fn resolve_auto_selection(
+    selection: &mut Value,
+    provider: Provider,
+    instance: &str,
+    prompt: Option<&str>,
+    design: bool,
+) {
+    // An attachment-only turn has no prompt: route it on empty text rather than sending "auto".
+    if selection["model"].as_str() == Some("auto")
+        && let Some(routed) = crate::model_router::route(prompt.unwrap_or(""), design, false)
+            .selection(provider, instance)
+    {
+        *selection = routed;
+    }
 }
 
 fn valid_launch_model(selection: &Value) -> bool {
@@ -1037,4 +1056,52 @@ fn submit_tx(
         save_receipt(tx, &key, receipt_input, &out)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_auto_selection_routes_prompt_when_model_is_auto() {
+        let mut selection = json!({"instanceId":"codex","model":"auto"});
+        resolve_auto_selection(
+            &mut selection,
+            Provider::Codex,
+            "codex",
+            Some("Summarize this note"),
+            false,
+        );
+        assert_eq!(
+            selection,
+            json!({"instanceId":"codex","model":"gpt-6-luna","options":[{"id":"reasoningEffort","value":"low"}]})
+        );
+
+        let mut design_selection = json!({"instanceId":"claudeAgent","model":"auto"});
+        resolve_auto_selection(
+            &mut design_selection,
+            Provider::Claude,
+            "claudeAgent",
+            Some("Sketch a layout"),
+            true,
+        );
+        assert_eq!(
+            design_selection,
+            json!({"instanceId":"claudeAgent","model":"opus","options":[{"id":"effort","value":"high"}]})
+        );
+
+        let mut explicit = json!({"instanceId":"codex","model":"gpt-6.1-sol"});
+        resolve_auto_selection(
+            &mut explicit,
+            Provider::Codex,
+            "codex",
+            Some("Summarize this note"),
+            false,
+        );
+        assert_eq!(explicit, json!({"instanceId":"codex","model":"gpt-6.1-sol"}));
+
+        let mut no_prompt = json!({"instanceId":"codex","model":"auto"});
+        resolve_auto_selection(&mut no_prompt, Provider::Codex, "codex", None, false);
+        assert_ne!(no_prompt["model"], "auto");
+    }
 }

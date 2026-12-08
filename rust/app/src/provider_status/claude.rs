@@ -622,7 +622,7 @@ fn dedupe(commands: Vec<Value>) -> Vec<Value> {
 }
 
 /// `parseGenericCliVersion`: the first `1.2.3`, with an optional `v` before it.
-fn cli_version(output: &str) -> Option<String> {
+pub(super) fn cli_version(output: &str) -> Option<String> {
     static VERSION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?-u:\b)v?([0-9]+\.[0-9]+\.[0-9]+)(?-u:\b)").unwrap());
     VERSION.captures(output).map(|found| found[1].to_owned())
@@ -707,7 +707,7 @@ fn configure(command: &mut Command, entrypoint: Option<&str>) {
 }
 
 /// A reader that hands over what `pipe` holds once it closes.
-fn drain(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+pub(super) fn drain(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     let (send, receive) = mpsc::channel();
     // fire-and-forget: ends when the pipe closes, as the program exits or is killed.
     thread::spawn(move || {

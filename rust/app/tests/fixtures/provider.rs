@@ -8,6 +8,9 @@ use std::{
 const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("acp") {
+        return acp(&args);
+    }
     if args == ["app-server"] {
         if let Ok(mode) = fs::read_to_string("codex-app-server-fixture") {
             for line in io::stdin().lock().lines() {
@@ -284,4 +287,41 @@ fn main() {
         );
     }
     io::stdout().flush().unwrap();
+}
+
+/// A Kiro ACP agent: it logs its arguments and every message to `acp-log` in its working
+/// directory and plays one turn, asking permission for its command.
+fn acp(args: &[String]) {
+    let mut log = fs::OpenOptions::new().create(true).append(true).open("acp-log").unwrap();
+    writeln!(log, "args {}", args.join(" ")).unwrap();
+    let field = |line: &str, name: &str| {
+        let start = line.find(&format!("\"{name}\":"))? + name.len() + 3;
+        let rest = &line[start..];
+        Some(rest[..rest.find([',', '}'])?].to_owned())
+    };
+    let mut lines = io::stdin().lock().lines();
+    while let Some(Ok(line)) = lines.next() {
+        writeln!(log, "{line}").unwrap();
+        let id = field(&line, "id").unwrap_or_default();
+        let reply = |result: &str| println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+        if line.contains(r#""method":"initialize""#) {
+            reply(r#"{"protocolVersion":1,"agentCapabilities":{}}"#);
+        } else if line.contains(r#""method":"session/new""#) {
+            reply(r#"{"sessionId":"kiro-session","configOptions":[{"id":"model","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"fixture-model","name":"F"}]},{"id":"autopilot","type":"select","currentValue":"off","options":[{"value":"on","name":"On"},{"value":"off","name":"Off"}]}]}"#);
+        } else if line.contains(r#""method":"session/load""#) || line.contains("set_config_option") {
+            reply("{}");
+        } else if line.contains(r#""method":"session/prompt""#) {
+            let update = |update: &str| println!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"kiro-session","update":{update}}}}}"#);
+            update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}"#);
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Kiro "}}"#);
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"response"}}"#);
+            update(r#"{"sessionUpdate":"tool_call","toolCallId":"call-1","kind":"execute","status":"pending","title":"echo","rawInput":{"command":"echo hi"}}"#);
+            println!(r#"{{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{{"sessionId":"kiro-session","toolCall":{{"toolCallId":"call-1"}},"options":[{{"optionId":"yes","name":"Allow once","kind":"allow_once"}},{{"optionId":"no","name":"Deny","kind":"reject_once"}}]}}}}"#);
+            let Some(Ok(answer)) = lines.next() else { return };
+            writeln!(log, "{answer}").unwrap();
+            update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"exitCode":0,"stdout":"hi"}}"#);
+            update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Kiro done"}}"#);
+            reply(r#"{"stopReason":"end_turn"}"#);
+        }
+    }
 }

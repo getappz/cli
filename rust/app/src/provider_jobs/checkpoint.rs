@@ -451,6 +451,11 @@ fn rewind_conversation(
                 provider_run::rewind_codex(&executable, workspace, &session, &cursor)?;
                 return Ok(true);
             }
+            // Node replaces a Kiro session on rollback (`startReplacementAcpRuntime`): the next
+            // turn starts a new one.
+            Provider::Kiro => {
+                tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
+            }
             Provider::Claude => {
                 // Claude retains the transcript and opens a new branch on the next same-session resume.
                 tx.execute(

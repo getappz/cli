@@ -613,15 +613,16 @@ async fn process(
                     let payload = input["payload"].clone();
                     tokio::task::spawn_blocking(move || {
                         let consent = super::usage::is_consent_request(&payload);
-                        let scope = if consent { "providers:manage" } else { "settings:write" };
-                        let authorized = || a.has_scope(&session, scope);
-                        if !authorized() { return scope_denied(&request_id, scope); }
+                        let scopes = rpc_config::write_scopes(&payload);
+                        let missing_scope = || scopes.iter().copied().find(|scope| !a.has_scope(&session, scope));
+                        let authorized = || missing_scope().is_none();
+                        if let Some(scope) = missing_scope() { return scope_denied(&request_id, scope); }
                         let result = if consent {
                             super::usage::save_consent(a.dir(), &payload["providerInstanceMutation"], authorized)
                         } else {
                             rpc_config::save_settings(a.dir(), &payload, authorized)
                         };
-                        if !authorized() { return scope_denied(&request_id, scope); }
+                        if let Some(scope) = missing_scope() { return scope_denied(&request_id, scope); }
                         // As in getConfig, the reply carries the custom models of the catalog.
                         let state = |settings| json!({"settings":settings,"providers":[]});
                         match result {
@@ -656,7 +657,7 @@ async fn process(
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
-                } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
+                } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.getSettings" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let base = config.clone();
@@ -665,6 +666,7 @@ async fn process(
                         if !a.has_scope(&session, READ_SCOPE) { return Ok(None); }
                         let value = match tag.as_str() {
                             "server.probe" => json!({"serverTime":rpc_config::server_time()}),
+                            "server.getSettings" => rpc_config::get_settings(a.dir()),
                             "orchestration.getArchivedShellSnapshot" => shell::snapshot(a.dir(), true).map_err(|_| ())?,
                             _ => {
                                 let mut state = rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"));

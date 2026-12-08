@@ -345,6 +345,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
             "--scope",
             "settings:write",
             "--scope",
+            "orchestration:operate",
+            "--scope",
             "environment:maintain",
             "--base-dir",
         ])
@@ -390,7 +392,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     );
     assert_eq!(
         session["permissions"],
-        serde_json::json!(["orchestration:read", "settings:write", "environment:maintain"])
+        serde_json::json!([
+            "orchestration:read",
+            "settings:write",
+            "orchestration:operate",
+            "environment:maintain"
+        ])
     );
     let ticket = |aud: &str| {
         let (status, _, body) = auth_request(
@@ -557,6 +564,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     ws.send(settings_patch("settings-save", serde_json::json!({
         "defaultModelSelection":default_model,
         "addProjectBaseDirectory":"  ~/workspace  ",
+        "ghqCloneLayout":true,
         "newWorktreesStartFromOrigin":false,
         "worktreeSubmodules":"top-level",
         "branchNamingMode":"static",
@@ -587,6 +595,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         "branchNamePrefix":"project", "defaultProjectScripts":[], "defaultModelSelection":default_model
     }));
     assert_eq!(on_disk["addProjectBaseDirectory"], "~/workspace");
+    assert_eq!(saved["exit"]["value"]["ghqCloneLayout"], true);
+    assert_eq!(on_disk["ghqCloneLayout"], true);
     assert_eq!(on_disk["branchNamePrefix"], "topic");
     assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["branchNamePrefix"], "project");
     assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["defaultModelSelection"], default_model);
@@ -600,6 +610,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(update["requestId"], 98);
     assert_eq!(update["values"][0]["config"]["settings"]["defaultModelSelection"], default_model);
     assert_eq!(update["values"][0]["config"]["settings"]["addProjectBaseDirectory"], "~/workspace");
+    assert_eq!(update["values"][0]["config"]["settings"]["ghqCloneLayout"], true);
     assert_eq!(update["values"][0]["config"]["settings"]["branchNamePrefix"], "topic");
     assert_eq!(update["values"][0]["config"]["settings"]["workflowsEnabled"], false);
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":98}"#.into())).unwrap();
@@ -633,6 +644,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     ws.send(settings_patch("settings-reset", serde_json::json!({
         "defaultModelSelection":null,
         "addProjectBaseDirectory":"",
+        "ghqCloneLayout":false,
         "worktreeSubmodules":null,
         "projectSettingsOverrides":{"project-shell":{"defaultProjectScripts":[]}},
     }))).unwrap();
@@ -643,6 +655,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         "defaultProjectScripts":[]
     }));
     let reset_on_disk: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert!(reset_on_disk.get("ghqCloneLayout").is_none());
     assert_eq!(reset["exit"]["value"].get("defaultModelSelection"), Some(&Value::Null));
     assert_eq!(reset_on_disk.get("defaultModelSelection"), Some(&Value::Null));
     assert_eq!(reset_on_disk["projectSettingsOverrides"]["project-shell"], serde_json::json!({
@@ -697,6 +710,13 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         'project-shell',NULL,'{\"type\":\"root\"}','{\"instanceId\":\"codex\",\"model\":\"gpt-test\"}','full-access','default',
         'user','web','2026-12-05T01:02:03.000Z','2026-12-05T01:02:03.000Z',NULL,NULL,'never',NULL,0,'token-1',NULL,NULL,
         'new_thread',NULL,NULL);").unwrap();
+    let set_scopes = |scopes: &str| {
+        shell_db.execute(
+            "UPDATE auth_sessions SET scopes=?1 WHERE session_id=?2",
+            rusqlite::params![scopes, session["sessionId"].as_str().unwrap()],
+        ).unwrap();
+    };
+    set_scopes(r#"["orchestration:read","settings:write","environment:maintain"]"#);
     ws.send(Message::Text(r#"{"_tag":"Request","id":"automations","tag":"scheduledTasks.subscribe","payload":{},"headers":[]}"#.into())).unwrap();
     let automations: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(automations["requestId"], "automations", "{automations}");
@@ -710,6 +730,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"automations"}"#.into())).unwrap();
     let closed: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(closed["exit"]["cause"][0]["_tag"], "Interrupt", "{closed}");
+    set_scopes(&session["permissions"].to_string());
     let present = |path: &str| {
         let mut mcp = Command::new(env!("CARGO_BIN_EXE_t3"))
             .arg("__deliver-files-mcp").arg(base.join("userdata")).arg("shell-run")

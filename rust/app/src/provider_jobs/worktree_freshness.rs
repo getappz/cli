@@ -1,5 +1,6 @@
 use super::{AtomicBool, Duration, Ordering, Result, checkpoint};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Instant,
@@ -113,14 +114,25 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
             format!("The worktree is on {branch}, but this thread expects {expected}.").into(),
         );
     }
-    let config = |key: &str| -> Result<Option<String>> {
-        let value = git(&["config", "--get", key])?;
-        match value.status.code() {
-            Some(0) => Ok(Some(stdout(&value))),
-            Some(1) => Ok(None),
-            _ => Err(format!("Could not read Git configuration for {key}.").into()),
+    let branch_configs = {
+        let output = git(&["config", "--get-regexp", "--null", "^branch\\."])?;
+        let mut map = HashMap::new();
+        match output.status.code() {
+            Some(0) => {
+                for entry in output.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                    let text = String::from_utf8(entry.to_vec())
+                        .map_err(|_| "Could not decode Git branch configuration.")?;
+                    if let Some((key, value)) = text.split_once('\n') {
+                        map.insert(key.to_owned(), value.trim().to_owned());
+                    }
+                }
+            }
+            Some(1) => {}
+            _ => return Err("Could not read Git branch configuration.".into()),
         }
+        map
     };
+    let config = |key: &str| -> Result<Option<String>> { Ok(branch_configs.get(key).cloned()) };
     if let Some(base) = config(&format!("branch.{branch}.t3-project-base"))? {
         if !matches!(base.len(), 40 | 64)
             || !base.bytes().all(|b| b.is_ascii_hexdigit())

@@ -5,7 +5,7 @@ runs:
   steps:
     - shell: bash
       run: |
-        # Use the same mirror list on Blacksmith and GitHub-hosted runners.
+        # Use the same fallback mirrors for Blacksmith and GitHub-hosted Ubuntu runners.
         printf '%s\tpriority:%s\n' \
           https://archive.ubuntu.com/ubuntu 1 \
           https://mirrors.edge.kernel.org/ubuntu 2 \
@@ -15,8 +15,7 @@ runs:
         # APT's mirror transport retries each file against the next server.
         sudo find /etc/apt -maxdepth 2 -type f \( -name '*.list' -o -name '*.sources' \) \
           -exec sed -i -E \
-          -e 's#https?://(([^/]+\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt#g' \
-          -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt#mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt#g' {} +
+          's#(https?://(([^/]+\.)?archive|security)\.ubuntu\.com/ubuntu/?|mirror[+]file:/+etc/apt/apt-mirrors\.txt)#mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt#g' {} +
 
         # Load after the runner's zz-retries file so a stalled mirror fails over promptly.
         printf '%s\n' 'Acquire::http::Timeout "5";' 'Acquire::https::Timeout "5";' \

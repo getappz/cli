@@ -1,6 +1,73 @@
 use super::*;
-use std::{sync::OnceLock, time::Instant};
+use std::{
+    cell::Cell,
+    sync::{Condvar, Mutex, OnceLock},
+    time::Instant,
+};
 use worktree_freshness::{RebaseProgress, RebaseWait};
+
+static WORK_SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+static SETTLE_SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn work_signal() -> &'static (Mutex<u64>, Condvar) {
+    WORK_SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn settle_signal() -> &'static (Mutex<u64>, Condvar) {
+    SETTLE_SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+pub(super) fn notify() {
+    let (lock, cvar) = work_signal();
+    {
+        let mut epoch = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
+    }
+    cvar.notify_all();
+}
+
+pub(crate) fn settled_epoch() -> u64 {
+    let (lock, _) = settle_signal();
+    *lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn notify_settled() {
+    let (lock, cvar) = settle_signal();
+    {
+        let mut epoch = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch = epoch.wrapping_add(1);
+    }
+    cvar.notify_all();
+}
+
+pub(crate) fn wait_settled(seen: &mut u64, timeout: Duration) {
+    let (lock, cvar) = settle_signal();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == *seen {
+        let (guard, _) = cvar
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *seen = *guard;
+    } else {
+        *seen = *guard;
+    }
+}
+
+fn wait_for_work(stop: &AtomicBool, seen_epoch: &mut u64, until: Instant) {
+    let (lock, cvar) = work_signal();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *guard == *seen_epoch && !stop.load(Ordering::Acquire) {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (next, _) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    *seen_epoch = *guard;
+}
 
 pub(super) const REBASE_ABORT_NOTICE: &str = "The rebase ended without integrating the fetched base. The pending turn was stopped. Any remaining messages are held until you resume the queue.";
 
@@ -13,6 +80,7 @@ const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_jobs(run_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,project_id TEXT NOT NULL,
    selection TEXT NOT NULL,mode TEXT NOT NULL,prompt TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
  CREATE INDEX IF NOT EXISTS native_provider_pending ON native_provider_jobs(state,thread_id);
+ CREATE INDEX IF NOT EXISTS native_provider_project_state ON native_provider_jobs(project_id,state);
  CREATE UNIQUE INDEX IF NOT EXISTS native_provider_running ON native_provider_jobs(thread_id) WHERE state='running';
  CREATE TABLE IF NOT EXISTS native_provider_design(run_id TEXT PRIMARY KEY,selection TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_rebase_waits(run_id TEXT PRIMARY KEY, details TEXT NOT NULL);
@@ -31,6 +99,7 @@ impl Drop for Workers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.activate();
+        notify();
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -99,11 +168,16 @@ pub(crate) fn prepare(
                 let codex = Arc::new(provider_run::CodexPool::default());
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
                 let mut check_rebases_at = Instant::now();
+                let mut seen_epoch;
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
                         codex.prune();
                         check_rebases_at = Instant::now() + Duration::from_secs(1);
+                    }
+                    {
+                        let (lock, _) = work_signal();
+                        seen_epoch = *lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
@@ -119,7 +193,7 @@ pub(crate) fn prepare(
                                 Err(_) => thread::sleep(Duration::from_millis(500)),
                             }
                         }
-                        Ok(None) => thread::sleep(Duration::from_millis(150)),
+                        Ok(None) => wait_for_work(&stop, &mut seen_epoch, check_rebases_at),
                         Err(_) => thread::sleep(Duration::from_millis(500)),
                     }
                 }
@@ -171,6 +245,10 @@ fn run_turn(
             Ok(())
         })();
         if saved.is_ok() || stop.load(Ordering::Acquire) {
+            if saved.is_ok() {
+                notify();
+                notify_settled();
+            }
             break;
         }
         thread::sleep(Duration::from_millis(250));
@@ -352,9 +430,21 @@ fn execute(
             params![tid, resume, threshold],
             |row| row.get::<_, bool>(0),
         )?;
+    let active_cache = Cell::new(None::<(Instant, bool)>);
     let active = || {
-        !stop.load(Ordering::Acquire) && db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id JOIN projection_projects p ON p.project_id=t.project_id
-        WHERE r.run_id=?1 AND r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL)",[rid],|r|r.get::<_,bool>(0)).unwrap_or(false)
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some((checked_at, was_active)) = active_cache.get()
+            && now.duration_since(checked_at) < Duration::from_millis(250)
+        {
+            return was_active;
+        }
+        let is_active = db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id JOIN projection_projects p ON p.project_id=t.project_id
+        WHERE r.run_id=?1 AND r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL)",[rid],|r|r.get::<_,bool>(0)).unwrap_or(false);
+        active_cache.set(Some((now, is_active)));
+        is_active
     };
     let (prompt, images) = if compact {
         (handoff::prepare(&db, tid, rid)?, Vec::new())
@@ -565,8 +655,7 @@ fn execute(
                     tx.commit()?;
                 }
                 provider_run::Event::AssistantText(text) => {
-                    let mut writer = open(dir)?;
-                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
                     if let (Some(mid), Some(native)) = (save_response(&tx, tid, rid, text)?, &native) {
                         provider_turn::claim(&tx, native, &mid, &now())?;
                     }

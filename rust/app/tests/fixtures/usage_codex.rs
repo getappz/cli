@@ -1,6 +1,10 @@
 use std::io::{self, BufRead, Write};
 
 fn main() {
+    let exhausted = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem().map(|name| name == "codex-exhausted"))
+        .unwrap_or(false);
     if std::env::args().any(|arg| arg == "--version") {
         println!("codex-cli 0.150.0");
         return;
@@ -20,7 +24,12 @@ fn main() {
         } else if line.contains("\"config/read\"") {
             r#"{"config":{},"origins":{}}"#
         } else if line.contains("\"account/rateLimits/read\"") {
-            r#"{"accountId":"fixture-account","rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":25,"resetsAt":2000000000},"secondary":{"usedPercent":50,"windowDurationMins":10080}}}"#
+            if exhausted {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                r#"{"accountId":"fixture-account","rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"resetsAt":4070908800},"secondary":{"usedPercent":100,"resetsAt":4102444800}}}"#
+            } else {
+                r#"{"accountId":"fixture-account","rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":25,"resetsAt":2000000000},"secondary":{"usedPercent":50,"windowDurationMins":10080}}}"#
+            }
         } else {
             r#"{"data":[],"nextCursor":null}"#
         };

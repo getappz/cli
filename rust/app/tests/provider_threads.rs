@@ -29,6 +29,71 @@ fn server(home:&Path,bin:&Path)->Server{
 }
 
 #[test]
+fn auto_launch_checks_quota_before_selecting_the_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let bin = temp.path().join("bin");
+    let cwd = temp.path().join("project");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("workspace"), "").unwrap();
+    let executable = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let codex = executable("codex-exhausted");
+    let claude = executable("claude");
+    for (source, target) in [("usage_codex.rs", &codex), ("provider.rs", &claude)] {
+        assert!(Command::new("rustc").args(["--edition", "2024"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(source))
+            .arg("-o").arg(target).status().unwrap().success());
+    }
+    command(&home, &bin, &["project", "add", cwd.to_str().unwrap()]);
+    let mut settings = json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{
+            "codex":{"driver":"codex","usageAccess":"allowed","config":{"binaryPath":codex}},
+            "codex-secondary":{"driver":"codex","usageAccess":"allowed","config":{"binaryPath":codex}},
+            "claudeAgent":{"driver":"claudeAgent","config":{"binaryPath":claude}}
+        },
+        "fallbackModelSelection":{"instanceId":"claudeAgent","model":"haiku",
+            "options":[{"id":"effort","value":"low"}]}
+    });
+    let save = |settings: &Value| {
+        fs::write(home.join("userdata/settings.json"), settings.to_string()).unwrap()
+    };
+    save(&settings);
+    let _server = server(&home, &bin);
+    let start = ["thread", "start", cwd.to_str().unwrap(), "fixture launch", "--auto", "--json"];
+    let outputs = thread::scope(|scope| {
+        let launch = || serde_json::from_str::<Value>(&command(&home, &bin, &start)).unwrap();
+        let first = scope.spawn(launch);
+        [launch(), first.join().unwrap()]
+    });
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    for output in outputs {
+        assert_eq!(output["modelSelection"], settings["fallbackModelSelection"]);
+        wait(&db, output["runId"].as_str().unwrap(), "completed");
+    }
+
+    settings["fallbackModelSelection"] = json!({"instanceId":"codex-secondary","model":"gpt-6-luna",
+        "options":[{"id":"reasoningEffort","value":"low"}]});
+    save(&settings);
+    let blocked = cli(&home, &bin).args(start).output().unwrap();
+    assert!(!blocked.status.success());
+    let error = String::from_utf8_lossy(&blocked.stderr);
+    assert!(error.contains("codex-secondary") && error.contains("2100-01-01"), "{error}");
+
+    let explicit: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "start", cwd.to_str().unwrap(), "fixture launch", "--json",
+        "--provider", "codex", "--model", "fixture-model",
+    ])).unwrap();
+    assert_eq!(explicit["modelSelection"]["model"], "fixture-model");
+
+    settings["providerInstances"]["codex"]["usageAccess"] = "denied".into();
+    save(&settings);
+    let without_consent: Value = serde_json::from_str(&command(&home, &bin, &start)).unwrap();
+    assert_eq!(without_consent["modelSelection"]["model"], "gpt-6.1-sol");
+}
+
+#[test]
 fn original_turn_resumes_after_resolving_a_rebase_conflict() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");

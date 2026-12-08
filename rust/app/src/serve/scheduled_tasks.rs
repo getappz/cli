@@ -1,15 +1,18 @@
 //! `scheduledTasks.subscribe`: the automation list, as Node's `ScheduledTaskService.list` builds it.
 //! Firing automations on their schedule is `runner`; creating, editing, pausing, deleting and
-//! running them by hand is `edit`. Webhook delivery is not ported yet; the table comes from Node's
-//! migrations.
+//! running them by hand is `edit`; running them when their URL is called is `webhook`. The tables
+//! come from Node's migrations.
 
 mod edit;
 mod input;
 mod runner;
 mod schedule;
+mod template;
+mod webhook;
 
 pub(in crate::serve) use edit::call;
 pub(super) use runner::run;
+pub(in crate::serve) use webhook::{ROUTE as HOOK_ROUTE, http as hook};
 
 use super::{Connection, Path, Value, json};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -77,7 +80,24 @@ pub(super) fn list(dir: &Path, operate: bool) -> Result<Value> {
 
 /// Why a managed policy stops webhook tasks, in Node's `managedPolicyDeniedMessage` words.
 fn webhook_policy_block() -> Option<String> {
-    let (_, document) = crate::policy_cli::installed_policy().ok()??;
+    policy_block(crate::policy_cli::installed_policy())
+}
+
+/// A policy that cannot be read cannot be shown to allow webhook tasks, and the route is public,
+/// so it blocks them (Node does not start at all with a policy it cannot use).
+fn policy_block(
+    installed: std::result::Result<Option<(std::path::PathBuf, Value)>, String>,
+) -> Option<String> {
+    let document = match installed {
+        Ok(None) => return None,
+        Ok(Some((_, document))) => document,
+        Err(error) => {
+            eprintln!("Webhook tasks are blocked: {error}");
+            return Some(
+                "The managed policy could not be read, so webhook tasks are blocked.".to_owned(),
+            );
+        }
+    };
     (document["limits"]["webhookTasks"] == false).then(|| {
         let organization = document["organization"].as_str().unwrap_or_default();
         format!("{organization}'s policy does not allow webhook tasks.")
@@ -201,5 +221,21 @@ mod tests {
         assert_eq!(operator["blockedByPolicy"], block);
         let reader = &read_tasks(&db, false, None, None).unwrap()[0];
         assert!(reader.get("webhook").is_none() && reader.get("blockedByPolicy").is_none());
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_blocks_webhook_tasks() {
+        let path = std::path::PathBuf::from("policy.json");
+        assert_eq!(policy_block(Ok(None)), None);
+        let allowed = json!({"organization": "Example Corp", "limits": {"webhookTasks": true}});
+        assert_eq!(policy_block(Ok(Some((path.clone(), allowed)))), None);
+        assert_eq!(policy_block(Ok(Some((path.clone(), json!({}))))), None);
+        let denied = json!({"organization": "Example Corp", "limits": {"webhookTasks": false}});
+        assert_eq!(
+            policy_block(Ok(Some((path, denied)))).as_deref(),
+            Some("Example Corp's policy does not allow webhook tasks.")
+        );
+        let unreadable = policy_block(Err("invalid JSON".into())).expect("fails closed");
+        assert!(unreadable.contains("could not be read"), "{unreadable}");
     }
 }

@@ -32,10 +32,11 @@ const COLUMNS: &str = "task_id,title,prompt,enabled,schedule_json,project_id,thr
     creation_source,created_at,next_run_at,last_run_at,last_run_status,last_run_error";
 
 /// The columns a run reads, decoded as Node's `decodeRow` does.
-struct Task {
-    id: String,
+#[derive(Clone)]
+pub(super) struct Task {
+    pub(super) id: String,
     title: String,
-    prompt: String,
+    pub(super) prompt: String,
     enabled: bool,
     schedule: Schedule,
     project_id: String,
@@ -100,34 +101,61 @@ impl Task {
 /// What starts a run. A manual run ignores `enabled` and `next_run_at`, as Node's `runNow` does, and
 /// is refused rather than skipped while the task already runs.
 #[derive(Clone, Copy)]
-enum Trigger {
+enum Trigger<'a> {
     /// Due at this slot.
     Scheduled(DateTime<Utc>),
     Manual,
+    /// A webhook delivery, with the prompt its request filled in.
+    Webhook(&'a WebhookRun<'a>),
 }
 
-impl Trigger {
+impl Trigger<'_> {
     fn name(self) -> &'static str {
         match self {
             Self::Scheduled(_) => "scheduled",
             Self::Manual => "manual",
+            Self::Webhook(_) => "webhook",
         }
     }
 }
 
-/// The ids one firing is dispatched under; a replay of the same firing finds the same run.
-struct Fire {
-    command_id: String,
-    message_id: String,
+/// One webhook delivery's run, as Node's `runTask` receives it. The run reports back through the
+/// cells: whether the dispatch went out, and whether it failed to.
+pub(super) struct WebhookRun<'a> {
+    pub(super) delivery_id: &'a str,
+    pub(super) prompt: &'a str,
+    /// The creation time of the task the delivery was accepted for.
+    pub(super) created_at: &'a str,
+    pub(super) policy_block: Option<&'a str>,
+    pub(super) dispatched: std::cell::Cell<bool>,
+    pub(super) dispatch_failed: std::cell::Cell<bool>,
 }
 
-struct Context<'a> {
-    zone: Tz,
-    now: &'a dyn Fn() -> DateTime<Utc>,
+/// A delivery that cannot run because its task changed after it was accepted.
+#[derive(Debug)]
+pub(super) struct Skipped(pub(super) String);
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+/// The ids one firing is dispatched under; a replay of the same firing finds the same run.
+pub(super) struct Fire {
+    pub(super) command_id: String,
+    pub(super) message_id: String,
+}
+
+pub(super) struct Context<'a> {
+    pub(super) zone: Tz,
+    pub(super) now: &'a dyn Fn() -> DateTime<Utc>,
     /// Starts the run and returns its thread id.
-    dispatch: &'a dyn Fn(&Task, &Fire) -> Result<String>,
+    pub(super) dispatch: &'a dyn Fn(&Task, &Fire) -> Result<String>,
     /// How long to wait before the first retry of the write that records an accepted dispatch.
-    retry_delay: Duration,
+    pub(super) retry_delay: Duration,
 }
 
 /// Tries `attempt` up to `RECORD_ATTEMPTS` times, waiting longer each time.
@@ -235,16 +263,14 @@ fn recover(dir: &Path) -> Result<()> {
 }
 
 fn tick(dir: &Path) -> Result<()> {
-    let mut db = open(dir)?;
-    let context = Context {
-        zone: schedule::local_zone(),
-        now: &now,
-        dispatch: &|task, fire| dispatch(dir, task, fire),
-        retry_delay: Duration::from_millis(500),
-    };
-    run_due_tasks(&mut db, &context)?;
-    follow_outcomes(&db, now());
-    Ok(())
+    with_context(dir, |db, context| {
+        let due = run_due_tasks(db, context);
+        // Waiting windows go out whether or not the due tasks could be listed, on threads of their
+        // own so a slow dispatch cannot hold up the next due task.
+        let windows = super::webhook::dispatch_pending_in_background(dir, db, context);
+        follow_outcomes(db, now());
+        due.and(windows)
+    })
 }
 
 /// Node's `runNow`: starts the task's run now, whatever its schedule says, and records it as a
@@ -351,6 +377,12 @@ fn reschedule_missed_run(
     Ok(())
 }
 
+/// A task a run is in flight for, as far as a test is concerned.
+#[cfg(test)]
+pub(super) fn reserve_for_test(id: &str) -> impl Drop {
+    Reservation::new(id).expect("the task is idle")
+}
+
 /// Tasks a run is in flight for in this process.
 static ACTIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -385,7 +417,9 @@ fn run_task(
     let Some(_reservation) = Reservation::new(&task.id) else {
         return match trigger {
             Trigger::Scheduled(_) => Ok(()),
-            Trigger::Manual => Err(TaskError::new("Schedule task is already running.", &task.id).into()),
+            Trigger::Manual | Trigger::Webhook(_) => {
+                Err(TaskError::new("Schedule task is already running.", &task.id).into())
+            }
         };
     };
     // A panic must not leave the row 'running' either: it is released like any other failure.
@@ -401,9 +435,42 @@ fn run_task(
         Err(format!("The scheduled run stopped unexpectedly: {message}").into())
     });
     if let Err(error) = &result {
-        release_stuck_run(db, context, task, &started_iso, &error.to_string());
+        let delivery = match trigger {
+            Trigger::Webhook(hook) => Some(hook.delivery_id),
+            _ => None,
+        };
+        release_stuck_run(db, context, task, &started_iso, &error.to_string(), delivery);
     }
     result
+}
+
+/// Node's `runTask` for a webhook delivery of the task `id`. The caller records what became of
+/// the delivery from `hook`.
+pub(super) fn run_webhook(
+    db: &mut Connection,
+    context: &Context,
+    id: &str,
+    hook: &WebhookRun,
+) -> Result<()> {
+    let Some(task) = find_task(db, id)? else {
+        return Err(Skipped("The task was deleted before this delivery ran.".into()).into());
+    };
+    run_task(db, context, &task, Trigger::Webhook(hook))
+}
+
+/// Opens the state and the context a run needs.
+pub(super) fn with_context<T>(
+    dir: &Path,
+    run: impl FnOnce(&mut Connection, &Context) -> Result<T>,
+) -> Result<T> {
+    let mut db = open(dir)?;
+    let context = Context {
+        zone: schedule::local_zone(),
+        now: &now,
+        dispatch: &|task, fire| dispatch(dir, task, fire),
+        retry_delay: Duration::from_millis(500),
+    };
+    run(&mut db, &context)
 }
 
 fn fire(
@@ -419,8 +486,24 @@ fn fire(
         return match trigger {
             Trigger::Scheduled(_) => Ok(()),
             Trigger::Manual => Err(TaskError::new("Schedule task not found.", &task.id).into()),
+            Trigger::Webhook(_) => {
+                Err(Skipped("The task was deleted before this delivery ran.".into()).into())
+            }
         };
     };
+    if let Trigger::Webhook(hook) = trigger {
+        // A restart can land between the run's record and the removal of its window.
+        let state: Option<String> = db
+            .query_row(
+                "SELECT state FROM scheduled_task_webhook_pending WHERE delivery_id=?1",
+                [hook.delivery_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if state.as_deref() == Some("completed") {
+            return Ok(());
+        }
+    }
     let scheduled = matches!(trigger, Trigger::Scheduled(_));
     if let Trigger::Scheduled(slot) = trigger {
         let due = active.next_run_at.as_deref().and_then(parse_iso);
@@ -444,27 +527,80 @@ fn fire(
             held.then_some(HELD_OCCURRENCE_ERROR),
         );
     }
-    let marked = db.execute(
-        "UPDATE scheduled_tasks SET updated_at=?1, last_run_at=?1, last_run_webhook_delivery_id=NULL,
-            last_run_status='running', last_run_error=NULL, pending_outcome_thread_id=NULL,
-            pending_outcome_message_id=NULL
-         WHERE task_id=?2",
-        params![started_iso, active.id],
-    )?;
-    if marked == 0 {
-        return Err(TaskError::new("Schedule task not found.", &active.id).into());
+    // Reject queued deliveries after pause, same-id recreation or trigger changes.
+    if let Trigger::Webhook(hook) = trigger {
+        let reason = if active.created_at != hook.created_at {
+            Some("The task was replaced before this delivery ran.")
+        } else if active.schedule != Schedule::Webhook {
+            Some("The task's trigger changed before this delivery ran.")
+        } else if let Some(block) = hook.policy_block {
+            Some(block)
+        } else if !active.enabled {
+            Some("The task was paused before this delivery ran.")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(Skipped(reason.to_owned()).into());
+        }
     }
-    let key = format!("{}:{}:{}", active.id, started.timestamp_millis(), trigger.name());
+    let mark = |db: &Connection, delivery: Option<&str>| -> Result<()> {
+        let marked = db.execute(
+            "UPDATE scheduled_tasks SET updated_at=?1, last_run_at=?1, last_run_webhook_delivery_id=?3,
+                last_run_status='running', last_run_error=NULL, pending_outcome_thread_id=NULL,
+                pending_outcome_message_id=NULL
+             WHERE task_id=?2",
+            params![started_iso, active.id, delivery],
+        )?;
+        if marked == 0 {
+            return Err(TaskError::new("Schedule task not found.", &active.id).into());
+        }
+        Ok(())
+    };
+    match trigger {
+        Trigger::Webhook(hook) => {
+            // Recovery must tell this delivery from other windows waiting on the same task.
+            let started = (|| -> Result<()> {
+                let tx = db.transaction()?;
+                mark(&tx, Some(hook.delivery_id))?;
+                tx.execute(
+                    "UPDATE scheduled_task_webhook_pending SET state='running' WHERE delivery_id=?1",
+                    [hook.delivery_id],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            started.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                match error.downcast::<TaskError>() {
+                    Ok(error) => error,
+                    Err(_) => TaskError::new("Could not start webhook run.", &task.id).into(),
+                }
+            })?;
+        }
+        _ => mark(db, None)?,
+    }
+    let key = match trigger {
+        Trigger::Webhook(hook) => format!("{}:webhook:{}", active.id, hook.delivery_id),
+        _ => format!("{}:{}:{}", active.id, started.timestamp_millis(), trigger.name()),
+    };
     let fire = Fire {
         command_id: format!("scheduled-task:{key}"),
         message_id: format!("scheduled-task-message:{key}"),
     };
-    let dispatched = (context.dispatch)(&active, &fire).inspect(|thread| {
+    let mut sent = active.clone();
+    if let Trigger::Webhook(hook) = trigger {
+        sent.prompt = hook.prompt.to_owned();
+    }
+    let dispatched = (context.dispatch)(&sent, &fire).inspect(|thread| {
         if active.thread_id.is_none() && active.thread_mode != "new_thread" {
             bind_thread(db, &active, thread);
         }
     });
     let completed_at = (context.now)();
+    if let Trigger::Webhook(hook) = trigger {
+        hook.dispatched.set(dispatched.is_ok());
+        hook.dispatch_failed.set(dispatched.is_err());
+    }
     let (status, error, thread) = match dispatched {
         Ok(thread) => ("succeeded", None, Some(thread)),
         Err(error) => ("failed", Some(error.to_string()), None),
@@ -484,6 +620,28 @@ fn fire(
             completed_at,
             context.zone,
         );
+        // A window waiting on this delivery counts the run once, whichever attempt records it.
+        if let Trigger::Webhook(hook) = trigger {
+            let waiting = tx
+                .query_row(
+                    "SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id=?1",
+                    [hook.delivery_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if waiting {
+                let counted = tx.execute(
+                    "UPDATE scheduled_task_webhook_pending SET state=?1
+                     WHERE delivery_id=?2 AND state NOT IN ('completed','failed')",
+                    params![if status == "succeeded" { "completed" } else { "failed" }, hook.delivery_id],
+                )?;
+                if counted == 0 {
+                    tx.commit()?;
+                    return Ok(());
+                }
+            }
+        }
         tx.execute(
             "UPDATE scheduled_tasks SET updated_at=?1, next_run_at=?2, last_run_status=?3, last_run_error=?4,
                 pending_outcome_thread_id=?5, pending_outcome_message_id=?6, run_count=run_count+1
@@ -504,6 +662,7 @@ fn release_stuck_run(
     task: &Task,
     started_iso: &str,
     message: &str,
+    pending_delivery: Option<&str>,
 ) {
     let now = (context.now)();
     let reread = find_task(db, &task.id);
@@ -521,9 +680,11 @@ fn release_stuck_run(
     );
     if let Err(error) = db.execute(
         "UPDATE scheduled_tasks SET last_run_status='failed', last_run_error=?1, next_run_at=?2,
-            updated_at=?3, run_count=run_count+1
+            updated_at=?3, run_count=run_count + CASE WHEN EXISTS (
+                SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id=?5 AND state='running'
+            ) THEN 0 ELSE 1 END
          WHERE task_id=?4 AND last_run_status='running'",
-        params![message, next, iso(now), task.id],
+        params![message, next, iso(now), task.id, pending_delivery],
     ) {
         eprintln!(
             "Could not release stuck schedule task run {}: {error}",
@@ -589,11 +750,14 @@ fn delete_for_thread(db: &mut Connection, thread_id: &str) -> Result<()> {
          WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id=?1)",
         [thread_id],
     )?;
-    tx.execute(
-        "DELETE FROM scheduled_tasks WHERE thread_id=?1",
-        [thread_id],
-    )?;
+    let removed = tx
+        .prepare("DELETE FROM scheduled_tasks WHERE thread_id=?1 RETURNING task_id")?
+        .query_map([thread_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     tx.commit()?;
+    for id in removed {
+        super::webhook::forget_task(&id);
+    }
     Ok(())
 }
 
@@ -1335,14 +1499,14 @@ mod tests {
             dispatch: &|_, _| unreachable!(),
         };
         let task = find_task(&db, "stuck").unwrap().unwrap();
-        release_stuck_run(&db, &context, &task, START, "boom");
+        release_stuck_run(&db, &context, &task, START, "boom", None);
         assert_eq!(
             row(&db, "stuck"),
             json!({"next":"2026-12-05T10:01:05.000Z","last":START,"status":"failed","error":"boom","runs":1,
                 "thread":null,"pendingThread":null,"pendingMessage":null,"updated":"2026-12-05T10:00:05.000Z"})
         );
         db.execute("DELETE FROM scheduled_tasks", []).unwrap();
-        release_stuck_run(&db, &context, &task, START, "gone");
+        release_stuck_run(&db, &context, &task, START, "gone", None);
     }
 
     #[test]

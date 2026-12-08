@@ -268,6 +268,11 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
         return Json(&ready.descriptor).into_response();
     }
     if let Some(authority) = &ready.authority {
+        // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
+        // asks for one, are what let a request in.
+        if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
+            return scheduled_tasks::hook(authority.dir(), request).await;
+        }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
         if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {

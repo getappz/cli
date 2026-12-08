@@ -73,7 +73,7 @@ pub(super) fn open_repo_noting(
     mode: Interactive,
     note: impl FnMut(&str),
 ) -> Result<Option<RusticCli>, String> {
-    let vault_path = secrets::vault_path(root, true)?;
+    let vault_path = secrets::vault_path(root, true, None)?;
     let vault = GlobalVault { path: vault_path };
     let consent = match mode {
         Interactive::No => Consent::Never,

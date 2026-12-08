@@ -1,3 +1,4 @@
+use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
 use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 
@@ -33,10 +34,11 @@ pub(crate) fn normalize_worktree_setting(key: &str, value: &Value) -> Option<Val
 }
 
 fn override_field(key: &str, value: &Value) -> Option<Value> {
-    if key == DEFAULTS {
-        return scripts(value);
+    match key {
+        DEFAULTS => scripts(value),
+        DEFAULT_MODEL_SELECTION => normalize_default(value),
+        _ => normalize_worktree_setting(key, value).filter(|value| !value.is_null()),
     }
-    normalize_worktree_setting(key, value).filter(|value| !value.is_null())
 }
 
 fn resolve<'a>(settings: &'a Value, project: &str, stored: &'a Value) -> &'a Value {
@@ -118,6 +120,7 @@ pub(crate) fn patch(saved: &mut Value, key: &str, value: &Value) -> Option<()> {
                 .as_object_mut()?;
             entry.remove(DEFAULTS);
             if key == OVERRIDES {
+                entry.remove(DEFAULT_MODEL_SELECTION);
                 entry.retain(|field, _| !WORKTREE_SETTINGS.contains(&field.as_str()));
             }
             entry.extend(next);
@@ -139,7 +142,7 @@ pub(crate) fn apply_policy(saved: &mut Value) -> Result<(), String> {
         crate::policy_cli::installed_policy().map(|policy| policy.map(|(_, value)| value))
     });
     if let Some(policy) = policy.as_ref().map_err(Clone::clone)? {
-        for key in [DEFAULTS, OVERRIDES, LEGACY, FOLDED] {
+        for key in [DEFAULTS, OVERRIDES, LEGACY, FOLDED, DEFAULT_MODEL_SELECTION] {
             let entry = &policy["settings"][key];
             if let Some(value) = entry.get("value") {
                 if entry["locked"] == true || saved.get(key).is_none() {

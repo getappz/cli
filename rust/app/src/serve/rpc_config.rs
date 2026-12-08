@@ -1,4 +1,5 @@
 use super::{Path, SystemTime, Value, env, fs, json};
+use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
 use crate::project_scripts::{WORKTREE_SETTINGS, normalize_worktree_setting};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::sync::Mutex;
@@ -53,6 +54,7 @@ pub(super) fn client_settings(saved: &Value) -> Value {
         "providerInstances": super::usage::client_instances(saved),
     });
     crate::project_scripts::expose(saved, &mut settings);
+    settings[DEFAULT_MODEL_SELECTION] = normalize_default(&saved[DEFAULT_MODEL_SELECTION]).unwrap_or_default();
     for key in WORKTREE_SETTINGS {
         if let Some(value) = normalize_worktree_setting(key, &saved[key]) {
             settings[key] = value;
@@ -134,6 +136,9 @@ pub(super) fn save_settings(
         // An older client may send both maps. Apply its canonical entry last.
         for (key, value) in patch.iter().filter(|(key, _)| *key != "projectSettingsOverrides") {
             match key.as_str() {
+                DEFAULT_MODEL_SELECTION => {
+                    settings[key] = normalize_default(value).ok_or_else(error)?;
+                }
                 "addProjectBaseDirectory" => {
                     settings[key] = value.as_str().ok_or_else(error)?.trim().into();
                 }

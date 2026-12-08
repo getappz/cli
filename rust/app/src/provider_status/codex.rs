@@ -322,36 +322,8 @@ fn custom_endpoint(config: &Value) -> Option<String> {
         .then(|| url.origin().ascii_serialization())
 }
 
-/// `resolveProviderProbeTimeoutMs`: an override only extends the default, as JavaScript's `Number`
-/// reads it and within a signed 32-bit timer delay.
-fn probe_timeout_ms(default: u64, raw: Option<&str>) -> u64 {
-    let number = match raw.map(str::trim) {
-        None | Some("") => Some(0.0),
-        Some(text) => {
-            let radix = [
-                ("0x", 16),
-                ("0X", 16),
-                ("0o", 8),
-                ("0O", 8),
-                ("0b", 2),
-                ("0B", 2),
-            ]
-            .into_iter()
-            .find_map(|(prefix, radix)| Some((text.strip_prefix(prefix)?, radix)));
-            match radix {
-                Some((digits, radix)) => u64::from_str_radix(digits, radix).ok().map(|n| n as f64),
-                None => text.parse().ok(),
-            }
-        }
-    };
-    number
-        .filter(|n| n.fract() == 0.0 && *n > default as f64 && *n <= 2_147_483_647.0)
-        .map_or(default, |n| n as u64)
-}
-
 fn timeout(default: u64) -> Duration {
-    let raw = env::var("T3CODE_CODEX_PROBE_TIMEOUT_MS").ok();
-    Duration::from_millis(probe_timeout_ms(default, raw.as_deref()))
+    super::probe_timeout("CODEX", default)
 }
 
 /// `initialize.userAgent` is `<product>/<version> ...`.
@@ -846,28 +818,6 @@ mod tests {
             ("x1.2.3", None),
         ] {
             assert_eq!(cli_version_in(output).as_deref(), version, "{output}");
-        }
-    }
-
-    #[test]
-    fn probe_timeouts_only_extend_the_default() {
-        for (raw, expected) in [
-            (None, 20_000),
-            (Some(""), 20_000),
-            (Some("abc"), 20_000),
-            (Some("20000"), 20_000),
-            (Some("19999"), 20_000),
-            (Some("30000.5"), 20_000),
-            (Some(" 30000 "), 30_000),
-            (Some("3e4"), 30_000),
-            (Some("0x7530"), 30_000),
-            (Some("0b111010100110000"), 30_000),
-            (Some("2147483647"), 2_147_483_647),
-            (Some("2147483648"), 20_000),
-            (Some("Infinity"), 20_000),
-            (Some("-30000"), 20_000),
-        ] {
-            assert_eq!(probe_timeout_ms(20_000, raw), expected, "{raw:?}");
         }
     }
 

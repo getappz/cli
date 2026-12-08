@@ -1,27 +1,41 @@
-//! What each listed Codex instance last reported when probed: its install state, version, sign-in
-//! and the reason it cannot run. Node's provider registry keeps the same snapshots, probes in the
-//! background and pushes `providerStatuses`; here a probe's result lands in `STATUSES`, the
-//! catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto their pending entries
-//! (Node's `makePendingCodexProvider`), and `generation` tells config subscribers to look again.
+//! What each listed Codex and Claude instance last reported when probed: its install state,
+//! version, sign-in and the reason it cannot run. Node's provider registry keeps the same
+//! snapshots, probes in the background and pushes `providerStatuses`; here a probe's result lands
+//! in `STATUSES`, the catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto
+//! their pending entries (Node's `makePendingCodexProvider` and `makePendingClaudeProvider`), and
+//! `generation` tells config subscribers to look again.
+mod claude;
 mod codex;
 mod codex_models;
+mod semver;
 
+use crate::provider_run::Provider;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    env,
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
+    time::Duration,
 };
 
+pub(crate) use claude::{Status as ClaudeStatus, supports as claude_supports};
 pub(crate) use codex::Status;
+
+/// What a probe found.
+#[derive(Clone)]
+enum Probed {
+    Codex(Status),
+    Claude(ClaudeStatus),
+}
 
 type Key = (PathBuf, String);
 /// Each probed instance's status and when it was checked.
-static STATUSES: LazyLock<Mutex<BTreeMap<Key, (Status, String)>>> = LazyLock::new(Mutex::default);
+static STATUSES: LazyLock<Mutex<BTreeMap<Key, (Probed, String)>>> = LazyLock::new(Mutex::default);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Changes whenever a probe stores a result.
@@ -29,10 +43,43 @@ pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// Probes the enabled Codex instances, or only `selected`, and waits for every answer. A disabled
+/// `resolveProviderProbeTimeoutMs`: `T3CODE_<PROVIDER>_PROBE_TIMEOUT_MS` only extends the default.
+fn probe_timeout(provider: &str, default: u64) -> Duration {
+    let raw = env::var(format!("T3CODE_{provider}_PROBE_TIMEOUT_MS")).ok();
+    Duration::from_millis(probe_timeout_ms(default, raw.as_deref()))
+}
+
+/// `resolveProviderProbeTimeoutMs`: an override only extends the default, as JavaScript's `Number`
+/// reads it and within a signed 32-bit timer delay.
+pub(super) fn probe_timeout_ms(default: u64, raw: Option<&str>) -> u64 {
+    let number = match raw.map(str::trim) {
+        None | Some("") => Some(0.0),
+        Some(text) => {
+            let radix = [
+                ("0x", 16),
+                ("0X", 16),
+                ("0o", 8),
+                ("0O", 8),
+                ("0b", 2),
+                ("0B", 2),
+            ]
+            .into_iter()
+            .find_map(|(prefix, radix)| Some((text.strip_prefix(prefix)?, radix)));
+            match radix {
+                Some((digits, radix)) => u64::from_str_radix(digits, radix).ok().map(|n| n as f64),
+                None => text.parse().ok(),
+            }
+        }
+    };
+    number
+        .filter(|n| n.fract() == 0.0 && *n > default as f64 && *n <= 2_147_483_647.0)
+        .map_or(default, |n| n as u64)
+}
+
+/// Probes the enabled instances, or only `selected`, and waits for every answer. A disabled
 /// instance is never probed: its pending entry already says so.
 pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
-    let instances = crate::provider_jobs::codex_instances(dir);
+    let instances = crate::provider_jobs::instances(dir);
     thread::scope(|scope| {
         for instance in instances
             .iter()
@@ -41,7 +88,10 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
             scope.spawn(move || {
                 let checked_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let status = codex::probe(&instance.binary);
+                let status = match instance.provider {
+                    Provider::Codex => Probed::Codex(codex::probe(&instance.binary)),
+                    Provider::Claude => Probed::Claude(claude::probe(dir, &instance.binary)),
+                };
                 STATUSES
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -52,46 +102,83 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
     });
 }
 
-/// Probes every enabled Codex instance without holding up the caller, as Node does at startup.
+/// Probes every enabled instance without holding up the caller, as Node does at startup.
 pub(crate) fn start(dir: PathBuf) {
     // fire-and-forget: nothing waits on the probes; each stores its own result as it finishes.
     tokio::task::spawn_blocking(move || refresh(&dir, None));
 }
 
-/// Replaces the status of each probed, enabled Codex entry of `providers`, and a pending message
-/// goes with it. An answered probe also lists its models, skills and slash commands; the entry's
-/// pending models are its custom ones.
+/// Replaces the status of each probed, enabled entry of `providers`, and a pending message goes
+/// with it. An answered Codex probe also lists its models, skills and slash commands, and the
+/// entry's pending models are its custom ones; an answered Claude probe lists the models its
+/// version can run, from the pending ones, and its slash commands.
 pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
     let statuses = STATUSES.lock().unwrap_or_else(|error| error.into_inner());
-    for provider in providers
-        .iter_mut()
-        .filter(|p| p["driver"] == "codex" && p["enabled"] == true)
-    {
+    let claude_catalog = LazyLock::new(crate::provider_jobs::claude_catalog);
+    for provider in providers.iter_mut().filter(|p| p["enabled"] == true) {
         let Some(id) = provider["instanceId"].as_str() else {
             continue;
         };
-        let Some((status, checked_at)) = statuses.get(&(dir.to_owned(), id.to_owned())) else {
+        let Some((probed, checked_at)) = statuses.get(&(dir.to_owned(), id.to_owned())) else {
             continue;
         };
-        let listing = status.listing(&provider["models"]);
-        let Some(entry) = provider.as_object_mut() else {
-            continue;
-        };
-        entry.remove("message");
-        if let Value::Object(fields) = status.fields(true, checked_at) {
-            entry.extend(fields);
+        match (provider["driver"].as_str(), probed) {
+            (Some("codex"), Probed::Codex(status)) => {
+                let listing = status.listing(&provider["models"]);
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, status.fields(true, checked_at));
+                if let Some((models, skills, slash_commands)) = listing {
+                    entry.insert("models".into(), models);
+                    entry.insert("skills".into(), skills);
+                    entry.insert("slashCommands".into(), slash_commands);
+                }
+                let required = status.update_required(&entry["models"]);
+                set_update_required(entry, required);
+            }
+            (Some("claudeAgent"), Probed::Claude(status)) => {
+                let required = status.update_required(&claude_catalog);
+                let listing = status.listing().map(|(version, commands)| {
+                    let models = crate::provider_jobs::claude_models_for(
+                        dir,
+                        id,
+                        &claude_catalog,
+                        version,
+                    );
+                    // The pending models are what the registry had before the probe.
+                    let models = claude::merge_models(&provider["models"], models, &required);
+                    (models, commands)
+                });
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, status.fields(true, checked_at));
+                if let Some((models, commands)) = listing {
+                    entry.insert("models".into(), models.into());
+                    entry.insert("skills".into(), Value::Array(Vec::new()));
+                    entry.insert("slashCommands".into(), commands);
+                }
+                set_update_required(entry, required);
+            }
+            _ => {}
         }
-        if let Some((models, skills, slash_commands)) = listing {
-            entry.insert("models".into(), models);
-            entry.insert("skills".into(), skills);
-            entry.insert("slashCommands".into(), slash_commands);
-        }
-        let required = status.update_required(&entry["models"]);
-        if required.is_empty() {
-            entry.remove("updateRequiredModels");
-        } else {
-            entry.insert("updateRequiredModels".into(), required.into());
-        }
+    }
+}
+
+/// A probe's fields replace the entry's, and its pending message with them.
+fn apply(entry: &mut serde_json::Map<String, Value>, fields: Value) {
+    entry.remove("message");
+    if let Value::Object(fields) = fields {
+        entry.extend(fields);
+    }
+}
+
+fn set_update_required(entry: &mut serde_json::Map<String, Value>, required: Vec<Value>) {
+    if required.is_empty() {
+        entry.remove("updateRequiredModels");
+    } else {
+        entry.insert("updateRequiredModels".into(), required.into());
     }
 }
 
@@ -122,7 +209,7 @@ mod tests {
         let before = generation();
         STATUSES.lock().unwrap().insert(
             (dir.to_owned(), "probed".into()),
-            (codex::ready_for_tests(), "now".into()),
+            (Probed::Codex(codex::ready_for_tests()), "now".into()),
         );
         GENERATION.fetch_add(1, Ordering::Release);
         assert!(generation() > before);
@@ -149,5 +236,78 @@ mod tests {
         disabled[0]["enabled"] = json!(false);
         overlay(dir, &mut disabled);
         assert_eq!(disabled[0]["status"], "warning");
+    }
+
+    #[test]
+    fn a_probed_claude_lists_the_models_its_version_runs() {
+        let dir = Path::new("claude-overlay-test");
+        let pending = ClaudeStatus::pending(true).fields(true, "then");
+        // The pending models the probe's own are merged with: Opus 5.5 is the default.
+        let mut entry = json!({"instanceId":"claude-probed","driver":"claudeAgent","enabled":true,
+            "models":[{"slug":"claude-opus-5-5","isDefault":true},
+                {"slug":"claude-opus-4-8","isLegacy":true}],
+            "slashCommands":[],"skills":[]});
+        entry.as_object_mut().unwrap().extend(pending.as_object().cloned().unwrap());
+        let mut providers = [entry.clone(), entry.clone()];
+        providers[1]["instanceId"] = json!("claude-missing");
+        let insert = |id: &str, status: ClaudeStatus| {
+            STATUSES.lock().unwrap().insert(
+                (dir.to_owned(), id.into()),
+                (Probed::Claude(status), "now".into()),
+            );
+        };
+        insert("claude-probed", claude::ready_for_tests("2.1.150"));
+        insert("claude-missing", claude::missing_for_tests());
+        overlay(dir, &mut providers);
+        let ready = &providers[0];
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["version"], "2.1.150");
+        assert_eq!(ready["checkedAt"], "now");
+        assert!(ready["message"].as_str().unwrap().starts_with("Claude Code v2.1.150 is too old for "));
+        let slugs: Vec<_> = ready["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        // Version 2.1.150 cannot run what needs a newer Claude Code, but runs what needs none.
+        // The registry keeps a legacy model it cannot run, and drops one an upgrade would unlock.
+        assert!(!slugs.contains(&"claude-opus-5-5"));
+        assert!(slugs.contains(&"claude-haiku-4-5") && slugs.contains(&"claude-opus-4-6"));
+        assert_eq!(slugs.last(), Some(&"claude-opus-4-8"));
+        assert_eq!(ready["modelsIncomplete"], true);
+        let required = ready["updateRequiredModels"].as_array().unwrap();
+        assert!(required.iter().any(|m| m["slug"] == "claude-opus-5-5" && m["minVersion"] == "2.1.280"));
+        assert_eq!(ready["slashCommands"][0]["name"], "compact");
+        assert_eq!(ready["skills"], json!([]));
+        // A probe that never reached a version keeps the pending lists.
+        let missing = &providers[1];
+        assert_eq!(missing["status"], "error");
+        assert_eq!(missing["installed"], false);
+        assert_eq!(missing["models"].as_array().unwrap().len(), 2);
+        assert!(missing.get("modelsIncomplete").is_none());
+        assert!(missing.get("updateRequiredModels").is_none());
+    }
+
+    #[test]
+    fn probe_timeouts_only_extend_the_default() {
+        for (raw, expected) in [
+            (None, 20_000),
+            (Some(""), 20_000),
+            (Some("abc"), 20_000),
+            (Some("20000"), 20_000),
+            (Some("19999"), 20_000),
+            (Some("30000.5"), 20_000),
+            (Some(" 30000 "), 30_000),
+            (Some("3e4"), 30_000),
+            (Some("0x7530"), 30_000),
+            (Some("0b111010100110000"), 30_000),
+            (Some("2147483647"), 2_147_483_647),
+            (Some("2147483648"), 20_000),
+            (Some("Infinity"), 20_000),
+            (Some("-30000"), 20_000),
+        ] {
+            assert_eq!(probe_timeout_ms(20_000, raw), expected, "{raw:?}");
+        }
     }
 }

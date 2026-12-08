@@ -1,5 +1,5 @@
 use super::{Provider, json, provider_run, resolve, settings};
-use crate::provider_status::{self, Status};
+use crate::provider_status::{self, ClaudeStatus, Status};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -13,28 +13,29 @@ pub(super) fn load(dir: &Path, checked_at: &str) -> Vec<Value> {
     };
     let claude = claude_models(chrono::Utc::now().timestamp_millis());
     let mut providers = from_settings(&settings, &claude, checked_at);
-    // A Codex instance reports what its last probe found, and lists its models, once there is one.
+    // An instance reports what its last probe found, and lists its models, once there is one.
     provider_status::overlay(dir, &mut providers);
     providers
 }
 
-/// A Codex instance the catalog lists, as the status probe needs it.
-pub(crate) struct CodexInstance {
+/// An instance the catalog lists, as the status probe needs it.
+pub(crate) struct Instance {
     pub id: String,
+    pub provider: Provider,
     pub enabled: bool,
     /// The configured executable name or path, not yet resolved.
     pub binary: String,
 }
 
-pub(crate) fn codex_instances(dir: &Path) -> Vec<CodexInstance> {
+pub(crate) fn instances(dir: &Path) -> Vec<Instance> {
     let Ok(settings) = settings(dir) else {
         return Vec::new();
     };
     listed(&settings)
         .into_iter()
-        .filter(|(_, provider, ..)| *provider == Provider::Codex)
-        .map(|(id, _, executable, enabled)| CodexInstance {
+        .map(|(id, provider, executable, enabled)| Instance {
             id: id.to_owned(),
+            provider,
             enabled,
             binary: executable.to_string_lossy().into_owned(),
         })
@@ -65,9 +66,48 @@ fn listed(settings: &Value) -> Vec<(&str, Provider, PathBuf, bool)> {
 pub(crate) const MODEL_MANIFEST: &str = include_str!("model-manifest.json");
 const NEW_BADGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// A model of Node's bundled Claude catalog with the Claude Code versions that can run it
+/// (`ClaudeCatalogModel.compatibility`).
+pub(crate) struct ClaudeModel {
+    pub model: Value,
+    pub min_version: Option<String>,
+    pub max_version_exclusive: Option<String>,
+}
+
+/// The bundled catalog as of now.
+pub(crate) fn claude_catalog() -> Vec<ClaudeModel> {
+    claude_entries(chrono::Utc::now().timestamp_millis())
+}
+
+/// What a probed Claude instance lists: Node's `claudeProviderModels` over the models `version`
+/// can run, with the instance's custom models.
+pub(crate) fn claude_models_for(
+    dir: &Path,
+    instance: &str,
+    catalog: &[ClaudeModel],
+    version: Option<&str>,
+) -> Vec<Value> {
+    let custom = settings(dir)
+        .map(|settings| settings["providerInstances"][instance]["config"]["customModels"].clone())
+        .unwrap_or(Value::Null);
+    let supported = catalog
+        .iter()
+        .filter(|entry| provider_status::claude_supports(entry, version))
+        .map(|entry| entry.model.clone())
+        .collect();
+    with_custom_models(supported, &custom, &json!({"optionDescriptors":[]}))
+}
+
+fn claude_models(now_ms: i64) -> Vec<Value> {
+    claude_entries(now_ms)
+        .into_iter()
+        .map(|entry| entry.model)
+        .collect()
+}
+
 /// Node's bundled Claude catalog: `resolveProviderCatalog`, then `catalogServerModel` and
 /// `withUltracodeToggle`. Like Node, a malformed catalog yields no built-in models.
-fn claude_models(now_ms: i64) -> Vec<Value> {
+fn claude_entries(now_ms: i64) -> Vec<ClaudeModel> {
     let manifest: Value = serde_json::from_str(MODEL_MANIFEST).unwrap_or(Value::Null);
     let catalog = &manifest["providers"]["claudeAgent"];
     let default = catalog["defaults"]["chat"].as_str();
@@ -113,7 +153,18 @@ fn claude_models(now_ms: i64) -> Vec<Value> {
             model["isLegacy"] = json!(true);
         }
         model["capabilities"] = with_ultracode_toggle(profile["capabilities"].clone());
-        models.push(model);
+        let compatibility = &entry["adapter"]["claudeCode"];
+        let version = |key: &str| {
+            compatibility[key]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        models.push(ClaudeModel {
+            model,
+            min_version: version("minVersion"),
+            max_version_exclusive: version("maxVersionExclusive"),
+        });
     }
     if default.is_some_and(|slug| !seen.contains(slug)) {
         return Vec::new();
@@ -252,10 +303,8 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 }
 
 fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
-    listed(settings).into_iter().filter(|(_, provider, executable, enabled)| {
-        // A Codex instance is always listed, to say why it cannot run; Claude's only when it can.
-        *provider == Provider::Codex || (*enabled && provider_run::binary(executable).is_ok())
-    }).map(|(instance, provider, _, enabled)| {
+    // An instance is always listed, to say why it cannot run.
+    listed(settings).into_iter().map(|(instance, provider, _, enabled)| {
         let (kind, name) = match provider {
             Provider::Codex => ("codex", "Codex"),
             Provider::Claude => ("claudeAgent", "Claude"),
@@ -279,8 +328,7 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
         let status = match provider {
             // Rust has not probed the instance yet; `provider_status::overlay` adds what it finds.
             Provider::Codex => Status::pending(enabled).fields(enabled, checked_at),
-            Provider::Claude => json!({"installed":true,"version":null,"status":"ready",
-                "auth":{"status":"unknown"},"checkedAt":checked_at}),
+            Provider::Claude => ClaudeStatus::pending(enabled).fields(enabled, checked_at),
         };
         if let (Some(entry), Some(status)) = (entry.as_object_mut(), status.as_object()) {
             entry.extend(status.clone());
@@ -321,13 +369,27 @@ mod tests {
             "unsupported":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
         }});
         let providers = from_settings(&settings, &[], "2026-12-07T00:00:00.000Z");
-        // Codex is listed disabled or not runnable, to say so; Claude's unrunnable instance is not.
+        // An instance is listed disabled or not runnable, to say so.
         let ids: Vec<_> = providers
             .iter()
             .map(|p| p["instanceId"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["codex", "codexMissing", "custom"]);
-        let disabled = &providers[0];
+        assert_eq!(
+            ids,
+            ["claudeAgent", "claudeOff", "codex", "codexMissing", "custom"]
+        );
+        // Claude says the same, and a missing binary is the probe's to report.
+        assert_eq!(providers[1]["status"], "disabled");
+        assert_eq!(
+            providers[1]["message"],
+            "Claude is disabled in T3 Code settings."
+        );
+        assert_eq!(providers[0]["status"], "warning");
+        assert_eq!(
+            providers[0]["message"],
+            "Claude provider status has not been checked in this session yet."
+        );
+        let disabled = &providers[2];
         assert_eq!(disabled["instanceId"], "codex");
         assert_eq!(disabled["enabled"], false);
         assert_eq!(disabled["status"], "disabled");
@@ -336,7 +398,7 @@ mod tests {
             disabled["message"],
             "Codex is disabled in T3 Code settings."
         );
-        let provider = &providers[2];
+        let provider = &providers[4];
         assert_eq!(provider["enabled"], true);
         assert_eq!(provider["status"], "warning");
         assert_eq!(provider["installed"], false);

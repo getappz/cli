@@ -680,8 +680,17 @@ async function persistScopedSettingsPlan(
       droppedSettingKeys(writes[index]!, result.value.result.value).length === 0
     );
   };
+  const isInterrupted = (index: number) => {
+    const result = results[index];
+    return (
+      result?.status === "fulfilled" &&
+      result.value.result._tag === "Failure" &&
+      result.value.result.cause !== undefined &&
+      Cause.hasInterruptsOnly(result.value.result.cause)
+    );
+  };
   const failedEnvironments = writes.flatMap((environment, index) => {
-    if (saved(index)) return [];
+    if (saved(index) || isInterrupted(index)) return [];
     const result = results[index];
     if (result?.status === "fulfilled" && result.value.result._tag === "Success") {
       return [
@@ -712,5 +721,6 @@ async function persistScopedSettingsPlan(
     failedEnvironments,
     savedEnvironments,
     savedEnvironmentCount: savedEnvironments.length,
+    hasInterrupted: writes.some((_, index) => isInterrupted(index)),
   };
 }

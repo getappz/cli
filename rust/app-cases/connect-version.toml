@@ -1,0 +1,4 @@
+bin.name = "t3"
+args = ["connect", "--version"]
+status.code = 0
+fs.sandbox = true

@@ -649,6 +649,25 @@ describe("scoped settings writes", () => {
     expect(persistServer).toHaveBeenCalledTimes(4);
   });
 
+  it("treats interrupt-only failures as interrupted without surfacing Effect fiber errors", async () => {
+    const scope = resolveSettingsScope({}, [], [laptop, server]);
+    const persistServer = vi
+      .fn()
+      .mockResolvedValueOnce({ _tag: "Success" })
+      .mockResolvedValueOnce({
+        _tag: "Failure",
+        cause: Cause.interrupt(1 as never),
+      });
+    const result = await persistScopedSettingsPatch(
+      planScopedSettingsPatch(scope, [laptop, server], { enableAgentBrowserAccess: false }),
+      persistServer,
+      vi.fn(),
+    );
+    expect(result.savedEnvironmentCount).toBe(1);
+    expect(result.failedEnvironments).toEqual([]);
+    expect(result.hasInterrupted).toBe(true);
+  });
+
   describe("rapid project saves on one environment", () => {
     const saving = (initial: ServerSettings) => {
       let stored = initial;

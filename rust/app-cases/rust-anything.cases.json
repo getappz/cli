@@ -1,0 +1,76 @@
+{
+  "schema": "rust-anything-cases/1",
+  "original": {
+    "runtime": "node v26.10.0"
+  },
+  "cases": {
+    "connect-help": {
+      "digest": "ef318e142c54786bc936a6f47f6cf08c575f627cb2ec290f36e0cc9ad9db6bac",
+      "wild": []
+    },
+    "connect-unavailable": {
+      "digest": "4aca20347b2db61be021c5fce32a1f9c849083612fa55facce2d39b14c75c176",
+      "wild": []
+    },
+    "connect-version": {
+      "digest": "4180c9043823ead6b52b63624e19307481f990aae1e383dfac831e75669d4eda",
+      "wild": []
+    },
+    "help": {
+      "digest": "18b0e40a063059e2f8109ca46d461564faaa8f9ed3c5f6343d2b34dd482842b8",
+      "wild": []
+    },
+    "help-takes-precedence-over-version": {
+      "digest": "fa3f3a7a0677c90ef4952e6e26a249903992630bfee8acbf16eb64506c23f960",
+      "wild": []
+    },
+    "serve-help": {
+      "digest": "a28028b73fbd933e206e83587cd89e69d25756e67e3b74568028eb4c012cfe82",
+      "wild": []
+    },
+    "serve-invalid-port": {
+      "digest": "127e0271cb932c9f882f7d5d0e45b3fe5cb2264f5f61b216fc1a0e58407815a4",
+      "wild": []
+    },
+    "serve-version": {
+      "digest": "d99d8202fce7bacacc000aa8f63f05160f666cefdde753e6227ee7d54ed749f4",
+      "wild": []
+    },
+    "serve-version-short": {
+      "digest": "860e3ea82b5098b27ec0b1382f26fc109f7f81878d43e4423e268a13f772db27",
+      "wild": []
+    },
+    "start-help": {
+      "digest": "f4c262d5cb2e2341022ee2f07cab33146b05152c168aecca6f012e6074d68b9b",
+      "wild": []
+    },
+    "start-invalid-mode": {
+      "digest": "0d7fdf94866f1c6ac84747da0899b0d0043581cb0b0420aa3c97e89d28238c94",
+      "wild": []
+    },
+    "start-invalid-port": {
+      "digest": "3347ca566c3b8bc031fad210a03e24f086e6f305dcc1b8cf1821a4958b215141",
+      "wild": []
+    },
+    "start-version": {
+      "digest": "74b5c78bdbe0e98737b7fe1a388e4f203c3211df1d26812d124dcd7117af7f0a",
+      "wild": []
+    },
+    "theme-list": {
+      "digest": "22582a8dfcabb0e2c83e26b7a0ff2c1242c50909b95be32516157c5c0f92ec1a",
+      "wild": []
+    },
+    "version": {
+      "digest": "8ca3ece33cc368e921db7681cdbfa9fbbe70ad6382e19ae11acd46996f703e76",
+      "wild": []
+    },
+    "version-explicit-true": {
+      "digest": "0ea3afcaf068504bb657b562549e6531e0f5a58ef9611f9697468bfbbb989400",
+      "wild": []
+    },
+    "version-short": {
+      "digest": "a5efa4ede0277c7d0876c8c54791230c7447bd922e0af30dc834097ab80e3289",
+      "wild": []
+    }
+  }
+}

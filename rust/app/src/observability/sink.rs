@@ -119,9 +119,8 @@ impl Rotating {
         fs::rename(&self.path, &staged)?;
         let shifted = (|| {
             let oldest = self.backup(self.max_files);
-            if oldest.is_dir() {
-                fs::remove_dir_all(&oldest)?;
-            } else if oldest.exists() {
+            // A directory here is not ours: remove_file fails, and the rotation is undone.
+            if oldest.exists() {
                 fs::remove_file(&oldest)?;
             }
             for index in (1..self.max_files).rev() {

@@ -7,6 +7,10 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(
+        "PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )?;
     Ok(db)
 }
 
@@ -57,7 +61,7 @@ fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
         |row| row.get(0),
     )?;
     let projects = crate::project_cli::shell_projects(db)?;
-    let mut query = db.prepare(
+    let mut query = db.prepare_cached(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
                 latest.requested_at AS run_requested_at, latest.completed_at AS run_completed_at,
                 json_extract(latest.payload_json, '$.startedAt') AS run_started_at,

@@ -357,6 +357,14 @@ fn open_store(dir: &Path, read: bool) -> Result<Connection> {
     };
     let db = internal(Connection::open_with_flags(store_path(dir), flags))?;
     internal(db.busy_timeout(Duration::from_secs(5)))?;
+    let pragmas = if read {
+        "PRAGMA temp_store = MEMORY;"
+    } else {
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;"
+    };
+    internal(db.execute_batch(pragmas))?;
     Ok(db)
 }
 

@@ -11,10 +11,12 @@ use std::{
 pub(crate) mod acp;
 mod claude_input;
 mod codex_fork;
+mod codex_turn;
 mod fx;
 mod kiro;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_limits, fork_codex, rewind_codex, run_initialized};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
+pub(crate) use codex_turn::Pool as CodexPool;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
@@ -69,6 +71,7 @@ pub(crate) struct Turn {
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),
+    AssistantOutput { id: String, text: String, streaming: bool },
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
     /// starts, updates or completes.
     Item(Value),
@@ -133,7 +136,28 @@ pub(crate) fn valid_model(model: &str) -> bool {
 }
 
 impl Turn {
-    fn command(&self) -> Result<(Command, Option<tempfile::TempDir>), String> {
+    fn mcp_servers(&self) -> Result<Map<String, Value>, String> {
+        let mut mcp_servers = Map::new();
+        if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
+            let exe = env::current_exe().map_err(|error| error.to_string())?;
+            if let Some((dir, run)) = &self.delivery_scope {
+                mcp_servers.insert("t3_delivered_files".into(), json!({
+                    "command": exe,
+                    "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
+                }));
+            }
+            if let Some(dir) = &self.skill_state_dir {
+                let dir = std::path::absolute(dir).map_err(|error| error.to_string())?;
+                mcp_servers.insert("t3_skills".into(), json!({
+                    "command": exe,
+                    "args": ["__skills-mcp", &dir.to_string_lossy()],
+                }));
+            }
+        }
+        Ok(mcp_servers)
+    }
+
+    fn command(&self, app_server: bool) -> Result<(Command, Option<tempfile::TempDir>), String> {
         if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
             return Err("Invalid provider prompt".into());
         }
@@ -160,23 +184,11 @@ impl Turn {
         {
             return Err("Invalid provider model".into());
         }
-        let mut mcp_servers = Map::new();
-        if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
-            let exe = env::current_exe().map_err(|error| error.to_string())?;
-            if let Some((dir, run)) = &self.delivery_scope {
-                mcp_servers.insert("t3_delivered_files".into(), json!({
-                    "command": exe,
-                    "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
-                }));
-            }
-            if let Some(dir) = &self.skill_state_dir {
-                let dir = std::path::absolute(dir).map_err(|error| error.to_string())?;
-                mcp_servers.insert("t3_skills".into(), json!({
-                    "command": exe,
-                    "args": ["__skills-mcp", &dir.to_string_lossy()],
-                }));
-            }
+        if app_server {
+            cmd.args(["app-server", "-c", "thread_unload_delay_secs=0"]);
+            return Ok((cmd, None));
         }
+        let mut mcp_servers = self.mcp_servers()?;
         let mut image_dir = None;
         match self.provider {
             Provider::Kiro | Provider::Fx => return Err("ACP turns run through their own client".into()),
@@ -187,23 +199,17 @@ impl Turn {
                     "full-access" => "danger-full-access",
                     _ => return Err("Unknown runtime mode".into()),
                 };
-                cmd.args([
-                    "exec",
-                    "--sandbox",
-                    sandbox,
-                    "-c",
-                    "approval_policy=\"never\"",
-                ]);
+                cmd.args(["exec", "--sandbox", sandbox, "-c", "approval_policy=\"never\""]);
                 if let Some(id) = &self.resume {
                     cmd.args(["resume", id]);
                 }
                 cmd.args(["--json", "--skip-git-repo-check"]);
+                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
+                    cmd.args(["--model", model]);
+                }
                 for (name, config) in &mcp_servers {
                     cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
                         .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
-                }
-                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
-                    cmd.args(["--model", model]);
                 }
                 if let Some(effort) = &self.effort {
                     cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
@@ -499,6 +505,24 @@ impl Transcript {
 }
 pub(crate) fn run(
     turn: &Turn,
+    codex: (&CodexPool, &str),
+    active: impl FnMut() -> bool,
+    emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    run_with_transport(turn, Some(codex), active, emit)
+}
+
+pub(crate) fn run_exec(
+    turn: &Turn,
+    active: impl FnMut() -> bool,
+    emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    run_with_transport(turn, None, active, emit)
+}
+
+fn run_with_transport(
+    turn: &Turn,
+    codex: Option<(&CodexPool, &str)>,
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
@@ -514,7 +538,12 @@ pub(crate) fn run(
         json!({"provider.driver": driver, "provider.model": turn.model, "provider.runtimeMode": turn.runtime_mode}),
         None,
     );
-    let result = run_turn(turn, active, emit);
+    let result = match codex {
+        Some((pool, instance)) if turn.provider == Provider::Codex => {
+            codex_turn::run(pool, instance, turn, active, emit)
+        }
+        _ => run_turn(turn, active, emit),
+    };
     match &result {
         Ok(_) => span.finish(Exit::Success),
         Err(error) if error == CANCELED => span.finish(Exit::Interrupted(error.clone())),
@@ -539,7 +568,7 @@ fn run_turn(
         Provider::Fx => return fx::run(turn, active, emit),
         Provider::Codex | Provider::Claude => {}
     }
-    let (mut cmd, _image_dir) = turn.command()?;
+    let (mut cmd, _image_dir) = turn.command(false)?;
     let input = if turn.provider == Provider::Claude && !turn.images.is_empty() {
         claude_input::encode(&turn.prompt, &turn.images)?
     } else {
@@ -684,6 +713,10 @@ fn run_turn(
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/compiler.rs"]
+mod compiler;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -741,15 +774,7 @@ mod tests {
         let exe = dir
             .path()
             .join(if cfg!(windows) { "kiro.exe" } else { "kiro" });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
             provider: Provider::Kiro,
             executable: exe,
@@ -768,13 +793,13 @@ mod tests {
             preview: None,
         };
         let mut events = Vec::new();
-        let result = run(
+        let result = run_exec(
             &turn,
             || true,
             |event| {
                 events.push(match event {
                     Event::Started(session) => serde_json::json!({"started":session}),
-                    Event::AssistantText(text) => serde_json::json!({"text":text}),
+                    Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
                         serde_json::json!({"item":item["type"],"status":item["status"]})
                     }
@@ -823,12 +848,12 @@ mod tests {
         turn.resume = Some("kiro-session".into());
         turn.runtime_mode = "approval-required".into();
         turn.model = None;
-        run(&turn, || true, |_| Ok(())).unwrap();
+        run_exec(&turn, || true, |_| Ok(())).unwrap();
         let log = fs::read_to_string(dir.path().join("acp-log")).unwrap();
         assert!(log.contains(r#""method":"session/load""#), "{log}");
         assert!(log.contains(r#""optionId":"no""#), "{log}");
         // A stopped turn ends with its agent.
-        let error = run(&turn, || false, |_| Ok(())).err().unwrap();
+        let error = run_exec(&turn, || false, |_| Ok(())).err().unwrap();
         assert_eq!(error, "Provider turn canceled");
     }
 
@@ -836,15 +861,7 @@ mod tests {
     fn fx_turns_open_a_session_set_its_options_and_answer_permission() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join(if cfg!(windows) { "fx.exe" } else { "fx" });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
             provider: Provider::Fx,
             executable: exe,
@@ -868,13 +885,13 @@ mod tests {
             log
         };
         let mut events = Vec::new();
-        let result = run(
+        let result = run_exec(
             &turn,
             || true,
             |event| {
                 events.push(match event {
                     Event::Started(session) => serde_json::json!({"started":session}),
-                    Event::AssistantText(text) => serde_json::json!({"text":text}),
+                    Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
                         serde_json::json!({"item":item["type"],"status":item["status"]})
                     }
@@ -917,7 +934,7 @@ mod tests {
         turn.runtime_mode = "approval-required".into();
         turn.model = Some("gateway:gw-model".into());
         turn.effort = None;
-        run(&turn, || true, |_| Ok(())).unwrap();
+        run_exec(&turn, || true, |_| Ok(())).unwrap();
         let second = log();
         assert!(second.contains(r#""method":"session/load""#), "{second}");
         assert!(second.contains(r#""configId":"effort","value":"medium""#), "{second}");
@@ -926,14 +943,14 @@ mod tests {
         assert!(second.contains(r#""optionId":"no""#), "{second}");
         // Auto runs the mode fx 0.0.13 calls `code`, and asks about everything.
         turn.runtime_mode = "auto".into();
-        run(&turn, || true, |_| Ok(())).unwrap();
+        run_exec(&turn, || true, |_| Ok(())).unwrap();
         let third = log();
         assert!(third.contains(r#""configId":"mode","value":"code""#), "{third}");
         assert!(third.contains(r#""optionId":"no""#), "{third}");
         // A stopped turn cancels its prompt and waits for fx to answer it.
         turn.prompt = "fixture hold".into();
         let stopped = std::cell::Cell::new(false);
-        let error = run(
+        let error = run_exec(
             &turn,
             || !stopped.get(),
             |event| {
@@ -958,15 +975,7 @@ mod tests {
         } else {
             "provider"
         });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        compiler::copy_fixture("provider", &exe);
         fs::write(dir.path().join("workspace"), "test").unwrap();
         let mut turn = Turn {
             provider: Provider::Codex,
@@ -998,14 +1007,14 @@ mod tests {
             for prompt in prompts {
                 turn.prompt = prompt.into();
                 let mut events = Vec::new();
-                let result = run(
+                let result = run_exec(
                     &turn,
                     || true,
                     |e| {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_) => {}
+                            Event::Item(_) | Event::AssistantOutput { .. } => {}
                         }
                         Ok(())
                     },
@@ -1024,12 +1033,29 @@ mod tests {
         ] {
             turn.prompt = prompt.into();
             assert!(
-                run(&turn, || true, |_| Ok(()))
+                run_exec(&turn, || true, |_| Ok(()))
                     .err()
                     .unwrap()
                     .contains(error)
             );
         }
+        turn.prompt = "fixture large Codex output".into();
+        let pool = CodexPool::default();
+        let mut large_items = 0;
+        let completed = run(&turn, (&pool, "codex"), || true, |event| {
+            if let Event::Item(item) = event {
+                assert_eq!(item["aggregated_output"].as_str().unwrap().len(), 2 * 1024 * 1024);
+                large_items += 1;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(large_items, 17);
+        assert_eq!(completed.text, "Codex response");
+        turn.prompt = "fixture malformed".into();
+        assert_eq!(
+            run(&turn, (&pool, "codex"), || true, |_| Ok(())).err().as_deref(),
+            Some(CODEX_JSON_ERROR)
+        );
         let fixture_mode = dir.path().join("codex-app-server-fixture");
         let session = "12345678-1234-4abc-8123-123456789abc";
         fs::write(&fixture_mode, "large").unwrap();
@@ -1045,7 +1071,7 @@ mod tests {
         fs::remove_file(fixture_mode).unwrap();
         turn.prompt = "fixture cancellation".into();
         assert!(
-            run(&turn, || !dir.path().join("started").exists(), |_| Ok(()))
+            run_exec(&turn, || !dir.path().join("started").exists(), |_| Ok(()))
                 .err()
                 .unwrap()
                 .contains("canceled")

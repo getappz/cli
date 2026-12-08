@@ -325,16 +325,25 @@ pub(super) fn message(
     scheduled: Option<&ScheduledDispatch>,
     at: &str,
 ) -> Result<()> {
+    message_state(tx, tid, rid, mid, role, source, text, attachments, scheduled, at, false)
+}
+
+pub(super) fn message_state(
+    tx: &Transaction, tid: &str, rid: &str, mid: &str, role: &str, source: &str, text: &str,
+    attachments: &[Value], scheduled: Option<&ScheduledDispatch>, at: &str, streaming: bool,
+) -> Result<()> {
+    let status = if streaming { "running" } else { "completed" };
+    let completed = (!streaming).then_some(at);
     let root = format!("node:{rid}");
     let item = format!("item:{mid}");
     let user = role == "user";
     let created_by = scheduled.map_or(if user { "user" } else { "agent" }, |task| task.created_by);
 
-    let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":false,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
+    let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":streaming,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
     if let Some(task) = scheduled {
         message["scheduledTaskId"] = task.task_id.into();
     }
-    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7,?8)",params![mid,tid,rid,root,role,at,message.to_string(),text])?;
+    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,?5,?9,?6,?6,?7,?8)",params![mid,tid,rid,root,role,at,message.to_string(),text,streaming])?;
     event(tx, tid, Some(rid), "message.updated", &message, at)?;
     let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",[tid],|r|r.get(0))?;
     let kind = if user {
@@ -342,7 +351,7 @@ pub(super) fn message(
     } else {
         "assistant_message"
     };
-    let mut v = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":root,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"type":kind,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,"messageId":mid,"text":text});
+    let mut v = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":root,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"type":kind,"status":status,"title":null,"startedAt":at,"completedAt":completed,"updatedAt":at,"messageId":mid,"text":text});
     if user {
         v["inputIntent"] = "turn_start".into();
         v["attachments"] = json!(attachments);
@@ -352,8 +361,30 @@ pub(super) fn message(
             v["scheduledTaskId"] = task.task_id.into();
         }
     } else {
-        v["streaming"] = false.into();
+        v["streaming"] = streaming.into();
     }
-    tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,'completed',?7,?8)",params![item,tid,rid,root,ordinal,kind,at,v.to_string()])?;
+    tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?9,?7,?8)",params![item,tid,rid,root,ordinal,kind,at,v.to_string(),status])?;
     event(tx, tid, Some(rid), "turn-item.updated", &v, at)
+}
+
+pub(super) fn update_assistant(
+    tx: &Transaction, tid: &str, rid: &str, mid: &str, text: &str, streaming: bool, at: &str,
+) -> Result<()> {
+    let message: String = tx.query_row(
+        "UPDATE orchestration_v2_projection_messages SET streaming=?2,updated_at=?3,search_text=?4,
+            payload_json=json_set(payload_json,'$.streaming',json(?5),'$.updatedAt',?3,'$.text',?4)
+         WHERE message_id=?1 RETURNING payload_json",
+        params![mid, streaming, at, text, if streaming { "true" } else { "false" }], |row| row.get(0),
+    )?;
+    event(tx, tid, Some(rid), "message.updated", &serde_json::from_str(&message)?, at)?;
+    let item: String = tx.query_row(
+        "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,
+            payload_json=json_set(payload_json,'$.status',?2,'$.updatedAt',?3,'$.text',?4,
+                '$.streaming',json(?5),'$.completedAt',?6)
+         WHERE turn_item_id=?1 RETURNING payload_json",
+        params![format!("item:{mid}"), if streaming { "running" } else { "completed" }, at, text,
+            if streaming { "true" } else { "false" }, (!streaming).then_some(at)],
+        |row| row.get(0),
+    )?;
+    event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&item)?, at)
 }

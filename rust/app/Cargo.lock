@@ -2196,6 +2196,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-test-fixtures"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

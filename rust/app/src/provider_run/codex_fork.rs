@@ -315,6 +315,104 @@ fn with_app_server<T>(
 /// What a request that outlived its deadline, or its caller, fails with.
 pub(crate) const APP_SERVER_TIMED_OUT: &str = "Codex app-server request timed out or was cancelled";
 
+pub(super) struct AppServer {
+    process: Tree,
+    input: std::process::ChildStdin,
+    receiver: mpsc::Receiver<Result<Vec<u8>, String>>,
+    next_id: u64,
+}
+
+impl AppServer {
+    pub(super) fn spawn(mut command: Command) -> Result<Self, String> {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut process = Tree::new(&mut command).map_err(|error| error.to_string())?;
+        let input = process.child.stdin.take().ok_or("Codex app server stdin unavailable")?;
+        let output = process.child.stdout.take().ok_or("Codex app server stdout unavailable")?;
+        let (sender, receiver) = mpsc::sync_channel(0);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(output);
+            loop {
+                match read_codex_line(&mut reader, CODEX_MESSAGE_LIMIT) {
+                    Ok(Some(line)) => {
+                        if sender.send(Ok(line)).is_err() { break; }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self { process, input, receiver, next_id: 1 })
+    }
+
+    pub(super) fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub(super) fn running(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
+    }
+
+    pub(super) fn send(&mut self, message: Value) -> Result<(), String> {
+        serde_json::to_writer(&mut self.input, &message).map_err(|error| error.to_string())?;
+        writeln!(self.input).and_then(|_| self.input.flush()).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn receive(&self) -> Result<Option<Value>, String> {
+        match self.receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                let line = line?;
+                if line.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
+                serde_json::from_slice(&line).map(Some).map_err(|_| CODEX_JSON_ERROR.into())
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err("Codex app server exited".into()),
+        }
+    }
+
+    pub(super) fn request(
+        &mut self,
+        message: Value,
+        id: u64,
+        deadline: Instant,
+        active: &mut impl FnMut() -> bool,
+    ) -> Result<Value, String> {
+        if Instant::now() >= deadline || !active() {
+            return Err(APP_SERVER_TIMED_OUT.into());
+        }
+        self.send(message)?;
+        while Instant::now() < deadline && active() {
+            if let Some(frame) = self.receive()? && frame["id"] == id && frame["method"].is_null() {
+                return Self::result(frame);
+            }
+        }
+        Err("Codex app-server request timed out or was cancelled".into())
+    }
+
+    pub(super) fn result(mut frame: Value) -> Result<Value, String> {
+        if !frame["error"].is_null() {
+            return Err(frame["error"]["message"].as_str().unwrap_or("Codex app-server request failed").into());
+        }
+        frame.get_mut("result").map(Value::take).ok_or("Missing Codex app-server result".into())
+    }
+
+    pub(super) fn initialize(
+        &mut self, params: Value, deadline: Instant, active: &mut impl FnMut() -> bool,
+    ) -> Result<Value, String> {
+        let result = self.request(json!({"id":0,"method":"initialize","params":params}), 0, deadline, active)?;
+        self.send(json!({"method":"initialized"}))?;
+        Ok(result)
+    }
+}
+
+pub(super) fn turn_client() -> Value {
+    json!({"clientInfo":{"name":"t3","version":"0.1.13"},"capabilities":{"experimentalApi":true}})
+}
+
 fn run_app_server<T>(
     command: Command,
     timeout: Duration,
@@ -323,8 +421,7 @@ fn run_app_server<T>(
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
-    let client = serde_json::json!({"clientInfo":{"name":"t3","version":"0.1.13"},"capabilities":{"experimentalApi":true}});
-    run_initialized(command, timeout, client, active, |_, request| operation(request))
+    run_initialized(command, timeout, turn_client(), active, |_, request| operation(request))
 }
 
 /// `run_app_server` with the caller's `initialize` params; `operation` also gets the reply.
@@ -341,74 +438,12 @@ pub(crate) fn run_initialized<T>(
     if !active() {
         return Err("Codex app-server request was cancelled".into());
     }
-    command
-        .arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut process = Tree::new(&mut command).map_err(|error| error.to_string())?;
-    let mut input = process
-        .child
-        .stdin
-        .take()
-        .ok_or("Codex app server stdin unavailable")?;
-    let output = process
-        .child
-        .stdout
-        .take()
-        .ok_or("Codex app server stdout unavailable")?;
-    let (sender, receiver) = mpsc::sync_channel(0);
-    // fire-and-forget: ends when the app server's stdout closes or the request loop is dropped.
-    thread::spawn(move || {
-        let mut reader = BufReader::new(output);
-        loop {
-            match read_codex_line(&mut reader, CODEX_MESSAGE_LIMIT) {
-                Ok(Some(line)) => {
-                    if sender.send(Ok(line)).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = sender.send(Err(error));
-                    break;
-                }
-            }
-        }
-    });
+    command.arg("app-server");
+    let mut server = AppServer::spawn(command)?;
     let deadline = Instant::now() + timeout;
-    let mut request = |message: Value, id: Option<u64>| -> Result<Value, String> {
-        serde_json::to_writer(&mut input, &message).map_err(|error| error.to_string())?;
-        writeln!(input)
-            .and_then(|_| input.flush())
-            .map_err(|error| error.to_string())?;
-        let Some(id) = id else { return Ok(Value::Null) };
-        loop {
-            if Instant::now() >= deadline || !active() {
-                return Err(APP_SERVER_TIMED_OUT.into());
-            }
-            let line = match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => line?,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err("Codex app server exited".into()),
-            };
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let frame: Value = serde_json::from_slice(&line).map_err(|_| CODEX_JSON_ERROR)?;
-            if frame["id"] != id {
-                continue;
-            }
-            if let Some(error) = frame["error"]["message"].as_str() {
-                return Err(error.to_owned());
-            }
-            return Ok(frame["result"].clone());
-        }
-    };
-    let initialized = request(
-        serde_json::json!({"id":0,"method":"initialize","params":initialize}),
-        Some(0),
-    )?;
-    request(serde_json::json!({"method":"initialized"}), None)?;
-    operation(&initialized, &mut request)
+    let initialized = server.initialize(initialize, deadline, &mut active)?;
+    operation(&initialized, &mut |message, id| match id {
+        Some(id) => server.request(message, id, deadline, &mut active),
+        None => server.send(message).map(|_| Value::Null),
+    })
 }

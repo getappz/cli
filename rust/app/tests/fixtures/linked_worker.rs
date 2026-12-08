@@ -1,3 +1,5 @@
+mod codex_compat;
+
 use std::{
     env, fs,
     io::{self, Read},
@@ -5,7 +7,8 @@ use std::{
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args == ["app-server"] {
+    if args.first().is_some_and(|arg| arg == "app-server") {
+        codex_compat::run(&args);
         return;
     }
     assert_eq!(fs::read_to_string("workspace").unwrap(), "target-workspace");

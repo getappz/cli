@@ -377,6 +377,31 @@ fn github_rest(
     }
 }
 
+fn github_raw(host: &str, token: &str, path: &str, accept: &str) -> Result<String, Value> {
+    let url = rest_endpoint(host, path);
+    let resp = http_agent()
+        .get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("User-Agent", "t3-code")
+        .set("Accept", accept)
+        .call();
+    match resp {
+        Ok(r) => r
+            .into_string()
+            .map_err(|e| operation_error("rest", &format!("Read error: {e}"))),
+        Err(ureq::Error::Status(401, _)) => Err(unavailable_error(
+            "cli-unauthenticated",
+            Some("github"),
+            Some(&format!("GitHub rejected the credential for {host}.")),
+        )),
+        Err(ureq::Error::Status(status, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Err(operation_error("rest", &format!("GitHub HTTP {status}: {text}")))
+        }
+        Err(e) => Err(operation_error("rest", &e.to_string())),
+    }
+}
+
 fn split_repo(repo: &str) -> Result<(&str, &str), Value> {
     repo.split_once('/')
         .ok_or_else(|| operation_error("resolveRepository", &format!("Invalid repository: {repo}")))
@@ -626,6 +651,8 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         "pullRequests.setFilesViewed" => Ok(json!({ "files": [] })),
         "pullRequests.reviewGuide" => Ok(Value::Null),
         "pullRequests.detail" => detail(dir, payload),
+        "pullRequests.diffFileContents" => diff_file_contents(dir, payload),
+        "pullRequests.threadComments" => Ok(json!({ "comments": [], "nextCursor": null })),
         "pullRequests.activity" => activity(dir, payload),
         "pullRequests.checks" => checks(dir, payload),
         "pullRequests.summary" => summary(dir, payload),
@@ -814,8 +841,10 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
                 "author": map_actor(&c["author"]),
                 "body": c["body"].as_str().unwrap_or(""),
                 "createdAt": c["createdAt"],
-                "updatedAt": c["updatedAt"],
+                "editedAt": c["updatedAt"],
                 "url": c["url"],
+                "path": Value::Null,
+                "reviewState": Value::Null,
             }));
         }
     }
@@ -826,19 +855,15 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
             if body.trim().is_empty() && state == "COMMENTED" {
                 continue;
             }
-            let verdict = match state {
-                "APPROVED" => "approve",
-                "CHANGES_REQUESTED" => "request-changes",
-                _ => "comment",
-            };
             comments.push(json!({
                 "id": r["id"],
                 "kind": "review",
-                "verdict": verdict,
                 "author": map_actor(&r["author"]),
                 "body": body,
                 "createdAt": r["submittedAt"],
                 "url": r["url"],
+                "path": Value::Null,
+                "reviewState": state,
             }));
         }
     }
@@ -847,7 +872,11 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
         .as_array()
         .map(|arr| {
             arr.iter()
-                .map(|t| {
+                .filter_map(|t| {
+                    let path = t["path"].as_str().unwrap_or("").trim();
+                    if path.is_empty() {
+                        return None;
+                    }
                     let thread_comments: Vec<Value> = t["comments"]["nodes"]
                         .as_array()
                         .map(|cn| {
@@ -858,23 +887,22 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
                                         "author": map_actor(&c["author"]),
                                         "body": c["body"].as_str().unwrap_or(""),
                                         "createdAt": c["createdAt"],
-                                        "updatedAt": c["updatedAt"],
+                                        "editedAt": c["updatedAt"],
                                         "url": c["url"],
                                     })
                                 })
                                 .collect()
                         })
                         .unwrap_or_default();
-                    json!({
+                    Some(json!({
                         "id": t["id"],
-                        "path": t["path"].as_str().unwrap_or(""),
+                        "path": path,
                         "line": t["line"],
-                        "startLine": t["startLine"],
                         "side": t["diffSide"].as_str().unwrap_or("RIGHT").to_ascii_lowercase(),
                         "isResolved": t["isResolved"].as_bool().unwrap_or(false),
                         "isOutdated": t["isOutdated"].as_bool().unwrap_or(false),
                         "comments": thread_comments,
-                    })
+                    }))
                 })
                 .collect()
         })
@@ -884,19 +912,20 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
         .as_array()
         .map(|arr| {
             arr.iter()
-                .map(|n| {
+                .filter_map(|n| {
                     let c = &n["commit"];
-                    json!({
-                        "sha": c["oid"],
-                        "message": c["messageHeadline"],
-                        "committedAt": c["committedDate"],
-                        "url": c["url"],
-                        "author": if !c["author"]["user"].is_null() {
-                            map_actor(&c["author"]["user"])
-                        } else {
-                            Value::Null
-                        },
-                    })
+                    let oid = c["oid"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+                    let authors = if !c["author"]["user"].is_null() {
+                        vec![map_actor(&c["author"]["user"])]
+                    } else {
+                        Vec::new()
+                    };
+                    Some(json!({
+                        "oid": oid,
+                        "messageHeadline": c["messageHeadline"].as_str().unwrap_or(""),
+                        "committedDate": c["committedDate"],
+                        "authors": authors,
+                    }))
                 })
                 .collect()
         })
@@ -1193,4 +1222,77 @@ fn submit_review(dir: &Path, payload: &Value) -> Result<Value, Value> {
         Some(json!({ "event": event, "body": body })),
     )?;
     Ok(Value::Null)
+}
+
+pub(crate) fn diff(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let commit = payload["commit"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let path = if let Some(sha) = commit {
+        format!("/repos/{}/commits/{sha}", project.repository)
+    } else {
+        format!("/repos/{}/pulls/{number}", project.repository)
+    };
+    let patch = github_raw(&project.host, &token, &path, "application/vnd.github.v3.diff")?;
+    Ok(json!({
+        "patch": patch,
+        "truncated": false,
+        "nextCursor": Value::Null,
+        "withheldFilesReadable": false,
+    }))
+}
+
+fn diff_file_contents(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let change_type = payload["changeType"].as_str().unwrap_or("change");
+    let old_path = payload["oldPath"].as_str().unwrap_or("").trim();
+    let new_path = payload["newPath"].as_str().unwrap_or("").trim();
+    let (base_ref, head_ref) = if let Some(sha) = payload["commit"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (format!("{sha}^"), sha.to_owned())
+    } else {
+        let pr = github_rest(
+            "GET",
+            &project.host,
+            &token,
+            &format!("/repos/{}/pulls/{number}", project.repository),
+            None,
+        )?;
+        let base_sha = pr["base"]["sha"].as_str().unwrap_or("HEAD").to_owned();
+        let head_sha = pr["head"]["sha"].as_str().unwrap_or("HEAD").to_owned();
+        (base_sha, head_sha)
+    };
+    let fetch_file = |file_path: &str, git_ref: &str| -> String {
+        if file_path.is_empty() {
+            return String::new();
+        }
+        let api_path = format!(
+            "/repos/{}/contents/{}?ref={}",
+            project.repository,
+            file_path.trim_start_matches('/'),
+            git_ref
+        );
+        github_raw(&project.host, &token, &api_path, "application/vnd.github.v3.raw")
+            .unwrap_or_default()
+    };
+    let old_contents = if change_type == "new" {
+        String::new()
+    } else {
+        fetch_file(old_path, &base_ref)
+    };
+    let new_contents = if change_type == "deleted" {
+        String::new()
+    } else {
+        fetch_file(new_path, &head_ref)
+    };
+    Ok(json!({
+        "oldContents": old_contents,
+        "newContents": new_contents,
+    }))
 }

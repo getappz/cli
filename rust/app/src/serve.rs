@@ -425,6 +425,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 || path == crate::design::PATH
                 || path == crate::project_coordination::PATH
                 || path == crate::project_coordination::linked::PATH
+                || path == "/api/pull-requests/diff"
                 || crate::auth_cli::access_path(path))
         {
             let path = path.to_owned();
@@ -481,6 +482,23 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                             "blockedBy": blockers,
                         })),
                     ).into_response(),
+                    Ok(Err((status, _))) => status.into_response(),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
+            if path == "/api/pull-requests/diff" {
+                return match tokio::task::spawn_blocking(move || {
+                    a.authorize_read(&token).map_err(|s| (s, Value::Null))?;
+                    pull_requests::diff(a.dir(), &payload)
+                        .map_err(|err| (StatusCode::BAD_GATEWAY, err))
+                })
+                .await
+                {
+                    Ok(Ok(value)) => Json(value).into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
+                    Ok(Err((StatusCode::BAD_GATEWAY, err))) => {
+                        (StatusCode::BAD_GATEWAY, Json(err)).into_response()
+                    }
                     Ok(Err((status, _))) => status.into_response(),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };

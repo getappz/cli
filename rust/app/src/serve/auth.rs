@@ -676,6 +676,22 @@ impl Authority {
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(project)
     }
+    pub fn authorize_read(&self, token: &str) -> std::result::Result<(), StatusCode> {
+        let db = db(&self.path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let grants = self
+            .bearer_grants(&tx, token)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if !grants
+            .iter()
+            .any(|s| s == "orchestration:read" || s == "orchestration:operate")
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
     pub fn design_request(
         &self,
         token: &str,

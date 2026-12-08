@@ -155,10 +155,17 @@ pub(super) fn iso(time: DateTime<Utc>) -> String {
 
 /// The machine's zone, as Node's local zone; UTC when it cannot be named.
 pub(super) fn local_zone() -> Tz {
-    iana_time_zone::get_timezone()
-        .ok()
-        .and_then(|name| name.parse().ok())
-        .unwrap_or(chrono_tz::UTC)
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let name = iana_time_zone::get_timezone();
+    name.as_deref().ok().and_then(|name| name.parse().ok()).unwrap_or_else(|| {
+        // Fixed-time automations would otherwise run on UTC wall time without anyone knowing.
+        WARNED.call_once(|| {
+            eprintln!(
+                "Scheduled tasks: could not use the machine's time zone ({name:?}); fixed-time tasks run in UTC."
+            );
+        });
+        chrono_tz::UTC
+    })
 }
 
 /// Node's `nextRunAt`: none for a paused task.
@@ -213,6 +220,18 @@ mod tests {
 
     const LOS_ANGELES: Tz = chrono_tz::America::Los_Angeles;
     const NEW_YORK: Tz = chrono_tz::America::New_York;
+
+    #[test]
+    fn the_machines_zone_name_is_one_chrono_tz_knows() {
+        // Windows reports names like Asia/Calcutta, which tzdata keeps as an alias.
+        for name in ["Asia/Calcutta", "Asia/Kolkata", "America/New_York", "UTC"] {
+            assert!(name.parse::<Tz>().is_ok(), "{name}");
+        }
+        if let Ok(name) = iana_time_zone::get_timezone() {
+            assert!(name.parse::<Tz>().is_ok(), "{name}");
+            eprintln!("machine zone: {name}");
+        }
+    }
 
     #[test]
     fn skips_to_the_next_matching_fixed_time_weekday() {

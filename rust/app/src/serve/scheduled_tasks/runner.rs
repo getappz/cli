@@ -10,6 +10,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    panic::AssertUnwindSafe,
     path::Path,
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -21,6 +22,10 @@ const HELD_OCCURRENCE_ERROR: &str = "A previous occurrence is held in the thread
 const MISSED_RUN_ERROR: &str =
     "Missed a scheduled run because the server was not running at that time.";
 const INTERRUPTED_RUN_ERROR: &str = "Run was interrupted by a server restart.";
+/// The run is already out when it is recorded, so a busy database gets a few more chances.
+const RECORD_ATTEMPTS: u32 = 4;
+/// Node waits this long for a dispatched run to finish before it stops following it.
+const OUTCOME_WAIT: chrono::Duration = chrono::Duration::hours(24);
 const COLUMNS: &str = "task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
     workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,
     creation_source,created_at,next_run_at,last_run_at,last_run_status,last_run_error";
@@ -102,6 +107,22 @@ struct Context<'a> {
     now: &'a dyn Fn() -> DateTime<Utc>,
     /// Starts the run and returns its thread id.
     dispatch: &'a dyn Fn(&Task, &Fire) -> Result<String>,
+    /// How long to wait before the first retry of the write that records an accepted dispatch.
+    retry_delay: Duration,
+}
+
+/// Tries `attempt` up to `RECORD_ATTEMPTS` times, waiting longer each time.
+fn retried<T>(delay: Duration, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(_) if tries < RECORD_ATTEMPTS => {
+                std::thread::sleep(delay * tries);
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn now() -> DateTime<Utc> {
@@ -114,28 +135,49 @@ fn open(dir: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
+    // Webhook rows follow their task out through ON DELETE CASCADE, as under Node.
+    db.pragma_update(None, "foreign_keys", true)?;
     Ok(db)
 }
 
 /// Fires due automations once a second until the server stops.
 pub(in crate::serve) async fn run(dir: &Path) {
-    let owned = dir.to_owned();
-    match tokio::task::spawn_blocking(move || recover(&owned)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => eprintln!("Scheduled tasks: could not recover interrupted runs: {error}"),
-        Err(error) => eprintln!("Scheduled tasks: {error}"),
-    }
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recovered = false;
     loop {
         interval.tick().await;
         let owned = dir.to_owned();
-        match tokio::task::spawn_blocking(move || tick(&owned)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("Scheduled tasks: {error}"),
+        let result = tokio::task::spawn_blocking(move || {
+            step(recovered, || recover(&owned), || tick(&owned))
+        })
+        .await;
+        match result {
+            Ok((done, result)) => {
+                recovered = done;
+                if let Err(error) = result {
+                    eprintln!("Scheduled tasks: {error}");
+                }
+            }
             Err(error) => eprintln!("Scheduled tasks: {error}"),
         }
     }
+}
+
+/// One tick. Runs this process starts are 'running' too, so recovery of the ones a stopped server
+/// left must succeed before the first run; until it does, every tick tries it again.
+fn step(
+    recovered: bool,
+    recover: impl FnOnce() -> Result<()>,
+    tick: impl FnOnce() -> Result<()>,
+) -> (bool, Result<()>) {
+    if !recovered && let Err(error) = recover() {
+        return (
+            false,
+            Err(format!("could not recover interrupted runs: {error}").into()),
+        );
+    }
+    (true, tick())
 }
 
 fn dispatch(dir: &Path, task: &Task, fire: &Fire) -> Result<String> {
@@ -179,9 +221,10 @@ fn tick(dir: &Path) -> Result<()> {
         zone: schedule::local_zone(),
         now: &now,
         dispatch: &|task, fire| dispatch(dir, task, fire),
+        retry_delay: Duration::from_millis(500),
     };
     run_due_tasks(&mut db, &context)?;
-    follow_outcomes(&db);
+    follow_outcomes(&db, now());
     Ok(())
 }
 
@@ -297,7 +340,18 @@ fn run_task(
     let Some(_reservation) = Reservation::new(&task.id) else {
         return Ok(());
     };
-    let result = fire(db, context, task, slot, started, &started_iso);
+    // A panic must not leave the row 'running' either: it is released like any other failure.
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        fire(db, context, task, slot, started, &started_iso)
+    }))
+    .unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(format!("The scheduled run stopped unexpectedly: {message}").into())
+    });
     if let Err(error) = &result {
         release_stuck_run(db, context, task, &started_iso, &error.to_string());
     }
@@ -360,27 +414,30 @@ fn fire(
         Ok(thread) => ("succeeded", None, Some(thread)),
         Err(error) => ("failed", Some(error.to_string()), None),
     };
+    let message_id = thread.as_ref().map(|_| &fire.message_id);
     // One transaction, so an edit cannot land between reading the schedule and writing the next
     // run computed from it. The row is stamped only if it is still the one this run marked.
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(current) = find_task(&tx, &active.id)? else {
-        return Ok(());
-    };
-    let next = schedule::next_run_after_run(
-        current.enabled,
-        &current.schedule,
-        Some(started_iso),
-        completed_at,
-        context.zone,
-    );
-    tx.execute(
-        "UPDATE scheduled_tasks SET updated_at=?1, next_run_at=?2, last_run_status=?3, last_run_error=?4,
-            pending_outcome_thread_id=?5, pending_outcome_message_id=?6, run_count=run_count+1
-         WHERE task_id=?7 AND last_run_status='running' AND last_run_at=?8",
-        params![iso(completed_at), next, status, error, thread, thread.as_ref().map(|_| &fire.message_id), active.id, started_iso],
-    )?;
-    tx.commit()?;
-    Ok(())
+    retried(context.retry_delay, || {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = find_task(&tx, &active.id)? else {
+            return Ok(());
+        };
+        let next = schedule::next_run_after_run(
+            current.enabled,
+            &current.schedule,
+            Some(started_iso),
+            completed_at,
+            context.zone,
+        );
+        tx.execute(
+            "UPDATE scheduled_tasks SET updated_at=?1, next_run_at=?2, last_run_status=?3, last_run_error=?4,
+                pending_outcome_thread_id=?5, pending_outcome_message_id=?6, run_count=run_count+1
+             WHERE task_id=?7 AND last_run_status='running' AND last_run_at=?8",
+            params![iso(completed_at), next, status, error, thread, message_id, active.id, started_iso],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 /// A failure between marking a run and recording it must still leave a terminal record: due-task
@@ -443,8 +500,8 @@ fn queued_occurrence(db: &Connection, task_id: &str, thread_id: &str) -> Result<
 /// The run already started the thread, so a failed write only costs the binding. A thread deleted
 /// before the binding landed already ran its task cleanup, so apply that cleanup here; a later
 /// deletion finds the binding.
-fn bind_thread(db: &Connection, task: &Task, thread_id: &str) {
-    let bind = || -> Result<()> {
+fn bind_thread(db: &mut Connection, task: &Task, thread_id: &str) {
+    let mut bind = || -> Result<()> {
         db.execute(
             "UPDATE scheduled_tasks SET thread_id=?1
              WHERE task_id=?2 AND created_at=?3 AND project_id=?4 AND thread_id IS NULL AND thread_mode!='new_thread'",
@@ -459,16 +516,30 @@ fn bind_thread(db: &Connection, task: &Task, thread_id: &str) {
             .optional()?
             .unwrap_or(true);
         if deleted {
-            db.execute(
-                "DELETE FROM scheduled_tasks WHERE thread_id=?1",
-                [thread_id],
-            )?;
+            delete_for_thread(db, thread_id)?;
         }
         Ok(())
     };
     if let Err(error) = bind() {
         eprintln!("Could not bind a scheduled task to its first thread: {error}");
     }
+}
+
+/// Node's `deleteForThread`: the tasks still bound to the thread go, with their webhook deliveries
+/// (which have no foreign key), in one transaction that checks the binding as it deletes.
+fn delete_for_thread(db: &mut Connection, thread_id: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM scheduled_task_webhook_deliveries
+         WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id=?1)",
+        [thread_id],
+    )?;
+    tx.execute(
+        "DELETE FROM scheduled_tasks WHERE thread_id=?1",
+        [thread_id],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Ends the 'running' state a stopped server left behind, which polling would otherwise skip
@@ -530,7 +601,7 @@ fn recover_interrupted(db: &mut Connection, zone: Tz, now: DateTime<Utc>) -> Res
 
 /// Dispatches are recorded once accepted, but the turn can still fail, so each is followed from the
 /// pending-outcome columns, which also carries a watch across a restart.
-fn follow_outcomes(db: &Connection) {
+fn follow_outcomes(db: &Connection, now: DateTime<Utc>) {
     let pending = || -> Result<Vec<[String; 4]>> {
         let mut query = db.prepare(
             "SELECT task_id,last_run_at,pending_outcome_thread_id,pending_outcome_message_id FROM scheduled_tasks
@@ -549,7 +620,8 @@ fn follow_outcomes(db: &Connection) {
     match pending() {
         Ok(rows) => {
             for [task, started, thread, message] in rows {
-                if let Err(error) = record_run_outcome(db, &task, &started, &thread, &message) {
+                if let Err(error) = record_run_outcome(db, now, &task, &started, &thread, &message)
+                {
                     eprintln!("Could not record scheduled run outcome for {task}: {error}");
                 }
             }
@@ -563,6 +635,7 @@ fn follow_outcomes(db: &Connection) {
 /// not finished yet is looked at again on the next poll.
 fn record_run_outcome(
     db: &Connection,
+    now: DateTime<Utc>,
     task_id: &str,
     started: &str,
     thread_id: &str,
@@ -599,6 +672,10 @@ fn record_run_outcome(
         status.as_str(),
         "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
     ) {
+        // Node stops waiting after a day, so a run that never ends is not followed forever.
+        if parse_iso(started).is_some_and(|started| now - started > OUTCOME_WAIT) {
+            finished()?;
+        }
         return Ok(());
     }
     let clear_held_warning = || {
@@ -620,17 +697,21 @@ fn record_run_outcome(
         finished()?;
         return Ok(());
     }
-    // A queued message promoted to a steer cancels its run and joins the active one.
+    // A queued message promoted to a steer cancels its run and joins the active one. As in Node,
+    // a cancelled run is only a failure when the stored message belongs to that very run.
     if status == "cancelled" {
-        let joined: Option<String> = db
+        let message_run: Option<Option<String>> = db
             .query_row(
                 "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?1",
                 [message_id],
                 |row| row.get(0),
             )
             .optional()?;
-        if joined.is_some_and(|joined| joined != run_id) {
-            clear_held_warning()?;
+        let own = message_run.as_ref().and_then(Option::as_deref) == Some(run_id.as_str());
+        if !own {
+            if message_run.is_some_and(|run| run.is_some()) {
+                clear_held_warning()?;
+            }
             finished()?;
             return Ok(());
         }
@@ -696,6 +777,7 @@ mod tests {
                 last_run_webhook_delivery_id TEXT, thread_mode TEXT, pending_outcome_thread_id TEXT,
                 pending_outcome_message_id TEXT);
              CREATE TABLE scheduled_task_webhook_pending (delivery_id TEXT PRIMARY KEY, task_id TEXT, state TEXT);
+             CREATE TABLE scheduled_task_webhook_deliveries (delivery_id TEXT PRIMARY KEY, task_id TEXT NOT NULL);
              CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, deleted_at TEXT);
              CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER,
                 status TEXT, payload_json TEXT);
@@ -758,6 +840,7 @@ mod tests {
         let clock = parse_iso(at).unwrap();
         let context = Context {
             zone: UTC,
+            retry_delay: Duration::ZERO,
             now: &|| clock,
             dispatch: &|task, fire| {
                 calls.borrow_mut().push((
@@ -894,6 +977,7 @@ mod tests {
         let clock = parse_iso(START).unwrap();
         let context = Context {
             zone: UTC,
+            retry_delay: Duration::ZERO,
             now: &|| clock,
             dispatch: &|_, _| {
                 *fired.borrow_mut() += 1;
@@ -989,7 +1073,19 @@ mod tests {
             None,
             "continue",
         );
+        db.execute_batch(
+            "INSERT INTO scheduled_task_webhook_deliveries VALUES ('d-1','gone-continue'),('d-2','other')",
+        )
+        .unwrap();
         fire_at(&mut db, START, Ok("gone"));
+        let deliveries: Vec<String> = db
+            .prepare("SELECT delivery_id FROM scheduled_task_webhook_deliveries")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(deliveries, ["d-2"]);
         assert_eq!(
             db.query_row("SELECT count(*) FROM scheduled_tasks", [], |row| row
                 .get::<_, i64>(0))
@@ -1080,6 +1176,7 @@ mod tests {
         let clock = parse_iso("2026-12-05T10:00:05.000Z").unwrap();
         let context = Context {
             zone: UTC,
+            retry_delay: Duration::ZERO,
             now: &|| clock,
             dispatch: &|_, _| unreachable!(),
         };
@@ -1207,14 +1304,14 @@ mod tests {
             Some("2026-12-05T10:01:00.000Z"),
             "running",
         );
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         assert_eq!(row(&db, "task")["pendingMessage"], "message-1");
         db.execute(
             "UPDATE orchestration_v2_projection_runs SET status='completed'",
             [],
         )
         .unwrap();
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         let done = row(&db, "task");
         assert_eq!(
             (done["status"].as_str(), done["pendingMessage"].clone()),
@@ -1256,7 +1353,7 @@ mod tests {
                 params![id, node, at, json!({"failure": {"message": message}}).to_string()],
             ).unwrap();
         }
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         let failed = row(&db, "task");
         assert_eq!(
             (failed["status"].as_str(), failed["error"].as_str()),
@@ -1279,7 +1376,7 @@ mod tests {
             [],
         )
         .unwrap();
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         assert_eq!(row(&db, "task")["error"], "Could not find the codex binary");
     }
 
@@ -1293,9 +1390,162 @@ mod tests {
         ] {
             let db = db();
             pending_run(&db, EVERY_MINUTE, Some("2026-12-05T10:01:00.000Z"), status);
-            follow_outcomes(&db);
+            follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
             assert_eq!(row(&db, "task")["error"], expected);
         }
+    }
+
+    #[test]
+    fn recovery_is_retried_each_tick_and_no_run_starts_before_it_succeeds() {
+        let calls = RefCell::new(Vec::new());
+        let recover = |ok: bool| {
+            let calls = &calls;
+            move || {
+                calls.borrow_mut().push("recover");
+                if ok {
+                    Ok(())
+                } else {
+                    Err("database is locked".into())
+                }
+            }
+        };
+        let tick = || {
+            calls.borrow_mut().push("tick");
+            Ok(())
+        };
+        let (recovered, result) = step(false, recover(false), tick);
+        assert!(!recovered && result.is_err());
+        assert_eq!(*calls.borrow(), ["recover"]);
+        let (recovered, result) = step(false, recover(true), tick);
+        assert!(recovered && result.is_ok());
+        let (recovered, _) = step(true, recover(false), tick);
+        assert!(recovered);
+        assert_eq!(*calls.borrow(), ["recover", "recover", "tick", "tick"]);
+    }
+
+    #[test]
+    fn a_panic_while_firing_releases_the_row() {
+        let mut db = db();
+        insert(
+            &db,
+            "panics",
+            EVERY_MINUTE,
+            Some("2026-12-05T09:59:00.000Z"),
+            None,
+            "new_thread",
+        );
+        let clock = parse_iso(START).unwrap();
+        let context = Context {
+            zone: UTC,
+            retry_delay: Duration::ZERO,
+            now: &|| clock,
+            dispatch: &|_, _| panic!("provider exploded"),
+        };
+        let task = find_task(&db, "panics").unwrap().unwrap();
+        let result = run_task(&mut db, &context, &task, clock);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("provider exploded")
+        );
+        let released = row(&db, "panics");
+        assert_eq!(released["status"], "failed");
+        assert_eq!(released["next"], "2026-12-05T10:01:00.000Z");
+        assert_eq!(released["runs"], 1);
+        assert!(
+            released["error"]
+                .as_str()
+                .unwrap()
+                .contains("provider exploded")
+        );
+        assert!(Reservation::new("panics").is_some());
+    }
+
+    #[test]
+    fn recording_an_accepted_dispatch_is_retried_before_giving_up() {
+        let tries = RefCell::new(0);
+        let delay = Duration::ZERO;
+        let recorded = retried(delay, || {
+            *tries.borrow_mut() += 1;
+            if *tries.borrow() < RECORD_ATTEMPTS {
+                Err("database is locked".into())
+            } else {
+                Ok("recorded")
+            }
+        });
+        assert_eq!(recorded.unwrap(), "recorded");
+        *tries.borrow_mut() = 0;
+        let failed: Result<()> = retried(delay, || {
+            *tries.borrow_mut() += 1;
+            Err("database is locked".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(*tries.borrow(), RECORD_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_dispatch_that_cannot_be_recorded_is_a_failed_run_not_an_interruption() {
+        let mut db = db();
+        insert(
+            &db,
+            "unrecordable",
+            EVERY_MINUTE,
+            Some("2026-12-05T09:59:00.000Z"),
+            None,
+            "new_thread",
+        );
+        db.execute_batch(
+            "CREATE TRIGGER locked BEFORE UPDATE ON scheduled_tasks
+             WHEN NEW.last_run_status='succeeded' BEGIN SELECT RAISE(ABORT,'database is locked'); END;",
+        )
+        .unwrap();
+        let calls = fire_at(&mut db, START, Ok("thread-1"));
+        assert_eq!(calls.len(), 1);
+        let released = row(&db, "unrecordable");
+        assert_eq!(released["status"], "failed");
+        assert!(
+            released["error"]
+                .as_str()
+                .unwrap()
+                .contains("database is locked")
+        );
+        assert_ne!(released["error"], INTERRUPTED_RUN_ERROR);
+        assert_eq!(released["runs"], 1);
+    }
+
+    #[test]
+    fn a_run_that_never_ends_is_followed_for_a_day() {
+        let db = db();
+        pending_run(
+            &db,
+            EVERY_MINUTE,
+            Some("2026-12-05T10:01:00.000Z"),
+            "running",
+        );
+        follow_outcomes(&db, parse_iso("2026-12-06T09:59:59.000Z").unwrap());
+        assert_eq!(row(&db, "task")["pendingMessage"], "message-1");
+        follow_outcomes(&db, parse_iso("2026-12-06T10:00:01.000Z").unwrap());
+        let abandoned = row(&db, "task");
+        assert_eq!(abandoned["pendingMessage"], Value::Null);
+        assert_eq!(abandoned["status"], "succeeded");
+    }
+
+    #[test]
+    fn a_cancelled_run_whose_message_is_gone_is_left_alone() {
+        let db = db();
+        pending_run(
+            &db,
+            EVERY_MINUTE,
+            Some("2026-12-05T10:01:00.000Z"),
+            "cancelled",
+        );
+        db.execute("DELETE FROM orchestration_v2_projection_messages", [])
+            .unwrap();
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
+        let task = row(&db, "task");
+        assert_eq!(task["status"], "succeeded");
+        assert_eq!(task["pendingMessage"], Value::Null);
     }
 
     #[test]
@@ -1312,7 +1562,7 @@ mod tests {
             [],
         )
         .unwrap();
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         let task = row(&db, "task");
         assert_eq!(
             (task["status"].as_str(), task["pendingMessage"].clone()),
@@ -1334,7 +1584,7 @@ mod tests {
             [HELD_OCCURRENCE_ERROR],
         )
         .unwrap();
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         assert_eq!(row(&db, "task")["status"], "succeeded");
 
         let db = self::db();
@@ -1344,7 +1594,7 @@ mod tests {
             None,
             "completed",
         );
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         assert_eq!(
             db.query_row("SELECT count(*) FROM scheduled_tasks", [], |row| row
                 .get::<_, i64>(0))
@@ -1360,7 +1610,7 @@ mod tests {
             None,
             "completed",
         );
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         assert_eq!(
             db.query_row("SELECT count(*) FROM scheduled_tasks", [], |row| row
                 .get::<_, i64>(0))
@@ -1380,7 +1630,7 @@ mod tests {
         );
         db.execute("DELETE FROM orchestration_v2_projection_runs", [])
             .unwrap();
-        follow_outcomes(&db);
+        follow_outcomes(&db, parse_iso("2026-12-05T10:05:00.000Z").unwrap());
         assert_eq!(row(&db, "task")["pendingMessage"], Value::Null);
         assert_eq!(row(&db, "task")["status"], "succeeded");
     }

@@ -774,15 +774,7 @@ mod tests {
         let exe = dir
             .path()
             .join(if cfg!(windows) { "kiro.exe" } else { "kiro" });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = compiler::fixture_compiler()
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
             provider: Provider::Kiro,
             executable: exe,
@@ -869,15 +861,7 @@ mod tests {
     fn fx_turns_open_a_session_set_its_options_and_answer_permission() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join(if cfg!(windows) { "fx.exe" } else { "fx" });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = compiler::fixture_compiler()
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
             provider: Provider::Fx,
             executable: exe,
@@ -991,15 +975,7 @@ mod tests {
         } else {
             "provider"
         });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = compiler::fixture_compiler()
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        compiler::copy_fixture("provider", &exe);
         fs::write(dir.path().join("workspace"), "test").unwrap();
         let mut turn = Turn {
             provider: Provider::Codex,

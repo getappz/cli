@@ -156,16 +156,7 @@ fn scheduled_occurrence_recovers_once_and_waits_for_approval() {
         assert!(output.status.success(), "{output:?}");
     }
     let provider = root.join(if cfg!(windows) { "codex.exe" } else { "codex" });
-    assert!(
-        compiler::fixture_compiler()
-            .args(["--edition", "2024"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scheduled_worker.rs"))
-            .arg("-o")
-            .arg(&provider)
-            .status()
-            .unwrap()
-            .success()
-    );
+    compiler::copy_fixture("scheduled_worker", &provider);
     fs::write(
         root.join("userdata/settings.json"),
         json!({"providerInstances":{"codex":{"config":{"binaryPath":provider}}}}).to_string(),

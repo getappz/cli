@@ -40,11 +40,8 @@ fn auto_launch_checks_quota_before_selecting_the_provider() {
     let executable = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let codex = executable("codex-exhausted");
     let claude = executable("claude");
-    for (source, target) in [("usage_codex.rs", &codex), ("provider.rs", &claude)] {
-        assert!(Command::new("rustc").args(["--edition", "2024"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(source))
-            .arg("-o").arg(target).status().unwrap().success());
-    }
+    compiler::copy_fixture("usage_codex", &codex);
+    compiler::copy_fixture("provider", &claude);
     command(&home, &bin, &["project", "add", cwd.to_str().unwrap()]);
     let mut settings = json!({
         "defaultRuntimeMode":"approval-required",
@@ -120,9 +117,7 @@ fn original_turn_resumes_after_resolving_a_rebase_conflict() {
     git(&repo, &["worktree", "add", "-b", "thread", worktree.to_str().unwrap(), "main"]);
     git(&worktree, &["config", "branch.thread.t3-merge-base-ref", "refs/remotes/origin/main"]);
     let provider = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
-    assert!(compiler::fixture_compiler().args(["--edition", "2024"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
-        .arg("-o").arg(&provider).status().unwrap().success());
+    compiler::copy_fixture("provider", &provider);
     let path = std::env::join_paths(std::iter::once(bin.clone())
         .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
     let search = Path::new(&path);
@@ -341,7 +336,7 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
     let temp=tempfile::tempdir().unwrap();let state=temp.path().join("t3,home");let home=state.as_path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     fs::copy(&exe,bin.join(if cfg!(windows){"claude.exe"}else{"claude"})).unwrap();
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
@@ -431,9 +426,7 @@ fn native_turns_expose_the_same_skill_library_on_launch_and_resume() {
     fs::write(cwd.join("workspace"), "test").unwrap();
     let codex = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
     let claude = bin.join(if cfg!(windows) { "claude.exe" } else { "claude" });
-    assert!(compiler::fixture_compiler().args(["--edition", "2024"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
-        .arg("-o").arg(&codex).status().unwrap().success());
+    compiler::copy_fixture("provider", &codex);
     fs::copy(&codex, claude).unwrap();
     command(&home, &bin, &["project", "add", cwd.to_str().unwrap()]);
     fs::write(home.join("userdata/settings.json"),
@@ -548,7 +541,7 @@ fn claude_session_that_cannot_be_resumed_is_not_asked_for_again(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"claude.exe"}else{"claude"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
     let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
@@ -570,7 +563,7 @@ fn restart_cancels_runs_left_running_by_another_server(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
     let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
@@ -624,7 +617,7 @@ fn codex_items_reach_the_thread_while_the_turn_runs(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
     let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
@@ -698,7 +691,7 @@ fn stopping_a_codex_turn_ends_its_open_work(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
     let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
@@ -733,7 +726,7 @@ fn threads_in_one_project_run_their_turns_concurrently(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
     let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
@@ -872,7 +865,7 @@ fn handoff_turns_show_codex_progress(){
     let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
     let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
-    assert!(compiler::fixture_compiler().args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    compiler::copy_fixture("provider", &exe);
     let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
     fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
     let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
@@ -1630,9 +1623,7 @@ fn project_coordinator_dispatches_once_and_switches_with_saved_context() {
     fs::create_dir(&bin).unwrap();
     fs::create_dir(&cwd).unwrap();
     let fixture = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
-    assert!(compiler::fixture_compiler().args(["--edition", "2024"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs"))
-        .arg("-o").arg(&fixture).status().unwrap().success());
+    compiler::copy_fixture("provider", &fixture);
     fs::copy(&fixture, bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })).unwrap();
     let git = |args: &[&str]| {
         let result = Command::new("git").current_dir(&cwd).args(args).output().unwrap();
@@ -1744,10 +1735,7 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     let bin = temp.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let fixture = bin.join(if cfg!(windows) { "codex.exe" } else { "codex" });
-    assert!(compiler::fixture_compiler()
-        .args(["--edition", "2024"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/linked_worker.rs"))
-        .arg("-o").arg(&fixture).status().unwrap().success());
+    compiler::copy_fixture("linked_worker", &fixture);
     fs::copy(&fixture, bin.join(if cfg!(windows) { "claude.exe" } else { "claude" })).unwrap();
     let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap()),

@@ -1831,6 +1831,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
+ "serde_json",
  "smallvec",
  "sqlite-wasm-rs",
 ]
@@ -2168,6 +2169,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
+ "iana-time-zone",
  "icu_collator",
  "libc",
  "percent-encoding",

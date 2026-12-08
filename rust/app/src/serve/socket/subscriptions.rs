@@ -1,6 +1,6 @@
 use super::{
-    Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
-    rpc_config, shell, thread_detail, thread_id,
+    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
+    rpc_config, scheduled_tasks, shell, thread_detail, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -13,6 +13,7 @@ enum Kind {
     Counts,
     Config,
     Lifecycle,
+    ScheduledTasks,
     Shell {
         completion: bool,
     },
@@ -66,6 +67,7 @@ impl Subscriptions {
             Some("workflows.counts") => Kind::Counts,
             Some("subscribeServerConfig") => Kind::Config,
             Some("subscribeServerLifecycle") => Kind::Lifecycle,
+            Some("scheduledTasks.subscribe") => Kind::ScheduledTasks,
             Some("orchestration.subscribeShell") => Kind::Shell {
                 completion: input["payload"]["requestCompletionMarker"] == true,
             },
@@ -130,6 +132,7 @@ impl Subscriptions {
         let mut runs = false;
         let mut counts = false;
         let mut settings = false;
+        let mut automations = false;
         let mut wants_shell = false;
         let active_threads: BTreeSet<_> = self
             .active
@@ -147,6 +150,7 @@ impl Subscriptions {
                 Kind::Counts => counts = true,
                 Kind::Config => settings = true,
                 Kind::Lifecycle => {}
+                Kind::ScheduledTasks => automations = true,
                 Kind::Shell { .. } => wants_shell = true,
                 Kind::Thread { after_sequence, .. } => {
                     if let Some(thread) = &stream.thread {
@@ -177,6 +181,9 @@ impl Subscriptions {
             let settings = settings.then(|| {
                 Arc::new(rpc_config::state(a.dir(), a.has_scope(&sid, "diagnostics:read")))
             });
+            let tasks = automations
+                .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
+                .transpose();
             let snapshot = wants_shell
                 .then(|| shell.read(a.dir()).map_err(|_| ()))
                 .transpose();
@@ -184,15 +191,15 @@ impl Subscriptions {
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
             a.has_scope(&sid, READ_SCOPE)
-                .then_some((feed, shell, threads, values, settings, snapshot, details))
+                .then_some((feed, shell, threads, values, settings, tasks, snapshot, details))
         })
         .await;
-        let (values, settings, snapshot, details) = match result {
-            Ok(Some((feed, shell, threads, values, settings, snapshot, details))) => {
+        let (values, settings, tasks, snapshot, details) = match result {
+            Ok(Some((feed, shell, threads, values, settings, tasks, snapshot, details))) => {
                 self.feed = feed;
                 self.shell = shell;
                 self.threads = threads;
-                (values, settings, snapshot, details)
+                (values, settings, tasks, snapshot, details)
             }
             failure => {
                 let denied = matches!(failure, Ok(None));
@@ -215,6 +222,7 @@ impl Subscriptions {
             .filter(|(id, stream)| match stream.kind {
                 Kind::Runs { .. } | Kind::Counts => values.is_err(),
                 Kind::Shell { .. } => snapshot.is_err(),
+                Kind::ScheduledTasks => tasks.is_err(),
                 Kind::Thread { .. } => match &details {
                     Ok(details) => details.get(*id).is_some_and(Option::is_none),
                     Err(()) => true,
@@ -235,6 +243,7 @@ impl Subscriptions {
         let values = values.unwrap_or([None, None]);
         let lifecycle = Some(self.lifecycle.clone());
         let snapshot = snapshot.unwrap_or_default();
+        let tasks = tasks.unwrap_or_default();
         let mut details = details.unwrap_or_default();
         for (id, stream) in self
             .active
@@ -250,6 +259,7 @@ impl Subscriptions {
                 Kind::Counts => &values[1],
                 Kind::Config => &settings,
                 Kind::Lifecycle => &lifecycle,
+                Kind::ScheduledTasks => &tasks,
                 Kind::Shell { .. } => &snapshot,
                 Kind::Thread { .. } => &thread_snapshot,
             };
@@ -258,7 +268,7 @@ impl Subscriptions {
             };
             if stream.previous.as_ref().is_some_and(|previous| {
                 Arc::ptr_eq(previous, value)
-                    || (matches!(stream.kind, Kind::Config) && previous == value)
+                    || (matches!(stream.kind, Kind::Config | Kind::ScheduledTasks) && previous == value)
             }) {
                 continue;
             }

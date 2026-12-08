@@ -636,6 +636,29 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["activeRunId"], "shell-run");
     assert_eq!(updated["values"][0]["snapshot"]["threads"][0]["status"], "running");
     assert!(updated["values"][0]["snapshot"]["snapshotSequence"].as_u64() > shell["snapshotSequence"].as_u64());
+
+    // Automations a Node server saved are listed as Node lists them.
+    shell_db.execute_batch("INSERT INTO scheduled_tasks (task_id,title,prompt,enabled,schedule_json,project_id,thread_id,
+        workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,created_at,
+        updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,webhook_token,webhook_secret,
+        last_run_webhook_delivery_id,thread_mode,pending_outcome_thread_id,pending_outcome_message_id)
+        VALUES ('scheduled-task:hook','Hook','Summarize',1,'{\"type\":\"webhook\",\"signature\":null}',
+        'project-shell',NULL,'{\"type\":\"root\"}','{\"instanceId\":\"codex\",\"model\":\"gpt-test\"}','full-access','default',
+        'user','web','2026-12-05T01:02:03.000Z','2026-12-05T01:02:03.000Z',NULL,NULL,'never',NULL,0,'token-1',NULL,NULL,
+        'new_thread',NULL,NULL);").unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Request","id":"automations","tag":"scheduledTasks.subscribe","payload":{},"headers":[]}"#.into())).unwrap();
+    let automations: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(automations["requestId"], "automations", "{automations}");
+    let listed = &automations["values"][0];
+    assert!(listed["timeZone"].as_str().is_some_and(|zone| !zone.is_empty()), "{listed}");
+    assert_eq!(listed["tasks"].as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed["tasks"][0]["schedule"]["type"], "webhook", "{listed}");
+    assert_eq!(listed["tasks"][0]["threadMode"], "new_thread", "{listed}");
+    // This session cannot operate, so like Node it is not shown the webhook URL.
+    assert!(listed["tasks"][0].get("webhook").is_none(), "{listed}");
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"automations"}"#.into())).unwrap();
+    let closed: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(closed["exit"]["cause"][0]["_tag"], "Interrupt", "{closed}");
     let present = |path: &str| {
         let mut mcp = Command::new(env!("CARGO_BIN_EXE_t3"))
             .arg("__deliver-files-mcp").arg(base.join("userdata")).arg("shell-run")

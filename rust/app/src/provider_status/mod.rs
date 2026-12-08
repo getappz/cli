@@ -4,6 +4,7 @@
 //! catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto their pending entries
 //! (Node's `makePendingCodexProvider`), and `generation` tells config subscribers to look again.
 mod codex;
+mod codex_models;
 
 use serde_json::Value;
 use std::{
@@ -19,7 +20,8 @@ use std::{
 pub(crate) use codex::Status;
 
 type Key = (PathBuf, String);
-static STATUSES: LazyLock<Mutex<BTreeMap<Key, Value>>> = LazyLock::new(Mutex::default);
+/// Each probed instance's status and when it was checked.
+static STATUSES: LazyLock<Mutex<BTreeMap<Key, (Status, String)>>> = LazyLock::new(Mutex::default);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Changes whenever a probe stores a result.
@@ -39,11 +41,11 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
             scope.spawn(move || {
                 let checked_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let fields = codex::probe(&instance.binary).fields(true, &checked_at);
+                let status = codex::probe(&instance.binary);
                 STATUSES
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert((dir.to_owned(), instance.id.clone()), fields);
+                    .insert((dir.to_owned(), instance.id.clone()), (status, checked_at));
                 GENERATION.fetch_add(1, Ordering::Release);
             });
         }
@@ -56,19 +58,39 @@ pub(crate) fn start(dir: PathBuf) {
     tokio::task::spawn_blocking(move || refresh(&dir, None));
 }
 
-/// Replaces the status of each probed Codex entry of `providers`; a pending message goes with it.
+/// Replaces the status of each probed, enabled Codex entry of `providers`, and a pending message
+/// goes with it. An answered probe also lists its models, skills and slash commands; the entry's
+/// pending models are its custom ones.
 pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
     let statuses = STATUSES.lock().unwrap_or_else(|error| error.into_inner());
-    for provider in providers.iter_mut().filter(|p| p["driver"] == "codex") {
+    for provider in providers
+        .iter_mut()
+        .filter(|p| p["driver"] == "codex" && p["enabled"] == true)
+    {
         let Some(id) = provider["instanceId"].as_str() else {
             continue;
         };
-        let Some(fields) = statuses.get(&(dir.to_owned(), id.to_owned())) else {
+        let Some((status, checked_at)) = statuses.get(&(dir.to_owned(), id.to_owned())) else {
             continue;
         };
-        if let Some(entry) = provider.as_object_mut() {
-            entry.remove("message");
-            entry.extend(fields.as_object().cloned().unwrap_or_default());
+        let listing = status.listing(&provider["models"]);
+        let Some(entry) = provider.as_object_mut() else {
+            continue;
+        };
+        entry.remove("message");
+        if let Value::Object(fields) = status.fields(true, checked_at) {
+            entry.extend(fields);
+        }
+        if let Some((models, skills, slash_commands)) = listing {
+            entry.insert("models".into(), models);
+            entry.insert("skills".into(), skills);
+            entry.insert("slashCommands".into(), slash_commands);
+        }
+        let required = status.update_required(&entry["models"]);
+        if required.is_empty() {
+            entry.remove("updateRequiredModels");
+        } else {
+            entry.insert("updateRequiredModels".into(), required.into());
         }
     }
 }
@@ -95,22 +117,37 @@ mod tests {
             entry("other", "codex"),
             entry("probed", "claudeAgent"),
         ];
-        let ready = json!({"installed":true,"version":"1.2.3","status":"ready",
-            "auth":{"status":"authenticated"},"checkedAt":"now"});
+        providers[0]["models"] =
+            json!([{"slug":"mine","name":"mine","isCustom":true,"capabilities":null}]);
         let before = generation();
-        STATUSES
-            .lock()
-            .unwrap()
-            .insert((dir.to_owned(), "probed".into()), ready.clone());
+        STATUSES.lock().unwrap().insert(
+            (dir.to_owned(), "probed".into()),
+            (codex::ready_for_tests(), "now".into()),
+        );
         GENERATION.fetch_add(1, Ordering::Release);
         assert!(generation() > before);
         overlay(dir, &mut providers);
         assert_eq!(providers[0]["status"], "ready");
         assert_eq!(providers[0]["version"], "1.2.3");
+        assert_eq!(providers[0]["checkedAt"], "now");
         assert!(providers[0].get("message").is_none());
         assert_eq!(providers[0]["enabled"], true);
+        // The probe's models come first, then the custom ones; the commands come with them.
+        let slugs: Vec<_> = providers[0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["gpt-5.6-sol", "mine"]);
+        assert_eq!(providers[0]["slashCommands"][0]["name"], "compact");
         // Other instances and drivers keep their pending status.
         assert_eq!(providers[1]["status"], "warning");
         assert_eq!(providers[2]["status"], "warning");
+        // A disabled instance keeps saying so, whatever an earlier probe found.
+        let mut disabled = [entry("probed", "codex")];
+        disabled[0]["enabled"] = json!(false);
+        overlay(dir, &mut disabled);
+        assert_eq!(disabled[0]["status"], "warning");
     }
 }

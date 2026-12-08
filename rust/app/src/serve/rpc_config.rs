@@ -231,8 +231,6 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
         }));
     }
     let mut providers = base["providers"].as_array().cloned().unwrap_or_default();
-    // `base` was built at startup, before any probe had answered.
-    crate::provider_status::overlay(dir, &mut providers);
     let mut settings = state["settings"].take();
     for provider in &providers {
         // The picker rebuilds custom rows from settings so a stale catalog cannot restore them.
@@ -252,6 +250,9 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
             instance["config"]["customModels"] = json!(models);
         }
     }
+    // `base` was built at startup, before any probe had answered. A probe's models come after
+    // the custom rows above, which a probe turns into renamed built-ins.
+    crate::provider_status::overlay(dir, &mut providers);
     // Usage data belongs to the same instance as its catalog entry, when there is one.
     for usage in state["providers"].take().as_array().into_iter().flatten() {
         match providers.iter_mut().find(|p| p["instanceId"] == usage["instanceId"]) {

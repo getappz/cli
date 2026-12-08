@@ -33,6 +33,8 @@ fn main() {
             "account/read",
             "config/read",
             "account/rateLimits/read",
+            "model/list",
+            "skills/list",
         ]
         .into_iter()
         .find(|method| line.contains(&format!("\"{method}\"")));

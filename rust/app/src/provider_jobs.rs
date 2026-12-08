@@ -30,7 +30,7 @@ mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
-pub(crate) use catalog::codex_instances;
+pub(crate) use catalog::{MODEL_MANIFEST, codex_instances};
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

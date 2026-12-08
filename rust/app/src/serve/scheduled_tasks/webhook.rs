@@ -172,14 +172,15 @@ impl Limits {
 }
 
 static LIMITS: LazyLock<Mutex<Limits>> = LazyLock::new(Mutex::default);
-/// One delivery at a time runs per task.
-static PERMITS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+/// One delivery at a time runs per task. Waiting for the turn parks a task, not a thread, and
+/// turns are given in the order they were asked for.
+static PERMITS: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn permit(task_id: &str) -> Arc<Mutex<()>> {
+fn permit(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     locked(&PERMITS)
         .entry(task_id.to_owned())
         .or_default()
@@ -190,6 +191,16 @@ fn permit(task_id: &str) -> Arc<Mutex<()>> {
 pub(super) fn forget_task(id: &str) {
     locked(&LIMITS).forget(id);
     locked(&PERMITS).remove(id);
+}
+
+/// A delivery's place in its task's queue, given back when dropped: after its run, after a panic,
+/// and when the run never starts.
+struct QueueSlot(String);
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        release_queue(&LIMITS, &self.0);
+    }
 }
 
 fn release_queue(limits: &Mutex<Limits>, key: &str) {
@@ -281,12 +292,24 @@ pub(super) fn verify_signature(
 // ---- delivery log ----
 
 /// The request body as the log keeps it: cut at the byte limit without ending on half a character.
+const BYTE_ORDER_MARK: &[u8] = &[0xef, 0xbb, 0xbf];
+
+/// What `new TextDecoder().decode(body)` gives: a leading byte order mark is dropped. Signatures
+/// are checked over the raw bytes, so only the text a task reads loses it.
+fn decode_body(body: &[u8]) -> String {
+    String::from_utf8_lossy(body.strip_prefix(BYTE_ORDER_MARK).unwrap_or(body)).into_owned()
+}
+
 fn logged_body(body: &[u8], text: &str) -> (bool, String) {
     if body.len() <= LOG_BODY_LIMIT {
         return (false, text.to_owned());
     }
     let mut kept = String::new();
-    let chunks = body[..LOG_BODY_LIMIT].utf8_chunks();
+    let cut = &body[..LOG_BODY_LIMIT];
+    let chunks = cut
+        .strip_prefix(BYTE_ORDER_MARK)
+        .unwrap_or(cut)
+        .utf8_chunks();
     let mut chunks = chunks.peekable();
     while let Some(chunk) = chunks.next() {
         kept.push_str(chunk.valid());
@@ -510,6 +533,12 @@ pub(super) fn release_failed_delivery(db: &Connection, delivery_id: &str) {
     if let Err(error) = result {
         eprintln!("Could not release failed webhook delivery {delivery_id}: {error}");
     }
+}
+
+/// A delivery whose run did not start: logged as failed, its replay key given back.
+fn fail_delivery(db: &Connection, delivery_id: &str, message: &str) {
+    mark_delivery_failed(db, delivery_id, message);
+    release_failed_delivery(db, delivery_id);
 }
 
 // ---- dedupe ----
@@ -808,6 +837,26 @@ fn prompt_chars(prompt: &str) -> usize {
         .count()
 }
 
+/// The hook's secret, if `hook_id` names a task whose URL token is `token`. A wrong token is
+/// indistinguishable from an unknown hook, so the URL does not reveal which hooks exist.
+fn find_credentials(db: &Connection, hook_id: &str, token: &str) -> Result<Option<Option<String>>> {
+    if hook_id.is_empty() || hook_id != hook_id.trim() {
+        return Ok(None);
+    }
+    let credentials: Option<(Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id=?1",
+            [hook_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| TaskError::new("Could not load schedule task.", hook_id))?;
+    Ok(match credentials {
+        Some((Some(stored), secret)) if constant_time_equals(token, &stored) => Some(secret),
+        _ => None,
+    })
+}
+
 /// Node's `triggerWebhook`: verifies, logs and admits a delivery, and starts its run in the
 /// background.
 pub(super) fn trigger(db: &mut Connection, env: &Env, incoming: &Incoming) -> Result<Reply> {
@@ -815,25 +864,9 @@ pub(super) fn trigger(db: &mut Connection, env: &Env, incoming: &Incoming) -> Re
     if env.policy_block.is_some() {
         return Ok(Reply::BlockedByPolicy);
     }
-    if incoming.hook_id.is_empty() || incoming.hook_id != incoming.hook_id.trim() {
-        return Ok(Reply::NotFound);
-    }
-    let credentials: Option<(Option<String>, Option<String>)> = db
-        .query_row(
-            "SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id=?1",
-            [&incoming.hook_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| TaskError::new("Could not load schedule task.", &incoming.hook_id))?;
-    // A wrong token is indistinguishable from an unknown hook, so the URL does not reveal which
-    // hooks exist.
-    let Some((Some(token), secret)) = credentials else {
+    let Some(secret) = find_credentials(db, &incoming.hook_id, &incoming.token)? else {
         return Ok(Reply::NotFound);
     };
-    if !constant_time_equals(&incoming.token, &token) {
-        return Ok(Reply::NotFound);
-    }
     let Some(task) = read_tasks(db, true, None, Some(&incoming.hook_id))?.pop() else {
         return Ok(Reply::NotFound);
     };
@@ -1147,10 +1180,7 @@ pub(super) fn run_delivery(
         dispatched: std::cell::Cell::new(false),
         dispatch_failed: std::cell::Cell::new(false),
     };
-    let fail = |db: &Connection, message: &str| {
-        mark_delivery_failed(db, delivery_id, message);
-        release_failed_delivery(db, delivery_id);
-    };
+    let fail = |db: &Connection, message: &str| fail_delivery(db, delivery_id, message);
     match runner::run_webhook(db, context, id, &hook) {
         Ok(()) => {
             if hook.dispatch_failed.get() {
@@ -1203,28 +1233,45 @@ pub(super) fn run_delivery(
 /// The delivery's run, on a thread of its own once the task's earlier deliveries are through.
 fn start(dir: &Path, handle: &tokio::runtime::Handle, launch: Launch) {
     let dir = dir.to_owned();
-    handle.spawn_blocking(move || {
-        let task_id = launch.task["id"].as_str().unwrap_or_default().to_owned();
-        {
-            let permit = permit(&task_id);
-            let _held = locked(&permit);
-            let policy = webhook_policy_block();
-            let result = runner::with_context(&dir, |db, context| {
-                Ok(run_delivery(
-                    db,
-                    context,
-                    &launch.task,
-                    &launch.delivery_id,
-                    &launch.prompt,
-                    policy.as_deref(),
-                ))
-            });
-            if let Err(error) = result {
-                eprintln!("Webhook delivery for {task_id} failed: {error}");
-            }
+    let task_id = launch.task["id"].as_str().unwrap_or_default().to_owned();
+    let slot = QueueSlot(launch.queue_key.clone());
+    let turn = permit(&task_id);
+    // fire-and-forget: the sender was answered when the delivery was accepted; the outcome is
+    // written to the delivery log and the task, and the slot is given back whatever happens.
+    handle.spawn(async move {
+        let _slot = slot;
+        let _held = turn.lock_owned().await;
+        if let Err(error) = tokio::task::spawn_blocking(move || run_blocking(&dir, &launch)).await {
+            eprintln!("Webhook delivery for {task_id} failed: {error}");
         }
-        release_queue(&LIMITS, &launch.queue_key);
     });
+}
+
+fn run_blocking(dir: &Path, launch: &Launch) {
+    let task_id = launch.task["id"].as_str().unwrap_or_default();
+    let policy = webhook_policy_block();
+    let result = runner::with_context(dir, |db, context| {
+        Ok(run_delivery(
+            db,
+            context,
+            &launch.task,
+            &launch.delivery_id,
+            &launch.prompt,
+            policy.as_deref(),
+        ))
+    });
+    if let Err(error) = result {
+        eprintln!("Webhook delivery for {task_id} failed: {error}");
+        // The run could not begin, so the delivery is failed and gives its replay key back, as
+        // Node's `runWebhookDelivery` does when starting fails.
+        match runner::open(dir) {
+            Ok(db) => fail_delivery(&db, &launch.delivery_id, "The run failed to start."),
+            Err(error) => eprintln!(
+                "Could not fail webhook delivery {}: {error}",
+                launch.delivery_id
+            ),
+        }
+    }
 }
 
 /// A window's snapshot of the task and its request, with the prompt saved now.
@@ -1286,33 +1333,73 @@ fn prepare(
     })
 }
 
-/// Node's `dispatchPendingWebhooks`: windows whose time has come are dispatched, one task at a
-/// time and in order; rows a failed attempt left behind are tried again.
-pub(super) fn dispatch_pending(db: &mut Connection, context: &Context) -> Result<()> {
-    let now = (context.now)().timestamp_millis();
+/// The windows whose time has come are marked for dispatch, and the tasks with something to
+/// dispatch (a window, or a row a failed attempt left behind) are returned.
+fn pending_tasks(db: &Connection, now: i64) -> Result<Vec<String>> {
     let any: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM scheduled_task_webhook_pending)",
         [],
         |row| row.get(0),
     )?;
     if !any {
-        return Ok(());
+        return Ok(Vec::new());
     }
     db.execute("UPDATE scheduled_task_webhook_pending SET state='dispatching' WHERE state='pending' AND due_at<=?1", [now])?;
-    let tasks = db
+    Ok(db
         .prepare("SELECT DISTINCT task_id FROM scheduled_task_webhook_pending WHERE state IN ('dispatching', 'running', 'completed', 'failed')")?
         .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// One task's windows, in order. A delivery that is out right now holds the task; its windows
+/// wait for the next tick.
+fn drain_task(db: &mut Connection, context: &Context, task_id: &str, policy_block: Option<&str>) {
+    let permit = permit(task_id);
+    let Ok(_held) = permit.try_lock() else {
+        return;
+    };
+    if let Err(error) = drain(db, context, task_id, policy_block) {
+        eprintln!("Pending webhook dispatch failed: {error}");
+    }
+}
+
+/// Node's `dispatchPendingWebhooks`, in the caller's thread.
+#[cfg(test)]
+pub(super) fn dispatch_pending(db: &mut Connection, context: &Context) -> Result<()> {
+    let tasks = pending_tasks(db, (context.now)().timestamp_millis())?;
     let policy = webhook_policy_block();
     for task_id in tasks {
-        let permit = permit(&task_id);
-        // A delivery that is out right now holds the task; its windows wait for the next tick.
-        let Ok(_held) = permit.try_lock() else {
+        drain_task(db, context, &task_id, policy.as_deref());
+    }
+    Ok(())
+}
+
+/// Node's `dispatchPendingWebhooks`, with each task's windows on a blocking thread of their own:
+/// a dispatch can take a while, and the scheduler tick that asks for it fires the due tasks too.
+pub(super) fn dispatch_pending_in_background(
+    dir: &Path,
+    db: &Connection,
+    context: &Context,
+) -> Result<()> {
+    let tasks = pending_tasks(db, (context.now)().timestamp_millis())?;
+    let handle = tokio::runtime::Handle::current();
+    for task_id in tasks {
+        if permit(&task_id).try_lock().is_err() {
             continue;
-        };
-        if let Err(error) = drain(db, context, &task_id, policy.as_deref()) {
-            eprintln!("Pending webhook dispatch failed: {error}");
         }
+        let dir = dir.to_owned();
+        // fire-and-forget: windows are rows in the database; a task whose drain fails or is
+        // skipped is found again, with its rows, on the next tick.
+        handle.spawn_blocking(move || {
+            let policy = webhook_policy_block();
+            let result = runner::with_context(&dir, |db, context| {
+                drain_task(db, context, &task_id, policy.as_deref());
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!("Pending webhook dispatch failed: {error}");
+            }
+        });
     }
     Ok(())
 }
@@ -1598,6 +1685,80 @@ fn error_answer(status: u16, error: &str, outcome: &str) -> axum::response::Resp
     answer(status, json!({ "error": error }), outcome, &[])
 }
 
+/// Requests being answered at once. Anyone can reach the route, so what a request may cost before
+/// its token is known is bounded here; Node's server has no such cap.
+const MAX_IN_FLIGHT: usize = 64;
+/// How long a sender gets to deliver its body.
+const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_IN_FLIGHT);
+
+/// A server that is answering as many hook requests as it takes at once says so and asks the
+/// sender to try again, as a sender that hears 5xx or 429 does.
+fn busy_answer() -> axum::response::Response {
+    answer(
+        503,
+        json!({"error": "overloaded"}),
+        "overloaded",
+        &[("retry-after", "1")],
+    )
+}
+
+/// What the route can tell before it reads the body: a blocked policy and an unknown hook or a
+/// wrong token are answered without it. The connection is handed on for the trigger.
+enum Gate {
+    Refused(Reply),
+    Open(Connection),
+}
+
+fn refusal(
+    db: &Connection,
+    policy_block: Option<&str>,
+    hook_id: &str,
+    token: &str,
+) -> Result<Option<Reply>> {
+    if policy_block.is_some() {
+        return Ok(Some(Reply::BlockedByPolicy));
+    }
+    Ok(find_credentials(db, hook_id, token)?
+        .is_none()
+        .then_some(Reply::NotFound))
+}
+
+fn gate(dir: &Path, hook_id: &str, token: &str) -> Result<Gate> {
+    let db = runner::open(dir)?;
+    Ok(
+        match refusal(&db, webhook_policy_block().as_deref(), hook_id, token)? {
+            Some(reply) => Gate::Refused(reply),
+            None => Gate::Open(db),
+        },
+    )
+}
+
+/// Node's request headers: bytes read as Latin-1, a repeated header joined with ", ", and no
+/// cookies, which webhook senders do not use.
+fn request_headers(map: &axum::http::HeaderMap) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in map {
+        let name = name.as_str().to_lowercase();
+        if name == "cookie" {
+            continue;
+        }
+        let value: String = value
+            .as_bytes()
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect();
+        match headers.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, joined)) => {
+                joined.push_str(", ");
+                joined.push_str(&value);
+            }
+            None => headers.push((name, value)),
+        }
+    }
+    headers
+}
+
 /// A request to `/api/hooks/...`: answered the way Node's webhook route answers it.
 pub(in crate::serve) async fn http(
     dir: &Path,
@@ -1635,34 +1796,41 @@ pub(in crate::serve) async fn http(
     if declared.is_none_or(|length| !length.is_finite() || length > MAX_BODY_BYTES as f64) {
         return error_answer(413, "body_too_large", "body_too_large");
     }
-    // Chunked requests carry no content-length, so the reader itself is capped.
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
-        return error_answer(413, "body_too_large_or_unreadable", "body_too_large");
+    let Ok(_in_flight) = IN_FLIGHT.try_acquire() else {
+        return busy_answer();
     };
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for (name, value) in &parts.headers {
-        // Webhook senders do not use cookies, so the request a task reads carries none.
-        let (name, Ok(value)) = (name.as_str().to_lowercase(), value.to_str()) else {
-            continue;
-        };
-        if name == "cookie" {
-            continue;
+    // A request that names no hook with this token never costs its body.
+    let opened = {
+        let (dir, hook_id, token) = (dir.to_owned(), hook_id.clone(), token.clone());
+        tokio::task::spawn_blocking(move || gate(&dir, &hook_id, &token)).await
+    };
+    let db = match opened {
+        Ok(Ok(Gate::Open(db))) => db,
+        Ok(Ok(Gate::Refused(reply))) => return respond(reply),
+        Ok(Err(error)) => {
+            eprintln!("Webhook delivery failed: {error}");
+            return error_answer(500, "internal_error", "error");
         }
-        match headers.iter_mut().find(|(known, _)| *known == name) {
-            Some((_, joined)) => {
-                joined.push_str(", ");
-                joined.push_str(value);
-            }
-            None => headers.push((name, value.to_owned())),
+        Err(error) => {
+            eprintln!("Webhook delivery failed: {error}");
+            return error_answer(500, "internal_error", "error");
         }
-    }
+    };
+    // Chunked requests carry no content-length, so the reader itself is capped.
+    let bytes = match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return error_answer(413, "body_too_large_or_unreadable", "body_too_large"),
+        Err(_) => return error_answer(408, "request_timeout", "timeout"),
+    };
     let incoming = Incoming {
         request: WebhookRequest {
             method: parts.method.as_str().to_owned(),
             path: request_path(&hook_id),
             query: parts.uri.query().unwrap_or_default().to_owned(),
-            headers,
-            body_text: String::from_utf8_lossy(&bytes).into_owned(),
+            headers: request_headers(&parts.headers),
+            body_text: decode_body(&bytes),
         },
         hook_id,
         token,
@@ -1672,7 +1840,7 @@ pub(in crate::serve) async fn http(
     let dir = dir.to_owned();
     let handle = tokio::runtime::Handle::current();
     let reply = tokio::task::spawn_blocking(move || {
-        let mut db = runner::open(&dir)?;
+        let mut db = db;
         let policy = webhook_policy_block();
         trigger(
             &mut db,
@@ -3122,5 +3290,218 @@ mod tests {
         assert!(is_incomplete(&[0xe2, 0x82]));
         assert!(!is_incomplete(&[0xe2, 0x41]));
         assert!(!is_incomplete(&[0xff]));
+    }
+
+    #[test]
+    fn a_delivery_that_could_not_start_is_failed_and_gives_its_replay_key_back() {
+        let mut service = Service::new();
+        service.add(
+            "scheduled-task:hook",
+            webhook(json!({"dedupe": {"replayKey": "{{headers.delivery-id}}"}})),
+        );
+        let request = service.request("scheduled-task:hook", &[("delivery-id", "1")], BODY);
+        let Reply::Accepted { delivery_id, .. } = service.send(&request) else {
+            panic!()
+        };
+        assert_eq!(service.rows("scheduled_task_webhook_replay_keys"), 1);
+        fail_delivery(&service.db, &delivery_id, "The run failed to start.");
+        assert_eq!(service.rows("scheduled_task_webhook_replay_keys"), 0);
+        let list = list_deliveries(&service.db, "scheduled-task:hook", false).unwrap();
+        assert_eq!(
+            (
+                list["deliveries"][0]["outcome"].as_str(),
+                list["deliveries"][0]["error"].as_str()
+            ),
+            (Some("dispatch_failed"), Some("The run failed to start."))
+        );
+    }
+
+    #[test]
+    fn a_queue_slot_is_given_back_when_its_run_panics() {
+        let _turn = locked(&TURNS);
+        let key = "scheduled-task:slot\0created".to_owned();
+        locked(&LIMITS).queued.insert(key.clone(), 2);
+        let panicked = std::panic::catch_unwind(|| {
+            let _slot = QueueSlot("scheduled-task:slot\0created".to_owned());
+            panic!("run failed");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(locked(&LIMITS).queued.get(&key), Some(&1));
+        drop(QueueSlot(key.clone()));
+        assert_eq!(locked(&LIMITS).queued.get(&key), None);
+    }
+
+    #[test]
+    fn waiting_for_a_tasks_turn_does_not_hold_a_thread_and_turns_come_in_order() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        runtime.block_on(async {
+            let turn = permit("scheduled-task:turns");
+            let first = turn.clone().lock_owned().await;
+            let mut waiting = Vec::new();
+            for n in 0..3 {
+                let (turn, order) = (turn.clone(), order.clone());
+                waiting.push(tokio::spawn(async move {
+                    let _held = turn.lock_owned().await;
+                    locked(&order).push(n);
+                }));
+                tokio::task::yield_now().await;
+            }
+            // All three wait on one thread, behind the first.
+            assert!(locked(&order).is_empty());
+            drop(first);
+            for task in waiting {
+                task.await.unwrap();
+            }
+        });
+        assert_eq!(*locked(&order), [0, 1, 2]);
+        forget_task("scheduled-task:turns");
+    }
+
+    #[test]
+    fn a_window_waits_while_its_task_has_a_delivery_out() {
+        let mut service = Service::new();
+        service.add(
+            "scheduled-task:hook",
+            webhook(json!({"dedupe": {"coalesceKey": "{{body}}", "coalesceWindowSeconds": 10}})),
+        );
+        service.post("scheduled-task:hook");
+        service.advance(10);
+        let dispatched = RefCell::default();
+        let turn = permit("scheduled-task:hook");
+        let held = turn.try_lock().unwrap();
+        service.dispatch_windows(&dispatched);
+        assert!(dispatched.borrow().is_empty());
+        assert_eq!(service.rows("scheduled_task_webhook_pending"), 1);
+        drop(held);
+        service.dispatch_windows(&dispatched);
+        assert_eq!(dispatched.borrow().len(), 1);
+    }
+
+    #[test]
+    fn pending_tasks_marks_due_windows_and_names_their_tasks() {
+        let mut service = Service::new();
+        service.add(
+            "scheduled-task:hook",
+            webhook(json!({"dedupe": {"coalesceKey": "{{body}}", "coalesceWindowSeconds": 10}})),
+        );
+        let at = |service: &Service| service.clock.get().timestamp_millis();
+        assert!(pending_tasks(&service.db, at(&service)).unwrap().is_empty());
+        service.post("scheduled-task:hook");
+        assert!(
+            pending_tasks(&service.db, at(&service)).unwrap().is_empty(),
+            "still open"
+        );
+        service.advance(10);
+        assert_eq!(
+            pending_tasks(&service.db, at(&service)).unwrap(),
+            ["scheduled-task:hook"]
+        );
+        let state: String = service
+            .db
+            .query_row(
+                "SELECT state FROM scheduled_task_webhook_pending",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "dispatching");
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_dropped_from_the_text_but_not_the_bytes() {
+        assert_eq!(decode_body(b"\xef\xbb\xbf{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(decode_body(b"\xef\xbb\xbf\xef\xbb\xbfx"), "\u{feff}x");
+        assert_eq!(decode_body(b"x\xef\xbb\xbf"), "x\u{feff}");
+        assert_eq!(decode_body(b"plain"), "plain");
+        // The signature is over the bytes the sender sent, byte order mark included.
+        let mark = [&[0xef, 0xbb, 0xbf][..], b"{}"].concat();
+        let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(&mark);
+        let signature = format!("sha256={}", hex(&mac.finalize().into_bytes()));
+        let signed = headers(&[("x-hub-signature-256", &signature)]);
+        assert!(verify_signature(&github(), SECRET, &signed, &mark));
+        assert!(!verify_signature(&github(), SECRET, &signed, b"{}"));
+        // So is the logged cut: the same decoder drops the mark there.
+        let mut long = mark.clone();
+        long.resize(LOG_BODY_LIMIT + 10, b'a');
+        let (truncated, text) = logged_body(&long, "");
+        assert!(truncated && text.starts_with("{}a") && !text.contains('\u{feff}'));
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn request_headers_read_bytes_as_latin_1_join_repeats_and_drop_cookies() {
+        use axum::http::{HeaderMap, HeaderName, HeaderValue};
+        let mut map = HeaderMap::new();
+        let mut add = |name: &str, value: &[u8]| {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(value).unwrap(),
+            );
+        };
+        add("x-sender", b"caf\xe9");
+        add("x-multi", b"a");
+        add("x-multi", b"b");
+        add("cookie", b"session=1");
+        add("x-github-event", b"push");
+        let found = request_headers(&map);
+        assert!(
+            found.contains(&("x-sender".to_owned(), "caf\u{e9}".to_owned())),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&("x-multi".to_owned(), "a, b".to_owned())),
+            "{found:?}"
+        );
+        assert!(found.contains(&("x-github-event".to_owned(), "push".to_owned())));
+        assert!(found.iter().all(|(name, _)| name != "cookie"));
+    }
+
+    #[test]
+    fn the_route_refuses_a_blocked_policy_an_unknown_hook_and_a_wrong_token_before_a_body_is_read()
+    {
+        let service = Service::new();
+        service.add("scheduled-task:hook", webhook(json!({})));
+        let check = |policy: Option<&str>, hook: &str, token: &str| {
+            refusal(&service.db, policy, hook, token).unwrap()
+        };
+        assert_eq!(check(None, "scheduled-task:hook", "tok"), None);
+        assert_eq!(
+            check(None, "scheduled-task:hook", "nope"),
+            Some(Reply::NotFound)
+        );
+        assert_eq!(
+            check(None, "scheduled-task:none", "tok"),
+            Some(Reply::NotFound)
+        );
+        assert_eq!(
+            check(None, " scheduled-task:hook", "tok"),
+            Some(Reply::NotFound)
+        );
+        assert_eq!(check(None, "", "tok"), Some(Reply::NotFound));
+        assert_eq!(
+            check(Some("blocked"), "scheduled-task:hook", "tok"),
+            Some(Reply::BlockedByPolicy)
+        );
+        assert_eq!(service.rows("scheduled_task_webhook_deliveries"), 0);
+    }
+
+    #[test]
+    fn a_busy_server_answers_503_and_asks_for_a_retry() {
+        let busy = busy_answer();
+        assert_eq!(busy.status(), 503);
+        assert_eq!(busy.headers()["retry-after"], "1");
+        assert_eq!(busy.headers()[OUTCOME_HEADER], "overloaded");
+        let semaphore = tokio::sync::Semaphore::new(1);
+        let held = semaphore.try_acquire().unwrap();
+        assert!(semaphore.try_acquire().is_err());
+        drop(held);
+        assert!(semaphore.try_acquire().is_ok());
     }
 }

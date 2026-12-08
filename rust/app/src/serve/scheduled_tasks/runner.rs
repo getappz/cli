@@ -265,8 +265,9 @@ fn recover(dir: &Path) -> Result<()> {
 fn tick(dir: &Path) -> Result<()> {
     with_context(dir, |db, context| {
         let due = run_due_tasks(db, context);
-        // Waiting windows go out whether or not the due tasks could be listed.
-        let windows = super::webhook::dispatch_pending(db, context);
+        // Waiting windows go out whether or not the due tasks could be listed, on threads of their
+        // own so a slow dispatch cannot hold up the next due task.
+        let windows = super::webhook::dispatch_pending_in_background(dir, db, context);
         follow_outcomes(db, now());
         due.and(windows)
     })

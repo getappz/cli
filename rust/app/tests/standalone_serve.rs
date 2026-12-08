@@ -1597,6 +1597,31 @@ fn runs_automations_when_their_hook_url_is_called() {
     let refused = rpc(&mut operator, "refused", "scheduledTasks.rotateWebhookToken", serde_json::json!({"id": "scheduled-task:timer"}));
     assert_eq!(refused["exit"]["cause"][0]["error"]["message"], "Only webhook tasks have a URL token.", "{refused}");
 
+    // A request that names no hook with this token is answered without waiting for its body.
+    let (status, headers, _) = hook_request(port, "POST", &wrong, "hooks.example.test", &[("Content-Length", "100")], b"");
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str()), (404, "not_found"));
+
+    // Requests that fall in one window run once, when the window closes, without holding up the
+    // scheduler.
+    let windowed = rpc(&mut operator, "windowed", "scheduledTasks.upsert", upsert("windowed", "Windowed", "Look at {{body.pull_request.url}}", true, serde_json::json!({
+        "type": "webhook", "dedupe": {"coalesceKey": "{{body.pull_request.url}}", "coalesceWindowSeconds": 10},
+    })));
+    assert_eq!(windowed["exit"]["_tag"], "Success", "{windowed}");
+    let window_path = windowed["exit"]["value"]["task"]["webhook"]["path"].as_str().unwrap().to_owned();
+    let (status, headers, _) = call(&window_path, None, body);
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str()), (202, "accepted"));
+    let (status, headers, _) = call(&window_path, None, body);
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str()), (202, "coalesced"));
+    let window_runs = || db.query_row("SELECT run_count FROM scheduled_tasks WHERE task_id='scheduled-task:windowed'", [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(window_runs(), 0, "the window is still open");
+    let end = Instant::now() + Duration::from_secs(45);
+    while window_runs() == 0 {
+        assert!(Instant::now() < end, "the window did not run");
+        thread::sleep(Duration::from_millis(200));
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(window_runs(), 1, "the window ran once");
+
     // A session that can read but not operate sees neither the log nor a new token.
     let mut reader = socket(&["orchestration:read"]);
     for (tag, payload) in [

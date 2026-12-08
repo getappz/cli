@@ -1,8 +1,11 @@
+mod codex_compat;
+
 use std::io::Read;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args == ["app-server"] {
+    if args.first().is_some_and(|arg| arg == "app-server") {
+        codex_compat::run(&args);
         return;
     }
     assert_eq!(args[0], "exec");

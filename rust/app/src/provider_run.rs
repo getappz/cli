@@ -11,6 +11,7 @@ use std::{
 pub(crate) mod acp;
 mod claude_input;
 mod codex_fork;
+mod codex_turn;
 mod fx;
 mod kiro;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_limits, fork_codex, rewind_codex, run_initialized};
@@ -69,6 +70,7 @@ pub(crate) struct Turn {
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),
+    AssistantOutput { id: String, text: String, streaming: bool },
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
     /// starts, updates or completes.
     Item(Value),
@@ -133,7 +135,7 @@ pub(crate) fn valid_model(model: &str) -> bool {
 }
 
 impl Turn {
-    fn command(&self) -> Result<(Command, Option<tempfile::TempDir>), String> {
+    fn command(&self, app_server: bool) -> Result<(Command, Option<tempfile::TempDir>), String> {
         if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
             return Err("Invalid provider prompt".into());
         }
@@ -181,38 +183,41 @@ impl Turn {
         match self.provider {
             Provider::Kiro | Provider::Fx => return Err("ACP turns run through their own client".into()),
             Provider::Codex => {
-                let sandbox = match self.runtime_mode.as_str() {
-                    "approval-required" => "read-only",
-                    "auto-accept-edits" | "auto" => "workspace-write",
-                    "full-access" => "danger-full-access",
-                    _ => return Err("Unknown runtime mode".into()),
-                };
-                cmd.args([
-                    "exec",
-                    "--sandbox",
-                    sandbox,
-                    "-c",
-                    "approval_policy=\"never\"",
-                ]);
-                if let Some(id) = &self.resume {
-                    cmd.args(["resume", id]);
+                if app_server {
+                    cmd.arg("app-server");
+                } else {
+                    let sandbox = match self.runtime_mode.as_str() {
+                        "approval-required" => "read-only",
+                        "auto-accept-edits" | "auto" => "workspace-write",
+                        "full-access" => "danger-full-access",
+                        _ => return Err("Unknown runtime mode".into()),
+                    };
+                    cmd.args(["exec", "--sandbox", sandbox, "-c", "approval_policy=\"never\""]);
+                    if let Some(id) = &self.resume {
+                        cmd.args(["resume", id]);
+                    }
+                    cmd.args(["--json", "--skip-git-repo-check"]);
+                    if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
+                        cmd.args(["--model", model]);
+                    }
                 }
-                cmd.args(["--json", "--skip-git-repo-check"]);
                 for (name, config) in &mcp_servers {
                     cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
                         .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
                 }
-                if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
-                    cmd.args(["--model", model]);
-                }
-                if let Some(effort) = &self.effort {
-                    cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
-                }
-                if let Some(tier) = self.service_tier.as_deref().filter(|tier| *tier != "default") {
-                    cmd.arg("-c").arg(format!("service_tier=\"{tier}\""));
+                if !app_server {
+                    if let Some(effort) = &self.effort {
+                        cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
+                    }
+                    if let Some(tier) = self.service_tier.as_deref().filter(|tier| *tier != "default") {
+                        cmd.arg("-c").arg(format!("service_tier=\"{tier}\""));
+                    }
                 }
                 if let Some(preview) = &self.preview {
                     preview.configure_codex(&mut cmd);
+                }
+                if app_server {
+                    return Ok((cmd, None));
                 }
                 // An explicit empty prompt keeps image-only turns out of the CLI's required stdin path.
                 cmd.arg(if self.prompt.trim().is_empty() { "" } else { "-" });
@@ -502,6 +507,23 @@ pub(crate) fn run(
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
+    run_with_transport(turn, true, active, emit)
+}
+
+pub(crate) fn run_exec(
+    turn: &Turn,
+    active: impl FnMut() -> bool,
+    emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    run_with_transport(turn, false, active, emit)
+}
+
+fn run_with_transport(
+    turn: &Turn,
+    app_server: bool,
+    active: impl FnMut() -> bool,
+    emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
     use crate::observability::{Exit, Kind, Level, Span};
     let (name, driver) = match turn.provider {
         Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
@@ -514,7 +536,11 @@ pub(crate) fn run(
         json!({"provider.driver": driver, "provider.model": turn.model, "provider.runtimeMode": turn.runtime_mode}),
         None,
     );
-    let result = run_turn(turn, active, emit);
+    let result = if app_server && turn.provider == Provider::Codex {
+        codex_turn::run(turn, active, emit)
+    } else {
+        run_turn(turn, active, emit)
+    };
     match &result {
         Ok(_) => span.finish(Exit::Success),
         Err(error) if error == CANCELED => span.finish(Exit::Interrupted(error.clone())),
@@ -539,7 +565,7 @@ fn run_turn(
         Provider::Fx => return fx::run(turn, active, emit),
         Provider::Codex | Provider::Claude => {}
     }
-    let (mut cmd, _image_dir) = turn.command()?;
+    let (mut cmd, _image_dir) = turn.command(false)?;
     let input = if turn.provider == Provider::Claude && !turn.images.is_empty() {
         claude_input::encode(&turn.prompt, &turn.images)?
     } else {
@@ -684,6 +710,10 @@ fn run_turn(
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/compiler.rs"]
+mod compiler;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -742,7 +772,7 @@ mod tests {
             .path()
             .join(if cfg!(windows) { "kiro.exe" } else { "kiro" });
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
+        let status = compiler::fixture_compiler()
             .args(["--edition", "2024"])
             .arg(fixture)
             .arg("-o")
@@ -774,7 +804,7 @@ mod tests {
             |event| {
                 events.push(match event {
                     Event::Started(session) => serde_json::json!({"started":session}),
-                    Event::AssistantText(text) => serde_json::json!({"text":text}),
+                    Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
                         serde_json::json!({"item":item["type"],"status":item["status"]})
                     }
@@ -837,7 +867,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join(if cfg!(windows) { "fx.exe" } else { "fx" });
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
+        let status = compiler::fixture_compiler()
             .args(["--edition", "2024"])
             .arg(fixture)
             .arg("-o")
@@ -874,7 +904,7 @@ mod tests {
             |event| {
                 events.push(match event {
                     Event::Started(session) => serde_json::json!({"started":session}),
-                    Event::AssistantText(text) => serde_json::json!({"text":text}),
+                    Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
                         serde_json::json!({"item":item["type"],"status":item["status"]})
                     }
@@ -959,7 +989,7 @@ mod tests {
             "provider"
         });
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
+        let status = compiler::fixture_compiler()
             .args(["--edition", "2024"])
             .arg(fixture)
             .arg("-o")
@@ -998,14 +1028,14 @@ mod tests {
             for prompt in prompts {
                 turn.prompt = prompt.into();
                 let mut events = Vec::new();
-                let result = run(
+                let result = run_exec(
                     &turn,
                     || true,
                     |e| {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_) => {}
+                            Event::Item(_) | Event::AssistantOutput { .. } => {}
                         }
                         Ok(())
                     },
@@ -1024,12 +1054,25 @@ mod tests {
         ] {
             turn.prompt = prompt.into();
             assert!(
-                run(&turn, || true, |_| Ok(()))
+                run_exec(&turn, || true, |_| Ok(()))
                     .err()
                     .unwrap()
                     .contains(error)
             );
         }
+        turn.prompt = "fixture large Codex output".into();
+        let mut large_items = 0;
+        let completed = run(&turn, || true, |event| {
+            if let Event::Item(item) = event {
+                assert_eq!(item["aggregated_output"].as_str().unwrap().len(), 2 * 1024 * 1024);
+                large_items += 1;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(large_items, 17);
+        assert_eq!(completed.text, "Codex response");
+        turn.prompt = "fixture malformed".into();
+        assert_eq!(run(&turn, || true, |_| Ok(())).err().as_deref(), Some(CODEX_JSON_ERROR));
         let fixture_mode = dir.path().join("codex-app-server-fixture");
         let session = "12345678-1234-4abc-8123-123456789abc";
         fs::write(&fixture_mode, "large").unwrap();
@@ -1045,7 +1088,7 @@ mod tests {
         fs::remove_file(fixture_mode).unwrap();
         turn.prompt = "fixture cancellation".into();
         assert!(
-            run(&turn, || !dir.path().join("started").exists(), |_| Ok(()))
+            run_exec(&turn, || !dir.path().join("started").exists(), |_| Ok(()))
                 .err()
                 .unwrap()
                 .contains("canceled")

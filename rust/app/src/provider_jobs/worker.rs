@@ -483,7 +483,7 @@ fn execute(
         let mut native: Option<provider_turn::Native> = None;
         let result = match historical_claude {
             Some(result) => result,
-            None => provider_run::run(&turn, active, |event| {
+            None => provider_run::run_exec(&turn, active, |event| {
                 let mut apply = || -> Result<()> {
                     let mut writer = open(dir)?;
                     let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -494,7 +494,7 @@ fn execute(
                         provider_run::Event::Item(item) => if let Some(native) = &native {
                             provider_turn::item(&tx, rid, native, item, &now())?;
                         },
-                        provider_run::Event::AssistantText(_) => {}
+                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. } => {}
                     }
                     tx.commit()?;
                     Ok(())
@@ -527,6 +527,7 @@ fn execute(
     }
     let mut seen = String::new();
     let mut native: Option<provider_turn::Native> = None;
+    let mut assistant_messages = std::collections::HashMap::<String, String>::new();
     let result = provider_run::run(&turn, active, |event| {
         let mut apply = || -> Result<()> {
             match event {
@@ -550,6 +551,26 @@ fn execute(
                     }
                     tx.commit()?;
                 }
+                provider_run::Event::AssistantOutput { id: native_id, text, streaming } => {
+                    let mut writer = open(dir)?;
+                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                        [rid], |row| row.get::<_, bool>(0)).optional()? == Some(true)
+                    {
+                        let at = now();
+                        if let Some(mid) = assistant_messages.get(native_id) {
+                            projection::update_assistant(&tx, tid, rid, mid, text, *streaming, &at)?;
+                        } else if !text.is_empty() {
+                            let mid = id();
+                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, &at, *streaming)?;
+                            if let Some(native) = &native {
+                                provider_turn::claim(&tx, native, &mid, &at)?;
+                            }
+                            assistant_messages.insert(native_id.clone(), mid);
+                        }
+                    }
+                    tx.commit()?;
+                }
                 provider_run::Event::Item(item) => {
                     if let Some(native) = &native {
                         let mut writer = open(dir)?;
@@ -566,7 +587,7 @@ fn execute(
             Err(error) if !matches!(event, provider_run::Event::Item(_)) => return Err(error.to_string()),
             _ => {}
         }
-        if let provider_run::Event::AssistantText(text) = event {
+        if let provider_run::Event::AssistantText(text) | provider_run::Event::AssistantOutput { text, .. } = event {
             seen = text.clone();
         }
         Ok(())
@@ -578,7 +599,7 @@ fn execute(
         db.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid])?;
     }
     let result = result?;
-    if !result.text.trim().is_empty() && seen.is_empty() {
+    if !result.text.trim().is_empty() && seen.is_empty() && assistant_messages.is_empty() {
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         save_response(&tx, tid, rid, &result.text)?;
         tx.commit()?;
@@ -645,6 +666,14 @@ fn end(
     )?;
     if changed != 1 {
         return Ok(());
+    }
+    let open_messages = tx.prepare(
+        "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
+         FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",
+    )?.query_map([rid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (tid, mid, text) in open_messages {
+        projection::update_assistant(tx, &tid, rid, &mid, &text, false, &at)?;
     }
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
     provider_turn::end(tx, rid, status, &at)?;

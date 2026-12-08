@@ -1,3 +1,6 @@
+#[path = "fixtures/compiler.rs"]
+mod compiler;
+
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -154,7 +157,7 @@ fn scheduled_occurrence_recovers_once_and_waits_for_approval() {
     }
     let provider = root.join(if cfg!(windows) { "codex.exe" } else { "codex" });
     assert!(
-        Command::new("rustc")
+        compiler::fixture_compiler()
             .args(["--edition", "2024"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scheduled_worker.rs"))
             .arg("-o")

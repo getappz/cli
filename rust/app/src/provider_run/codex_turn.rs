@@ -1,0 +1,309 @@
+use super::{codex_fork::{AppServer, turn_client}, *};
+
+pub(super) fn run(
+    turn: &Turn,
+    mut active: impl FnMut() -> bool,
+    mut emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    if !active() {
+        return Err("Provider turn canceled".into());
+    }
+    let sandbox = match turn.runtime_mode.as_str() {
+        "approval-required" => "readOnly",
+        "auto-accept-edits" | "auto" => "workspaceWrite",
+        "full-access" => "dangerFullAccess",
+        _ => return Err("Unknown runtime mode".into()),
+    };
+    let (command, _) = turn.command(true)?;
+    let mut server = AppServer::spawn(command)?;
+    let startup = Instant::now() + Duration::from_secs(25);
+    server.initialize(turn_client(), startup, &mut active)?;
+    let mut params = json!({"cwd":turn.cwd,"approvalPolicy":"never","sandbox":match sandbox {
+        "workspaceWrite" => "workspace-write",
+        "dangerFullAccess" => "danger-full-access",
+        _ => "read-only",
+    }});
+    let method = if let Some(session) = &turn.resume {
+        params["threadId"] = json!(session);
+        params["excludeTurns"] = json!(true);
+        "thread/resume"
+    } else {
+        "thread/start"
+    };
+    let result = server.request(
+        json!({"id":1,"method":method,"params":params}),
+        1,
+        startup,
+        &mut active,
+    )?;
+    let session = result["thread"]["id"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .ok_or("Invalid native session id")?
+        .to_owned();
+    if turn
+        .resume
+        .as_ref()
+        .is_some_and(|expected| *expected != session)
+    {
+        return Err("Provider returned a different session".into());
+    }
+    if !active() {
+        return Err("Provider turn canceled".into());
+    }
+    let mut input = Vec::new();
+    if !turn.prompt.trim().is_empty() {
+        input.push(json!({"type":"text","text":turn.prompt,"text_elements":[]}));
+    }
+    for path in &turn.images {
+        input.push(json!({"type":"localImage","path":path}));
+    }
+    let mut params = json!({"threadId":session,"input":input,"cwd":turn.cwd,
+        "approvalPolicy":"never","sandboxPolicy":{"type":sandbox}});
+    if let Some(model) = turn.model.as_deref().filter(|model| *model != "default") {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = &turn.effort {
+        params["effort"] = json!(effort);
+    }
+    if let Some(tier) = &turn.service_tier {
+        params["serviceTier"] = json!(tier);
+    }
+    server.send(json!({"id":2,"method":"turn/start","params":params}))?;
+
+    let mut turn_id = None::<String>;
+    let mut tokens = None;
+    let mut messages = Vec::<(String, String, bool)>::new();
+    let mut commands = std::collections::HashMap::<String, Value>::new();
+    let end = Instant::now() + Duration::from_secs(3600);
+    let mut cancel_deadline = None;
+    let mut interrupt_sent = false;
+    loop {
+        let now = Instant::now();
+        if !active() {
+            let deadline = *cancel_deadline.get_or_insert(now + Duration::from_secs(2));
+            if now >= deadline {
+                return Err("Provider turn canceled".into());
+            }
+            if !interrupt_sent && let Some(id) = &turn_id {
+                server.send(json!({"id":3,"method":"turn/interrupt","params":{"threadId":session,"turnId":id}}))?;
+                interrupt_sent = true;
+            }
+        } else if now >= end || (turn_id.is_none() && now >= startup) {
+            return Err("Provider turn timed out".into());
+        }
+        let frame = match server.receive() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => continue,
+            Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
+            Err(error) => return Err(error),
+        };
+        if frame["id"] == 2 && frame["method"].is_null() {
+            let result = AppServer::result(frame)?;
+            let id = result["turn"]["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("Missing Codex turn id")?;
+            if let Some(known) = &turn_id {
+                if known != id {
+                    return Err("Codex returned a different turn".into());
+                }
+            } else {
+                turn_id = Some(id.into());
+                if cancel_deadline.is_none() {
+                    emit(&Event::Started(session.clone()))?;
+                }
+            }
+            continue;
+        }
+        let method = frame["method"].as_str().unwrap_or("");
+        if !method.is_empty() && !frame["id"].is_null() {
+            server.send(json!({"id":frame["id"],"error":{"code":-32601,"message":"Interactive Codex requests are unsupported"}}))?;
+            continue;
+        }
+        let params = &frame["params"];
+        if params["threadId"] != session {
+            continue;
+        }
+        // A notification can name the turn before the response arrives.
+        if method == "turn/started"
+            && turn_id.is_none()
+            && let Some(id) = params["turn"]["id"].as_str().filter(|id| !id.is_empty())
+        {
+            turn_id = Some(id.into());
+            if cancel_deadline.is_none() {
+                emit(&Event::Started(session.clone()))?;
+            }
+        }
+        let Some(id) = turn_id.as_deref() else {
+            continue;
+        };
+        let event_turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if event_turn != Some(id) {
+            continue;
+        }
+        if method == "turn/completed" {
+            if cancel_deadline.is_some() || params["turn"]["status"] == "interrupted" {
+                return Err("Provider turn canceled".into());
+            }
+            if params["turn"]["status"] != "completed" {
+                return Err(params["turn"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex reported a failed turn")
+                    .into());
+            }
+            return Ok(Completed {
+                session_id: session,
+                cursor: uuid::Uuid::parse_str(id).is_ok().then(|| id.to_owned()),
+                text: messages
+                    .into_iter()
+                    .map(|(_, text, _)| text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                context_tokens: tokens,
+            });
+        }
+        if cancel_deadline.is_some() {
+            continue;
+        }
+        let item = &params["item"];
+        match method {
+            "item/agentMessage/delta" => {
+                if let (Some(item_id), Some(delta)) =
+                    (params["itemId"].as_str(), params["delta"].as_str())
+                {
+                    assistant(&mut messages, item_id, delta, true, &mut emit)?;
+                }
+            }
+            "item/completed" if item["type"] == "agentMessage" => {
+                if let (Some(item_id), Some(text)) = (item["id"].as_str(), item["text"].as_str()) {
+                    assistant(&mut messages, item_id, text, false, &mut emit)?;
+                }
+            }
+            "item/started" | "item/completed" => {
+                if let Some(mut item) = work_item(item, method == "item/completed") {
+                    if item["type"] == "command_execution"
+                        && let Some(id) = item["id"].as_str()
+                    {
+                        if method == "item/started" {
+                            commands.insert(id.into(), item.clone());
+                        } else if let Some(previous) = commands.remove(id)
+                            && item["aggregated_output"].is_null()
+                        {
+                            item["aggregated_output"] = previous["aggregated_output"].clone();
+                        }
+                    }
+                    emit(&Event::Item(item))?;
+                }
+            }
+            "item/commandExecution/outputDelta" => {
+                if let (Some(item_id), Some(delta)) =
+                    (params["itemId"].as_str(), params["delta"].as_str())
+                    && let Some(item) = commands.get_mut(item_id)
+                {
+                    let mut output = item["aggregated_output"].as_str().unwrap_or("").to_owned();
+                    // The projection needs bounded progress while Codex owns the full transcript.
+                    const OUTPUT_TAIL: usize = 64 * 1024;
+                    let offset = delta.ceil_char_boundary(delta.len().saturating_sub(OUTPUT_TAIL));
+                    output.push_str(&delta[offset..]);
+                    if output.len() > OUTPUT_TAIL {
+                        let boundary = output.ceil_char_boundary(output.len() - OUTPUT_TAIL);
+                        output.drain(..boundary);
+                    }
+                    item["aggregated_output"] = output.into();
+                    emit(&Event::Item(item.clone()))?;
+                }
+            }
+            "turn/plan/updated" => {
+                let items: Vec<_> = params["plan"].as_array().into_iter().flatten()
+                    .map(|step| json!({"text":step["step"],"completed":step["status"] == "completed"}))
+                    .collect();
+                emit(&Event::Item(
+                    json!({"id":"plan","type":"todo_list","items":items}),
+                ))?;
+            }
+            "thread/tokenUsage/updated" => {
+                tokens = params["tokenUsage"]["last"]["totalTokens"]
+                    .as_u64()
+                    .or(tokens);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn assistant(
+    messages: &mut Vec<(String, String, bool)>,
+    id: &str,
+    text: &str,
+    streaming: bool,
+    emit: &mut impl FnMut(&Event) -> Result<(), String>,
+) -> Result<(), String> {
+    let index = messages
+        .iter()
+        .position(|(item, _, _)| item == id)
+        .unwrap_or(messages.len());
+    if index == messages.len() {
+        messages.push((id.into(), String::new(), true));
+    }
+    let (_, output, open) = &mut messages[index];
+    if !*open {
+        return Ok(());
+    }
+    if streaming {
+        output.push_str(text);
+    } else {
+        output.replace_range(.., text);
+    }
+    *open = streaming;
+    if output.is_empty() && streaming {
+        return Ok(());
+    }
+    emit(&Event::AssistantOutput {
+        id: id.into(),
+        text: output.clone(),
+        streaming,
+    })
+}
+
+fn work_item(raw: &Value, complete: bool) -> Option<Value> {
+    let mut item = raw.clone();
+    let kind = match raw["type"].as_str()? {
+        "commandExecution" => {
+            item["aggregated_output"] = raw["aggregatedOutput"].clone();
+            item["exit_code"] = raw["exitCode"].clone();
+            "command_execution"
+        }
+        "fileChange" => {
+            for change in item["changes"].as_array_mut().into_iter().flatten() {
+                change["kind"] = change["kind"]["type"].clone();
+            }
+            "file_change"
+        }
+        "mcpToolCall" => "mcp_tool_call",
+        "webSearch" => "web_search",
+        "reasoning" => {
+            item["text"] = raw["summary"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into();
+            "reasoning"
+        }
+        _ => return None,
+    };
+    item["type"] = kind.into();
+    item["status"] = match raw["status"].as_str() {
+        Some("inProgress" | "in_progress") => "in_progress",
+        Some(status) => status,
+        None if complete => "completed",
+        None => "in_progress",
+    }
+    .into();
+    Some(item)
+}

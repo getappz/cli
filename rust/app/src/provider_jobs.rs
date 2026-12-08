@@ -914,10 +914,10 @@ fn resolve_auto_selection(
     prompt: Option<&str>,
     design: bool,
 ) {
+    // An attachment-only turn has no prompt: route it on empty text rather than sending "auto".
     if selection["model"].as_str() == Some("auto")
-        && let Some(text) = prompt
-        && let Some(routed) =
-            crate::model_router::route(text, design, false).selection(provider, instance)
+        && let Some(routed) = crate::model_router::route(prompt.unwrap_or(""), design, false)
+            .selection(provider, instance)
     {
         *selection = routed;
     }
@@ -1093,5 +1093,9 @@ mod tests {
             false,
         );
         assert_eq!(explicit, json!({"instanceId":"codex","model":"gpt-6.1-sol"}));
+
+        let mut no_prompt = json!({"instanceId":"codex","model":"auto"});
+        resolve_auto_selection(&mut no_prompt, Provider::Codex, "codex", None, false);
+        assert_ne!(no_prompt["model"], "auto");
     }
 }

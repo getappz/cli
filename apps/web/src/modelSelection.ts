@@ -44,7 +44,7 @@ export const MAX_CUSTOM_MODEL_LENGTH = 256;
 export const AUTO_MODEL_SLUG = "auto";
 const DEFAULT_TEXT_GENERATION_INSTANCE_ID = ProviderInstanceId.make("codex");
 
-export function supportsAutoModelRouter(driverKind: ProviderDriverKind): boolean {
+function supportsAutoModelRouter(driverKind: ProviderDriverKind): boolean {
   return driverKind === "codex" || driverKind === "claudeAgent";
 }
 

@@ -149,15 +149,13 @@ pub(crate) struct ScheduledDispatch<'a> {
 pub(crate) fn dispatch_scheduled(dir: &Path, args: &Value, task: &ScheduledDispatch) -> Result<Value> {
     let launch = args.get("projectId").is_some();
     let mut args = args.clone();
-    let strategy = &args["workspaceStrategy"];
-    // As Node does, a worktree strategy on a folder that is not a Git repository runs in the folder.
-    if launch && strategy["type"] == "worktree" && strategy["repositories"].as_array().is_none_or(Vec::is_empty) {
+    if launch && is_worktree_without_repositories(&args["workspaceStrategy"]) {
         let root: Option<String> = open(dir)?.query_row(
             "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
             [args["projectId"].as_str()], |row| row.get(0),
         ).optional()?;
-        if root.is_some_and(|root| git_project_value(Path::new(&root), &["rev-parse", "--git-dir"]).is_err()) {
-            args["workspaceStrategy"] = json!({"type":"root"});
+        if let Some(root) = root {
+            args["workspaceStrategy"] = resolve_workspace_strategy(&args["workspaceStrategy"], &root);
         }
     }
     if [task.command_id, task.message_id].into_iter().any(|id| !valid_browser_id(id)) {
@@ -390,6 +388,22 @@ pub(crate) fn project_launch_receipt(db: &Connection, key: &str, args: &Value) -
 pub(crate) fn project_worktree_base(root: &Path) -> Result<String> {
     checkpoint::root(root)?.ok_or("Project workspace must be a Git checkout root")?;
     git_project_value(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+/// A worktree strategy that takes the whole project rather than named repositories.
+pub(crate) fn is_worktree_without_repositories(strategy: &Value) -> bool {
+    strategy["type"] == "worktree" && strategy["repositories"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// Node's `resolveWorkspaceStrategy`: a worktree strategy on a folder that is not a Git
+/// repository (a scratch folder included) runs in the folder, so it becomes `root`.
+pub(crate) fn resolve_workspace_strategy(strategy: &Value, workspace_root: &str) -> Value {
+    if is_worktree_without_repositories(strategy)
+        && git_project_value(Path::new(workspace_root), &["rev-parse", "--git-dir"]).is_err()
+    {
+        return json!({"type":"root"});
+    }
+    strategy.clone()
 }
 
 fn git_project_value(root: &Path, args: &[&str]) -> Result<String> {

@@ -146,8 +146,15 @@ fn force_records_thread_cancellations_and_cleanup_before_parent() {
         .unwrap();
     db.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json,provider_instance_id) VALUES('th',?1,'Example','codex','full-access','default','2026-01-01','2026-01-01',json_object('id','th','projectId',?1,'providerInstanceId','codex'),'codex')",[&id]).unwrap();
     db.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json,provider_instance_id) VALUES ('run','th',0,'codex','running','2026-01-01','{\"id\":\"run\",\"status\":\"running\",\"providerInstanceId\":\"codex\"}','codex')",[]).unwrap();
+    // An automation bound to the thread, with a webhook delivery, goes with it; one that is not stays.
+    for (task, thread) in [("bound", Some("th")), ("unbound", None)] {
+        db.execute("INSERT INTO scheduled_tasks(task_id,title,prompt,enabled,schedule_json,project_id,thread_id,workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,created_at,updated_at,last_run_status,run_count,thread_mode) VALUES(?1,'T','P',1,'{\"type\":\"webhook\",\"signature\":null}',?2,?3,'{\"type\":\"root\"}','{\"instanceId\":\"codex\",\"model\":\"m\"}','full-access','default','user','web','2026-01-01','2026-01-01','never',0,'continue')",rusqlite::params![task,id,thread]).unwrap();
+        db.execute("INSERT INTO scheduled_task_webhook_deliveries(delivery_id,task_id,received_at,method,query,headers_json,body,body_bytes,body_truncated,outcome,signature_verified,missing_fields_json) VALUES(?1,?1,'2026-01-01','POST','','{}','',0,0,'accepted',0,'[]')",[task]).unwrap();
+    }
     assert!(!run(base, &["remove", &id]).status.success());
     ok(run(base, &["remove", &id, "--force"]));
+    let left: String = db.query_row("SELECT group_concat(task_id) FROM (SELECT task_id FROM scheduled_tasks UNION ALL SELECT 'delivery:'||delivery_id FROM scheduled_task_webhook_deliveries ORDER BY 1)",[],|r|r.get(0)).unwrap();
+    assert_eq!(left, "delivery:unbound,unbound");
     let status: String = db
         .query_row(
             "SELECT status FROM orchestration_v2_projection_runs",

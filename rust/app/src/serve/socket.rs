@@ -151,6 +151,18 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
     }
 }
 
+/// `scheduledTasks.upsert`, `setEnabled`, `delete` and `runNow`: all need the operate scope.
+fn edit_automation(authority: &auth::Authority, session: &str, id: &RpcId, tag: &str, payload: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    match scheduled_tasks::call(authority.dir(), tag, payload) {
+        Some(Ok(value)) => exit(id, Some(value)),
+        Some(Err(error)) => failure(id, error.wire()),
+        None => exit(id, None),
+    }
+}
+
 fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
@@ -207,6 +219,8 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Val
 struct Pending {
     id: RpcId,
     canceled: Arc<std::sync::atomic::AtomicBool>,
+    /// The task's value is the whole reply frame rather than the success value.
+    framed: bool,
     task: tokio::task::JoinHandle<Option<Value>>,
 }
 impl Drop for Pending {
@@ -243,7 +257,11 @@ async fn process(
             outcome=async{(&mut pending.as_mut().unwrap().task).await}, if pending.is_some()=>{
                 let active=pending.take().unwrap();
                 if !active.canceled.load(std::sync::atomic::Ordering::Acquire) {
-                    let reply=exit(&active.id,outcome.ok().flatten());
+                    let value=outcome.ok().flatten();
+                    let reply=match value {
+                        Some(frame) if active.framed => frame,
+                        value => exit(&active.id, value),
+                    };
                     if socket.send(reply_frame(reply)).await.is_err(){break}
                 }
                 continue;
@@ -331,6 +349,28 @@ async fn process(
                     pending = Some(Pending {
                         id: id.clone(),
                         canceled,
+                        framed: false,
+                        task,
+                    });
+                    continue;
+                }
+                // A manual run dispatches a provider turn, which can take a while: the socket keeps
+                // reading frames meanwhile. A second one while this is out runs inline below.
+                if input["tag"] == "scheduledTasks.runNow" && pending.is_none() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let task = tokio::task::spawn_blocking(move || {
+                        let reply = edit_automation(&a, &session, &request_id, "scheduledTasks.runNow", &payload);
+                        // The run is already out; an answer is still only for a session that may operate.
+                        Some(if a.has_scope(&session, OPERATE_SCOPE) { reply } else { scope_denied(&request_id, OPERATE_SCOPE) })
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled,
+                        framed: true,
                         task,
                     });
                     continue;
@@ -352,6 +392,14 @@ async fn process(
                         continue;
                     }
                     exit(id, None)
+                } else if matches!(input["tag"].as_str(), Some("scheduledTasks.upsert" | "scheduledTasks.setEnabled" | "scheduledTasks.delete" | "scheduledTasks.runNow")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || edit_automation(&a, &session, &request_id, &tag, &payload))
+                        .await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(input["tag"].as_str(), Some("orchestration.launchThread" | "orchestration.dispatchCommand")) {
                     let a = authority.clone();
                     let session = sid.clone();

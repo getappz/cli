@@ -84,6 +84,24 @@ impl Schedule {
         }
     }
 
+    /// Node's `isSameSchedule`: whether an edit leaves the pending run where it is. Intervals compare
+    /// as run, times of day as parsed, once-times as instants and every day as all seven weekdays.
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        let daily = |days: &Option<BTreeSet<u32>>| days.clone().filter(|days| days.len() < 7);
+        match (self, other) {
+            (Self::Interval { every_ms: a }, Self::Interval { every_ms: b }) => {
+                (*a).max(MIN_INTERVAL_MS) == (*b).max(MIN_INTERVAL_MS)
+            }
+            (Self::Webhook, Self::Webhook) => true,
+            (Self::Once(a), Self::Once(b)) => a.timestamp_millis() == b.timestamp_millis(),
+            (
+                Self::FixedTime { hour, minute, weekdays },
+                Self::FixedTime { hour: other_hour, minute: other_minute, weekdays: other_days },
+            ) => hour == other_hour && minute == other_minute && daily(weekdays) == daily(other_days),
+            _ => false,
+        }
+    }
+
     /// A fixed-time run is missed once the server is more than ten minutes past it.
     pub(super) fn is_missed(&self, due_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         matches!(self, Self::FixedTime { .. })
@@ -103,7 +121,7 @@ impl Schedule {
 }
 
 /// `[0]?H:MM` as a 24-hour time.
-fn parse_time_of_day(value: &str) -> Option<(u32, u32)> {
+pub(super) fn parse_time_of_day(value: &str) -> Option<(u32, u32)> {
     let (hour, minute) = value.trim().split_once(':')?;
     let digits = |text: &str, len: std::ops::RangeInclusive<usize>| {
         len.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
@@ -330,6 +348,26 @@ mod tests {
         ] {
             assert_eq!(Schedule::parse(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn editing_to_the_same_schedule_is_recognised_like_nodes_is_same_schedule() {
+        let interval = |every_ms| Schedule::Interval { every_ms };
+        // Sub-minute legacy intervals run every minute, so they are the same as a minute.
+        assert!(interval(30_000).is_same(&interval(60_000)));
+        assert!(!interval(60_000).is_same(&interval(120_000)));
+        // Padded hours, repeated days and "every weekday listed" are the same times.
+        assert!(fixed("9:05", None).is_same(&fixed("09:05", Some(&[]))));
+        assert!(fixed("09:00", Some(&[2, 1])).is_same(&fixed("09:00", Some(&[1, 2, 2]))));
+        assert!(fixed("09:00", None).is_same(&fixed("09:00", Some(&[0, 1, 2, 3, 4, 5, 6]))));
+        assert!(!fixed("09:00", Some(&[1])).is_same(&fixed("09:00", Some(&[2]))));
+        assert!(!fixed("09:00", None).is_same(&fixed("09:01", None)));
+        let once = |time| Schedule::Once(at(time));
+        assert!(once("2026-12-05T09:00:00.000Z").is_same(&once("2026-12-05T09:00:00.000Z")));
+        assert!(!once("2026-12-05T09:00:00.000Z").is_same(&once("2026-12-05T09:01:00.000Z")));
+        assert!(Schedule::Webhook.is_same(&Schedule::Webhook));
+        assert!(!Schedule::Webhook.is_same(&interval(60_000)));
+        assert!(!interval(60_000).is_same(&fixed("09:00", None)));
     }
 
     #[test]

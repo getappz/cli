@@ -3,6 +3,7 @@
 //! each dispatched run to its outcome. The table is shared with Node, so each write keeps its
 //! guards. Subscribers see the changes on their next poll of the table.
 
+use super::TaskError;
 use super::schedule::{self, Schedule, iso, parse_iso};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -96,6 +97,24 @@ impl Task {
     }
 }
 
+/// What starts a run. A manual run ignores `enabled` and `next_run_at`, as Node's `runNow` does, and
+/// is refused rather than skipped while the task already runs.
+#[derive(Clone, Copy)]
+enum Trigger {
+    /// Due at this slot.
+    Scheduled(DateTime<Utc>),
+    Manual,
+}
+
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Scheduled(_) => "scheduled",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// The ids one firing is dispatched under; a replay of the same firing finds the same run.
 struct Fire {
     command_id: String,
@@ -129,7 +148,7 @@ fn now() -> DateTime<Utc> {
     SystemTime::now().into()
 }
 
-fn open(dir: &Path) -> Result<Connection> {
+pub(super) fn open(dir: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
         dir.join("statev2.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -228,6 +247,32 @@ fn tick(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Node's `runNow`: starts the task's run now, whatever its schedule says, and records it as a
+/// scheduled run is. The caller reads the task back.
+pub(super) fn run_now(dir: &Path, id: &str) -> Result<()> {
+    let mut db = open(dir)?;
+    let task = find_task(&db, id)
+        .map_err(|_| TaskError::new("Could not load schedule task.", id))?
+        .ok_or_else(|| TaskError::new("Schedule task not found.", id))?;
+    if task.schedule == Schedule::Webhook {
+        return Err(TaskError::new("Webhook tasks run when their URL receives a request.", id).into());
+    }
+    let context = Context {
+        zone: schedule::local_zone(),
+        now: &now,
+        dispatch: &|task, fire| dispatch(dir, task, fire),
+        retry_delay: Duration::from_millis(500),
+    };
+    run_task(&mut db, &context, &task, Trigger::Manual).map_err(
+        |error| -> Box<dyn std::error::Error + Send + Sync> {
+            match error.downcast::<TaskError>() {
+                Ok(error) => error,
+                Err(_) => TaskError::new("Could not run schedule task.", id).into(),
+            }
+        },
+    )
+}
+
 fn find_task(db: &Connection, id: &str) -> Result<Option<Task>> {
     db.query_row(
         &format!("SELECT {COLUMNS} FROM scheduled_tasks WHERE task_id=?1"),
@@ -275,7 +320,7 @@ fn run_due_tasks(db: &mut Connection, context: &Context) -> Result<()> {
         };
         let result = match slot {
             None => reschedule_missed_run(db, context, &task, now, Some(MISSED_RUN_ERROR)),
-            Some(slot) => run_task(db, context, &task, slot),
+            Some(slot) => run_task(db, context, &task, Trigger::Scheduled(slot)),
         };
         if let Err(error) = result {
             eprintln!("Scheduled task {} failed: {error}", task.id);
@@ -333,16 +378,19 @@ fn run_task(
     db: &mut Connection,
     context: &Context,
     task: &Task,
-    slot: DateTime<Utc>,
+    trigger: Trigger,
 ) -> Result<()> {
     let started = (context.now)();
     let started_iso = iso(started);
     let Some(_reservation) = Reservation::new(&task.id) else {
-        return Ok(());
+        return match trigger {
+            Trigger::Scheduled(_) => Ok(()),
+            Trigger::Manual => Err(TaskError::new("Schedule task is already running.", &task.id).into()),
+        };
     };
     // A panic must not leave the row 'running' either: it is released like any other failure.
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        fire(db, context, task, slot, started, &started_iso)
+        fire(db, context, task, trigger, started, &started_iso)
     }))
     .unwrap_or_else(|panic| {
         let message = panic
@@ -362,22 +410,29 @@ fn fire(
     db: &mut Connection,
     context: &Context,
     task: &Task,
-    slot: DateTime<Utc>,
+    trigger: Trigger,
     started: DateTime<Utc>,
     started_iso: &str,
 ) -> Result<()> {
     // Re-read the poll's snapshot so deleted, paused or postponed tasks cannot fire.
     let Some(active) = find_task(db, &task.id)? else {
-        return Ok(());
+        return match trigger {
+            Trigger::Scheduled(_) => Ok(()),
+            Trigger::Manual => Err(TaskError::new("Schedule task not found.", &task.id).into()),
+        };
     };
-    let due = active.next_run_at.as_deref().and_then(parse_iso);
-    // The clock can step back after the poll picked a later slot for a missed one.
-    if !active.enabled || due.is_none_or(|due| due > started) || slot > started {
-        return Ok(());
+    let scheduled = matches!(trigger, Trigger::Scheduled(_));
+    if let Trigger::Scheduled(slot) = trigger {
+        let due = active.next_run_at.as_deref().and_then(parse_iso);
+        // The clock can step back after the poll picked a later slot for a missed one.
+        if !active.enabled || due.is_none_or(|due| due > started) || slot > started {
+            return Ok(());
+        }
     }
     // A thread that stays busy would otherwise collect one copy of the prompt per interval.
     // A failed read falls through to the normal send.
-    if !matches!(active.schedule, Schedule::Once(_))
+    if scheduled
+        && !matches!(active.schedule, Schedule::Once(_))
         && let Some(thread) = &active.thread_id
         && let Some(held) = queued_occurrence(db, &active.id, thread).unwrap_or(None)
     {
@@ -397,9 +452,9 @@ fn fire(
         params![started_iso, active.id],
     )?;
     if marked == 0 {
-        return Err("Schedule task not found.".into());
+        return Err(TaskError::new("Schedule task not found.", &active.id).into());
     }
-    let key = format!("{}:{}:scheduled", active.id, started.timestamp_millis());
+    let key = format!("{}:{}:{}", active.id, started.timestamp_millis(), trigger.name());
     let fire = Fire {
         command_id: format!("scheduled-task:{key}"),
         message_id: format!("scheduled-task-message:{key}"),
@@ -984,7 +1039,7 @@ mod tests {
                 Ok("t".into())
             },
         };
-        run_task(&mut db, &context, &stale, clock).unwrap();
+        run_task(&mut db, &context, &stale, Trigger::Scheduled(clock)).unwrap();
         assert_eq!(*fired.borrow(), 0);
         assert_eq!(row(&db, "due-stale")["status"], "never");
     }
@@ -1155,6 +1210,105 @@ mod tests {
         queue_message(&db, "once", true);
         assert_eq!(fire_at(&mut db, START, Ok("thread-1")).len(), 1);
         assert_eq!(row(&db, "once")["next"], Value::Null);
+    }
+
+    /// Runs `id` by hand at `at`, as `runNow` does; returns the outcome and the messages dispatched.
+    fn run_manually(db: &mut Connection, id: &str, at: &str) -> (Result<()>, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let clock = parse_iso(at).unwrap();
+        let context = Context {
+            zone: UTC,
+            retry_delay: Duration::ZERO,
+            now: &|| clock,
+            dispatch: &|_, fire| {
+                calls.borrow_mut().push(fire.message_id.clone());
+                Ok("thread-manual".into())
+            },
+        };
+        let task = find_task(db, id).unwrap().unwrap();
+        let result = run_task(db, &context, &task, Trigger::Manual);
+        (result, calls.into_inner())
+    }
+
+    #[test]
+    fn a_manual_run_ignores_pause_and_schedule_and_advances_the_next_run_from_now() {
+        let mut db = db();
+        insert(&db, "later", EVERY_MINUTE, Some("2026-12-05T11:00:00.000Z"), None, "new_thread");
+        insert(&db, "paused", EVERY_MINUTE, None, None, "new_thread");
+        db.execute("UPDATE scheduled_tasks SET enabled=0 WHERE task_id='paused'", []).unwrap();
+        for id in ["later", "paused"] {
+            let (result, calls) = run_manually(&mut db, id, START);
+            result.unwrap();
+            // The manual trigger is part of the idempotency key, so it never replays a scheduled run.
+            assert_eq!(calls, [format!("scheduled-task-message:{id}:1796464800000:manual")]);
+        }
+        let later = row(&db, "later");
+        assert_eq!((later["status"].as_str(), later["runs"].as_i64()), (Some("succeeded"), Some(1)));
+        assert_eq!(later["next"], "2026-12-05T10:01:00.000Z");
+        // A paused task stays paused: no next run.
+        let paused = row(&db, "paused");
+        assert_eq!((paused["status"].as_str(), paused["next"].is_null()), (Some("succeeded"), true));
+    }
+
+    #[test]
+    fn a_manual_run_does_not_wait_for_a_queued_occurrence_and_keeps_a_new_thread_unbound() {
+        let mut db = db();
+        insert(&db, "manual-queued", EVERY_MINUTE, Some("2026-12-05T11:00:00.000Z"), Some("thread-1"), "continue");
+        queue_message(&db, "manual-queued", true);
+        let (result, calls) = run_manually(&mut db, "manual-queued", START);
+        result.unwrap();
+        assert_eq!(calls.len(), 1);
+        insert(&db, "manual-fresh", EVERY_MINUTE, None, None, "new_thread");
+        run_manually(&mut db, "manual-fresh", START).0.unwrap();
+        assert_eq!(row(&db, "manual-fresh")["thread"], Value::Null);
+        // A continuing task binds the first thread it starts, as a scheduled run does.
+        insert(&db, "manual-first", EVERY_MINUTE, None, None, "continue");
+        db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('thread-manual','project-1',NULL)", []).unwrap();
+        run_manually(&mut db, "manual-first", START).0.unwrap();
+        assert_eq!(row(&db, "manual-first")["thread"], "thread-manual");
+    }
+
+    #[test]
+    fn a_manual_run_is_refused_while_the_task_runs_and_when_it_is_gone() {
+        let mut db = db();
+        insert(&db, "running", EVERY_MINUTE, None, None, "new_thread");
+        let reservation = Reservation::new("running").unwrap();
+        let (result, calls) = run_manually(&mut db, "running", START);
+        let refused = result.unwrap_err().downcast::<TaskError>().unwrap();
+        assert_eq!(refused.to_string(), "Schedule task is already running.");
+        assert!(calls.is_empty());
+        assert_eq!(row(&db, "running")["status"], "never");
+        drop(reservation);
+        insert(&db, "gone", EVERY_MINUTE, None, None, "new_thread");
+        let task = find_task(&db, "gone").unwrap().unwrap();
+        db.execute("DELETE FROM scheduled_tasks", []).unwrap();
+        let clock = parse_iso(START).unwrap();
+        let context = Context {
+            zone: UTC,
+            retry_delay: Duration::ZERO,
+            now: &|| clock,
+            dispatch: &|_, _| panic!("a deleted task must not run"),
+        };
+        let error = run_task(&mut db, &context, &task, Trigger::Manual).unwrap_err();
+        assert_eq!(error.to_string(), "Schedule task not found.");
+    }
+
+    #[test]
+    fn running_now_refuses_what_node_refuses_before_starting_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        let schema: String = db()
+            .query_row("SELECT group_concat(sql, ';') FROM sqlite_master WHERE type='table'", [], |row| row.get(0))
+            .unwrap();
+        file.execute_batch(&schema).unwrap();
+        insert(&file, "run-now-hook", r#"{"type":"webhook","signature":null}"#, None, None, "new_thread");
+        insert(&file, "run-now-busy", EVERY_MINUTE, None, None, "new_thread");
+        let refusal = |id: &str| run_now(dir.path(), id).unwrap_err().to_string();
+        assert_eq!(refusal("missing"), "Schedule task not found.");
+        assert_eq!(refusal("run-now-hook"), "Webhook tasks run when their URL receives a request.");
+        let _running = Reservation::new("run-now-busy").unwrap();
+        assert_eq!(refusal("run-now-busy"), "Schedule task is already running.");
+        assert_eq!(row(&file, "run-now-busy")["status"], "never");
     }
 
     #[test]
@@ -1442,7 +1596,7 @@ mod tests {
             dispatch: &|_, _| panic!("provider exploded"),
         };
         let task = find_task(&db, "panics").unwrap().unwrap();
-        let result = run_task(&mut db, &context, &task, clock);
+        let result = run_task(&mut db, &context, &task, Trigger::Scheduled(clock));
         assert!(
             result
                 .unwrap_err()

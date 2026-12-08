@@ -1397,3 +1397,219 @@ fn edits_and_runs_automations_over_the_socket() {
     assert_eq!(rpc(&mut operator, "delete-again", "scheduledTasks.delete", serde_json::json!({"id": id}))["exit"]["_tag"], "Success");
     assert!(listed_automations(&mut operator, "list-5").is_empty());
 }
+
+/// A request to the server with its status, headers and JSON body; the body is sent as given.
+fn hook_request(port: u16, method: &str, path: &str, host: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, std::collections::BTreeMap<String, String>, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut bytes = vec![];
+    let _ = stream.read_to_end(&mut bytes);
+    let sep = bytes.windows(4).position(|s| s == b"\r\n\r\n").unwrap_or_else(|| panic!("no response to {method} {path}"));
+    let text = std::str::from_utf8(&bytes[..sep]).unwrap();
+    let mut lines = text.lines();
+    let status = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let headers = lines
+        .filter_map(|line| line.split_once(": "))
+        .map(|(name, value)| (name.to_lowercase(), value.to_owned()))
+        .collect();
+    (status, headers, serde_json::from_slice(&bytes[sep + 4..]).unwrap_or(Value::Null))
+}
+
+/// Calling an automation's hook URL runs it, as Node's webhook route does: the request is checked
+/// against the token and the signature, the run is a thread with the templated prompt, the delivery
+/// is logged, a rotated token retires the old URL, and only a session that can operate reads the
+/// log or rotates.
+#[test]
+fn runs_automations_when_their_hook_url_is_called() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use tungstenite::connect;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("home");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_t3"))
+            .args(["serve", "--port", &port.to_string(), "--base-dir"])
+            .arg(&base)
+            .args(["--host", "127.0.0.1", "--no-browser"])
+            .env("PATH", "")
+            .env("T3CODE_HOME", &base)
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let state = base.join("userdata");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !state.join("server-runtime.json").exists() {
+        assert!(Instant::now() < end, "server failed to publish readiness");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let at = "2026-12-01T00:00:00.000Z";
+    db.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('project-auto','Automations',?1,'[]',?2,?2)", rusqlite::params![project.to_str().unwrap(), at]).unwrap();
+    let socket = |scopes: &[&str]| -> Socket {
+        let mut issue = Command::new(env!("CARGO_BIN_EXE_t3"));
+        issue.args(["auth", "session", "issue", "--token-only", "--base-dir"]).arg(&base);
+        for scope in scopes {
+            issue.args(["--scope", scope]);
+        }
+        let issued = issue.env("PATH", "").env("HOME", &base).env("USERPROFILE", &base).output().unwrap();
+        assert!(issued.status.success(), "{}", String::from_utf8_lossy(&issued.stderr));
+        let token = std::str::from_utf8(&issued.stdout).unwrap().trim().to_owned();
+        let (status, _, ticket) = auth_request(port, "/api/auth/websocket-ticket/rpc", "POST", &format!("Authorization: Bearer {token}\r\n"), "");
+        assert_eq!(status, 200, "{ticket}");
+        let url = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}", ticket["ticket"].as_str().unwrap());
+        let (ws, _) = connect(url).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_ref() {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        }
+        ws
+    };
+    let mut operator = socket(&["orchestration:read", "orchestration:operate"]);
+    let upsert = |command_id: &str, title: &str, prompt: &str, enabled: bool, schedule: Value| {
+        serde_json::json!({
+            "commandId": command_id, "title": title, "prompt": prompt, "enabled": enabled, "schedule": schedule,
+            "projectId": "project-auto", "workspaceStrategy": {"type": "root"}, "modelSelection": {"instanceId": "codex", "model": "gpt-test"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+        })
+    };
+    let signed_schedule = serde_json::json!({"type": "webhook", "signature": {"header": "X-Hub-Signature-256", "encoding": "hex", "prefix": "sha256=", "secret": "s3cret"}});
+    let created = rpc(&mut operator, "create", "scheduledTasks.upsert", upsert("hook", "Review PRs", "Review this PR: {{body.pull_request.url}}", true, signed_schedule));
+    assert_eq!(created["exit"]["_tag"], "Success", "{created}");
+    let id = created["exit"]["value"]["task"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(id, "scheduled-task:hook");
+    let path = created["exit"]["value"]["task"]["webhook"]["path"].as_str().unwrap().to_owned();
+    assert!(path.starts_with("/api/hooks/scheduled-task%3Ahook/"), "{path}");
+
+    let body = br#"{"pull_request":{"url":"https://github.com/org/repo/pull/45"}}"#;
+    let sign = |secret: &str, body: &[u8]| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body);
+        let tag: String = mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("sha256={tag}")
+    };
+    // Senders call from anywhere: the host is not this server's, and nothing is a session.
+    let call = |path: &str, signature: Option<&str>, body: &[u8]| {
+        let mut headers = vec![("Content-Type", "application/json"), ("X-GitHub-Event", "pull_request")];
+        if let Some(signature) = signature {
+            headers.push(("X-Hub-Signature-256", signature));
+        }
+        hook_request(port, "POST", path, "hooks.example.test", &headers, body)
+    };
+    let wrong = format!("{}/wrong-token", path.rsplit_once('/').unwrap().0);
+    let (status, headers, reply) = call(&wrong, Some(&sign("s3cret", body)), body);
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str(), &reply["error"]), (404, "not_found", &Value::from("hook_not_found")), "{reply}");
+    let (status, headers, reply) = call(&path, None, body);
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str(), &reply["error"]), (401, "rejected_signature", &Value::from("invalid_signature")), "{reply}");
+    let (status, _, reply) = call(&path, Some(&sign("not-the-secret", body)), body);
+    assert_eq!((status, &reply["error"]), (401, &Value::from("invalid_signature")), "{reply}");
+    let (status, headers, reply) = hook_request(port, "POST", &path, "hooks.example.test", &[("Content-Length", "1048577")], b"");
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str(), &reply["error"]), (413, "body_too_large", &Value::from("body_too_large")), "{reply}");
+    let (status, headers, _) = hook_request(port, "HEAD", &path, "hooks.example.test", &[], b"");
+    assert_eq!((status, headers["allow"].as_str()), (405, "GET, POST, PUT, PATCH"));
+    let (status, ..) = hook_request(port, "POST", "/api/hooks/scheduled-task%3Ahook", "hooks.example.test", &[], b"{}");
+    assert_eq!(status, 404);
+
+    // A valid delivery runs the task: a thread with the prompt the request filled in.
+    let (status, headers, reply) = call(&path, Some(&sign("s3cret", body)), body);
+    assert_eq!((status, headers["x-t3-hook-outcome"].as_str()), (202, "accepted"), "{reply}");
+    let delivery = reply["deliveryId"].as_str().unwrap().to_owned();
+    assert!(delivery.starts_with("delivery:"), "{delivery}");
+    let task = || {
+        db.query_row("SELECT run_count,last_run_status,last_run_webhook_delivery_id,next_run_at FROM scheduled_tasks WHERE task_id='scheduled-task:hook'", [], |row| {
+            Ok(serde_json::json!({"runCount": row.get::<_, i64>(0)?, "status": row.get::<_, String>(1)?, "delivery": row.get::<_, Option<String>>(2)?, "next": row.get::<_, Option<String>>(3)?}))
+        })
+        .unwrap()
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while task()["runCount"] == 0 {
+        assert!(Instant::now() < end, "the delivery did not run: {}", task());
+        thread::sleep(Duration::from_millis(100));
+    }
+    let ran = task();
+    assert_eq!((ran["runCount"].as_i64(), ran["delivery"].as_str(), ran["next"].is_null()), (Some(1), Some(delivery.as_str()), true), "{ran}");
+    let (title, message): (String, String) = db
+        .query_row(
+            "SELECT t.title, m.payload_json FROM orchestration_v2_projection_threads t
+             JOIN orchestration_v2_projection_messages m ON m.thread_id=t.thread_id WHERE m.payload_json LIKE '%scheduled-task:hook%'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let message: Value = serde_json::from_str(&message).unwrap();
+    let text = message["text"].as_str().unwrap();
+    assert_eq!(title, "Review PRs");
+    assert!(text.starts_with("Review this PR: <webhook-data-") && text.contains(">https://github.com/org/repo/pull/45</webhook-data-"), "{text}");
+    assert_eq!(message["scheduledTaskId"], "scheduled-task:hook");
+
+    // The log shows what happened to each request, with the body and the prompt.
+    let listed = rpc(&mut operator, "log", "scheduledTasks.listWebhookDeliveries", serde_json::json!({"id": id, "acceptAnyOutcome": true}));
+    assert_eq!(listed["exit"]["_tag"], "Success", "{listed}");
+    let deliveries = listed["exit"]["value"]["deliveries"].as_array().unwrap();
+    let mut outcomes: Vec<_> = deliveries.iter().map(|d| (d["outcome"].as_str().unwrap(), d["signatureVerified"].as_bool().unwrap())).collect();
+    outcomes.sort();
+    assert_eq!(outcomes, [("accepted", true), ("rejected_signature", false), ("rejected_signature", false)], "{listed}");
+    let accepted = deliveries.iter().find(|d| d["outcome"] == "accepted").unwrap();
+    assert_eq!((accepted["id"].as_str(), accepted["method"].as_str(), accepted["contentType"].as_str()), (Some(delivery.as_str()), Some("POST"), Some("application/json")));
+    let read = rpc(&mut operator, "read", "scheduledTasks.getWebhookDelivery", serde_json::json!({"id": id, "deliveryId": delivery}));
+    let read = &read["exit"]["value"]["delivery"];
+    assert_eq!(read["body"].as_str().unwrap().as_bytes(), body, "{read}");
+    assert_eq!(read["renderedPrompt"], text);
+    assert_eq!(read["headers"]["x-hub-signature-256"], "[redacted]", "{read}");
+    assert_eq!(read["headers"]["x-github-event"], "pull_request");
+    let unknown = rpc(&mut operator, "unknown", "scheduledTasks.getWebhookDelivery", serde_json::json!({"id": id, "deliveryId": "delivery:none"}));
+    assert_eq!(unknown["exit"]["cause"][0]["error"], serde_json::json!({"_tag": "ScheduledTaskError", "message": "Webhook delivery not found.", "taskId": id}), "{unknown}");
+
+    // A rotation retires the old URL.
+    let rotated = rpc(&mut operator, "rotate", "scheduledTasks.rotateWebhookToken", serde_json::json!({"id": id}));
+    assert_eq!(rotated["exit"]["_tag"], "Success", "{rotated}");
+    let fresh = rotated["exit"]["value"]["task"]["webhook"]["path"].as_str().unwrap().to_owned();
+    assert_ne!(fresh, path);
+    let (status, ..) = call(&path, Some(&sign("s3cret", body)), body);
+    assert_eq!(status, 404, "the old URL still works");
+    let (status, ..) = call(&fresh, Some(&sign("s3cret", body)), body);
+    assert_eq!(status, 202);
+    let end = Instant::now() + Duration::from_secs(30);
+    while task()["runCount"] != 2 {
+        assert!(Instant::now() < end, "the delivery to the new URL did not run: {}", task());
+        thread::sleep(Duration::from_millis(100));
+    }
+    let timer = rpc(&mut operator, "timer", "scheduledTasks.upsert", upsert("timer", "Timer", "Tick", false, serde_json::json!({"type": "interval", "everyMs": 300000})));
+    assert_eq!(timer["exit"]["_tag"], "Success", "{timer}");
+    let refused = rpc(&mut operator, "refused", "scheduledTasks.rotateWebhookToken", serde_json::json!({"id": "scheduled-task:timer"}));
+    assert_eq!(refused["exit"]["cause"][0]["error"]["message"], "Only webhook tasks have a URL token.", "{refused}");
+
+    // A session that can read but not operate sees neither the log nor a new token.
+    let mut reader = socket(&["orchestration:read"]);
+    for (tag, payload) in [
+        ("scheduledTasks.rotateWebhookToken", serde_json::json!({"id": id})),
+        ("scheduledTasks.listWebhookDeliveries", serde_json::json!({"id": id})),
+        ("scheduledTasks.getWebhookDelivery", serde_json::json!({"id": id, "deliveryId": delivery})),
+    ] {
+        let denied = rpc(&mut reader, "denied", tag, payload);
+        let error = &denied["exit"]["cause"][0]["error"];
+        assert_eq!(error["_tag"], "EnvironmentAuthorizationError", "{tag}: {denied}");
+        assert_eq!((error["requiredScope"].as_str(), error["requiredPermission"].as_str()), (Some("orchestration:operate"), Some("orchestration:operate")), "{tag}");
+    }
+    // Nothing the reader asked for changed the token: the URL it would have rotated still works.
+    let (status, ..) = call(&fresh, Some(&sign("s3cret", body)), body);
+    assert_eq!(status, 202);
+}

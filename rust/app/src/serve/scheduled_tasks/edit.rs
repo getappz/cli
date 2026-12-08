@@ -5,7 +5,7 @@
 
 use super::input::{NewSchedule, RUNTIME_MODES, Upsert};
 use super::schedule::{self, Schedule, iso};
-use super::{Result, TaskError, read_tasks, runner, webhook_policy_block};
+use super::{Result, TaskError, read_tasks, runner, webhook, webhook_policy_block};
 use crate::provider_jobs::{is_worktree_without_repositories, resolve_workspace_strategy};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use chrono::{DateTime, Utc};
@@ -128,7 +128,7 @@ fn task(db: &Connection, id: &str, policy: &Policy) -> Result<Value> {
     Ok(json!({ "task": found.ok_or_else(|| TaskError::new("Schedule task not found.", id))? }))
 }
 
-fn new_webhook_token() -> Result<String> {
+pub(super) fn new_webhook_token() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| TaskError::general("Could not generate webhook token."))?;
@@ -502,6 +502,14 @@ fn named(payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The optional flag clients send when they decode any delivery outcome; anything else is refused.
+fn accept_any_outcome(payload: &Value) -> Option<bool> {
+    match payload.get("acceptAnyOutcome") {
+        None => Some(false),
+        Some(flag) => flag.as_bool(),
+    }
+}
+
 /// One `scheduledTasks.*` call. `None` is a payload the contract refuses.
 pub(in crate::serve) fn call(
     dir: &Path,
@@ -525,7 +533,29 @@ pub(in crate::serve) fn call(
         "scheduledTasks.delete" => {
             let id = named(payload)?;
             let result = runner::open(dir).and_then(|mut db| delete(&mut db, &id));
+            if result.is_ok() {
+                webhook::forget_task(&id);
+            }
             ("Could not delete schedule task.", Some(id), result)
+        }
+        "scheduledTasks.rotateWebhookToken" => {
+            let id = named(payload)?;
+            let result = runner::open(dir)
+                .and_then(|db| webhook::rotate(&db, &id, policy.webhook_block.as_deref()));
+            ("Could not rotate webhook token.", Some(id), result)
+        }
+        "scheduledTasks.listWebhookDeliveries" => {
+            let (id, any) = (named(payload)?, accept_any_outcome(payload)?);
+            let result = runner::open(dir).and_then(|db| webhook::list_deliveries(&db, &id, any));
+            ("Could not list webhook deliveries.", Some(id), result)
+        }
+        "scheduledTasks.getWebhookDelivery" => {
+            let id = named(payload)?;
+            let delivery = payload["deliveryId"].as_str().map(str::trim).filter(|id| !id.is_empty())?;
+            let any = accept_any_outcome(payload)?;
+            let result =
+                runner::open(dir).and_then(|db| webhook::get_delivery(&db, &id, delivery, any));
+            ("Could not load webhook delivery.", Some(id), result)
         }
         "scheduledTasks.runNow" => {
             let id = named(payload)?;
@@ -1263,7 +1293,9 @@ mod tests {
         assert!(call("scheduledTasks.delete", json!({})).is_none());
         assert!(call("scheduledTasks.runNow", json!({"id": 3})).is_none());
         assert!(call("scheduledTasks.upsert", json!({"title": "x"})).is_none());
-        assert!(call("scheduledTasks.rotateWebhookToken", json!({"id": "x"})).is_none());
+        assert!(call("scheduledTasks.rotateWebhookToken", json!({})).is_none());
+        assert!(call("scheduledTasks.listWebhookDeliveries", json!({"id": "x", "acceptAnyOutcome": "yes"})).is_none());
+        assert!(call("scheduledTasks.getWebhookDelivery", json!({"id": "x", "deliveryId": " "})).is_none());
         let missing = call(
             "scheduledTasks.setEnabled",
             json!({"id": " scheduled-task:none ", "enabled": true}),

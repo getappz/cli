@@ -151,7 +151,8 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
     }
 }
 
-/// `scheduledTasks.upsert`, `setEnabled`, `delete` and `runNow`: all need the operate scope.
+/// `scheduledTasks.upsert`, `setEnabled`, `delete`, `runNow`, `rotateWebhookToken`,
+/// `listWebhookDeliveries` and `getWebhookDelivery`: all need the operate scope.
 fn edit_automation(authority: &auth::Authority, session: &str, id: &RpcId, tag: &str, payload: &Value) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
@@ -392,7 +393,7 @@ async fn process(
                         continue;
                     }
                     exit(id, None)
-                } else if matches!(input["tag"].as_str(), Some("scheduledTasks.upsert" | "scheduledTasks.setEnabled" | "scheduledTasks.delete" | "scheduledTasks.runNow")) {
+                } else if matches!(input["tag"].as_str(), Some("scheduledTasks.upsert" | "scheduledTasks.setEnabled" | "scheduledTasks.delete" | "scheduledTasks.runNow" | "scheduledTasks.rotateWebhookToken" | "scheduledTasks.listWebhookDeliveries" | "scheduledTasks.getWebhookDelivery")) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();

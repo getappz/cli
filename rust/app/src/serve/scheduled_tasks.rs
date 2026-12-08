@@ -1,15 +1,18 @@
 //! `scheduledTasks.subscribe`: the automation list, as Node's `ScheduledTaskService.list` builds it.
 //! Firing automations on their schedule is `runner`; creating, editing, pausing, deleting and
-//! running them by hand is `edit`. Webhook delivery is not ported yet; the table comes from Node's
-//! migrations.
+//! running them by hand is `edit`; running them when their URL is called is `webhook`. The tables
+//! come from Node's migrations.
 
 mod edit;
 mod input;
 mod runner;
 mod schedule;
+mod template;
+mod webhook;
 
 pub(in crate::serve) use edit::call;
 pub(super) use runner::run;
+pub(in crate::serve) use webhook::{ROUTE as HOOK_ROUTE, http as hook};
 
 use super::{Connection, Path, Value, json};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};

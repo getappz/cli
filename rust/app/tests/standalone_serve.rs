@@ -526,7 +526,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSelfUpdateError");
     assert_eq!(fs::read(state).unwrap(), before);
     let settings_path = base.join("userdata").join("settings.json");
-    fs::write(&settings_path, r#"{"workflowsEnabled":true,"usageModelAliases":{"old":"model","keep":"other"},"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
+    fs::write(&settings_path, r#"{"workflowsEnabled":true,"usageModelAliases":{"old":"model","keep":"other"},"projectSettingsOverrides":{"project-shell":{"defaultAutoPull":true}},"providerInstances":{"private":{"config":{"apiKey":"fixture-secret"}}}}"#).unwrap();
     ws.send(Message::Text(r#"{"_tag":"Request","id":98,"tag":"subscribeServerConfig","payload":{"workspaceSnapshotsOnDemand":true},"headers":[]}"#.into())).unwrap();
     let snapshot: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(snapshot["_tag"], "Chunk");
@@ -552,6 +552,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     }).to_string().into());
     ws.send(settings_patch("settings-save", serde_json::json!({
         "addProjectBaseDirectory":"  ~/workspace  ",
+        "newWorktreesStartFromOrigin":false,
+        "worktreeSubmodules":"top-level",
+        "branchNamingMode":"static",
+        "branchNamePrefix":"  topic  ",
+        "branchNameInstructions":"  Use short names.  ",
+        "projectSettingsOverrides":{"project-shell":{"branchNamePrefix":"  project  ","defaultProjectScripts":[]}},
         "workflowsEnabled":false,
         "usageHistoryRetentionDays":30,
         "usageModelAliases":{"old":null,"new":"model"},
@@ -565,7 +571,17 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let written = fs::read(&settings_path).unwrap();
     let on_disk: Value = serde_json::from_slice(&written).unwrap();
     assert_eq!(saved["exit"]["value"]["addProjectBaseDirectory"], "~/workspace");
+    assert_eq!(saved["exit"]["value"]["newWorktreesStartFromOrigin"], false);
+    assert_eq!(saved["exit"]["value"]["worktreeSubmodules"], "top-level");
+    assert_eq!(saved["exit"]["value"]["branchNamingMode"], "static");
+    assert_eq!(saved["exit"]["value"]["branchNamePrefix"], "topic");
+    assert_eq!(saved["exit"]["value"]["branchNameInstructions"], "Use short names.");
+    assert_eq!(saved["exit"]["value"]["projectSettingsOverrides"]["project-shell"], serde_json::json!({
+        "branchNamePrefix":"project", "defaultProjectScripts":[]
+    }));
     assert_eq!(on_disk["addProjectBaseDirectory"], "~/workspace");
+    assert_eq!(on_disk["branchNamePrefix"], "topic");
+    assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["branchNamePrefix"], "project");
     assert_eq!(on_disk["workflowsEnabled"], false);
     assert_eq!(on_disk["usageHistoryRetentionDays"], 30);
     assert_eq!(on_disk["usageModelAliases"], serde_json::json!({"keep":"other","new":"model"}));
@@ -575,6 +591,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(update["requestId"], 98);
     assert_eq!(update["values"][0]["config"]["settings"]["addProjectBaseDirectory"], "~/workspace");
+    assert_eq!(update["values"][0]["config"]["settings"]["branchNamePrefix"], "topic");
     assert_eq!(update["values"][0]["config"]["settings"]["workflowsEnabled"], false);
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":98}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
@@ -592,11 +609,27 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(rejected["exit"]["cause"][0]["error"]["_tag"], "ServerSettingsError");
     assert_eq!(fs::read(&settings_path).unwrap(), written);
+    ws.send(settings_patch("settings-invalid-worktree", serde_json::json!({
+        "branchNamePrefix":"discard", "worktreeSubmodules":"invalid",
+    }))).unwrap();
+    let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(rejected["exit"]["cause"][0]["error"]["operation"], "normalize");
+    assert_eq!(fs::read(&settings_path).unwrap(), written);
     ws.send(settings_patch("settings-reset", serde_json::json!({
         "addProjectBaseDirectory":"",
+        "worktreeSubmodules":null,
+        "projectSettingsOverrides":{"project-shell":{"defaultProjectScripts":[]}},
     }))).unwrap();
     let reset: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(reset["exit"]["value"]["addProjectBaseDirectory"], "", "{reset}");
+    assert!(reset["exit"]["value"]["worktreeSubmodules"].is_null(), "{reset}");
+    assert_eq!(reset["exit"]["value"]["projectSettingsOverrides"]["project-shell"], serde_json::json!({
+        "defaultProjectScripts":[]
+    }));
+    let reset_on_disk: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(reset_on_disk["projectSettingsOverrides"]["project-shell"], serde_json::json!({
+        "defaultAutoPull":true, "defaultProjectScripts":[]
+    }));
     fs::write(settings_path, r#"{"workflowsEnabled":true}"#).unwrap();
     let shell_db = rusqlite::Connection::open(base.join("userdata/statev2.sqlite")).unwrap();
     let at = "2026-12-05T01:02:03.000Z";

@@ -1,4 +1,5 @@
 use super::{Path, SystemTime, Value, env, fs, json};
+use crate::project_scripts::{WORKTREE_SETTINGS, normalize_worktree_setting};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::sync::Mutex;
 
@@ -52,6 +53,11 @@ pub(super) fn client_settings(saved: &Value) -> Value {
         "providerInstances": super::usage::client_instances(saved),
     });
     crate::project_scripts::expose(saved, &mut settings);
+    for key in WORKTREE_SETTINGS {
+        if let Some(value) = normalize_worktree_setting(key, &saved[key]) {
+            settings[key] = value;
+        }
+    }
     for key in [
         "usageHistoryRetentionDays",
         "usagePriceOverrides",
@@ -130,6 +136,9 @@ pub(super) fn save_settings(
             match key.as_str() {
                 "addProjectBaseDirectory" => {
                     settings[key] = value.as_str().ok_or_else(error)?.trim().into();
+                }
+                key if WORKTREE_SETTINGS.contains(&key) => {
+                    settings[key] = normalize_worktree_setting(key, value).ok_or_else(error)?;
                 }
                 "workflowsEnabled" | "linkedEnvironmentsEnabled" if value.is_boolean() => {
                     settings[key] = value.clone();

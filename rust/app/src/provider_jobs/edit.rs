@@ -48,14 +48,6 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     if edit.text.trim().is_empty() || edit.text.chars().count() > 120000 {
         return Err("Invalid queued message text".into());
     }
-    // shortcut: accept the empty composer context until context records are ported.
-    if edit
-        .context
-        .as_ref()
-        .is_some_and(|context| *context != json!({"version":1,"records":[]}))
-    {
-        return Err("Queued message context records are unavailable".into());
-    }
     if !authorized() {
         return Err("Missing orchestration permission".into());
     }
@@ -113,20 +105,26 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         claimed.publish()?;
         message["attachments"] = json!(claimed.metadata);
     }
+    if let Some(sent) = edit.context.as_ref().filter(|context| !context.is_null()) {
+        let stored = staged.as_ref().map_or(&[][..], |(_, claimed)| claimed.metadata.as_slice());
+        message["context"] =
+            context::bind(sent, edit.attachments.as_deref().unwrap_or_default(), stored)?;
+    }
+    let prompt = context::provider_text(edit.text, records(message.get("context")));
     let attachments = message["attachments"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     if image_sizes(attachments).next().is_some() {
         if selected_provider == Provider::Claude {
             let (prompt, _) =
-                provider_inputs(dir, edit.thread_id, edit.text.to_owned(), attachments, None)?;
+                provider_inputs(dir, edit.thread_id, prompt.clone(), attachments, None)?;
             provider_run::check_claude_image_budget(&prompt, image_sizes(attachments))?;
         }
     }
     let at = now();
     tx.execute(
         "UPDATE native_provider_jobs SET prompt=?1,selection=?2 WHERE run_id=?3",
-        params![edit.text, selection.to_string(), edit.run_id],
+        params![prompt, selection.to_string(), edit.run_id],
     )?;
     if edit.model_selection.is_some() {
         let payload: String = tx.query_row(
@@ -160,10 +158,14 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     )?;
     let item: Option<String> = tx.query_row(
         "UPDATE orchestration_v2_projection_turn_items
-         SET updated_at=?1,payload_json=json_set(payload_json,'$.text',?2,'$.updatedAt',?1,'$.attachments',json(?3))
+         SET updated_at=?1,payload_json=json_patch(
+               json_set(payload_json,'$.text',?2,'$.updatedAt',?1,'$.attachments',json(?3)),
+               -- a null context removes the key, as the message has none
+               json_object('context',json(?6)))
          WHERE run_id=?4 AND type='user_message' AND json_extract(payload_json,'$.messageId')=?5
          RETURNING payload_json",
-        params![at, edit.text, message["attachments"].to_string(), edit.run_id, mid], |row| row.get(0),
+        params![at, edit.text, message["attachments"].to_string(), edit.run_id, mid,
+            message.get("context").map(Value::to_string)], |row| row.get(0),
     ).optional()?;
     if let Some(item) = item {
         projection::event(

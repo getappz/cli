@@ -32,7 +32,8 @@ pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
 pub(crate) use catalog::{
-    ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models, instances,
+    ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models, instance_config,
+    instances,
     with_custom_models,
 };
 mod worktree_freshness;
@@ -77,11 +78,11 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
     resolve(settings, instance, false)
 }
 /// Whether an instance is off: the instance's own `enabled`, else its config's, else the
-/// driver's default (Kiro and fx are opt-in).
+/// driver's default (Kiro, fx and Antigravity are opt-in).
 fn disabled(item: &Value, provider: Provider) -> bool {
     let enabled = item["enabled"].as_bool().or_else(|| item["config"]["enabled"].as_bool());
     match provider {
-        Provider::Kiro | Provider::Fx => enabled != Some(true),
+        Provider::Kiro | Provider::Fx | Provider::Antigravity => enabled != Some(true),
         _ => item["enabled"] == false || item["config"]["enabled"] == false,
     }
 }
@@ -94,15 +95,30 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
         "claudeAgent" => (Provider::Claude, "claude"),
         "kiro" => (Provider::Kiro, "kiro-cli"),
         "fx" => (Provider::Fx, "fx"),
+        // Antigravity finds its runtime itself (`provider_status::antigravity_executable`).
+        "antigravity" => (Provider::Antigravity, ""),
         _ => return Err("This provider driver has no standalone execution adapter".into()),
     };
     if (!listed_if_disabled && disabled(item, provider)) || item.get("environment").is_some() {
         return Err("Provider disabled or uses an unsupported environment override".into());
     }
     let cfg = &item["config"];
+    let supported = |key: &str, value: &Value| match key {
+        "enabled" | "binaryPath" | "customModels" => true,
+        "authMethod" | "gcpProject" | "gcpLocation" => provider == Provider::Antigravity,
+        // A key kept in the secret store (settings.json holds a mask or a reference) cannot be
+        // read here yet.
+        "apiKey" => {
+            provider == Provider::Antigravity
+                && value
+                    .as_str()
+                    .is_some_and(|key| key != crate::provider_status::ANTIGRAVITY_SECRET_REDACTED)
+        }
+        _ => false,
+    };
     if cfg.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| {
-            !matches!(k.as_str(), "enabled" | "binaryPath" | "customModels")
+            !supported(k, v)
                 && !v.is_null()
                 && v.as_str() != Some("")
                 && !v.as_array().is_some_and(Vec::is_empty)

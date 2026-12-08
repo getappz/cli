@@ -453,7 +453,7 @@ fn rewind_conversation(
             }
             // Node replaces an ACP session on rollback (`startReplacementAcpRuntime`): the next
             // turn starts a new one.
-            Provider::Kiro | Provider::Fx => {
+            Provider::Kiro | Provider::Fx | Provider::Antigravity => {
                 tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
             }
             Provider::Claude => {

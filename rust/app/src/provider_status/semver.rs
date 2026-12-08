@@ -55,9 +55,95 @@ pub(super) fn semver(text: &str) -> Option<Semver> {
     })
 }
 
+/// `satisfiesSemverRange`: whether `version` (its core only; a prerelease or build is ignored)
+/// meets `range`, comparator sets joined by `||`, each of `^`, `>=`, `>`, `<=`, `<` or `=` (the
+/// default) and a version with optional minor and patch.
+pub(crate) fn satisfies_range(version: &str, range: &str) -> bool {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$").unwrap()
+    });
+    static SPACED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(\^|>=|>|<=|<|=)\s+(v?\d)").unwrap());
+    static COMPARATOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(\^|>=|>|<=|<|=)?\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$").unwrap()
+    });
+    let normalized = version.trim();
+    let normalized = normalized.strip_prefix('v').unwrap_or(normalized);
+    let Some(parts) = VERSION.captures(normalized) else {
+        return false;
+    };
+    let number = |m: Option<regex::Match>| m.map_or(Some(0), |m| m.as_str().parse::<u64>().ok());
+    let Some(version) = number(parts.get(1))
+        .zip(number(parts.get(2)))
+        .zip(number(parts.get(3)))
+        .map(|((major, minor), patch)| (major, minor, patch))
+    else {
+        return false;
+    };
+    range.split("||").any(|group| {
+        let group = SPACED.replace_all(group.trim(), "$1$2");
+        let comparators: Vec<&str> = group.split_whitespace().collect();
+        !comparators.is_empty()
+            && comparators.iter().all(|comparator| {
+                let Some(parts) = COMPARATOR.captures(comparator) else {
+                    return false;
+                };
+                let Some(target) = number(parts.get(2))
+                    .zip(number(parts.get(3)))
+                    .zip(number(parts.get(4)))
+                    .map(|((major, minor), patch)| (major, minor, patch))
+                else {
+                    return false;
+                };
+                let compared = version.cmp(&target);
+                match parts.get(1).map_or("=", |m| m.as_str()) {
+                    "^" if compared.is_lt() => false,
+                    "^" if target.0 > 0 || parts.get(3).is_none() => version.0 == target.0,
+                    "^" if target.1 > 0 || parts.get(4).is_none() => {
+                        version.0 == 0 && version.1 == target.1
+                    }
+                    "^" => version.0 == 0 && version.1 == 0 && version.2 == target.2,
+                    ">=" => compared.is_ge(),
+                    ">" => compared.is_gt(),
+                    "<=" => compared.is_le(),
+                    "<" => compared.is_lt(),
+                    _ => compared.is_eq(),
+                }
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_match_like_satisfies_semver_range() {
+        for (version, range, expected) in [
+            ("1.5.22", ">=1.5.0 <2", true),
+            ("1.4.9", ">=1.5.0 <2", false),
+            ("2.0.0", ">=1.5.0 <2", false),
+            ("1.4.5", "=1.4.5 || =1.4.1", true),
+            ("1.4.1", "=1.4.5 || =1.4.1", true),
+            ("1.4.2", "1.4.5 || 1.4.1", false),
+            ("0.1.13", ">=0.1.10", true),
+            ("0.1.9", ">=0.0.42 <0.1.10", true),
+            ("v1.2.3-beta+b", ">= 1.2.3", true),
+            ("1.3.0", "^1.2", true),
+            ("0.3.1", "^0.3", true),
+            ("0.4.0", "^0.3.1", false),
+            ("1.2", "<1.2.1", true),
+            ("x", ">=0", false),
+            ("1.0.0", "~1", false),
+            ("1.0.0", "", false),
+        ] {
+            assert_eq!(
+                satisfies_range(version, range),
+                expected,
+                "{version} {range}"
+            );
+        }
+    }
 
     #[test]
     fn semver_orders_like_compare_semver_versions() {

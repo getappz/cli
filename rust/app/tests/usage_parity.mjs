@@ -32,6 +32,7 @@ const scenarios = [
   "trace-format",
   "provider-status-kiro",
   "provider-status-fx",
+  "provider-status-antigravity",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -61,14 +62,18 @@ const endpointScenario = scenario === "provider-status-endpoint";
 const kiroScenario = scenario === "provider-status-kiro";
 // And the fx one only fx instances, each a fake `fx`.
 const fxScenario = scenario === "provider-status-fx";
+// And the Antigravity one only Antigravity instances, whose runtime it finds without running it.
+const antigravityScenario = scenario === "provider-status-antigravity";
 // The drivers a status scenario compares.
 const statusDrivers = kiroScenario
   ? ["kiro"]
   : fxScenario
     ? ["fx"]
-    : endpointScenario
-      ? ["claudeAgent"]
-      : ["codex", "claudeAgent"];
+    : antigravityScenario
+      ? ["antigravity"]
+      : endpointScenario
+        ? ["claudeAgent"]
+        : ["codex", "claudeAgent"];
 
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-parity-"));
@@ -479,7 +484,68 @@ try {
       ...(systemRoot ? [systemRoot, NodePath.join(systemRoot, "System32")] : []),
     ].join(NodePath.delimiter);
   }
-  if (statusScenario && !kiroScenario && !fxScenario) {
+  if (antigravityScenario) {
+    // The probe never runs agy, so each fake is an empty executable file: the agy CLI named by a
+    // custom path, another program, and the managed install's recorded release.
+    const fake = async (file, bytes = "") => {
+      await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+      await NodeFSP.writeFile(file, bytes, { mode: 0o755 });
+    };
+    const agy = NodePath.join(base, "status", `agy${executableSuffix}`);
+    const other = NodePath.join(base, "status", `other${executableSuffix}`);
+    await fake(agy);
+    await fake(other);
+    const managed = NodePath.join(
+      base,
+      "tools",
+      "antigravity-acp",
+      `${process.platform}-${process.arch}`,
+    );
+    const release = "a".repeat(64);
+    const cli = process.platform === "win32" ? "agy.exe" : "antigravity";
+    await fake(NodePath.join(managed, "versions", release, cli), "bin");
+    await NodeFSP.writeFile(
+      NodePath.join(managed, "versions", release, ".install-complete.json"),
+      JSON.stringify({
+        releaseId: release,
+        version: "1.5.22",
+        executable: { name: cli, bytes: 3 },
+      }),
+    );
+    await NodeFSP.writeFile(
+      NodePath.join(managed, "active.json"),
+      JSON.stringify({ releaseId: release }),
+    );
+    const enabled = (config) => ({ driver: "antigravity", enabled: true, config });
+    Object.assign(instances, {
+      antigravity: enabled({ binaryPath: agy }),
+      // Without a custom path, the managed install, which names its version.
+      agManaged: enabled({}),
+      agBusiness: enabled({
+        binaryPath: agy,
+        authMethod: "oauth-business",
+        gcpProject: "fixture-project",
+        gcpLocation: "us-central1",
+      }),
+      // Gemini Enterprise without its project is a settings error.
+      agNoProject: enabled({ binaryPath: agy, authMethod: "oauth-business" }),
+      agNotCli: enabled({ binaryPath: other }),
+      agMissing: enabled({
+        binaryPath: NodePath.join(base, "status", `absent${executableSuffix}`),
+      }),
+      agDisabled: { driver: "antigravity", enabled: false },
+      // Antigravity is off unless enabled.
+      agDefaultOff: { driver: "antigravity" },
+    });
+    const emptyBin = NodePath.join(base, "empty-bin");
+    await NodeFSP.mkdir(emptyBin);
+    const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+    editorEnv.set.PATH = [
+      emptyBin,
+      ...(systemRoot ? [systemRoot, NodePath.join(systemRoot, "System32")] : []),
+    ].join(NodePath.delimiter);
+  }
+  if (statusScenario && !kiroScenario && !fxScenario && !antigravityScenario) {
     // One fake codex per instance: a copy of the fixture beside the table of answers it reads.
     const fixture = NodePath.join(base, `status-fixture${executableSuffix}`);
     const source = NodeURL.fileURLToPath(new URL("./fixtures/status_codex.rs", import.meta.url));
@@ -1082,8 +1148,9 @@ try {
       providers
         .filter((provider) => statusDrivers.includes(provider.driver))
         .map(
-          // Rust lists Kiro and fx only with their turns, so the whole entry is compared, apart
-          // from the version and compatibility advisories Rust reports for no driver yet.
+          // Rust lists Kiro, fx and Antigravity only with their turns, so the whole entry is
+          // compared, apart from the version and compatibility advisories Rust reports for no
+          // driver yet.
           kiroScenario || fxScenario
             ? ({
                 checkedAt: _checkedAt,
@@ -1091,31 +1158,43 @@ try {
                 compatibilityAdvisory: _compatibilityAdvisory,
                 ...entry
               }) => entry
-            : ({
-                instanceId,
-                enabled,
-                installed,
-                version,
-                status,
-                auth,
-                message,
-                models,
-                skills,
-                slashCommands,
-                updateRequiredModels,
-              }) => ({
-                updateRequiredModels,
-                instanceId,
-                enabled,
-                installed,
-                version,
-                status,
-                auth,
-                message,
-                models,
-                skills,
-                slashCommands,
-              }),
+            : antigravityScenario
+              ? // Not ported yet: sign-in from settings and the managed install (what `setup`
+                // offers), text generation and usage limits.
+                ({
+                  checkedAt: _checkedAt,
+                  versionAdvisory: _versionAdvisory,
+                  compatibilityAdvisory: _compatibilityAdvisory,
+                  setup: _setup,
+                  supportsTextGeneration: _supportsTextGeneration,
+                  usageLimits: _usageLimits,
+                  ...entry
+                }) => entry
+              : ({
+                  instanceId,
+                  enabled,
+                  installed,
+                  version,
+                  status,
+                  auth,
+                  message,
+                  models,
+                  skills,
+                  slashCommands,
+                  updateRequiredModels,
+                }) => ({
+                  updateRequiredModels,
+                  instanceId,
+                  enabled,
+                  installed,
+                  version,
+                  status,
+                  auth,
+                  message,
+                  models,
+                  skills,
+                  slashCommands,
+                }),
         )
         .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
     const providers = statuses(config.value.providers);
@@ -1142,6 +1221,24 @@ try {
       NodeAssert.default.equal(byId.fxMissing.installed, false);
       NodeAssert.default.equal(byId.fxDisabled.status, "disabled");
       NodeAssert.default.equal(byId.fxDefaultOff.status, "disabled");
+    } else if (antigravityScenario) {
+      // Found but not run: the account is not checked until a turn's session.
+      NodeAssert.default.equal(
+        byId.antigravity.status,
+        "warning",
+        JSON.stringify(byId.antigravity),
+      );
+      NodeAssert.default.equal(
+        byId.antigravity.message,
+        "Antigravity is installed. Google account access is not checked yet.",
+      );
+      NodeAssert.default.equal(byId.agManaged.version, "1.5.22", JSON.stringify(byId.agManaged));
+      NodeAssert.default.equal(byId.agBusiness.auth.type, "oauth-business");
+      NodeAssert.default.equal(byId.agNoProject.status, "error");
+      NodeAssert.default.equal(byId.agNotCli.status, "error");
+      NodeAssert.default.equal(byId.agMissing.installed, false);
+      NodeAssert.default.equal(byId.agDisabled.status, "disabled");
+      NodeAssert.default.equal(byId.agDefaultOff.status, "disabled");
     } else if (endpointScenario) {
       // Claude's settings route every instance through a proxy, whose credentials Claude cannot
       // check: a signed-out account is ready, and Bedrock still names itself.
@@ -1229,9 +1326,14 @@ try {
               ? "kiro"
               : fxScenario
                 ? "fx"
-                : endpointScenario
-                  ? "claudeAgent"
-                  : "codex") && provider.status === "ready",
+                : antigravityScenario
+                  ? "antigravity"
+                  : endpointScenario
+                    ? "claudeAgent"
+                    : "codex") &&
+          // Antigravity is not ready before a session: probed is enough.
+          (provider.status === "ready" ||
+            (antigravityScenario && provider.message?.startsWith("Antigravity is installed"))),
       );
     for (const end = Date.now() + 15_000; !events.some(probed);) {
       NodeAssert.default.ok(
@@ -1244,16 +1346,18 @@ try {
     const spawns = {};
     const [spawned, modes] = kiroScenario
       ? ["kiro", ["version", "whoami", "models", "acp"]]
-      : fxScenario
-        ? [
-            "fx",
-            [
-              "version",
-              ...["-", "gateway", "codex", "grok", "local"].map((backend) => `status-${backend}`),
-              ...["gateway", "codex"].map((backend) => `models-${backend}`),
-            ],
-          ]
-        : ["claudeAgent", ["version", "initialize"]];
+      : antigravityScenario
+        ? ["antigravity", []]
+        : fxScenario
+          ? [
+              "fx",
+              [
+                "version",
+                ...["-", "gateway", "codex", "grok", "local"].map((backend) => `status-${backend}`),
+                ...["gateway", "codex"].map((backend) => `models-${backend}`),
+              ],
+            ]
+          : ["claudeAgent", ["version", "initialize"]];
     for (const mode of modes) {
       const text = await NodeFSP.readFile(
         NodePath.join(base, "status", `${spawned}.${mode}`),

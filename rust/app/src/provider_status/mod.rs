@@ -4,6 +4,7 @@
 //! in `STATUSES`, the catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto
 //! their pending entries (Node's `makePendingCodexProvider` and `makePendingClaudeProvider`), and
 //! `generation` tells config subscribers to look again.
+mod antigravity;
 mod claude;
 mod codex;
 mod codex_models;
@@ -32,6 +33,14 @@ pub(crate) use kiro::{
     slash_commands as kiro_slash_commands,
 };
 pub(crate) use fx::{Status as FxStatus, default_choice as fx_default_choice};
+pub(crate) use antigravity::{
+    Auth as AntigravityAuth, DEFAULT_MODEL_ALIAS as ANTIGRAVITY_DEFAULT_MODEL,
+    Executable as AntigravityExecutable, SECRET_REDACTED as ANTIGRAVITY_SECRET_REDACTED,
+    Status as AntigravityStatus, command_candidates as antigravity_command_candidates,
+    profile_directory as antigravity_profile, resolve_executable as antigravity_executable,
+    runtime_refusal as antigravity_runtime_refusal, session_started as antigravity_session_started,
+    session_update as antigravity_session_update, sign_in_required as antigravity_sign_in_required,
+};
 use claude::{cli_version, drain};
 
 /// What a probe found.
@@ -41,6 +50,7 @@ enum Probed {
     Claude(ClaudeStatus),
     Kiro(KiroStatus),
     Fx(FxStatus),
+    Antigravity(AntigravityStatus),
 }
 
 type Key = (PathBuf, String);
@@ -51,6 +61,11 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Changes whenever a probe stores a result.
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
+}
+
+/// Tells config subscribers to look again: what an instance reports changed outside a probe.
+fn changed() {
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// `resolveProviderProbeTimeoutMs`: `T3CODE_<PROVIDER>_PROBE_TIMEOUT_MS` only extends the default.
@@ -189,6 +204,10 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                     Provider::Claude => Probed::Claude(claude::probe(dir, &instance.binary)),
                     Provider::Kiro => Probed::Kiro(kiro::probe(&instance.binary)),
                     Provider::Fx => Probed::Fx(fx::probe(&instance.binary)),
+                    Provider::Antigravity => Probed::Antigravity(AntigravityStatus::probe(
+                        dir,
+                        &crate::provider_jobs::instance_config(dir, &instance.id),
+                    )),
                 };
                 STATUSES
                     .lock()
@@ -267,6 +286,14 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 };
                 apply(entry, status.fields(true, checked_at));
                 entry.insert("models".into(), models.into());
+            }
+            (Some("antigravity"), Probed::Antigravity(status)) => {
+                let config = crate::provider_jobs::instance_config(dir, id);
+                let fields = status.fields(dir, id, &config, true, checked_at);
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, fields);
             }
             (Some("fx"), Probed::Fx(status)) => {
                 let models = status.models(&crate::provider_jobs::custom_models(dir, id));

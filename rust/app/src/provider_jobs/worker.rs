@@ -376,8 +376,8 @@ fn execute(
             Provider::Codex => super::model_option(&selection, "reasoningEffort"),
             Provider::Claude => super::model_option(&selection, "effort"),
             Provider::Fx => super::model_option(&selection, "effort"),
-            // Not ported: Kiro's reasoning effort.
-            Provider::Kiro => None,
+            // Not ported: Kiro's reasoning effort. Antigravity's thinking level rides in its launch.
+            Provider::Kiro | Provider::Antigravity => None,
         }.map(str::to_owned),
         service_tier: (provider == Provider::Codex)
             .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
@@ -390,6 +390,19 @@ fn execute(
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
         preview: preview.filter(|_| !compact).map(|service| service.authorize()),
+        antigravity: (provider == Provider::Antigravity).then(|| provider_run::AntigravityLaunch {
+            dir: dir.to_owned(),
+            instance: instance.to_owned(),
+            config: cfg["providerInstances"][instance]["config"].clone(),
+            options: selection["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    Some((option["id"].as_str()?.to_owned(), option["value"].as_str()?.to_owned()))
+                })
+                .collect(),
+        }),
     };
     if let Some(snapshot) = design {
         let selected: crate::design::DesignSelection = serde_json::from_str(&snapshot)?;
@@ -436,7 +449,7 @@ fn execute(
                 }
                 // Not ported: native forks over ACP (`session/fork` at a prompt); the fork hands
                 // over the transcript instead.
-                Provider::Kiro | Provider::Fx => None,
+                Provider::Kiro | Provider::Fx | Provider::Antigravity => None,
             };
         }
         if turn.resume.is_some() {

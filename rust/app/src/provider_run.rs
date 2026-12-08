@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub(crate) mod acp;
+mod antigravity;
 mod claude_input;
 mod codex_fork;
 mod codex_turn;
@@ -30,6 +31,8 @@ pub(crate) enum Provider {
     Kiro,
     /// fx's `fx acp`, an ACP agent.
     Fx,
+    /// Antigravity's `agy acp`, an ACP agent.
+    Antigravity,
 }
 
 impl Provider {
@@ -40,11 +43,12 @@ impl Provider {
             Self::Claude => "claudeAgent",
             Self::Kiro => "kiro",
             Self::Fx => "fx",
+            Self::Antigravity => "antigravity",
         }
     }
 
     pub(crate) fn from_driver(driver: &str) -> Option<Self> {
-        [Self::Codex, Self::Claude, Self::Kiro, Self::Fx]
+        [Self::Codex, Self::Claude, Self::Kiro, Self::Fx, Self::Antigravity]
             .into_iter()
             .find(|provider| provider.driver() == driver)
     }
@@ -67,6 +71,16 @@ pub(crate) struct Turn {
     pub delivery_scope: Option<(PathBuf, String)>,
     pub preview: Option<crate::serve::preview::Credential>,
     pub skill_state_dir: Option<PathBuf>,
+    /// What an Antigravity turn needs besides the rest: its instance and settings.
+    pub antigravity: Option<AntigravityLaunch>,
+}
+/// The instance an Antigravity turn runs for: its state folder, id and settings, and the
+/// thread's model options (its thinking level).
+pub(crate) struct AntigravityLaunch {
+    pub dir: PathBuf,
+    pub instance: String,
+    pub config: Value,
+    pub options: Vec<(String, String)>,
 }
 pub(crate) enum Event {
     Started(String),
@@ -191,7 +205,9 @@ impl Turn {
         let mut mcp_servers = self.mcp_servers()?;
         let mut image_dir = None;
         match self.provider {
-            Provider::Kiro | Provider::Fx => return Err("ACP turns run through their own client".into()),
+            Provider::Kiro | Provider::Fx | Provider::Antigravity => {
+                return Err("ACP turns run through their own client".into());
+            }
             Provider::Codex => {
                 let sandbox = match self.runtime_mode.as_str() {
                     "approval-required" => "read-only",
@@ -531,6 +547,7 @@ fn run_with_transport(
         Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
         Provider::Claude => ("ClaudeAdapterV2.startTurn", "claudeAgent"),
         Provider::Kiro | Provider::Fx => ("AcpAdapterV2.startTurn", turn.provider.driver()),
+        Provider::Antigravity => ("AntigravityAdapterV2.startTurn", "antigravity"),
     };
     let span = Span::start(
         name,
@@ -566,6 +583,7 @@ fn run_turn(
     match turn.provider {
         Provider::Kiro => return kiro::run(turn, active, emit),
         Provider::Fx => return fx::run(turn, active, emit),
+        Provider::Antigravity => return antigravity::run(turn, active, emit),
         Provider::Codex | Provider::Claude => {}
     }
     let (mut cmd, _image_dir) = turn.command(false)?;
@@ -694,7 +712,7 @@ fn run_turn(
     }
     let session_id = state.session.ok_or("Missing native session id")?;
     let cursor = match turn.provider {
-        Provider::Kiro | Provider::Fx => None,
+        Provider::Kiro | Provider::Fx | Provider::Antigravity => None,
         Provider::Claude => state.cursor,
         Provider::Codex => started_at.zip(epoch_seconds()).zip(state.messages.last())
             .and_then(|((started, finished), reply)| {
@@ -788,6 +806,7 @@ mod tests {
             fork_session: false,
             delivery_scope: None,
             skill_state_dir: None,
+            antigravity: None,
             resume_cursor: None,
             images: Vec::new(),
             preview: None,
@@ -875,6 +894,7 @@ mod tests {
             fork_session: false,
             delivery_scope: None,
             skill_state_dir: None,
+            antigravity: None,
             resume_cursor: None,
             images: Vec::new(),
             preview: None,
@@ -990,6 +1010,7 @@ mod tests {
             fork_session: false,
             delivery_scope: None,
             skill_state_dir: None,
+            antigravity: None,
             resume_cursor: None,
             images: Vec::new(),
             preview: None,

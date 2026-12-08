@@ -1,56 +1,56 @@
-import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { on, once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
 
 const args = process.argv.slice(2);
 const scenarios = ["vcs-init-refs", "vcs-status-review", "vcs-worktree"];
 if (args[0] === "--compare") {
-  assert.ok(args[1], "pass the path to the Rust t3 binary");
+  NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
   const selected = args.slice(2).length ? args.slice(2) : scenarios;
   for (const scenario of selected) {
-    const script = fileURLToPath(import.meta.url);
+    const script = NodeURL.fileURLToPath(import.meta.url);
     const run = (...extra) =>
       JSON.parse(
-        execFileSync(process.execPath, [script, ...extra, scenario], {
+        NodeChildProcess.execFileSync(process.execPath, [script, ...extra, scenario], {
           encoding: "utf8",
           timeout: 110_000,
           windowsHide: true,
         }),
       );
-    assert.deepEqual(run("--native", args[1]), run(), scenario);
+    NodeAssert.default.deepEqual(run("--native", args[1]), run(), scenario);
     console.log(`${scenario}: matched`);
   }
   process.exit(0);
 }
 
-const native = args[0] === "--native" ? resolve(args.splice(0, 2)[1]) : null;
+const native = args[0] === "--native" ? NodePath.resolve(args.splice(0, 2)[1]) : null;
 const [scenario] = args;
 if (!scenarios.includes(scenario)) {
   console.error(`Unknown scenario: ${scenario}`);
   process.exit(2);
 }
 
-const original = fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
-const base = await mkdtemp(join(tmpdir(), "t3-git-parity-"));
-const reservation = createServer().listen(0, "127.0.0.1");
-await once(reservation, "listening");
+const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
+const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-git-parity-"));
+const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
+await NodeEvents.once(reservation, "listening");
 const { port } = reservation.address();
 await new Promise((done) => reservation.close(done));
 const origin = `http://127.0.0.1:${port}`;
-const repoDir = join(base, "repo");
-const fallback = join(base, "fallback.log");
+const repoDir = NodePath.join(base, "repo");
+const fallback = NodePath.join(base, "fallback.log");
 let credential = "git-parity-fixture-credential-0000";
 let child;
 let socket;
 
 try {
-  await mkdir(repoDir, { recursive: true });
+  await NodeFSP.mkdir(repoDir, { recursive: true });
   const env = {
     ...process.env,
     CI: "1",
@@ -77,12 +77,16 @@ try {
     "--dev-url",
     "http://127.0.0.1:1",
   ];
-  child = spawn(native ?? process.execPath, native ? flags : [original, ...flags], {
-    env,
-    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
+  child = NodeChildProcess.spawn(
+    native ?? process.execPath,
+    native ? flags : [original, ...flags],
+    {
+      env,
+      cwd: NodeURL.fileURLToPath(new URL("../../../", import.meta.url)),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    },
+  );
 
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (data) => {
@@ -99,15 +103,15 @@ try {
     }).catch(() => null);
     await response?.body?.cancel();
     if (response?.ok) break;
-    assert(
+    NodeAssert.default(
       child.exitCode === null && child.signalCode === null && Date.now() < deadline,
       stderr || `server did not start (code ${child.exitCode}, signal ${child.signalCode})`,
     );
-    await delay(100);
+    await NodeTimersPromises.setTimeout(100);
   }
 
   if (native) {
-    const paired = execFileSync(
+    const paired = NodeChildProcess.execFileSync(
       native,
       [
         "pair",
@@ -121,7 +125,7 @@ try {
       { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
     );
     credential = /^Token: (.+)$/m.exec(paired)?.[1];
-    assert.ok(credential, "missing pair token");
+    NodeAssert.default.ok(credential, "missing pair token");
   }
 
   const session = await fetch(`${origin}/api/auth/browser-session`, {
@@ -129,7 +133,7 @@ try {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ credential }),
   });
-  assert.equal(session.status, 200);
+  NodeAssert.default.equal(session.status, 200);
   const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
   await session.body.cancel();
 
@@ -137,17 +141,17 @@ try {
     method: "POST",
     headers: { cookie },
   });
-  assert.equal(ticketResponse.status, 200);
+  NodeAssert.default.equal(ticketResponse.status, 200);
   const { ticket } = await ticketResponse.json();
   socket = new WebSocket(
     `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
   );
-  await once(socket, "open", { signal: AbortSignal.timeout(5_000) });
+  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5_000) });
 
   let request = 0;
   async function rpc(tag, payload) {
     const id = String(++request);
-    const replies = on(socket, "message", { signal: AbortSignal.timeout(25_000) });
+    const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(25_000) });
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
     for await (const [event] of replies) {
       const frame = JSON.parse(event.data);
@@ -158,7 +162,7 @@ try {
   }
 
   const init = await rpc("vcs.init", { cwd: repoDir });
-  assert.equal(init._tag, "Success", JSON.stringify(init));
+  NodeAssert.default.equal(init._tag, "Success", JSON.stringify(init));
 
   const createdProj = await rpc("projects.mutate", {
     type: "project.create",
@@ -167,16 +171,22 @@ try {
     title: "Git Parity Repo",
     workspaceRoot: repoDir,
   });
-  assert.equal(createdProj._tag, "Success", JSON.stringify(createdProj));
+  NodeAssert.default.equal(createdProj._tag, "Success", JSON.stringify(createdProj));
 
-  execFileSync("git", ["config", "user.email", "test@example.com"], {
+  NodeChildProcess.execFileSync("git", ["config", "user.email", "test@example.com"], {
     cwd: repoDir,
     windowsHide: true,
   });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, windowsHide: true });
-  await writeFile(join(repoDir, "README.md"), "hello\n");
-  execFileSync("git", ["add", "README.md"], { cwd: repoDir, windowsHide: true });
-  execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir, windowsHide: true });
+  NodeChildProcess.execFileSync("git", ["config", "user.name", "Test User"], {
+    cwd: repoDir,
+    windowsHide: true,
+  });
+  await NodeFSP.writeFile(NodePath.join(repoDir, "README.md"), "hello\n");
+  NodeChildProcess.execFileSync("git", ["add", "README.md"], { cwd: repoDir, windowsHide: true });
+  NodeChildProcess.execFileSync("git", ["commit", "-m", "initial commit"], {
+    cwd: repoDir,
+    windowsHide: true,
+  });
 
   let output;
   if (scenario === "vcs-init-refs") {
@@ -185,12 +195,12 @@ try {
       refName: "feature/test",
       switchRef: true,
     });
-    assert.equal(created._tag, "Success", JSON.stringify(created));
+    NodeAssert.default.equal(created._tag, "Success", JSON.stringify(created));
     const refs = await rpc("vcs.listRefs", { cwd: repoDir });
-    assert.equal(refs._tag, "Success", JSON.stringify(refs));
+    NodeAssert.default.equal(refs._tag, "Success", JSON.stringify(refs));
     const current = refs.value.refs.find((r) => r.current);
     const switched = await rpc("vcs.switchRef", { cwd: repoDir, refName: current.name });
-    assert.equal(switched._tag, "Success", JSON.stringify(switched));
+    NodeAssert.default.equal(switched._tag, "Success", JSON.stringify(switched));
     output = {
       createdRef: created.value.refName,
       isRepo: refs.value.isRepo,
@@ -199,13 +209,13 @@ try {
       switchedRef: switched.value.refName,
     };
   } else if (scenario === "vcs-status-review") {
-    await writeFile(join(repoDir, "README.md"), "hello\nworld\n");
+    await NodeFSP.writeFile(NodePath.join(repoDir, "README.md"), "hello\nworld\n");
     const status = await rpc("vcs.refreshStatus", { cwd: repoDir, localOnly: true });
-    assert.equal(status._tag, "Success", JSON.stringify(status));
+    NodeAssert.default.equal(status._tag, "Success", JSON.stringify(status));
     const commits = await rpc("review.getBranchCommits", { cwd: repoDir, limit: 10 });
-    assert.equal(commits._tag, "Success", JSON.stringify(commits));
+    NodeAssert.default.equal(commits._tag, "Success", JSON.stringify(commits));
     const preview = await rpc("review.getDiffPreview", { cwd: repoDir });
-    assert.equal(preview._tag, "Success", JSON.stringify(preview));
+    NodeAssert.default.equal(preview._tag, "Success", JSON.stringify(preview));
     const contents = await rpc("review.getDiffFileContents", {
       cwd: repoDir,
       sourceKind: "working-tree",
@@ -215,7 +225,7 @@ try {
       oldPath: "README.md",
       newPath: "README.md",
     });
-    assert.equal(contents._tag, "Success", JSON.stringify(contents));
+    NodeAssert.default.equal(contents._tag, "Success", JSON.stringify(contents));
     output = {
       isRepo: status.value.isRepo,
       hasWorkingTreeChanges: status.value.hasWorkingTreeChanges,
@@ -232,14 +242,14 @@ try {
       newRefName: "wt-branch",
       path: null,
     });
-    assert.equal(wt._tag, "Success", JSON.stringify(wt));
-    assert.ok(wt.value.worktree.path);
+    NodeAssert.default.equal(wt._tag, "Success", JSON.stringify(wt));
+    NodeAssert.default.ok(wt.value.worktree.path);
     const removed = await rpc("vcs.removeWorktree", {
       cwd: repoDir,
       path: wt.value.worktree.path,
       force: true,
     });
-    assert.equal(removed._tag, "Success", JSON.stringify(removed));
+    NodeAssert.default.equal(removed._tag, "Success", JSON.stringify(removed));
     output = {
       refName: wt.value.worktree.refName,
       removed: true,
@@ -247,20 +257,20 @@ try {
   }
 
   if (native) {
-    const log = await readFile(fallback, "utf8").catch((error) => {
+    const log = await NodeFSP.readFile(fallback, "utf8").catch((error) => {
       if (error.code !== "ENOENT") throw error;
       return "";
     });
-    assert.equal(log, "", `Rust fell back to Node: ${log}`);
+    NodeAssert.default.equal(log, "", `Rust fell back to Node: ${log}`);
   }
 
   console.log(JSON.stringify(output));
 } finally {
   socket?.close();
   if (child && child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, "exit");
+    const exited = NodeEvents.once(child, "exit");
     child.kill();
     await exited;
   }
-  await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

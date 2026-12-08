@@ -1,20 +1,35 @@
 //! The status of a Codex instance: a port of `makePendingCodexProvider`, `checkCodexProviderStatus`
 //! and `probeCodexAppServerProvider` (apps/server/src/provider/CodexProvider.ts).
 //!
-//! Not ported, because the Rust catalog still lists models from `models_cache.json` and offers no
-//! skills or slash commands: the model, skills and usage-limits requests of the probe, and so
-//! Node's "Codex did not return its model catalog in time." warning. A probe also launches
-//! `app-server` without Node's `-c thread_unload_delay_secs=0`, as every Rust app-server does.
+//! Not ported: the usage limits, and Node's wait for Codex's own startup work before stopping
+//! it. Node asks for skills, models and config at once; Rust asks in turn, within the same
+//! deadline. A probe also launches `app-server` without Node's `-c thread_unload_delay_secs=0`,
+//! as every Rust app-server does.
+use super::codex_models::{self, Options};
 use crate::{
     provider_run::{self, APP_SERVER_TIMED_OUT, run_initialized},
     serve::editors::{Ran, run},
 };
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{env, path::Path, process::Command, sync::LazyLock, time::Duration};
+use std::{
+    cell::Cell,
+    env,
+    path::Path,
+    process::Command,
+    sync::LazyLock,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
 
 const PROBE_TIMEOUT_MS: u64 = 20_000;
 const VERSION_TIMEOUT_MS: u64 = 4_000;
+/// `CODEX_DISCOVERY_MARGIN_MS`: optional requests end this long before the probe's own timeout.
+const DISCOVERY_MARGIN: Duration = Duration::from_millis(250);
+/// `CODEX_CONFIG_PROBE_TIMEOUT_MS` and `CODEX_CATALOG_REFRESH_TIMEOUT_MS`.
+const CONFIG_TIMEOUT: Duration = Duration::from_millis(3_000);
+const CATALOG_REFRESH_TIMEOUT: Duration = Duration::from_millis(3_000);
+const CATALOG_REFRESH_POLL: Duration = Duration::from_millis(100);
 
 /// How a probe of `codex app-server` can fail.
 pub(super) enum Failure {
@@ -31,15 +46,30 @@ pub(super) struct Probe {
     endpoint: Option<String>,
     plan_type: Option<String>,
     account_id: Option<String>,
+    /// Codex's models, or `None` when they did not arrive in time.
+    models: Option<Vec<Value>>,
+    skills: Vec<Value>,
+    options: Options,
 }
 
-/// The provider fields a probe decides: Node's `ProviderProbeResult` without usage limits.
+/// What an answered probe lists besides its status.
+#[derive(Clone)]
+struct Listing {
+    models: Vec<Value>,
+    skills: Vec<Value>,
+    options: Options,
+}
+
+/// The provider fields a probe decides: Node's `ProviderProbeResult` without usage limits, and
+/// the models and skills of an answered probe.
+#[derive(Clone)]
 pub(crate) struct Status {
     installed: bool,
     version: Option<String>,
     state: &'static str,
     auth: Value,
     message: Option<String>,
+    listing: Option<Listing>,
 }
 
 impl Status {
@@ -50,7 +80,24 @@ impl Status {
             state,
             auth: json!({"status":"unknown"}),
             message: Some(message.into()),
+            listing: None,
         }
+    }
+
+    /// The manifest's current models that the installed CLI is too old to list, given `models`.
+    pub(crate) fn update_required(&self, models: &Value) -> Vec<Value> {
+        codex_models::update_required(self.version.as_deref(), models)
+    }
+
+    /// The `models`, `skills` and `slashCommands` of an entry whose pending `models` are
+    /// `custom_rows`; `None` when the probe failed, and the entry keeps its pending lists.
+    pub(crate) fn listing(&self, custom_rows: &Value) -> Option<(Value, Value, Value)> {
+        let listing = self.listing.as_ref()?;
+        Some((
+            codex_models::listed(&listing.models, custom_rows, &listing.options).into(),
+            listing.skills.clone().into(),
+            codex_models::slash_commands(),
+        ))
     }
 
     /// `makePendingCodexProvider`: what an instance reports until a probe has answered.
@@ -121,12 +168,32 @@ pub(super) fn status(
             if let Some(endpoint) = &probe.endpoint {
                 auth["endpoint"] = endpoint.as_str().into();
             }
+            let (state, message) = match (&probe.models, message) {
+                (_, Some(message)) => (
+                    if probe.models.is_none() {
+                        "warning"
+                    } else {
+                        state
+                    },
+                    Some(message),
+                ),
+                (None, None) => (
+                    "warning",
+                    Some("Codex did not return its model catalog in time.".to_owned()),
+                ),
+                (Some(_), None) => (state, None),
+            };
             Status {
                 installed: true,
                 version: probe.version,
                 state,
                 auth,
                 message,
+                listing: Some(Listing {
+                    models: probe.models.unwrap_or_default(),
+                    skills: probe.skills,
+                    options: probe.options,
+                }),
             }
         }
     }
@@ -316,8 +383,81 @@ fn cli_version(binary: &Path) -> Option<String> {
     }
 }
 
+/// An optional request: its reply, or `None` when `deadline` passed first.
+type Optional<'a> = dyn FnMut(Value, u64, Instant) -> Result<Option<Value>, String> + 'a;
+
+/// `requestAllCodexModels`: every page of `model/list`, or `None` when `deadline` passed first.
+fn all_models(
+    optional: &mut Optional,
+    id: &mut u64,
+    deadline: Instant,
+) -> Result<Option<Vec<Value>>, String> {
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        *id += 1;
+        let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor":cursor}));
+        let message = json!({"id":*id,"method":"model/list","params":params});
+        let Some(page) = optional(message, *id, deadline)? else {
+            return Ok(None);
+        };
+        models.extend(codex_models::parse_models(&page));
+        cursor = page["nextCursor"]
+            .as_str()
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            return Ok(Some(models));
+        }
+    }
+}
+
+/// When Codex last wrote its shared `models_cache.json`, in milliseconds since the epoch.
+fn catalog_fetched_at(codex_home: &str) -> Option<i64> {
+    let text = std::fs::read_to_string(Path::new(codex_home).join("models_cache.json")).ok()?;
+    let stamp: Value = serde_json::from_str(&text).ok()?;
+    chrono::DateTime::parse_from_rfc3339(stamp["fetched_at"].as_str()?)
+        .ok()
+        .map(|at| at.timestamp_millis())
+}
+
+/// `requestCodexChatGptModels`: every Codex client on the machine shares the model cache, and
+/// the backend tailors the catalog to each client's originator. App-server refreshes the catalog
+/// at startup, so list, wait for a write newer than the spawn, then list again.
+fn chatgpt_models(
+    optional: &mut Optional,
+    id: &mut u64,
+    deadline: Instant,
+    codex_home: Option<&str>,
+    spawned_ms: i64,
+) -> Result<Option<Vec<Value>>, String> {
+    let Some(models) = all_models(optional, id, deadline)? else {
+        return Ok(None);
+    };
+    let wait_until = deadline.min(Instant::now() + CATALOG_REFRESH_TIMEOUT);
+    let refreshed = loop {
+        let now = Instant::now();
+        if now >= wait_until {
+            break false;
+        }
+        if codex_home
+            .and_then(catalog_fetched_at)
+            .is_some_and(|at| at >= spawned_ms)
+        {
+            break true;
+        }
+        thread::sleep(CATALOG_REFRESH_POLL.min(wait_until - now));
+    };
+    // Node logs "Codex did not refresh its model catalog in time" and keeps the cached catalog.
+    if !refreshed {
+        return Ok(Some(models));
+    }
+    Ok(Some(all_models(optional, id, deadline)?.unwrap_or(models)))
+}
+
 /// Starts `codex app-server` as `binary`, with Node's identity and environment, and asks it who
-/// is signed in. A timed-out optional request only costs the data it carried.
+/// is signed in, then for its config, usage plan, skills and models. A timed-out optional request
+/// only costs the data it carried; a skills or models request Codex refuses fails the probe.
 fn ask(binary: &Path) -> Result<Probe, Failure> {
     let mut command = Command::new(provider_run::binary(binary).map_err(|_| Failure::Spawn)?);
     // The CLI and desktop apps share Codex's model cache; the originator keeps ours apart.
@@ -327,11 +467,26 @@ fn ask(binary: &Path) -> Result<Probe, Failure> {
     command.env("MISE_OFFLINE", "1");
     let client = json!({"clientInfo":{"name":"T3 Code","title":"T3 Code","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}});
+    let timeout = timeout(PROBE_TIMEOUT_MS);
+    let spawned_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64);
+    // Optional discovery must finish before the probe's timeout can discard the account.
+    let deadline = Instant::now() + timeout.saturating_sub(DISCOVERY_MARGIN);
+    // The deadline of the optional request in flight, if any.
+    let request_deadline = Cell::new(None::<Instant>);
+    let cwd = env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
     run_initialized(
         command,
-        timeout(PROBE_TIMEOUT_MS),
+        timeout,
         client,
-        || true,
+        || {
+            request_deadline
+                .get()
+                .is_none_or(|end| Instant::now() < end)
+        },
         |initialized, request| {
             let account = request(json!({"id":1,"method":"account/read","params":{}}), Some(1))?;
             let mut probe = Probe {
@@ -343,30 +498,73 @@ fn ask(binary: &Path) -> Result<Probe, Failure> {
             };
             if !probe.account["account"].is_object() && probe.account["requiresOpenaiAuth"] == true
             {
+                probe.models = Some(Vec::new());
                 return Ok(probe);
             }
-            let config = request(
+            let optional =
+                &mut |message: Value, id: u64, end: Instant| -> Result<Option<Value>, String> {
+                    if Instant::now() >= end {
+                        return Ok(None);
+                    }
+                    request_deadline.set(Some(end));
+                    let reply = request(message, Some(id));
+                    request_deadline.set(None);
+                    match reply {
+                        Err(error) if error == APP_SERVER_TIMED_OUT => Ok(None),
+                        reply => reply.map(Some),
+                    }
+                };
+            let config = optional(
                 json!({"id":2,"method":"config/read","params":{"includeLayers":false}}),
-                Some(2),
+                2,
+                deadline.min(Instant::now() + CONFIG_TIMEOUT),
             )
-            .ok();
-            let Some(config) = config.as_ref().map(|reply| &reply["config"]) else {
-                return Ok(probe);
-            };
-            probe.endpoint = custom_endpoint(config);
-            // Only a confirmed native route may read the login's quota: a stored login does not
-            // mean this provider's traffic spends it.
-            if probe.account["requiresOpenaiAuth"] == true
-                && probe.account["account"]["type"] != "apiKey"
-                && routes_to_native_openai(config)
-                && let Ok(limits) = request(
-                    json!({"id":3,"method":"account/rateLimits/read","params":null}),
-                    Some(3),
-                )
-            {
-                probe.plan_type = limits["rateLimits"]["planType"].as_str().map(str::to_owned);
-                probe.account_id = limits["accountId"].as_str().map(str::to_owned);
+            .ok()
+            .flatten();
+            let config = config.as_ref().map(|reply| &reply["config"]);
+            let api_key = probe.account["account"]["type"] == "apiKey";
+            if let Some(config) = config {
+                probe.endpoint = custom_endpoint(config);
+                probe.options.service_tier = config["service_tier"].as_str().map(str::to_owned);
+                probe.options.daybreak = Some(matches!(
+                    codex_models::cyber_access(config),
+                    Some((Some(true), _))
+                ));
+                // Only a confirmed native route may read the login's quota: a stored login does
+                // not mean this provider's traffic spends it.
+                if probe.account["requiresOpenaiAuth"] == true
+                    && !api_key
+                    && routes_to_native_openai(config)
+                    && let Ok(Some(limits)) = optional(
+                        json!({"id":3,"method":"account/rateLimits/read","params":null}),
+                        3,
+                        deadline,
+                    )
+                {
+                    probe.plan_type = limits["rateLimits"]["planType"].as_str().map(str::to_owned);
+                    probe.account_id = limits["accountId"].as_str().map(str::to_owned);
+                }
             }
+            // An unread config cannot rule out an API key with the programs turned off.
+            probe.options.cyber_unavailable = api_key
+                && config.is_none_or(|config| {
+                    matches!(codex_models::cyber_access(config), Some((_, Some(false))))
+                });
+            let skills = optional(
+                json!({"id":4,"method":"skills/list","params":{"cwds":[cwd]}}),
+                4,
+                deadline,
+            )?;
+            probe.skills = skills
+                .map(|reply| codex_models::parse_skills(&reply, &cwd))
+                .unwrap_or_default();
+            let mut id = 4;
+            probe.models = if probe.account["account"]["type"] == "chatgpt" {
+                let home = initialized["codexHome"].as_str();
+                chatgpt_models(optional, &mut id, deadline, home, spawned_ms)?
+            } else {
+                all_models(optional, &mut id, deadline)?
+            };
             Ok(probe)
         },
     )
@@ -386,15 +584,61 @@ pub(crate) fn probe(binary: &str) -> Status {
     status(binary, None, ask(path), || cli_version(path))
 }
 
+/// A ready API-key status listing one model, for the overlay test.
+#[cfg(test)]
+pub(super) fn ready_for_tests() -> Status {
+    let models = codex_models::parse_models(
+        &json!({"data":[{"model":"gpt-5.6-sol","displayName":"gpt-5.6-sol"}]}),
+    );
+    let probe = Probe {
+        version: Some("1.2.3".into()),
+        account: json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+        models: Some(models),
+        ..Probe::default()
+    };
+    status("codex", None, Ok(probe), || None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_catalog_is_a_warning_unless_sign_in_is_the_problem() {
+        let account = json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false});
+        let late = Probe {
+            account: account.clone(),
+            ..Probe::default()
+        };
+        let status = status("codex", None, Ok(late), || None);
+        let fields = status.fields(true, "now");
+        assert_eq!(fields["status"], "warning");
+        assert_eq!(
+            fields["message"],
+            "Codex did not return its model catalog in time."
+        );
+        assert_eq!(fields["auth"]["label"], "OpenAI API Key");
+        // An answered probe still lists the commands and custom models.
+        let (models, skills, commands) = status
+            .listing(&json!([{"slug":"c","name":"c","isCustom":true,"capabilities":null}]))
+            .unwrap();
+        assert_eq!(models[0]["slug"], "c");
+        assert_eq!(skills, json!([]));
+        assert_eq!(commands.as_array().unwrap().len(), 3);
+        // A failed probe lists nothing new: the entry keeps its pending lists.
+        assert!(
+            super::status("codex", None, Err(Failure::TimedOut), || None)
+                .listing(&json!([]))
+                .is_none()
+        );
+    }
 
     fn signed_in(account: Value, plan: Option<&str>) -> Probe {
         Probe {
             version: Some("0.150.0".into()),
             account,
             plan_type: plan.map(str::to_owned),
+            models: Some(Vec::new()),
             ..Probe::default()
         }
     }
@@ -643,10 +887,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(built.success());
-        let run = |table: &str| {
+        let listed = |table: &str| {
             std::fs::write(exe.with_extension("txt"), table).unwrap();
-            probe(exe.to_str().unwrap()).fields(true, "now")
+            let status = probe(exe.to_str().unwrap());
+            (status.fields(true, "now"), status.listing(&json!([])))
         };
+        let run = |table: &str| listed(table).0;
         let initialize = "initialize\t{\"codexHome\":\"/x\",\"platformFamily\":\"unix\",\"platformOs\":\"linux\",\"userAgent\":\"codex-cli/0.150.0\"}\n";
         let chatgpt = run(&format!(
             "{initialize}account/read\t{{\"requiresOpenaiAuth\":true,\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\",\"email\":\"me@example.test\"}}}}\n\
@@ -667,6 +913,31 @@ mod tests {
             "{initialize}account/read\t{{\"requiresOpenaiAuth\":true,\"account\":null}}\n"
         ));
         assert_eq!(signed_out["auth"]["status"], "unauthenticated");
+        // An API key lists Codex's models and the skills of every directory but this one.
+        let (api_key, listing) = listed(&format!(
+            "{initialize}account/read\t{{\"requiresOpenaiAuth\":false,\"account\":{{\"type\":\"apiKey\"}}}}\n\
+             model/list\t{{\"data\":[{{\"model\":\"gpt-5.6-sol\",\"displayName\":\"gpt-5.6-sol\",\"isDefault\":true,\
+             \"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"high\"}}],\"defaultReasoningEffort\":\"high\"}}],\"nextCursor\":null}}\n\
+             skills/list\t{{\"data\":[{{\"cwd\":\"/elsewhere\",\"skills\":[{{\"name\":\"s\",\"path\":\"/s\",\"enabled\":true}}]}}]}}\n"
+        ));
+        assert_eq!(api_key["status"], "ready");
+        let (models, skills, _) = listing.unwrap();
+        assert_eq!(models[0]["name"], "GPT-5.6-Sol");
+        assert_eq!(models[0]["isDefault"], true);
+        assert_eq!(
+            models[0]["capabilities"]["optionDescriptors"][0]["currentValue"],
+            "high"
+        );
+        assert_eq!(skills, json!([{"name":"s","path":"/s","enabled":true}]));
+        // A models request Codex refuses fails the probe, as in Node.
+        let refused = run(&format!(
+            "{initialize}account/read\t{{\"requiresOpenaiAuth\":false,\"account\":{{\"type\":\"apiKey\"}}}}\n\
+             model/list\tERROR\tno models\n"
+        ));
+        assert_eq!(
+            refused["message"],
+            "Codex app-server provider probe failed: no models."
+        );
         let failed = run(&format!(
             "{initialize}account/read\tERROR\tfixture failure\n--version\tcodex-cli 0.149.1\n"
         ));

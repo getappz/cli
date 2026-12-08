@@ -256,6 +256,54 @@ try {
     })}`;
     const account = (response) => `account/read	${JSON.stringify(response)}`;
     const config = (value) => `config/read	${JSON.stringify({ config: value, origins: {} })}`;
+    const model = (slug, extra) => ({
+      id: slug,
+      model: slug,
+      displayName: slug,
+      description: "",
+      hidden: false,
+      isDefault: false,
+      supportedReasoningEfforts: ["low", "medium", "xhigh"].map((reasoningEffort) => ({
+        reasoningEffort,
+        description: "",
+      })),
+      defaultReasoningEffort: "xhigh",
+      ...extra,
+    });
+    const models = `model/list	${JSON.stringify({
+      data: [
+        model("gpt-5.6-terra", { isDefault: true }),
+        model("gpt-5.6-sol", {
+          serviceTiers: [
+            { id: "priority", name: "Fast", description: "Faster" },
+            { id: "ultrafast", name: "Ultrafast", description: "" },
+          ],
+          defaultServiceTier: "priority",
+          availableAccessPrograms: { cyber: ["daybreakBlue", "daybreakRed"] },
+        }),
+        model("openai.gpt-6-astra", { additionalSpeedTiers: ["fast"] }),
+      ],
+      nextCursor: null,
+    })}`;
+    // No skills entry is for the servers' own directory, so every entry's skills are listed.
+    const skills = `skills/list	${JSON.stringify({
+      data: [
+        {
+          cwd: "/elsewhere",
+          errors: [],
+          skills: [
+            {
+              name: "fixture-skill",
+              path: "/elsewhere/fixture-skill",
+              enabled: true,
+              description: "A fixture skill",
+              scope: "repo",
+              interface: { displayName: "Fixture Skill", shortDescription: "Short" },
+            },
+          ],
+        },
+      ],
+    })}`;
     const answers = {
       codex: table(
         initialize,
@@ -263,7 +311,9 @@ try {
           requiresOpenaiAuth: true,
           account: { type: "chatgpt", planType: "plus", email: "fixture@example.test" },
         }),
-        config({}),
+        config({ service_tier: "fast", daybreak: true }),
+        models,
+        skills,
         // The plan the usage read reports wins over the login's, and the account id is trimmed.
         `account/rateLimits/read	${JSON.stringify({
           accountId: " fixture-account ",
@@ -281,7 +331,9 @@ try {
         config({
           model_provider: "custom",
           model_providers: { custom: { base_url: "https://llm.example.test:8443/v1" } },
+          features: { api_key_cyber_access_programs: false },
         }),
+        models,
       ),
       codexNoLogin: table(initialize, account({ requiresOpenaiAuth: false, account: null })),
       codexSignedOut: table(initialize, account({ requiresOpenaiAuth: true, account: null })),
@@ -298,6 +350,12 @@ try {
       await NodeFSP.writeFile(NodePath.join(base, "status", `${name}.txt`), answer);
       instances[name] = { driver: "codex", config: { binaryPath } };
     }
+    // A custom name renames a built-in model; another custom slug follows Codex's models.
+    instances.codex.config.customModels = [
+      { slug: "gpt-5.6-sol", name: "Sol Renamed" },
+      "fixture-custom",
+    ];
+    instances.codexFailing.config.customModels = ["fixture-custom"];
     Object.assign(instances, {
       codexMissing: {
         driver: "codex",
@@ -688,20 +746,38 @@ try {
     NodeAssert.default.equal(refreshed._tag, "Success", JSON.stringify(refreshed));
     const config = await rpc("server.getConfig", {});
     NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));
-    // Models, skills and slash commands come from the probe in Node only, and usage limits follow
-    // the consent scenarios, so only the fields every probe decides are compared.
+    // Usage limits follow the consent scenarios, so only the fields every probe decides are
+    // compared.
     const statuses = (providers) =>
       providers
         .filter((provider) => provider.driver === "codex")
-        .map(({ instanceId, enabled, installed, version, status, auth, message }) => ({
-          instanceId,
-          enabled,
-          installed,
-          version,
-          status,
-          auth,
-          message,
-        }))
+        .map(
+          ({
+            instanceId,
+            enabled,
+            installed,
+            version,
+            status,
+            auth,
+            message,
+            models,
+            skills,
+            slashCommands,
+            updateRequiredModels,
+          }) => ({
+            updateRequiredModels,
+            instanceId,
+            enabled,
+            installed,
+            version,
+            status,
+            auth,
+            message,
+            models,
+            skills,
+            slashCommands,
+          }),
+        )
         .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
     const providers = statuses(config.value.providers);
     NodeAssert.default.deepEqual(statuses(refreshed.value.providers), providers);
@@ -715,6 +791,24 @@ try {
     NodeAssert.default.equal(byId.codexFailing.version, "0.149.1");
     NodeAssert.default.equal(byId.codexMissing.installed, false);
     NodeAssert.default.equal(byId.codexDisabled.status, "disabled");
+    NodeAssert.default.deepEqual(
+      byId.codex.models.map((model) => [model.slug, model.name, model.isDefault ?? false]),
+      [
+        ["gpt-5.6-terra", "GPT-5.6-Terra", false],
+        ["gpt-5.6-sol", "Sol Renamed", false],
+        ["openai.gpt-6-astra", "openai.gpt-6-Astra", true],
+        ["fixture-custom", "fixture-custom", false],
+      ],
+    );
+    NodeAssert.default.equal(byId.codex.models[0].isLegacy, true);
+    // Codex 0.150.0 is too old for the manifest's newest models; a failed probe's 0.149.1 too.
+    NodeAssert.default.ok(byId.codex.updateRequiredModels.length > 0);
+    NodeAssert.default.ok(byId.codexFailing.updateRequiredModels.length > 0);
+    NodeAssert.default.equal(byId.codex.skills[0].name, "fixture-skill");
+    NodeAssert.default.equal(byId.codex.slashCommands.length, 3);
+    NodeAssert.default.deepEqual(byId.codexFailing.models, [
+      { slug: "fixture-custom", name: "fixture-custom", isCustom: true, capabilities: null },
+    ]);
     const probed = (event) =>
       event.type === "providerStatuses" &&
       event.payload.providers.some(

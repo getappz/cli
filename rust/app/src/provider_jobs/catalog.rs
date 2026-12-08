@@ -4,8 +4,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     env,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -13,13 +11,9 @@ pub(super) fn load(dir: &Path, checked_at: &str) -> Vec<Value> {
     let Ok(settings) = settings(dir) else {
         return Vec::new();
     };
-    let cache = codex_home()
-        .and_then(|home| File::open(home.join("models_cache.json")).ok())
-        .and_then(|file| serde_json::from_reader(file.take(4 * 1024 * 1024)).ok())
-        .unwrap_or(Value::Null);
     let claude = claude_models(chrono::Utc::now().timestamp_millis());
-    let mut providers = from_settings(&settings, &cache, &claude, checked_at);
-    // A Codex instance reports what its last probe found, as soon as there is one.
+    let mut providers = from_settings(&settings, &claude, checked_at);
+    // A Codex instance reports what its last probe found, and lists its models, once there is one.
     provider_status::overlay(dir, &mut providers);
     providers
 }
@@ -65,16 +59,10 @@ fn listed(settings: &Value) -> Vec<(&str, Provider, PathBuf, bool)> {
         .collect()
 }
 
-fn codex_home() -> Option<PathBuf> {
-    env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".codex")))
-}
-
 /// A copy of the manifest Node bundles (apps/server/src/provider/model-manifest.json), so both
-/// servers offer the same Claude models and options. The Rust job checks out only `rust/`;
+/// servers offer the same Claude models and options and classify Codex's models alike. The Rust job checks out only `rust/`;
 /// the `providers` scenario of tests/usage_parity.mjs fails when the copies differ.
-const MODEL_MANIFEST: &str = include_str!("model-manifest.json");
+pub(crate) const MODEL_MANIFEST: &str = include_str!("model-manifest.json");
 const NEW_BADGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Node's bundled Claude catalog: `resolveProviderCatalog`, then `catalogServerModel` and
@@ -263,12 +251,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
         .map_or_else(|| path.clone(), PathBuf::from)
 }
 
-fn from_settings(
-    settings: &Value,
-    cache: &Value,
-    claude: &[Value],
-    checked_at: &str,
-) -> Vec<Value> {
+fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
     listed(settings).into_iter().filter(|(_, provider, executable, enabled)| {
         // A Codex instance is always listed, to say why it cannot run; Claude's only when it can.
         *provider == Provider::Codex || (*enabled && provider_run::binary(executable).is_ok())
@@ -280,17 +263,8 @@ fn from_settings(
         let item = &settings["providerInstances"][instance];
         let custom = &item["config"]["customModels"];
         let models = match provider {
-            Provider::Codex => {
-                // Rust does not list Codex's models from a probe: "default" leaves the model to it, then its cached list.
-                let mut models = vec![json!({"slug":"default","name":"Provider default",
-                    "isDefault":true,"isCustom":false,"capabilities":null})];
-                for model in cache["models"].as_array().into_iter().flatten() {
-                    if model["visibility"] == "list" && model["supported_in_api"] != false {
-                        add_model(&mut models, model["slug"].as_str(), model["display_name"].as_str());
-                    }
-                }
-                with_custom_models(models, custom, &Value::Null)
-            }
+            // Node's `emptyCodexModelsFromSettings`: Codex's own models come with its probe.
+            Provider::Codex => with_custom_models(Vec::new(), custom, &Value::Null),
             Provider::Claude => {
                 with_custom_models(claude.to_vec(), custom, &json!({"optionDescriptors":[]}))
             }
@@ -326,22 +300,6 @@ fn valid_instance_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn add_model(models: &mut Vec<Value>, slug: Option<&str>, name: Option<&str>) {
-    let Some(slug) = slug
-        .map(str::trim)
-        .filter(|slug| provider_run::valid_model(slug))
-    else {
-        return;
-    };
-    if !models.iter().any(|model| model["slug"] == slug) {
-        let name = name
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(slug);
-        models.push(json!({"slug":slug,"name":name,"isCustom":false,"capabilities":null}));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,7 +320,7 @@ mod tests {
             "3 invalid":{"driver":"codex","config":{"binaryPath":exe}},
             "unsupported":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
         }});
-        let providers = from_settings(&settings, &Value::Null, &[], "2026-12-07T00:00:00.000Z");
+        let providers = from_settings(&settings, &[], "2026-12-07T00:00:00.000Z");
         // Codex is listed disabled or not runnable, to say so; Claude's unrunnable instance is not.
         let ids: Vec<_> = providers
             .iter()
@@ -389,10 +347,12 @@ mod tests {
             "Codex provider status has not been checked in this session yet."
         );
         assert_eq!(provider["displayName"], "Local Codex");
-        assert_eq!(provider["models"][0]["slug"], "default");
-        assert_eq!(provider["models"][1]["slug"], "fixture-model");
-        assert_eq!(provider["models"][1]["isCustom"], true);
-        assert_eq!(provider["models"][2]["name"], "Second");
+        // Until a probe answers, Codex lists only the custom models, as Node does.
+        assert_eq!(
+            provider["models"],
+            json!([{"slug":"fixture-model","name":"fixture-model","isCustom":true,"capabilities":null},
+                {"slug":"second","name":"Second","isCustom":true,"capabilities":null}])
+        );
     }
 
     #[test]

@@ -208,7 +208,7 @@ pub(super) fn server_time() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub(super) fn snapshot(base: &Value, mut state: Value) -> Value {
+pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
     let mut config = base.clone();
     // `availableEditors` is followed by the file-manager reveal fields when there are any.
     if let (Some(fields), Some(entries)) = (state["editors"].as_object(), base.as_object()) {
@@ -222,6 +222,8 @@ pub(super) fn snapshot(base: &Value, mut state: Value) -> Value {
         }));
     }
     let mut providers = base["providers"].as_array().cloned().unwrap_or_default();
+    // `base` was built at startup, before any probe had answered.
+    crate::provider_status::overlay(dir, &mut providers);
     let mut settings = state["settings"].take();
     for provider in &providers {
         // The picker rebuilds custom rows from settings so a stale catalog cannot restore them.

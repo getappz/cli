@@ -25,6 +25,7 @@ const scenarios = [
   "providers",
   "keybindings",
   "editors",
+  "provider-status",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -231,6 +232,88 @@ try {
       timeout: 15_000,
     });
     instances.codex.config.binaryPath = fake;
+  }
+  if (scenario === "provider-status") {
+    // One fake codex per instance: a copy of the fixture beside the table of answers it reads.
+    const fixture = NodePath.join(base, `status-fixture${executableSuffix}`);
+    const source = NodeURL.fileURLToPath(new URL("./fixtures/status_codex.rs", import.meta.url));
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", fixture, source], {
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    const table = (...lines) =>
+      lines
+        .map(
+          (line) => `${line}
+`,
+        )
+        .join("");
+    const initialize = `initialize	${JSON.stringify({
+      codexHome: "/fixture",
+      platformFamily: "unix",
+      platformOs: "linux",
+      userAgent: "codex-cli/0.150.0",
+    })}`;
+    const account = (response) => `account/read	${JSON.stringify(response)}`;
+    const config = (value) => `config/read	${JSON.stringify({ config: value, origins: {} })}`;
+    const answers = {
+      codex: table(
+        initialize,
+        account({
+          requiresOpenaiAuth: true,
+          account: { type: "chatgpt", planType: "plus", email: "fixture@example.test" },
+        }),
+        config({}),
+        // The plan the usage read reports wins over the login's, and the account id is trimmed.
+        `account/rateLimits/read	${JSON.stringify({
+          accountId: " fixture-account ",
+          rateLimits: {
+            limitId: "codex",
+            planType: "pro",
+            primary: { usedPercent: 25, resetsAt: 2000000000 },
+            secondary: { usedPercent: 50, windowDurationMins: 10080 },
+          },
+        })}`,
+      ),
+      codexApiKey: table(
+        initialize,
+        account({ requiresOpenaiAuth: false, account: { type: "apiKey" } }),
+        config({
+          model_provider: "custom",
+          model_providers: { custom: { base_url: "https://llm.example.test:8443/v1" } },
+        }),
+      ),
+      codexNoLogin: table(initialize, account({ requiresOpenaiAuth: false, account: null })),
+      codexSignedOut: table(initialize, account({ requiresOpenaiAuth: true, account: null })),
+      codexFailing: table(
+        initialize,
+        "account/read	ERROR	fixture failure",
+        "--version	codex-cli 0.149.1",
+      ),
+    };
+    await NodeFSP.mkdir(NodePath.join(base, "status"));
+    for (const [name, answer] of Object.entries(answers)) {
+      const binaryPath = NodePath.join(base, "status", `${name}${executableSuffix}`);
+      await NodeFSP.copyFile(fixture, binaryPath);
+      await NodeFSP.writeFile(NodePath.join(base, "status", `${name}.txt`), answer);
+      instances[name] = { driver: "codex", config: { binaryPath } };
+    }
+    Object.assign(instances, {
+      codexMissing: {
+        driver: "codex",
+        config: { binaryPath: NodePath.join(base, "status", `absent${executableSuffix}`) },
+      },
+      // Without a binary path Codex is `codex`, which no directory of the PATH below has.
+      codexNoPath: { driver: "codex" },
+      codexDisabled: { driver: "codex", enabled: false },
+    });
+    const emptyBin = NodePath.join(base, "empty-bin");
+    await NodeFSP.mkdir(emptyBin);
+    const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+    editorEnv.set.PATH = [
+      emptyBin,
+      ...(systemRoot ? [systemRoot, NodePath.join(systemRoot, "System32")] : []),
+    ].join(NodePath.delimiter);
   }
   if (scenario === "muse") {
     const home = NodePath.join(base, "muse home");
@@ -577,6 +660,74 @@ try {
       _tag: "Success",
       value: { availableEditors, shellRevealInFileManager, shellRevealInFileManagerKind, order },
     };
+  } else if (scenario === "provider-status") {
+    // A subscriber learns of a finished probe from a `providerStatuses` event.
+    const events = [];
+    socket.addEventListener("message", (message) => {
+      const frame = JSON.parse(message.data);
+      if (frame._tag !== "Chunk" || frame.requestId !== "config-stream") return;
+      events.push(...frame.values);
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: "config-stream" }));
+    });
+    socket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id: "config-stream",
+        tag: "subscribeServerConfig",
+        payload: {},
+        headers: [],
+      }),
+    );
+    // The subscription is live once it has sent its snapshot.
+    for (const end = Date.now() + 15_000; !events.some((event) => event.type === "snapshot");) {
+      NodeAssert.default.ok(Date.now() < end, "no config snapshot");
+      await NodeTimersPromises.setTimeout(50);
+    }
+    // Both servers probe their Codex instances in the background. A refresh waits for every probe.
+    const refreshed = await rpc("server.refreshProviders", {});
+    NodeAssert.default.equal(refreshed._tag, "Success", JSON.stringify(refreshed));
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));
+    // Models, skills and slash commands come from the probe in Node only, and usage limits follow
+    // the consent scenarios, so only the fields every probe decides are compared.
+    const statuses = (providers) =>
+      providers
+        .filter((provider) => provider.driver === "codex")
+        .map(({ instanceId, enabled, installed, version, status, auth, message }) => ({
+          instanceId,
+          enabled,
+          installed,
+          version,
+          status,
+          auth,
+          message,
+        }))
+        .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
+    const providers = statuses(config.value.providers);
+    NodeAssert.default.deepEqual(statuses(refreshed.value.providers), providers);
+    // Guard against both servers agreeing on nothing.
+    const byId = Object.fromEntries(providers.map((provider) => [provider.instanceId, provider]));
+    NodeAssert.default.equal(providers.length, 8, JSON.stringify(providers));
+    NodeAssert.default.equal(byId.codex.status, "ready");
+    NodeAssert.default.equal(byId.codex.auth.label, "ChatGPT Pro 200 Subscription");
+    NodeAssert.default.equal(byId.codexApiKey.auth.endpoint, "https://llm.example.test:8443");
+    NodeAssert.default.equal(byId.codexSignedOut.auth.status, "unauthenticated");
+    NodeAssert.default.equal(byId.codexFailing.version, "0.149.1");
+    NodeAssert.default.equal(byId.codexMissing.installed, false);
+    NodeAssert.default.equal(byId.codexDisabled.status, "disabled");
+    const probed = (event) =>
+      event.type === "providerStatuses" &&
+      event.payload.providers.some(
+        (provider) => provider.instanceId === "codex" && provider.status === "ready",
+      );
+    for (const end = Date.now() + 15_000; !events.some(probed);) {
+      NodeAssert.default.ok(
+        Date.now() < end,
+        `no providerStatuses event: ${JSON.stringify(events.map((event) => event.type))}`,
+      );
+      await NodeTimersPromises.setTimeout(100);
+    }
+    exit = { _tag: "Success", value: { providers } };
   } else if (scenario === "providers") {
     const config = await rpc("server.getConfig", {});
     NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));

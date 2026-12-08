@@ -75,7 +75,7 @@ trait Probes {
 
 struct Spawn;
 
-enum Ran {
+pub(crate) enum Ran {
     Done(bool, String),
     TimedOut,
     Failed,
@@ -84,7 +84,7 @@ enum Ran {
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_OUTPUT_LIMIT: u64 = 1 << 20;
 
-fn run(command: &str, args: &[&str], limit: Duration) -> Ran {
+pub(crate) fn run(command: &str, args: &[&str], limit: Duration) -> Ran {
     let Ok(mut child) = Command::new(command)
         .args(args)
         .stdin(Stdio::null())

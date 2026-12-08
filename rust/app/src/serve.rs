@@ -25,7 +25,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod development;
-mod editors;
+pub(crate) mod editors;
 mod keybindings;
 mod models;
 pub(crate) mod preview;
@@ -984,6 +984,10 @@ async fn run(config: Config) -> Result<()> {
     }
     if let Some(workers) = &provider_workers {
         workers.activate();
+    }
+    if local_pairing {
+        // The catalog lists each Codex instance as pending until its probe has answered.
+        crate::provider_status::start(dir.clone());
     }
     println!("T3 Code listening at {origin}");
     if config.browser {

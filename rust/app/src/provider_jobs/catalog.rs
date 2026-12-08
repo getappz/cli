@@ -1,4 +1,5 @@
-use super::{Provider, driver, json, provider_run, settings};
+use super::{Provider, json, provider_run, resolve, settings};
+use crate::provider_status::{self, Status};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -17,7 +18,51 @@ pub(super) fn load(dir: &Path, checked_at: &str) -> Vec<Value> {
         .and_then(|file| serde_json::from_reader(file.take(4 * 1024 * 1024)).ok())
         .unwrap_or(Value::Null);
     let claude = claude_models(chrono::Utc::now().timestamp_millis());
-    from_settings(&settings, &cache, &claude, checked_at)
+    let mut providers = from_settings(&settings, &cache, &claude, checked_at);
+    // A Codex instance reports what its last probe found, as soon as there is one.
+    provider_status::overlay(dir, &mut providers);
+    providers
+}
+
+/// A Codex instance the catalog lists, as the status probe needs it.
+pub(crate) struct CodexInstance {
+    pub id: String,
+    pub enabled: bool,
+    /// The configured executable name or path, not yet resolved.
+    pub binary: String,
+}
+
+pub(crate) fn codex_instances(dir: &Path) -> Vec<CodexInstance> {
+    let Ok(settings) = settings(dir) else {
+        return Vec::new();
+    };
+    listed(&settings)
+        .into_iter()
+        .filter(|(_, provider, ..)| *provider == Provider::Codex)
+        .map(|(id, _, executable, enabled)| CodexInstance {
+            id: id.to_owned(),
+            enabled,
+            binary: executable.to_string_lossy().into_owned(),
+        })
+        .collect()
+}
+
+/// Node's two default instances and the configured ones that have a usable id and a
+/// configuration Rust can run, with whether each is enabled.
+fn listed(settings: &Value) -> Vec<(&str, Provider, PathBuf, bool)> {
+    let mut instances = BTreeSet::from(["codex", "claudeAgent"]);
+    if let Some(configured) = settings["providerInstances"].as_object() {
+        instances.extend(configured.keys().map(String::as_str));
+    }
+    instances
+        .into_iter()
+        .filter(|id| valid_instance_id(id))
+        .filter_map(|instance| {
+            let (provider, executable) = resolve(settings, instance, true).ok()?;
+            let enabled = !super::disabled(&settings["providerInstances"][instance]);
+            Some((instance, provider, executable, enabled))
+        })
+        .collect()
 }
 
 fn codex_home() -> Option<PathBuf> {
@@ -224,13 +269,10 @@ fn from_settings(
     claude: &[Value],
     checked_at: &str,
 ) -> Vec<Value> {
-    let mut instances = BTreeSet::from(["codex", "claudeAgent"]);
-    if let Some(configured) = settings["providerInstances"].as_object() {
-        instances.extend(configured.keys().map(String::as_str));
-    }
-    instances.into_iter().filter(|id| valid_instance_id(id)).filter_map(|instance| {
-        let (provider, executable) = driver(settings, instance).ok()?;
-        provider_run::binary(&executable).ok()?;
+    listed(settings).into_iter().filter(|(_, provider, executable, enabled)| {
+        // A Codex instance is always listed, to say why it cannot run; Claude's only when it can.
+        *provider == Provider::Codex || (*enabled && provider_run::binary(executable).is_ok())
+    }).map(|(instance, provider, _, enabled)| {
         let (kind, name) = match provider {
             Provider::Codex => ("codex", "Codex"),
             Provider::Claude => ("claudeAgent", "Claude"),
@@ -239,7 +281,7 @@ fn from_settings(
         let custom = &item["config"]["customModels"];
         let models = match provider {
             Provider::Codex => {
-                // Rust does not probe Codex: "default" leaves the model to it, then its cached list.
+                // Rust does not list Codex's models from a probe: "default" leaves the model to it, then its cached list.
                 let mut models = vec![json!({"slug":"default","name":"Provider default",
                     "isDefault":true,"isCustom":false,"capabilities":null})];
                 for model in cache["models"].as_array().into_iter().flatten() {
@@ -256,15 +298,23 @@ fn from_settings(
         let mut entry = json!({
             "instanceId":instance,"driver":kind,
             "displayName":item["displayName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(name),
-            "enabled":true,"installed":true,"version":null,"status":"ready",
-            "auth":{"status":"unknown"},"checkedAt":checked_at,"models":models,
+            "enabled":enabled,"models":models,
             "slashCommands":[],"skills":[],"showInteractionModeToggle":true,
             "reportsContextWindow":true,"setup":{"canAuthenticate":false,"canInstall":false}
         });
+        let status = match provider {
+            // Rust has not probed the instance yet; `provider_status::overlay` adds what it finds.
+            Provider::Codex => Status::pending(enabled).fields(enabled, checked_at),
+            Provider::Claude => json!({"installed":true,"version":null,"status":"ready",
+                "auth":{"status":"unknown"},"checkedAt":checked_at}),
+        };
+        if let (Some(entry), Some(status)) = (entry.as_object_mut(), status.as_object()) {
+            entry.extend(status.clone());
+        }
         if let Some(key) = continuation_key(provider) {
             entry["continuation"] = json!({"groupKey":key});
         }
-        Some(entry)
+        entry
     }).collect()
 }
 
@@ -303,6 +353,8 @@ mod tests {
         let settings = json!({"providerInstances":{
             "codex":{"driver":"codex","enabled":false},
             "claudeAgent":{"driver":"claudeAgent","config":{"binaryPath":dir.path().join("missing.exe")}},
+            "claudeOff":{"driver":"claudeAgent","enabled":false,"config":{"binaryPath":exe}},
+            "codexMissing":{"driver":"codex","config":{"binaryPath":dir.path().join("missing.exe")}},
             "custom":{"driver":"codex","displayName":"Local Codex","config":{
                 "binaryPath":exe,"customModels":["fixture-model",{"slug":"second","name":"Second"}]
             }},
@@ -311,9 +363,31 @@ mod tests {
             "unsupported":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
         }});
         let providers = from_settings(&settings, &Value::Null, &[], "2026-12-07T00:00:00.000Z");
-        assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
-        assert_eq!(provider["instanceId"], "custom");
+        // Codex is listed disabled or not runnable, to say so; Claude's unrunnable instance is not.
+        let ids: Vec<_> = providers
+            .iter()
+            .map(|p| p["instanceId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["codex", "codexMissing", "custom"]);
+        let disabled = &providers[0];
+        assert_eq!(disabled["instanceId"], "codex");
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["status"], "disabled");
+        assert_eq!(disabled["installed"], false);
+        assert_eq!(
+            disabled["message"],
+            "Codex is disabled in T3 Code settings."
+        );
+        let provider = &providers[2];
+        assert_eq!(provider["enabled"], true);
+        assert_eq!(provider["status"], "warning");
+        assert_eq!(provider["installed"], false);
+        assert_eq!(provider["version"], Value::Null);
+        assert_eq!(provider["auth"], json!({"status":"unknown"}));
+        assert_eq!(
+            provider["message"],
+            "Codex provider status has not been checked in this session yet."
+        );
         assert_eq!(provider["displayName"], "Local Codex");
         assert_eq!(provider["models"][0]["slug"], "default");
         assert_eq!(provider["models"][1]["slug"], "fixture-model");

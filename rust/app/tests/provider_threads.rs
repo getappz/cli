@@ -658,6 +658,34 @@ fn stopping_a_codex_turn_ends_its_open_work(){
     assert_eq!(active,0,"the provider thread is idle again");
 }
 
+/// Like Node, threads of one project run their turns at the same time; only checkpoint capture
+/// waits on the shared folder.
+#[test]
+fn threads_in_one_project_run_their_turns_concurrently(){
+    let temp=tempfile::tempdir().unwrap();let home=temp.path();let bin=home.join("bin");let cwd=home.join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&cwd).unwrap();fs::write(cwd.join("workspace"),"test").unwrap();
+    let exe=bin.join(if cfg!(windows){"codex.exe"}else{"codex"});
+    assert!(Command::new("rustc").args(["--edition","2024"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs")).arg("-o").arg(&exe).status().unwrap().success());
+    let path=cwd.to_str().unwrap();command(home,&bin,&["project","add",path]);
+    fs::write(home.join("userdata/settings.json"),json!({"defaultRuntimeMode":"approval-required"}).to_string()).unwrap();
+    let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let _server=server(home,&bin);
+    let runs:Vec<String>=(0..2).map(|_|{
+        let start:Value=serde_json::from_str(&command(home,&bin,&["thread","start",path,"fixture tool progress","--json"])).unwrap();
+        start["runId"].as_str().unwrap().to_owned()
+    }).collect();
+    // Both turns hold their tool open until release-tool exists, so both must be working at once.
+    let working=|rid:&str|db.query_row("SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='command_execution' AND status='running'",[rid],|r|r.get::<_,i64>(0)).unwrap()>0;
+    let end=Instant::now()+Duration::from_secs(20);
+    while !runs.iter().all(|rid|working(rid)){
+        let states:Vec<String>=runs.iter().map(|rid|db.query_row("SELECT j.state||'/'||r.status FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r USING(run_id) WHERE run_id=?1",[rid],|r|r.get(0)).unwrap()).collect();
+        assert!(Instant::now()<end,"the second thread waited for the first: {states:?}");
+        thread::sleep(Duration::from_millis(60));
+    }
+    fs::write(cwd.join("release-tool"),"").unwrap();
+    for rid in &runs{wait(&db,rid,"completed");}
+}
+
 fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
     scoped_rpc(home, bin, &[scope])
 }

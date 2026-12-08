@@ -28,6 +28,7 @@ mod project_scripts;
 mod project_coordination;
 mod provider_run;
 mod provider_jobs;
+mod provider_status;
 #[cfg(target_os = "linux")]
 mod process_proxy;
 mod serve;

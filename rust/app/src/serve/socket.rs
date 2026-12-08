@@ -464,6 +464,22 @@ async fn process(
                         if !permitted() { return read_denied(&request_id); }
                         exit(&request_id, Some(json!({"providers":[]})))
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.refreshProviders" && input["payload"]["modelCatalogOnly"] != true {
+                    // Only the status probe is refreshed: cwd, refreshModels and reloadSecrets
+                    // concern workspace snapshots and model catalogs Rust does not probe.
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let base = config.clone();
+                    let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
+                        crate::provider_status::refresh(a.dir(), instance.as_deref());
+                        let diagnostics = a.has_scope(&session, "diagnostics:read");
+                        let mut snapshot = rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), diagnostics));
+                        if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
+                        exit(&request_id, Some(json!({"providers":snapshot["providers"].take()})))
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "server.updateSettings" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -484,7 +500,7 @@ async fn process(
                         // As in getConfig, the reply carries the custom models of the catalog.
                         let state = |settings| json!({"settings":settings,"providers":[]});
                         match result {
-                            Ok(settings) => exit(&request_id, Some(rpc_config::snapshot(&base, state(settings))["settings"].take())),
+                            Ok(settings) => exit(&request_id, Some(rpc_config::snapshot(a.dir(), &base, state(settings))["settings"].take())),
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
@@ -522,7 +538,7 @@ async fn process(
                         let value = match tag.as_str() {
                             "server.probe" => json!({"serverTime":rpc_config::server_time()}),
                             "orchestration.getArchivedShellSnapshot" => shell::snapshot(a.dir(), true).map_err(|_| ())?,
-                            _ => rpc_config::snapshot(&base, rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"))),
+                            _ => rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"))),
                         };
                         Ok(a.has_scope(&session, READ_SCOPE).then_some(value))
                     }).await;

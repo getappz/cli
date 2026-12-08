@@ -312,11 +312,29 @@ fn with_app_server<T>(
     run_app_server(command, Duration::from_secs(25), active, operation)
 }
 
+/// What a request that outlived its deadline, or its caller, fails with.
+pub(crate) const APP_SERVER_TIMED_OUT: &str = "Codex app-server request timed out or was cancelled";
+
 fn run_app_server<T>(
+    command: Command,
+    timeout: Duration,
+    active: impl FnMut() -> bool,
+    operation: impl FnOnce(
+        &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
+    ) -> Result<T, String>,
+) -> Result<T, String> {
+    let client = serde_json::json!({"clientInfo":{"name":"t3","version":"0.1.13"},"capabilities":{"experimentalApi":true}});
+    run_initialized(command, timeout, client, active, |_, request| operation(request))
+}
+
+/// `run_app_server` with the caller's `initialize` params; `operation` also gets the reply.
+pub(crate) fn run_initialized<T>(
     mut command: Command,
     timeout: Duration,
+    initialize: Value,
     mut active: impl FnMut() -> bool,
     operation: impl FnOnce(
+        &Value,
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -340,6 +358,7 @@ fn run_app_server<T>(
         .take()
         .ok_or("Codex app server stdout unavailable")?;
     let (sender, receiver) = mpsc::sync_channel(0);
+    // fire-and-forget: ends when the app server's stdout closes or the request loop is dropped.
     thread::spawn(move || {
         let mut reader = BufReader::new(output);
         loop {
@@ -366,7 +385,7 @@ fn run_app_server<T>(
         let Some(id) = id else { return Ok(Value::Null) };
         loop {
             if Instant::now() >= deadline || !active() {
-                return Err("Codex app-server request timed out or was cancelled".into());
+                return Err(APP_SERVER_TIMED_OUT.into());
             }
             let line = match receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) => line?,
@@ -386,10 +405,10 @@ fn run_app_server<T>(
             return Ok(frame["result"].clone());
         }
     };
-    request(
-        serde_json::json!({"id":0,"method":"initialize","params":{"clientInfo":{"name":"t3","version":"0.1.13"},"capabilities":{"experimentalApi":true}}}),
+    let initialized = request(
+        serde_json::json!({"id":0,"method":"initialize","params":initialize}),
         Some(0),
     )?;
     request(serde_json::json!({"method":"initialized"}), None)?;
-    operation(&mut request)
+    operation(&initialized, &mut request)
 }

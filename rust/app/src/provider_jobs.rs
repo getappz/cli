@@ -30,6 +30,7 @@ mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
+pub(crate) use catalog::codex_instances;
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -69,6 +70,13 @@ fn settings(dir: &Path) -> Result<Value> {
     }
 }
 fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
+    resolve(settings, instance, false)
+}
+fn disabled(item: &Value) -> bool {
+    item["enabled"] == false || item["config"]["enabled"] == false
+}
+/// `driver`, or with `listed_if_disabled` the executable of a disabled instance too.
+fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result<(Provider, PathBuf)> {
     let item = &settings["providerInstances"][instance];
     let kind = item["driver"].as_str().unwrap_or(instance);
     let (provider, default) = match kind {
@@ -76,10 +84,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
         "claudeAgent" => (Provider::Claude, "claude"),
         _ => return Err("This provider driver has no standalone execution adapter".into()),
     };
-    if item["enabled"] == false
-        || item["config"]["enabled"] == false
-        || item.get("environment").is_some()
-    {
+    if (!listed_if_disabled && disabled(item)) || item.get("environment").is_some() {
         return Err("Provider disabled or uses an unsupported environment override".into());
     }
     let cfg = &item["config"];

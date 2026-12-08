@@ -86,6 +86,15 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
             .filter(|i| i.enabled && selected.is_none_or(|id| id == i.id))
         {
             scope.spawn(move || {
+                let span = crate::observability::Span::start(
+                    "refreshInstance",
+                    crate::observability::Kind::Internal,
+                    serde_json::json!({"provider.instanceId": instance.id, "provider.driver": match instance.provider {
+                        Provider::Codex => "codex",
+                        Provider::Claude => "claudeAgent",
+                    }}),
+                    None,
+                );
                 let checked_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let status = match instance.provider {
@@ -97,6 +106,7 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                     .unwrap_or_else(|error| error.into_inner())
                     .insert((dir.to_owned(), instance.id.clone()), (status, checked_at));
                 GENERATION.fetch_add(1, Ordering::Release);
+                span.finish(crate::observability::Exit::Success);
             });
         }
     });

@@ -196,7 +196,7 @@ impl Status {
             && !self.variables.contains_key("T3CODE_HOST")
     }
     fn log(&self) -> PathBuf {
-        self.base.join("userdata/logs/boot-service.log")
+        crate::observability::logs_dir(&self.base.join("userdata")).join("boot-service.log")
     }
     fn json(&self) -> Result<Value> {
         Ok(

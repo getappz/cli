@@ -126,6 +126,7 @@ pub(super) fn wait(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Valu
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut selected = requested.map(str::to_owned);
+    let mut epoch = crate::provider_jobs::settled_epoch();
     loop {
         let tx = db.unchecked_transaction()?;
         if !tx.query_row("SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE session_id=? AND revoked_at IS NULL AND julianday(expires_at)>julianday('now') AND EXISTS(SELECT 1 FROM json_each(scopes) WHERE value='orchestration:read'))",[&user.session_id],|r|r.get::<_,bool>(0))?{return Err("Access denied.".into())}
@@ -169,7 +170,7 @@ pub(super) fn wait(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Valu
             result["timedOut"] = true.into();
             return Ok(result);
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        crate::provider_jobs::wait_settled(&mut epoch, remaining.min(Duration::from_millis(100)));
     }
 }
 fn list(db: &Connection, env: &str, args: &Value) -> Result<Value> {

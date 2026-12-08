@@ -54,6 +54,11 @@ fn open(dir: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     db.busy_timeout(DB_BUSY_TIMEOUT)?;
+    db.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )?;
     Ok(db)
 }
 fn rank(mode: &str) -> Result<usize> {
@@ -136,7 +141,7 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
             .into(),
     ))
 }
-pub(crate) use worker::prepare;
+pub(crate) use worker::{prepare, settled_epoch, wait_settled};
 
 static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
     std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
@@ -165,7 +170,7 @@ pub(crate) fn submit(
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed)?;
-        tx.commit()?;claimed.keep();
+        tx.commit()?;worker::notify();claimed.keep();
         if let Some(thread) = result["threadId"].as_str() {
             publish_projection(thread);
         }
@@ -684,6 +689,7 @@ fn submit_browser(
         &tx, dir, tool, args, &scopes, "full-access", Some(browser), &mut claimed,
     )?;
     tx.commit()?;
+    worker::notify();
     claimed.keep();
     if let Some(thread) = result["threadId"].as_str() {
         publish_projection(thread);

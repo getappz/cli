@@ -405,7 +405,7 @@ async fn process(
                         }
                         Err(reply) => reply,
                     }
-                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe")) {
+                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "subscribeResourceTelemetry" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe")) {
                     if streams.start(id, &input) {
                         // A subscription runs on after this; its span records the request.
                         rpc.finish(Exit::Success);
@@ -625,6 +625,62 @@ async fn process(
                     tokio::task::spawn_blocking(move || workflow_read(&a, &session, &request_id, &request))
                         .await
                         .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "server.getTraceDiagnostics"
+                            | "server.getProcessDiagnostics"
+                            | "server.getHostResources"
+                            | "server.getProcessResourceHistory"
+                            | "server.getResourceTelemetryHistory"
+                            | "server.retryResourceTelemetry"
+                            | "server.signalProcess"
+                    )
+                ) && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let required_scope = match tag.as_str() {
+                            "server.retryResourceTelemetry" | "server.signalProcess" => {
+                                "environment:maintain"
+                            }
+                            _ => "diagnostics:read",
+                        };
+                        if !a.has_scope(&session, required_scope) {
+                            return scope_denied(&request_id, required_scope);
+                        }
+                        if tag == "server.retryResourceTelemetry"
+                            && !a.has_scope(&session, "diagnostics:read")
+                        {
+                            return scope_denied(&request_id, "diagnostics:read");
+                        }
+                        let value = match tag.as_str() {
+                            "server.getTraceDiagnostics" => diagnostics::trace_diagnostics(a.dir()),
+                            "server.getProcessDiagnostics" => diagnostics::process_diagnostics(),
+                            "server.getHostResources" => diagnostics::host_resources(a.dir()),
+                            "server.getProcessResourceHistory" => {
+                                diagnostics::process_resource_history(&payload)
+                            }
+                            "server.getResourceTelemetryHistory" => {
+                                diagnostics::resource_telemetry_history(&payload)
+                            }
+                            "server.retryResourceTelemetry" => {
+                                diagnostics::retry_resource_telemetry()
+                            }
+                            "server.signalProcess" => diagnostics::signal_process(&payload),
+                            _ => unreachable!(),
+                        };
+                        if !a.has_scope(&session, required_scope) {
+                            return scope_denied(&request_id, required_scope);
+                        }
+                        exit(&request_id, Some(value))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "peerLinks.names" && input["payload"].is_object() {
                     let a = authority.clone();
                     let sid = sid.clone();

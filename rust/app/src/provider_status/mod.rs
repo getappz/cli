@@ -26,7 +26,9 @@ use std::{
     time::Duration,
 };
 
-pub(crate) use claude::{Status as ClaudeStatus, supports as claude_supports};
+pub(crate) use claude::{
+    Status as ClaudeStatus, supports as claude_supports, usage_limits as claude_limits,
+};
 pub(crate) use codex::Status;
 pub(crate) use kiro::{
     RUNTIME_MODES as KIRO_RUNTIME_MODES, Status as KiroStatus, acp_command as kiro_acp_command,
@@ -40,6 +42,7 @@ pub(crate) use antigravity::{
     profile_directory as antigravity_profile, resolve_executable as antigravity_executable,
     runtime_refusal as antigravity_runtime_refusal, session_started as antigravity_session_started,
     session_update as antigravity_session_update, sign_in_required as antigravity_sign_in_required,
+    usage_limits as antigravity_limits,
 };
 use claude::{cli_version, drain};
 

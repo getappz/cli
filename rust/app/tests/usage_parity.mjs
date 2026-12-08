@@ -1,7 +1,9 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -21,6 +23,13 @@ const scenarios = [
   "rates",
   "consent",
   "grant",
+  "claude-limits",
+  "antigravity-limits",
+  "cursor-limits",
+  "opencode-limits",
+  "fast-pricing",
+  "retained-transcript",
+  "grok-opencode",
   "scope",
   "pi",
   "muse",
@@ -42,7 +51,7 @@ if (args[0] === "--compare") {
       JSON.parse(
         NodeChildProcess.execFileSync(process.execPath, [script, ...args, scenario], {
           encoding: "utf8",
-          timeout: 110_000,
+          timeout: 210_000,
           windowsHide: true,
         }),
       );
@@ -75,7 +84,9 @@ const statusDrivers = kiroScenario
         ? ["claudeAgent"]
         : ["codex", "claudeAgent"];
 
-const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
+const original = process.env.T3_USAGE_PARITY_NODE_ENTRY
+  ? NodePath.resolve(process.env.T3_USAGE_PARITY_NODE_ENTRY)
+  : NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-parity-"));
 const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
 await NodeEvents.once(reservation, "listening");
@@ -93,22 +104,84 @@ const museBinary = NodePath.join(base, `muse-fixture${executableSuffix}`);
 let credential = "usage-parity-fixture-credential-0000";
 let child;
 let socket;
+let quotaServer;
+let quotaEnvironment;
 try {
   await Promise.all(
     [userdata, claude, codex].map((dir) => NodeFSP.mkdir(dir, { recursive: true })),
   );
   const instances = Object.fromEntries(
-    ["claudeAgent", "codex", "pi", "openCode", "muse", "antigravity", "cursor"].map((driver) => [
-      driver,
-      { driver, enabled: false },
-    ]),
+    ["claudeAgent", "codex", "pi", "opencode", "muse", "antigravity", "cursor", "grok"].map(
+      (driver) => [driver, { driver, enabled: false }],
+    ),
   );
   const access = ["consent", "grant"].includes(scenario) ? {} : { usageAccess: "allowed" };
   for (const [driver, home] of [
     ["claudeAgent", claude],
     ["codex", codex],
   ]) {
-    instances[driver] = { driver, config: { homePath: NodePath.resolve(home, "..") }, ...access };
+    instances[driver] = {
+      driver,
+      config: {
+        homePath: NodePath.resolve(home, ".."),
+        binaryPath: NodePath.join(base, `missing-${driver}${executableSuffix}`),
+      },
+      ...access,
+    };
+  }
+  if (scenario === "grok-opencode") {
+    const grokHome = NodePath.join(base, "grok");
+    const grokSession = NodePath.join(grokHome, "sessions", "one");
+    const opencodeHome = NodePath.join(base, "opencode");
+    const opencodeSession = NodePath.join(opencodeHome, "storage", "message", "one");
+    instances.grok = {
+      driver: "grok",
+      enabled: true,
+      config: { enabled: true },
+      usageAccess: "allowed",
+      environment: [{ name: "GROK_HOME", value: grokHome }],
+    };
+    instances.opencode = {
+      driver: "opencode",
+      enabled: true,
+      config: { binaryPath: NodePath.join(base, `missing-opencode${executableSuffix}`) },
+      usageAccess: "allowed",
+      environment: [{ name: "OPENCODE_DATA_DIR", value: opencodeHome }],
+    };
+    await Promise.all(
+      [grokSession, opencodeSession].map((dir) => NodeFSP.mkdir(dir, { recursive: true })),
+    );
+    const ms = Date.parse(date("01:18:00"));
+    await NodeFSP.writeFile(
+      NodePath.join(grokSession, "updates.jsonl"),
+      JSON.stringify({
+        params: {
+          sessionId: "grok-session",
+          _meta: { agentTimestampMs: ms },
+          update: {
+            sessionUpdate: "turn_completed",
+            prompt_id: "prompt",
+            usage: {
+              inputTokens: 100,
+              cachedReadTokens: 20,
+              outputTokens: 10,
+              costUsdTicks: 500000000,
+            },
+          },
+        },
+      }) + "\n",
+    );
+    await NodeFSP.writeFile(
+      NodePath.join(opencodeSession, "msg.json"),
+      JSON.stringify({
+        role: "assistant",
+        sessionID: "opencode-session",
+        modelID: model,
+        time: { created: ms },
+        tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 4 } },
+        cost: 0.5,
+      }),
+    );
   }
   if (scenario === "providers") {
     // The Rust crate embeds a copy of Node's model manifest.
@@ -259,6 +332,108 @@ try {
       timeout: 15_000,
     });
     instances.codex.config.binaryPath = fake;
+  }
+  if (scenario === "claude-limits") {
+    const fake = NodePath.join(base, `claude-fixture${executableSuffix}`);
+    const source = NodeURL.fileURLToPath(new URL("./fixtures/usage_claude.rs", import.meta.url));
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", fake, source], {
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    instances.claudeAgent.config.binaryPath = fake;
+  }
+  if (scenario === "antigravity-limits") {
+    const fake = NodePath.join(base, `agy${executableSuffix}`);
+    const source = NodeURL.fileURLToPath(
+      new URL("./fixtures/usage_antigravity.rs", import.meta.url),
+    );
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", fake, source], {
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    instances.antigravity = {
+      driver: "antigravity",
+      enabled: true,
+      usageAccess: "allowed",
+      config: { binaryPath: fake },
+      environment: [{ name: "GOOGLE_API_KEY", value: "should-be-stripped", sensitive: false }],
+    };
+    const profileKey = NodeCrypto.createHash("sha256").update("antigravity").digest("hex");
+    const signIn = NodePath.join(
+      userdata,
+      "providers",
+      "antigravity",
+      profileKey,
+      "antigravity-acp",
+    );
+    await NodeFSP.mkdir(signIn, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(signIn, "antigravity-oauth-token"), "fixture-token");
+  }
+  if (scenario === "cursor-limits" || scenario === "opencode-limits") {
+    const cursor = scenario === "cursor-limits";
+    const credential = cursor ? "Bearer fixture-token" : "Basic b3BlbmNvZGU6Zml4dHVyZQ==";
+    const reset = Date.parse("2033-05-18T03:33:20Z");
+    const meter = { percent: 23, limited: false, resetsAt: reset };
+    const quotas = new Map([
+      [
+        "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+        {
+          billingCycleStart: "2033-04-18T03:33:20Z",
+          billingCycleEnd: "2033-05-18T03:33:20Z",
+          planUsage: { totalPercentUsed: 10, apiPercentUsed: 15 },
+        },
+      ],
+      ["/v1/me", { apiKeyName: "fixture", createdAt: "2033-04-18T03:33:20Z" }],
+      ["/v1/models", { items: [{ id: "grok", displayName: "Grok" }] }],
+      ["/api/info", { version: "2.0.18", pid: 4242, urls: [], paths: { tmp: "/tmp/opencode" } }],
+      [
+        "/api/experimental/usage/limits",
+        {
+          location: { directory: "/remote" },
+          data: {
+            workspace: {
+              id: "fixture",
+              name: "Remote Workspace",
+              usageURL: "https://opencode.ai/console/fixture",
+            },
+            go: { rolling: meter, weekly: { ...meter, percent: 70 }, monthly: meter },
+            budgets: [],
+          },
+        },
+      ],
+      ["/api/provider", { data: [{ id: "opencode", integrationID: "opencode" }] }],
+    ]);
+    quotaServer = NodeHttp.createServer((request, response) => {
+      request.resume();
+      const quota = quotas.get(new URL(request.url, "http://127.0.0.1").pathname);
+      const authorized = credential === request.headers.authorization;
+      response.writeHead(!authorized ? 401 : quota === undefined ? 404 : 200, {
+        "content-type": "application/json",
+      });
+      response.end(JSON.stringify(authorized ? (quota ?? {}) : {}));
+    }).listen(0, "127.0.0.1");
+    await NodeEvents.once(quotaServer, "listening");
+    const endpoint = `http://127.0.0.1:${quotaServer.address().port}`;
+    if (cursor) {
+      quotaEnvironment = { CURSOR_BACKEND_URL: endpoint };
+      instances.cursor = {
+        driver: "cursor",
+        enabled: true,
+        usageAccess: "allowed",
+        config: { apiEndpoint: endpoint },
+        environment: [
+          { name: "CURSOR_AUTH_TOKEN", value: "fixture-token", sensitive: false },
+          { name: "CURSOR_API_KEY", value: "fixture-token", sensitive: false },
+        ],
+      };
+    } else {
+      instances.opencode = {
+        driver: "opencode",
+        enabled: true,
+        usageAccess: "allowed",
+        config: { serverUrl: endpoint, serverPassword: "fixture" },
+      };
+    }
   }
   if (kiroScenario) {
     // One fake kiro-cli per instance: a copy of the fixture beside the table of answers it reads.
@@ -860,7 +1035,19 @@ try {
     JSON.stringify({
       // Keep the fixture offline even if startup outlasts the rate-refresh floor.
       fetchedAtMs: Date.now() + 3_600_000,
-      document: { [model]: { input_cost_per_token: 0.01, output_cost_per_token: 0.02 } },
+      document: {
+        [model]: {
+          input_cost_per_token: 0.01,
+          output_cost_per_token: 0.02,
+          ...(scenario === "fast-pricing"
+            ? {
+                input_cost_per_token_above_1k_tokens: 0.03,
+                output_cost_per_token_above_1k_tokens: 0.04,
+                provider_specific_entry: { fast: 2 },
+              }
+            : {}),
+        },
+      },
     }),
   );
   await NodeFSP.writeFile(
@@ -872,7 +1059,15 @@ try {
           sessionId: "claude-session",
           timestamp: date("01:15:00"),
           requestId: "request-1",
-          message: { id: "message-1", model, usage: { input_tokens: input, output_tokens: 3 } },
+          message: {
+            id: "message-1",
+            model,
+            usage: {
+              input_tokens: scenario === "fast-pricing" ? 1500 : input,
+              output_tokens: 3,
+              ...(scenario === "fast-pricing" ? { speed: "fast" } : {}),
+            },
+          },
         }),
       )
       .join("\n") + "\n",
@@ -910,6 +1105,7 @@ try {
 
   const env = {
     ...process.env,
+    ...quotaEnvironment,
     T3CODE_DEV_AUTH_TOKEN: credential,
     T3CODE_HOST_ID: "usage-parity-host",
     T3CODE_TELEMETRY_ENABLED: "false",
@@ -954,7 +1150,7 @@ try {
   child.stderr.setEncoding("utf8").on("data", (data) => {
     stderr = (stderr + data).slice(-3000);
   });
-  const deadline = Date.now() + 70_000;
+  const deadline = Date.now() + (native ? 70_000 : 150_000);
   while (true) {
     const response = await fetch(`${origin}/.well-known/t3/environment`, {
       signal: AbortSignal.timeout(1_000),
@@ -1079,7 +1275,69 @@ try {
       JSON.stringify(cold.value.sources),
     );
   }
-  if (scenario === "limits") {
+  if (scenario === "retained-transcript") {
+    const before = await rpc("server.getUsageSummary", payload);
+    NodeAssert.default.equal(before._tag, "Success");
+    NodeAssert.default.ok(before.value.buckets.some((bucket) => bucket.provider === "codex"));
+    await NodeFSP.unlink(NodePath.join(codex, "rollout.jsonl"));
+    await NodeFSP.rmdir(codex);
+    exit = await rpc("server.getUsageSummary", payload);
+    NodeAssert.default.equal(exit._tag, "Success");
+    NodeAssert.default.deepEqual(
+      exit.value.buckets.filter((bucket) => bucket.provider === "codex"),
+      before.value.buckets.filter((bucket) => bucket.provider === "codex"),
+    );
+  } else if (scenario === "claude-limits") {
+    if (!native) await rpc("server.refreshProviders", { instanceId: "claudeAgent" });
+    const refresh = await rpc("server.refreshProviders", {
+      limitsOnly: true,
+      instanceId: "claudeAgent",
+    });
+    NodeAssert.default.deepEqual(refresh, { _tag: "Success", value: { providers: [] } });
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success");
+    const claude = config.value.providers.find((provider) => provider.instanceId === "claudeAgent");
+    NodeAssert.default.equal(claude?.auth.status, "authenticated");
+    const { checkedAt, windows } = claude.usageLimits;
+    NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)));
+    NodeAssert.default.deepEqual(
+      windows.map((window) => window.id),
+      ["five_hour", "seven_day"],
+    );
+    exit = { _tag: "Success", value: { status: claude.auth.status, windows } };
+  } else if (scenario === "cursor-limits" || scenario === "opencode-limits") {
+    const instanceId = scenario === "cursor-limits" ? "cursor" : "opencode";
+    if (!native) await rpc("server.refreshProviders", { instanceId });
+    const refresh = await rpc("server.refreshProviders", { limitsOnly: true, instanceId });
+    NodeAssert.default.equal(refresh._tag, "Success");
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success");
+    const provider = config.value.providers.find((entry) => entry.instanceId === instanceId);
+    const { checkedAt, ...limits } = provider?.usageLimits ?? {};
+    NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)), JSON.stringify(provider));
+    NodeAssert.default.ok(limits.windows?.length > 0, JSON.stringify(limits));
+    exit = { _tag: "Success", value: limits };
+  } else if (scenario === "antigravity-limits") {
+    if (!native) await rpc("server.refreshProviders", { instanceId: "antigravity" });
+    const refresh = await rpc("server.refreshProviders", {
+      limitsOnly: true,
+      instanceId: "antigravity",
+    });
+    NodeAssert.default.deepEqual(refresh, { _tag: "Success", value: { providers: [] } });
+    const config = await rpc("server.getConfig", {});
+    NodeAssert.default.equal(config._tag, "Success");
+    const provider = config.value.providers.find(
+      (provider) => provider.instanceId === "antigravity",
+    );
+    NodeAssert.default.ok(provider?.usageLimits, JSON.stringify(provider));
+    const { checkedAt, ...limits } = provider.usageLimits;
+    NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)));
+    NodeAssert.default.deepEqual(
+      limits.windows.map((window) => window.id),
+      ["5-hour", "week"],
+    );
+    exit = { _tag: "Success", value: limits };
+  } else if (scenario === "limits") {
     if (!native) await rpc("server.refreshProviders", { instanceId: "codex" });
     const refresh = await rpc("server.refreshProviders", { limitsOnly: true, instanceId: "codex" });
     NodeAssert.default.deepEqual(refresh, { _tag: "Success", value: { providers: [] } });
@@ -1514,6 +1772,20 @@ try {
     JSON.stringify(exit),
   );
   const value = exit.value;
+  if (scenario === "grok-opencode") {
+    const buckets = value.buckets.filter(({ provider }) => ["grok", "opencode"].includes(provider));
+    NodeAssert.default.deepEqual(
+      buckets.map(({ provider, costUsd, totals }) => [
+        provider,
+        costUsd,
+        totals.uncachedInputTokens,
+      ]),
+      [
+        ["grok", 0.05, 80],
+        ["opencode", 0.5, 10],
+      ],
+    );
+  }
   if (scenario === "muse") {
     const buckets = value.buckets.filter((bucket) => bucket.provider === "muse");
     NodeAssert.default.equal(buckets.length, 1, JSON.stringify(value.sources));
@@ -1567,5 +1839,9 @@ try {
     child.kill();
     await exited;
   }
-  await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  if (quotaServer) {
+    quotaServer.closeAllConnections();
+    await new Promise((done) => quotaServer.close(done));
+  }
+  await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

@@ -42,6 +42,9 @@ pub(super) async fn upgrade(
     {
         return deny;
     }
+    let http_sources = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "clientCapabilities")
+        .is_some_and(|(_, capabilities)| capabilities.split(',').any(|capability| capability == "httpUsageLimitSources"));
     let mut values =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .filter(|(k, _)| k == "wsTicket");
@@ -71,7 +74,7 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
             let _open = open;
-            process(authority, config, lifecycle, sid, socket, &span).await;
+            process(authority, config, lifecycle, sid, socket, &span, http_sources).await;
             span.set_attribute("http.response.status_code", 101);
             span.finish(Exit::Success);
         })
@@ -249,10 +252,11 @@ async fn process(
     sid: String,
     mut socket: WebSocket,
     connection: &Span,
+    http_sources: bool,
 ) {
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
-    let mut streams = subscriptions::Subscriptions::new(lifecycle);
+    let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
     let mut commits = crate::provider_jobs::projection_commits();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -542,7 +546,10 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         let permitted = || a.has_scope(&session, READ_SCOPE);
                         if !permitted() { return read_denied(&request_id); }
-                        super::usage::refresh_codex_limits(a.dir(), instance.as_deref(), permitted);
+                        if instance.is_none() {
+                            limit_sources::refresh(a.dir(), true, permitted);
+                        }
+                        super::usage::refresh_limits(a.dir(), instance.as_deref(), permitted);
                         if !permitted() { return read_denied(&request_id); }
                         exit(&request_id, Some(json!({"providers":[]})))
                     }).await.unwrap_or_else(|_| exit(id, None))
@@ -554,13 +561,49 @@ async fn process(
                     let request_id = id.to_owned();
                     let base = config.clone();
                     let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
+                    let usage_commands = input["payload"]["usageLimitsCommand"] == true;
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
+                        if instance.is_none() {
+                            limit_sources::refresh(a.dir(), true, || a.has_scope(&session, READ_SCOPE));
+                        }
                         crate::provider_status::refresh(a.dir(), instance.as_deref());
                         let diagnostics = a.has_scope(&session, "diagnostics:read");
                         let mut snapshot = rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), diagnostics));
+                        if usage_commands {
+                            let coverage = limit_sources::command_coverage(&limit_sources::current(a.dir()));
+                            limit_sources::with_commands(&mut snapshot["providers"], coverage);
+                        }
                         if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
                         exit(&request_id, Some(json!({"providers":snapshot["providers"].take()})))
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "provider.consumeResetCredit" && input["payload"].get("sourceId").is_some() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        const SCOPE: &str = "providers:manage";
+                        let permitted = || a.has_scope(&session, SCOPE);
+                        if !permitted() { return scope_denied(&request_id, SCOPE); }
+                        match limit_sources::consume(a.dir(), &payload, permitted) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "provider.consumeResetCredit" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        const SCOPE: &str = "providers:manage";
+                        let permitted = || a.has_scope(&session, SCOPE);
+                        if !permitted() { return scope_denied(&request_id, SCOPE); }
+                        match super::usage::consume_reset_credit(a.dir(), &payload, &permitted) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(error) => failure(&request_id, error),
+                        }
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "server.updateSettings" {
                     let a = authority.clone();
@@ -582,7 +625,10 @@ async fn process(
                         // As in getConfig, the reply carries the custom models of the catalog.
                         let state = |settings| json!({"settings":settings,"providers":[]});
                         match result {
-                            Ok(settings) => exit(&request_id, Some(rpc_config::snapshot(a.dir(), &base, state(settings))["settings"].take())),
+                            Ok(mut settings) => {
+                                limit_sources::shape_settings(&mut settings, http_sources);
+                                exit(&request_id, Some(rpc_config::snapshot(a.dir(), &base, state(settings))["settings"].take()))
+                            }
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
@@ -620,7 +666,11 @@ async fn process(
                         let value = match tag.as_str() {
                             "server.probe" => json!({"serverTime":rpc_config::server_time()}),
                             "orchestration.getArchivedShellSnapshot" => shell::snapshot(a.dir(), true).map_err(|_| ())?,
-                            _ => rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"))),
+                            _ => {
+                                let mut state = rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"));
+                                limit_sources::shape_settings(&mut state["settings"], http_sources);
+                                rpc_config::snapshot(a.dir(), &base, state)
+                            }
                         };
                         Ok(a.has_scope(&session, READ_SCOPE).then_some(value))
                     }).await;

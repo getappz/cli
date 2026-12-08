@@ -32,16 +32,19 @@ pub(in crate::serve) fn client_providers(
         .flatten()
         .filter_map(|(id, entry)| {
             // Only instances with real data are sent: a placeholder would read as a warning.
-            if !(entry["enabled"] == true && diagnostics && entry["driver"] == "codex") {
+            if !(entry["enabled"] == true && diagnostics) {
                 return None;
             }
             let limits = super::limits::get(dir, id, &saved["providerInstances"][id])?;
             let mut provider = json!({
                 "instanceId":id,"driver":entry["driver"],"enabled":true,"installed":true,
-                "status":"ready","version":null,"auth":limits["auth"],
+                "status":"ready","version":null,
                 "checkedAt":limits["usageLimits"]["checkedAt"],
                 "usageLimits":limits["usageLimits"],"models":[],
             });
+            if let Some(auth) = limits.get("auth") {
+                provider["auth"] = auth.clone();
+            }
             for key in ["displayName", "accentColor"] {
                 if let Some(value) = entry.get(key) {
                     provider[key] = value.clone();

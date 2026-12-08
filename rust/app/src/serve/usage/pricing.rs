@@ -12,7 +12,13 @@ use std::{
 const SOURCE: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const ALTERNATE: &str = "https://api.github.com/repos/BerriAI/litellm/contents/model_prices_and_context_window.json?ref=main";
-static FETCH: Mutex<Option<Instant>> = Mutex::new(None);
+static FETCH: Mutex<BTreeMap<std::path::PathBuf, RateState>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct RateState {
+    last_failure: Option<Instant>,
+    fresh_at: Option<i64>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Rate {
@@ -24,22 +30,45 @@ pub(super) struct Rate {
 }
 
 impl Rate {
-    fn entry(value: &Value) -> Option<Self> {
-        let input = value["input_cost_per_token"].as_f64()?;
-        let write = value["cache_creation_input_token_cost"]
-            .as_f64()
-            .unwrap_or(input);
+    fn entry(
+        value: &Value,
+        suffix: &str,
+        standard: Option<Self>,
+        output: Option<f64>,
+    ) -> Option<Self> {
+        let read = |key: &str| value[format!("{key}{suffix}")].as_f64();
+        let input = read("input_cost_per_token")?;
+        let cache = |key, rate: fn(Self) -> f64, fallback| {
+            read(key)
+                .or_else(|| {
+                    standard
+                        .filter(|s| s.input > 0.0)
+                        .map(|s| rate(s) / s.input * input)
+                })
+                .unwrap_or(fallback)
+        };
+        let write = cache("cache_creation_input_token_cost", |rate| rate.write, input);
         Some(Self {
             input,
-            output: value["output_cost_per_token"].as_f64()?,
-            read: value["cache_read_input_token_cost"]
-                .as_f64()
-                .unwrap_or(input),
+            output: read("output_cost_per_token").or(output)?,
+            read: cache("cache_read_input_token_cost", |rate| rate.read, input),
             write,
-            write_one_hour: value["cache_creation_input_token_cost_above_1hr"]
-                .as_f64()
-                .unwrap_or(write),
+            write_one_hour: cache(
+                "cache_creation_input_token_cost_above_1hr",
+                |rate| rate.write_one_hour,
+                write,
+            ),
         })
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        Self {
+            input: self.input * factor,
+            output: self.output * factor,
+            read: self.read * factor,
+            write: self.write * factor,
+            write_one_hour: self.write_one_hour * factor,
+        }
     }
 
     pub(super) fn override_for(value: &Value) -> Option<Self> {
@@ -59,9 +88,132 @@ impl Rate {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SpeedRates {
+    standard: Rate,
+    fast: Option<Rate>,
+    ultrafast: Option<Rate>,
+}
+
+impl SpeedRates {
+    fn read(value: &Value, suffix: &str, standard: Rate) -> Self {
+        let multiplier = value["provider_specific_entry"]["fast"]
+            .as_f64()
+            .filter(|n| *n > 0.0);
+        Self {
+            standard,
+            fast: multiplier.map(|n| standard.scale(n)).or_else(|| {
+                Rate::entry(value, &format!("{suffix}_priority"), Some(standard), None)
+            }),
+            ultrafast: Rate::entry(value, &format!("{suffix}_ultrafast"), Some(standard), None),
+        }
+    }
+
+    fn merge(self, other: Self) -> Option<Self> {
+        let conflict = |a: Option<Rate>, b: Option<Rate>| a.is_some() && b.is_some() && a != b;
+        if self.standard != other.standard
+            || conflict(self.fast, other.fast)
+            || conflict(self.ultrafast, other.ultrafast)
+        {
+            return None;
+        }
+        Some(Self {
+            standard: self.standard,
+            fast: self.fast.or(other.fast),
+            ultrafast: self.ultrafast.or(other.ultrafast),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ModelRate {
+    base: SpeedRates,
+    tiers: Vec<(u64, SpeedRates)>,
+}
+
+impl ModelRate {
+    fn entry(value: &Value) -> Option<Self> {
+        let standard = Rate::entry(value, "", None, None)?;
+        let mut thresholds = BTreeMap::new();
+        for key in value.as_object()?.keys() {
+            let Some((text, suffix)) = key
+                .strip_prefix("input_cost_per_token_above_")
+                .and_then(|key| key.split_once("k_tokens"))
+            else {
+                continue;
+            };
+            if !matches!(suffix, "" | "_priority" | "_ultrafast")
+                || text.is_empty()
+                || text.len() > 7
+                || !text.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            if let Ok(count) = text.parse::<u64>() {
+                thresholds.insert(count * 1000, text);
+            }
+        }
+        let tiers = thresholds
+            .into_iter()
+            .rev()
+            .map(|(threshold, text)| {
+                let suffix = format!("_above_{text}k_tokens");
+                let tier = Rate::entry(value, &suffix, Some(standard), Some(standard.output))
+                    .unwrap_or(standard);
+                (threshold, SpeedRates::read(value, &suffix, tier))
+            })
+            .collect();
+        Some(Self {
+            base: SpeedRates::read(value, "", standard),
+            tiers,
+        })
+    }
+
+    fn merge(&self, other: &Self) -> Option<Self> {
+        let base = self.base.merge(other.base)?;
+        let tiers = if self.tiers.is_empty() {
+            other.tiers.clone()
+        } else if other.tiers.is_empty() {
+            self.tiers.clone()
+        } else {
+            if self.tiers.len() != other.tiers.len() {
+                return None;
+            }
+            self.tiers
+                .iter()
+                .zip(&other.tiers)
+                .map(|(&(threshold, rate), &(other_threshold, other_rate))| {
+                    (threshold == other_threshold)
+                        .then(|| rate.merge(other_rate))
+                        .flatten()
+                        .map(|rate| (threshold, rate))
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
+        Some(Self { base, tiers })
+    }
+
+    pub(super) fn rates_at(&self, prompt: f64, fast: bool, ultrafast: bool) -> (Rate, Rate) {
+        let tier = self
+            .tiers
+            .iter()
+            .find(|(threshold, _)| prompt > *threshold as f64)
+            .map(|(_, rate)| *rate);
+        let standard = tier.unwrap_or(self.base).standard;
+        let selected = if ultrafast {
+            tier.and_then(|rate| rate.ultrafast).or(self.base.ultrafast)
+        } else if fast {
+            tier.and_then(|rate| rate.fast).or(self.base.fast)
+        } else {
+            None
+        };
+        (selected.unwrap_or(standard), standard)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Rates {
-    models: BTreeMap<String, Rate>,
+    models: BTreeMap<String, ModelRate>,
     fetched_at: Option<i64>,
     fresh: bool,
 }
@@ -75,28 +227,32 @@ impl Rates {
             .filter_map(|(name, entry)| {
                 let name = name.trim().to_lowercase();
                 (!name.is_empty())
-                    .then(|| Rate::entry(entry).map(|rate| (name, rate)))
+                    .then(|| ModelRate::entry(entry).map(|rate| (name, rate)))
                     .flatten()
             })
             .collect();
-        let mut aliases: BTreeMap<&str, (Option<Rate>, bool)> = BTreeMap::new();
+        let mut aliases: BTreeMap<&str, (Option<ModelRate>, bool)> = BTreeMap::new();
         for (name, rate) in &models {
-            let Some((provider, _)) = name.split_once('/') else {
-                continue;
+            let provider = name.split_once('/').map(|(provider, _)| provider);
+            let alias = if provider.is_some() {
+                name.rsplit('/').next().unwrap_or_default()
+            } else {
+                name.strip_prefix("anthropic.").unwrap_or(name)
             };
-            let alias = name.rsplit('/').next().unwrap_or_default();
-            if alias.is_empty() || models.contains_key(alias) {
+            if alias.is_empty() || alias == name || models.contains_key(alias) {
                 continue;
             }
             let first_party = matches!(
                 provider,
-                "anthropic" | "deepseek" | "gemini" | "meta" | "mistral" | "openai" | "xai"
+                Some("anthropic" | "deepseek" | "gemini" | "meta" | "mistral" | "openai" | "xai")
             );
-            let (held, priority) = aliases.entry(alias).or_insert((Some(*rate), first_party));
+            let (held, priority) = aliases
+                .entry(alias)
+                .or_insert_with(|| (Some(rate.clone()), first_party));
             if first_party && !*priority {
-                (*held, *priority) = (Some(*rate), true);
-            } else if first_party == *priority && *held != Some(*rate) {
-                *held = None;
+                (*held, *priority) = (Some(rate.clone()), true);
+            } else if first_party == *priority {
+                *held = held.as_ref().and_then(|existing| existing.merge(rate));
             }
         }
         let additions: Vec<_> = aliases
@@ -111,8 +267,19 @@ impl Rates {
         }
     }
 
-    pub(super) fn rate(&self, model: &str) -> Option<Rate> {
-        self.models.get(&model.trim().to_lowercase()).copied()
+    pub(super) fn rate(&self, model: &str) -> Option<&ModelRate> {
+        let key = model.trim().split('[').next()?.to_lowercase();
+        priceable(&key).then(|| self.models.get(&key)).flatten()
+    }
+
+    pub(super) fn is_unlisted(&self, model: &str) -> bool {
+        let key = model
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        priceable(&key) && !self.models.contains_key(&key)
     }
 
     pub(super) fn value(&self) -> Value {
@@ -127,14 +294,19 @@ impl Rates {
     }
 }
 
-pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
-    let mut last_attempt = FETCH.lock().unwrap_or_else(|error| error.into_inner());
-    let path = dir.join("usage-model-rates.json");
+fn priceable(key: &str) -> bool {
+    !matches!(
+        key.rsplit('/').next().unwrap_or_default(),
+        "" | "<synthetic>" | "synthetic" | "opus" | "sonnet" | "haiku" | "fable"
+    )
+}
+
+pub(super) fn saved(dir: &Path) -> Rates {
     // Parse from memory: `from_reader` on an unbuffered file or socket reads a byte per call.
-    let saved: Option<Value> = fs::read(&path)
+    let snapshot: Option<Value> = fs::read(dir.join("usage-model-rates.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let previous = saved
+    snapshot
         .as_ref()
         .and_then(|value| {
             Some(Rates::parse(
@@ -142,16 +314,28 @@ pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
                 value["fetchedAtMs"].as_i64()?,
             ))
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
+    let mut states = FETCH.lock().unwrap_or_else(|error| error.into_inner());
+    let state = states.entry(dir.to_owned()).or_default();
+    let path = dir.join("usage-model-rates.json");
+    let mut previous = saved(dir);
     let started = now();
     if previous
         .fetched_at
         .is_some_and(|time| started.saturating_sub(time) < max_age.as_millis() as i64)
-        || last_attempt.is_some_and(|time| time.elapsed() < Duration::from_secs(60))
+    {
+        previous.fresh = state.fresh_at.is_some() && state.fresh_at == previous.fetched_at;
+        return previous;
+    }
+    if state
+        .last_failure
+        .is_some_and(|time| time.elapsed() < Duration::from_secs(60))
     {
         return previous;
     }
-    *last_attempt = Some(Instant::now());
     // A short connect timeout moves on quickly from an unreachable address, such as broken IPv6.
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
@@ -181,6 +365,8 @@ pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
             continue;
         }
         rates.fresh = true;
+        state.fresh_at = rates.fetched_at;
+        state.last_failure = None;
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) {
             let cache = json!({"fetchedAtMs":started,"document":document});
             if serde_json::to_writer(&mut file, &cache).is_ok() && file.flush().is_ok() {
@@ -189,5 +375,7 @@ pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
         }
         return rates;
     }
+    state.fresh_at = None;
+    state.last_failure = Some(Instant::now());
     previous
 }

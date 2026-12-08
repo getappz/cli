@@ -5,6 +5,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_credit_claim_uses_the_app_server_idempotency_parameter() {
+        assert_eq!(
+            codex_consume_request("a989f893-4755-4147-8f92-89b7569f5880"),
+            json!({"id":4,"method":"account/rateLimitResetCredit/consume","params":{
+                "idempotencyKey":"a989f893-4755-4147-8f92-89b7569f5880"
+            }})
+        );
+    }
+
+    #[test]
     fn codex_revert_uses_the_exclusive_boundary_and_is_safe_to_retry() {
         let mut pages = [
             serde_json::json!({"data":[{"id":"latest"}],"nextCursor":"older"}),
@@ -251,52 +261,107 @@ pub(crate) fn codex_limits(
     executable: &Path,
     home: &Path,
 ) -> Result<Option<(Value, Value)>, String> {
-    let mut command = Command::new(binary(executable)?);
-    command.env("CODEX_HOME", home);
-    run_app_server(
-        command,
+    with_codex_account(
+        executable,
+        home,
         Duration::from_secs(8),
         || true,
-        |request| {
-            let account = request(
-                json!({"id":1,"method":"account/read","params":{"refreshToken":false}}),
-                Some(1),
-            )?;
-            if account["requiresOpenaiAuth"] != true || account["account"]["type"] != "chatgpt" {
-                return Ok(None);
-            }
-            let config = request(
-                json!({"id":2,"method":"config/read","params":{"includeLayers":false}}),
-                Some(2),
-            )?;
-            let config = config
-                .get("config")
-                .filter(|config| config.is_object())
-                .ok_or("Missing Codex routing config")?;
-            let provider = config["model_provider"].as_str().unwrap_or("openai");
-            let endpoint = if provider == "openai" {
-                config["openai_base_url"].as_str().filter(|s| !s.is_empty())
-            } else {
-                let route = config["model_providers"]
-                    .get(provider)
-                    .ok_or("Missing Codex route")?;
-                route["base_url"].as_str()
-            };
-            if endpoint.is_some_and(|endpoint| {
-                !url::Url::parse(endpoint).ok().is_some_and(|url| {
-                    url.scheme() == "https"
-                        && matches!(url.host_str(), Some("api.openai.com" | "chatgpt.com"))
-                })
-            }) {
-                return Ok(None);
-            }
+        |account, request| {
             let limits = request(
                 json!({"id":3,"method":"account/rateLimits/read","params":null}),
                 Some(3),
             )?;
-            Ok(Some((account["account"].clone(), limits)))
+            Ok((account, limits))
         },
     )
+}
+
+pub(crate) fn codex_consume_credit(
+    executable: &Path,
+    home: &Path,
+    key: &str,
+    expected_email: Option<&str>,
+    expected_workspace: Option<&str>,
+    active: impl FnMut() -> bool,
+) -> Result<Option<Value>, String> {
+    with_codex_account(
+        executable,
+        home,
+        Duration::from_secs(20),
+        active,
+        |account, request| {
+            if expected_email.is_some_and(|expected| {
+                account["email"]
+                    .as_str()
+                    .is_none_or(|email| !expected.eq_ignore_ascii_case(email.trim()))
+            }) {
+                return Err("Codex changed accounts before the reset.".into());
+            }
+            if let Some(workspace) = expected_workspace {
+                let limits = request(
+                    json!({"id":3,"method":"account/rateLimits/read","params":null}),
+                    Some(3),
+                )?;
+                if limits["accountId"].as_str().map(str::trim) != Some(workspace) {
+                    return Err("Codex changed accounts before the reset.".into());
+                }
+            }
+            request(codex_consume_request(key), Some(4))
+        },
+    )
+}
+
+fn codex_consume_request(key: &str) -> Value {
+    json!({"id":4,"method":"account/rateLimitResetCredit/consume","params":{"idempotencyKey":key}})
+}
+
+fn with_codex_account<T>(
+    executable: &Path,
+    home: &Path,
+    timeout: Duration,
+    active: impl FnMut() -> bool,
+    operation: impl FnOnce(
+        Value,
+        &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
+    ) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let mut command = Command::new(binary(executable)?);
+    command.env("CODEX_HOME", home);
+    run_app_server(command, timeout, active, |request| {
+        let account = request(
+            json!({"id":1,"method":"account/read","params":{"refreshToken":false}}),
+            Some(1),
+        )?;
+        if account["requiresOpenaiAuth"] != true || account["account"]["type"] != "chatgpt" {
+            return Ok(None);
+        }
+        let config = request(
+            json!({"id":2,"method":"config/read","params":{"includeLayers":false}}),
+            Some(2),
+        )?;
+        let config = config
+            .get("config")
+            .filter(|config| config.is_object())
+            .ok_or("Missing Codex routing config")?;
+        let provider = config["model_provider"].as_str().unwrap_or("openai");
+        let endpoint = if provider == "openai" {
+            config["openai_base_url"].as_str().filter(|s| !s.is_empty())
+        } else {
+            let route = config["model_providers"]
+                .get(provider)
+                .ok_or("Missing Codex route")?;
+            route["base_url"].as_str()
+        };
+        if endpoint.is_some_and(|endpoint| {
+            !url::Url::parse(endpoint).ok().is_some_and(|url| {
+                url.scheme() == "https"
+                    && matches!(url.host_str(), Some("api.openai.com" | "chatgpt.com"))
+            })
+        }) {
+            return Ok(None);
+        }
+        operation(account["account"].clone(), request).map(Some)
+    })
 }
 
 fn with_app_server<T>(

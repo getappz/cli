@@ -10,8 +10,11 @@
 //! (`onSessionStarted`, `onConfigOptionsUpdated`, `onAvailableCommands`), which
 //! [`session_started`] and [`session_update`] record.
 //!
-//! Not ported yet: sign-in from settings, the managed runtime's install and update, skills, usage
-//! limits, text generation, and the model refresh that opens a catalog session.
+//! Not ported yet: sign-in from settings, the managed runtime's install and update, skills,
+//! text generation, and the model refresh that opens a catalog session.
+mod usage;
+pub(crate) use usage::usage_limits;
+
 use super::semver::satisfies_range;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};

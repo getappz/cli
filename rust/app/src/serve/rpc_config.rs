@@ -2,7 +2,7 @@ use super::{Path, SystemTime, Value, env, fs, json};
 use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
 use crate::project_scripts::{WORKTREE_SETTINGS, normalize_worktree_setting};
 use chrono::{DateTime, SecondsFormat, Utc};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 
@@ -33,26 +33,90 @@ pub(super) fn base(
 }
 
 pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
-    let mut saved = fs::read_to_string(dir.join("settings.json"))
-        .ok()
-        .and_then(|text| crate::theme_cli::parse_settings(&text))
-        .unwrap_or_else(|| json!({}));
-    let _ = crate::project_scripts::apply_policy(&mut saved);
+    let saved = effective_saved_settings(dir);
     let settings = client_settings(&saved);
-    let providers = super::usage::client_providers(dir, &saved, &settings, diagnostics);
+    let providers = super::usage::client_providers(dir, &saved, diagnostics);
     let (keybindings, issues) = super::keybindings::load(dir);
     json!({"settings":settings,"providers":providers,"keybindings":keybindings,"issues":issues,
         "editors":super::editors::config()})
 }
 
+fn effective_saved_settings(dir: &Path) -> Value {
+    let mut saved = fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|text| crate::theme_cli::parse_settings(&text))
+        .unwrap_or_else(|| json!({}));
+    let _ = crate::project_scripts::apply_policy(&mut saved);
+    saved
+}
+
+pub(super) fn get_settings(dir: &Path) -> Value {
+    client_settings(&effective_saved_settings(dir))
+}
+
+fn defaults() -> &'static serde_json::Map<String, Value> {
+    static DEFAULTS: OnceLock<serde_json::Map<String, Value>> = OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        serde_json::from_str(include_str!("../policy/defaults.json"))
+            .expect("embedded server settings defaults")
+    })
+}
+
+fn idle_compaction_mode(saved: &Value) -> &str {
+    for key in ["idleCompaction", "compactIdleThreads"] {
+        if let Some(mode @ ("off" | "beforeCacheExpires" | "onReturn")) = saved[key].as_str() {
+            return mode;
+        }
+    }
+    if saved["compactIdleThreads"] == true {
+        "beforeCacheExpires"
+    } else {
+        "onReturn"
+    }
+}
+
+fn with_defaults(saved: &Value, mut projected: Value) -> Value {
+    let mut settings = serde_json::Map::new();
+    for (key, default) in defaults() {
+        settings.insert(
+            key.clone(),
+            projected
+                .get_mut(key)
+                .map(Value::take)
+                .unwrap_or_else(|| default.clone()),
+        );
+        if key == "compactIdleThreads" {
+            settings.insert("idleCompaction".into(), idle_compaction_mode(saved).into());
+        }
+    }
+    if let Some(filter) = projected.get("usageModelFilter") {
+        settings.insert("usageModelFilter".into(), filter.clone());
+    }
+    Value::Object(settings)
+}
+
 pub(super) fn client_settings(saved: &Value) -> Value {
     // Send only allowlisted settings to clients so saved secrets and provider config stay on disk.
+    let mut instances = super::usage::client_instances(saved);
+    if let Some(instances) = instances.as_object_mut() {
+        instances.retain(|id, _| saved["providerInstances"].get(id).is_some());
+    }
     let mut settings = json!({
         "workflowsEnabled": saved["workflowsEnabled"].as_bool().unwrap_or(false),
         "linkedEnvironmentsEnabled": saved["linkedEnvironmentsEnabled"].as_bool().unwrap_or(false),
         "addProjectBaseDirectory": saved["addProjectBaseDirectory"].as_str().unwrap_or_default().trim(),
-        "providerInstances": super::usage::client_instances(saved),
+        "ghqCloneLayout": saved["ghqCloneLayout"].as_bool().unwrap_or(false),
+        "hideTaggedThreads": saved["hideTaggedThreads"].as_bool().unwrap_or(false),
+        "hiddenThreadTags": saved["hiddenThreadTags"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).collect::<Vec<_>>(),
+        "providerInstances": instances,
+        "compactIdleThreads": idle_compaction_mode(saved) == "beforeCacheExpires",
     });
+    for key in ["defaultTheme", "defaultThemeSetAt", "defaultAppearance", "defaultAppearanceSetAt"] {
+        if let Some(value) = saved[key].as_str() {
+            settings[key] = value.into();
+        }
+    }
     crate::project_scripts::expose(saved, &mut settings);
     settings[DEFAULT_MODEL_SELECTION] = normalize_default(&saved[DEFAULT_MODEL_SELECTION]).unwrap_or_default();
     for key in WORKTREE_SETTINGS {
@@ -70,11 +134,76 @@ pub(super) fn client_settings(saved: &Value) -> Value {
             settings[key] = value.clone();
         }
     }
-    settings
+    with_defaults(saved, settings)
 }
 
 pub(super) fn settings_error(dir: &Path, operation: &str) -> Value {
-    json!({"_tag":"ServerSettingsError","operation":operation,"settingsPath":dir.join("settings.json")})
+    json!({"_tag":"ServerSettingsError","settingsPath":dir.join("settings.json"),"operation":operation})
+}
+
+pub(super) fn write_scopes(payload: &Value) -> Vec<&'static str> {
+    let patch = &payload["patch"];
+    let has_mutation = payload.get("providerInstanceMutation").is_some();
+    let (mut settings, mut providers, mut access) = (false, false, false);
+    for (key, _) in patch.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "requireConnectDeviceApproval" | "enablePreviewTunnel" => access = true,
+            "providers" | "providerInstances" | "usageLimitSources" | "textGenerators"
+            | "secretProviders" | "mcpServers" => providers = true,
+            _ => settings = true,
+        }
+    }
+    let overrides = &patch["projectSettingsOverrides"];
+    settings |= entries(&patch["secretProviders"]).any(Value::is_null);
+    providers |= entries(overrides)
+        .flat_map(|entry| entries(&entry["mcpServers"]))
+        .any(|server| server.get("transport").is_some())
+        || contains_secret_reference(patch);
+    let scripts = patch.get("defaultProjectScripts").is_some()
+        || entries(&patch["projectScriptOverrides"]).any(|entry| !entry.is_null())
+        || entries(overrides).any(|entry| entry.get("defaultProjectScripts").is_some());
+
+    let mut scopes = Vec::new();
+    if settings || (!providers && !access && !has_mutation) {
+        scopes.push("settings:write");
+    }
+    if providers {
+        scopes.push("providers:manage");
+    }
+    if access {
+        scopes.push("access:write");
+    }
+    if scripts {
+        scopes.push("orchestration:operate");
+    }
+    if has_mutation && !providers {
+        scopes.push("providers:manage");
+    }
+    scopes
+}
+
+fn entries(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_object().into_iter().flat_map(serde_json::Map::values)
+}
+
+fn contains_secret_reference(value: &Value) -> bool {
+    let provider = value["provider"].as_str().is_some_and(|provider| {
+        !provider.is_empty()
+            && provider.len() <= 64
+            && provider.as_bytes()[0].is_ascii_alphanumeric()
+            && provider.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    });
+    let reference = value["reference"].as_str().is_some_and(|reference| {
+        !reference.is_empty()
+            && reference.trim() == reference
+            && reference.encode_utf16().count() <= 1024
+            && !reference.contains(['\r', '\n'])
+    });
+    (provider && reference)
+        || entries(value).any(contains_secret_reference)
+        || value
+            .as_array()
+            .is_some_and(|items| items.iter().any(contains_secret_reference))
 }
 
 pub(super) fn edit_settings(
@@ -98,10 +227,17 @@ pub(super) fn edit_settings(
         Err(e) => Err(e),
     };
     for _ in 0..5 {
-        let before = read().map_err(|_| error())?;
-        let mut settings = crate::theme_cli::parse_settings(&before).ok_or_else(error)?;
+        let before = read().map_err(|_| settings_error(dir, "read-file"))?;
+        let mut settings = crate::theme_cli::parse_settings(&before).ok_or_else(|| {
+            let mut failure = settings_error(dir, "read-file");
+            if serde_json::from_str::<Value>(&before).is_ok_and(|value| !value.is_object()) {
+                failure["cause"] = json!({"name":"SchemaError","message":"Expected object"});
+            }
+            failure
+        })?;
         update(&mut settings)?;
-        let bytes = serde_json::to_vec_pretty(&settings).map_err(|_| error())?;
+        let mut bytes = serde_json::to_vec_pretty(&settings).map_err(|_| error())?;
+        bytes.push(b'\n');
         if read().map_err(|_| error())? != before {
             continue;
         }
@@ -145,7 +281,19 @@ pub(super) fn save_settings(
                 key if WORKTREE_SETTINGS.contains(&key) => {
                     settings[key] = normalize_worktree_setting(key, value).ok_or_else(error)?;
                 }
-                "workflowsEnabled" | "linkedEnvironmentsEnabled" if value.is_boolean() => {
+                "workflowsEnabled"
+                | "linkedEnvironmentsEnabled"
+                | "ghqCloneLayout"
+                | "hideTaggedThreads"
+                    if value.is_boolean() =>
+                {
+                    settings[key] = value.clone();
+                }
+                "hiddenThreadTags"
+                    if value
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().all(Value::is_string)) =>
+                {
                     settings[key] = value.clone();
                 }
                 "usageHistoryRetentionDays"
@@ -196,6 +344,14 @@ pub(super) fn save_settings(
         }
         if let Some(value) = patch.get("projectSettingsOverrides") {
             crate::project_scripts::patch(settings, "projectSettingsOverrides", value).ok_or_else(error)?;
+        }
+        let idle_compaction = idle_compaction_mode(settings).to_owned();
+        settings["idleCompaction"] = idle_compaction.into();
+        let saved = settings.as_object_mut().ok_or_else(error)?;
+        for key in ["ghqCloneLayout", "addProjectBaseDirectory", "hiddenThreadTags", "hideTaggedThreads"] {
+            if patch.contains_key(key) && saved.get(key) == defaults().get(key) {
+                saved.shift_remove(key);
+            }
         }
         Ok(())
     })

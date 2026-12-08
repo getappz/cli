@@ -506,7 +506,11 @@ try {
     await fake(NodePath.join(managed, "versions", release, cli), "bin");
     await NodeFSP.writeFile(
       NodePath.join(managed, "versions", release, ".install-complete.json"),
-      JSON.stringify({ releaseId: release, version: "1.5.22", executable: { name: cli, bytes: 3 } }),
+      JSON.stringify({
+        releaseId: release,
+        version: "1.5.22",
+        executable: { name: cli, bytes: 3 },
+      }),
     );
     await NodeFSP.writeFile(
       NodePath.join(managed, "active.json"),
@@ -526,7 +530,9 @@ try {
       // Gemini Enterprise without its project is a settings error.
       agNoProject: enabled({ binaryPath: agy, authMethod: "oauth-business" }),
       agNotCli: enabled({ binaryPath: other }),
-      agMissing: enabled({ binaryPath: NodePath.join(base, "status", `absent${executableSuffix}`) }),
+      agMissing: enabled({
+        binaryPath: NodePath.join(base, "status", `absent${executableSuffix}`),
+      }),
       agDisabled: { driver: "antigravity", enabled: false },
       // Antigravity is off unless enabled.
       agDefaultOff: { driver: "antigravity" },
@@ -1164,31 +1170,31 @@ try {
                   usageLimits: _usageLimits,
                   ...entry
                 }) => entry
-            : ({
-                instanceId,
-                enabled,
-                installed,
-                version,
-                status,
-                auth,
-                message,
-                models,
-                skills,
-                slashCommands,
-                updateRequiredModels,
-              }) => ({
-                updateRequiredModels,
-                instanceId,
-                enabled,
-                installed,
-                version,
-                status,
-                auth,
-                message,
-                models,
-                skills,
-                slashCommands,
-              }),
+              : ({
+                  instanceId,
+                  enabled,
+                  installed,
+                  version,
+                  status,
+                  auth,
+                  message,
+                  models,
+                  skills,
+                  slashCommands,
+                  updateRequiredModels,
+                }) => ({
+                  updateRequiredModels,
+                  instanceId,
+                  enabled,
+                  installed,
+                  version,
+                  status,
+                  auth,
+                  message,
+                  models,
+                  skills,
+                  slashCommands,
+                }),
         )
         .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
     const providers = statuses(config.value.providers);
@@ -1217,7 +1223,11 @@ try {
       NodeAssert.default.equal(byId.fxDefaultOff.status, "disabled");
     } else if (antigravityScenario) {
       // Found but not run: the account is not checked until a turn's session.
-      NodeAssert.default.equal(byId.antigravity.status, "warning", JSON.stringify(byId.antigravity));
+      NodeAssert.default.equal(
+        byId.antigravity.status,
+        "warning",
+        JSON.stringify(byId.antigravity),
+      );
       NodeAssert.default.equal(
         byId.antigravity.message,
         "Antigravity is installed. Google account access is not checked yet.",
@@ -1319,8 +1329,8 @@ try {
                 : antigravityScenario
                   ? "antigravity"
                   : endpointScenario
-                  ? "claudeAgent"
-                  : "codex") &&
+                    ? "claudeAgent"
+                    : "codex") &&
           // Antigravity is not ready before a session: probed is enough.
           (provider.status === "ready" ||
             (antigravityScenario && provider.message?.startsWith("Antigravity is installed"))),
@@ -1339,15 +1349,15 @@ try {
       : antigravityScenario
         ? ["antigravity", []]
         : fxScenario
-        ? [
-            "fx",
-            [
-              "version",
-              ...["-", "gateway", "codex", "grok", "local"].map((backend) => `status-${backend}`),
-              ...["gateway", "codex"].map((backend) => `models-${backend}`),
-            ],
-          ]
-        : ["claudeAgent", ["version", "initialize"]];
+          ? [
+              "fx",
+              [
+                "version",
+                ...["-", "gateway", "codex", "grok", "local"].map((backend) => `status-${backend}`),
+                ...["gateway", "codex"].map((backend) => `models-${backend}`),
+              ],
+            ]
+          : ["claudeAgent", ["version", "initialize"]];
     for (const mode of modes) {
       const text = await NodeFSP.readFile(
         NodePath.join(base, "status", `${spawned}.${mode}`),

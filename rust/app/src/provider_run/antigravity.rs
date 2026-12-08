@@ -1053,22 +1053,14 @@ mod tests {
 
     #[test]
     fn turns_prepare_the_profile_open_a_session_and_report_it_to_the_status() {
-        use super::super::{Provider, run};
+        use super::super::{Provider, run_exec};
         if antigravity_command_candidates("node").is_empty() {
             eprintln!("skipped: the browser preflight needs node on PATH");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let agy = dir.path().join(if cfg!(windows) { "agy.exe" } else { "agy" });
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
-        let status = Command::new("rustc")
-            .args(["--edition", "2024"])
-            .arg(fixture)
-            .arg("-o")
-            .arg(&agy)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        super::super::compiler::copy_fixture("provider", &agy);
         let state = dir.path().join("t3").join("userdata");
         let config = json!({"binaryPath":agy});
         let mut turn = Turn {
@@ -1100,10 +1092,10 @@ mod tests {
             log
         };
         let mut events = Vec::new();
-        let result = run(&turn, || true, |event| {
+        let result = run_exec(&turn, || true, |event| {
             events.push(match event {
                 Event::Started(session) => json!({"started":session}),
-                Event::AssistantText(text) => json!({"text":text}),
+                Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),
                 Event::Item(item) => {
                     json!({"item":item["type"],"status":item["status"],"command":item["command"]})
                 }
@@ -1170,7 +1162,7 @@ mod tests {
         turn.resume = Some("ag-session".into());
         turn.runtime_mode = "full-access".into();
         turn.model = Some(ANTIGRAVITY_DEFAULT_MODEL.into());
-        run(&turn, || true, |_| Ok(())).unwrap();
+        run_exec(&turn, || true, |_| Ok(())).unwrap();
         let second = log();
         assert!(second.contains(r#""method":"session/resume""#), "{second}");
         assert!(!second.contains(r#""configId":"model""#), "{second}");
@@ -1179,14 +1171,14 @@ mod tests {
         // A model the account does not list fails the turn before the prompt.
         turn.model = Some("gemini-z".into());
         assert_eq!(
-            run(&turn, || true, |_| Ok(())).err().unwrap(),
+            run_exec(&turn, || true, |_| Ok(())).err().unwrap(),
             "Antigravity model 'gemini-z' is unavailable for this Google account. Select an available model."
         );
         log();
         // A runtime older than open model access is refused at the handshake.
         turn.model = None;
         std::fs::write(dir.path().join("agy-version"), "1.5.0").unwrap();
-        let refused = run(&turn, || true, |_| Ok(())).err().unwrap();
+        let refused = run_exec(&turn, || true, |_| Ok(())).err().unwrap();
         assert!(
             refused.starts_with("Antigravity 1.5.0 only serves allowlisted editors"),
             "{refused}"
@@ -1195,7 +1187,7 @@ mod tests {
         std::fs::remove_file(dir.path().join("agy-version")).unwrap();
         // A sign-in link ends the turn and signs the account out.
         std::fs::write(dir.path().join("agy-signed-out"), "").unwrap();
-        assert_eq!(run(&turn, || true, |_| Ok(())).err().unwrap(), SIGN_IN_REQUIRED);
+        assert_eq!(run_exec(&turn, || true, |_| Ok(())).err().unwrap(), SIGN_IN_REQUIRED);
         let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(

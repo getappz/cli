@@ -12,16 +12,29 @@ pub(super) fn git(cwd: &Path) -> Command {
 }
 
 fn run(command: &mut Command) -> Result<Vec<u8>> {
+    run_allowing(command, &[])
+}
+
+/// Runs Git, also accepting the exit codes in `allowed` (such as `add --ignore-errors`'s 1).
+fn run_allowing(command: &mut Command, allowed: &[i32]) -> Result<Vec<u8>> {
     let output = command.output()?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Git checkpoint operation failed: {}",
-            detail.trim().chars().take(500).collect::<String>()
-        )
-        .into());
+    if !output.status.success() && !output.status.code().is_some_and(|code| allowed.contains(&code)) {
+        let detail = failure_detail(&String::from_utf8_lossy(&output.stderr));
+        return Err(format!("Git checkpoint operation failed: {detail}").into());
     }
     Ok(output.stdout)
+}
+
+/// Git's errors without its warnings and hints, which can fill the whole message (one line ending
+/// warning per file) and hide the error.
+fn failure_detail(stderr: &str) -> String {
+    let errors = stderr
+        .lines()
+        .filter(|line| !line.starts_with("warning:") && !line.starts_with("hint:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let detail = if errors.trim().is_empty() { stderr } else { &errors };
+    detail.trim().chars().take(500).collect()
 }
 
 pub(super) fn root(cwd: &Path) -> Result<Option<PathBuf>> {
@@ -48,9 +61,59 @@ fn snapshot(root: &Path) -> Result<String> {
         command.env("GIT_INDEX_FILE", &index);
         command
     };
-    run(private_git().args(["-c", "core.splitIndex=false", "add", "-A", "--", "."]))?;
+    let stage = |exclusions: &[String], ignore_errors: bool| {
+        let mut command = private_git();
+        // safecrlf=true refuses LF files under CRLF conversion; capture them as Git's default does.
+        command.args(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
+        if cfg!(windows) {
+            command.args(["-c", "core.longpaths=true"]);
+        }
+        command.arg("add");
+        // Unreadable files keep their indexed version and unreadable new files are left out.
+        if ignore_errors {
+            command.arg("--ignore-errors");
+        }
+        command.args(["-A", "--", "."]).args(exclusions);
+        run_allowing(&mut command, if ignore_errors { &[1] } else { &[] })
+    };
+    if let Err(error) = stage(&[], false) {
+        // Git cannot stage a nested repository with no commit; like Node, leave those out.
+        let exclusions = uncommitted_nested_repositories(root, &private_git).ok_or(error)?;
+        stage(&exclusions, true)?;
+    }
     let tree = String::from_utf8(run(private_git().arg("write-tree"))?)?;
     Ok(tree.trim().to_owned())
+}
+
+/// Exclusion pathspecs for untracked folders that are repositories without a commit, or None when
+/// there are too many candidates to check (Node's limit), so the original error stands.
+fn uncommitted_nested_repositories(
+    root: &Path,
+    private_git: &dyn Fn() -> Command,
+) -> Option<Vec<String>> {
+    const MAX_CANDIDATES: usize = 64;
+    let untracked = run(private_git().args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])).ok()?;
+    let untracked = String::from_utf8_lossy(&untracked);
+    let candidates: Vec<&str> = untracked.split('\0').filter(|entry| entry.ends_with('/')).collect();
+    if candidates.len() > MAX_CANDIDATES {
+        return None;
+    }
+    Some(
+        candidates
+            .into_iter()
+            .filter(|entry| {
+                let nested = root.join(entry);
+                nested.join(".git").exists()
+                    && !git(&nested)
+                        .args(["rev-parse", "--verify", "HEAD"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|status| status.success())
+            })
+            .map(|entry| format!(":(exclude,literal){entry}"))
+            .collect(),
+    )
 }
 
 fn retain(root: &Path, name: &str, tree: &str) -> Result<()> {
@@ -416,5 +479,27 @@ mod tests {
         assert!(!path.join("added").exists());
         assert_eq!(fs::read_to_string(path.join("ignored")).unwrap(), "keep\n");
         assert_eq!(run(git(path).args(["ls-files", "--stage"])).unwrap(), index);
+    }
+
+    /// As in Node, a clone with no commit yet is left out of the checkpoint instead of failing it.
+    #[test]
+    fn snapshots_a_workspace_holding_an_uncommitted_nested_repository() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        run(git(path).arg("init")).unwrap();
+        run(git(path).args(["config", "core.autocrlf", "true"])).unwrap();
+        fs::write(path.join("marker"), "lf\n").unwrap();
+        fs::create_dir(path.join("empty-clone")).unwrap();
+        run(git(&path.join("empty-clone")).arg("init")).unwrap();
+        let tree = snapshot(path).unwrap();
+        let files = run(git(path).args(["ls-tree", "--name-only", &tree])).unwrap();
+        assert_eq!(String::from_utf8(files).unwrap(), "marker\n");
+    }
+
+    #[test]
+    fn failure_detail_keeps_the_error_past_git_warnings() {
+        let noise = "warning: in the working copy of 'a', CRLF will be replaced by LF\n".repeat(20);
+        let detail = failure_detail(&format!("{noise}hint: x\nerror: 'child/' does not have a commit checked out\nfatal: adding files failed\n"));
+        assert_eq!(detail, "error: 'child/' does not have a commit checked out\nfatal: adding files failed");
     }
 }

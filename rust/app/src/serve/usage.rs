@@ -10,6 +10,7 @@ use chrono::{DateTime, NaiveDate, SecondsFormat};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
+mod cache;
 mod consent;
 mod limits;
 mod muse;
@@ -565,6 +566,7 @@ pub(super) fn summary(dir: &Path, input: &Value) -> Result<Value, Value> {
         }
         let mut scans = discovered.into_iter().map(|root| {
             let scan = transcripts::scan(
+                dir,
                 provider,
                 &root,
                 window.scan_since.max(retained_since),
@@ -618,6 +620,7 @@ pub(super) fn summary(dir: &Path, input: &Value) -> Result<Value, Value> {
             }));
         }
     }
+    cache::save(dir);
     sources.extend(pending);
     let mut result = json!({
         "contractVersion":6,"readAt":iso(now()),"timeZone":window.time_zone,"sinceDay":window.since,"untilDay":window.until,

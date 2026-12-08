@@ -43,6 +43,7 @@ percent-encoding = "2"
 regex = "1"
 rusqlite = { version = "0.42", features = ["bundled", "backup", "serde_json"] }
 iana-time-zone = "0.1"
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"

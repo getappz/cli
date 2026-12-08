@@ -2172,6 +2172,7 @@ dependencies = [
  "iana-time-zone",
  "icu_collator",
  "libc",
+ "memchr",
  "percent-encoding",
  "qrcodegen",
  "regex",

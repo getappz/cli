@@ -7,6 +7,8 @@
 mod claude;
 mod codex;
 mod codex_models;
+mod fx;
+mod kiro;
 mod semver;
 
 use crate::provider_run::Provider;
@@ -25,12 +27,20 @@ use std::{
 
 pub(crate) use claude::{Status as ClaudeStatus, supports as claude_supports};
 pub(crate) use codex::Status;
+pub(crate) use kiro::{
+    RUNTIME_MODES as KIRO_RUNTIME_MODES, Status as KiroStatus, acp_command as kiro_acp_command,
+    slash_commands as kiro_slash_commands,
+};
+pub(crate) use fx::{Status as FxStatus, default_choice as fx_default_choice};
+use claude::{cli_version, drain};
 
 /// What a probe found.
 #[derive(Clone)]
 enum Probed {
     Codex(Status),
     Claude(ClaudeStatus),
+    Kiro(KiroStatus),
+    Fx(FxStatus),
 }
 
 type Key = (PathBuf, String);
@@ -76,6 +86,86 @@ pub(super) fn probe_timeout_ms(default: u64, raw: Option<&str>) -> u64 {
         .map_or(default, |n| n as u64)
 }
 
+/// How a probe's command ended.
+enum Ran {
+    /// The binary is not there.
+    Missing,
+    /// It could not be started or watched.
+    Failed,
+    TimedOut,
+    Exited {
+        code: i32,
+        stdout: String,
+        stderr: String,
+    },
+}
+
+/// Runs `binary args` without input or mise downloads (`providerProbeEnvironment`) until
+/// `timeout`, in the server's working directory.
+fn run_cli(binary: &str, args: &[&str], timeout: Duration) -> Ran {
+    run_cli_in(binary, args, timeout, None, &[("MISE_OFFLINE", "1")])
+}
+
+/// [`run_cli`] in `cwd` with `env` added to the server's environment.
+fn run_cli_in(
+    binary: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+) -> Ran {
+    use std::{
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let Ok(path) = crate::provider_run::binary(Path::new(binary)) else {
+        return Ran::Missing;
+    };
+    let mut command = Command::new(path);
+    command
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let mut tree = match crate::provider_run::Tree::new(&mut command) {
+        Ok(tree) => tree,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ran::Missing,
+        Err(_) => return Ran::Failed,
+    };
+    let (Some(stdout), Some(stderr)) = (
+        tree.child_mut().stdout.take(),
+        tree.child_mut().stderr.take(),
+    ) else {
+        return Ran::Failed;
+    };
+    let (stdout, stderr) = (drain(stdout), drain(stderr));
+    let deadline = Instant::now() + timeout;
+    loop {
+        match tree.try_wait() {
+            Ok(Some(status)) => {
+                let grace = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(250));
+                let read = |pipe: &std::sync::mpsc::Receiver<String>| {
+                    pipe.recv_timeout(grace).unwrap_or_default()
+                };
+                return Ran::Exited {
+                    code: status.code().unwrap_or(-1),
+                    stdout: read(&stdout),
+                    stderr: read(&stderr),
+                };
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => return Ran::TimedOut,
+            Err(_) => return Ran::Failed,
+        }
+    }
+}
+
 /// Probes the enabled instances, or only `selected`, and waits for every answer. A disabled
 /// instance is never probed: its pending entry already says so.
 pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
@@ -89,10 +179,7 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                 let span = crate::observability::Span::start(
                     "refreshInstance",
                     crate::observability::Kind::Internal,
-                    serde_json::json!({"provider.instanceId": instance.id, "provider.driver": match instance.provider {
-                        Provider::Codex => "codex",
-                        Provider::Claude => "claudeAgent",
-                    }}),
+                    serde_json::json!({"provider.instanceId": instance.id, "provider.driver": instance.provider.driver()}),
                     None,
                 );
                 let checked_at =
@@ -100,6 +187,8 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                 let status = match instance.provider {
                     Provider::Codex => Probed::Codex(codex::probe(&instance.binary)),
                     Provider::Claude => Probed::Claude(claude::probe(dir, &instance.binary)),
+                    Provider::Kiro => Probed::Kiro(kiro::probe(&instance.binary)),
+                    Provider::Fx => Probed::Fx(fx::probe(&instance.binary)),
                 };
                 STATUSES
                     .lock()
@@ -170,6 +259,22 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                     entry.insert("slashCommands".into(), commands);
                 }
                 set_update_required(entry, required);
+            }
+            (Some("kiro"), Probed::Kiro(status)) => {
+                let models = status.models(&crate::provider_jobs::custom_models(dir, id));
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, status.fields(true, checked_at));
+                entry.insert("models".into(), models.into());
+            }
+            (Some("fx"), Probed::Fx(status)) => {
+                let models = status.models(&crate::provider_jobs::custom_models(dir, id));
+                let Some(entry) = provider.as_object_mut() else {
+                    continue;
+                };
+                apply(entry, status.fields(true, checked_at));
+                entry.insert("models".into(), models.into());
             }
             _ => {}
         }

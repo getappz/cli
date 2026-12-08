@@ -12,7 +12,7 @@ pub(crate) enum Tier {
 }
 
 impl Tier {
-    pub(crate) fn selection(self, provider: Provider, instance: &str) -> Value {
+    pub(crate) fn selection(self, provider: Provider, instance: &str) -> Option<Value> {
         let (model, effort) = match (provider, self) {
             (Provider::Codex, Self::Fast) => ("gpt-6-luna", "low"),
             (Provider::Codex, Self::Balanced) => ("gpt-6.1-sol", "medium"),
@@ -20,12 +20,14 @@ impl Tier {
             (Provider::Claude, Self::Fast) => ("haiku", "low"),
             (Provider::Claude, Self::Balanced) => ("sonnet", "medium"),
             (Provider::Claude, Self::Deep) => ("opus", "high"),
+            (Provider::Kiro | Provider::Fx, _) => return None,
         };
         let option = match provider {
             Provider::Codex => "reasoningEffort",
             Provider::Claude => "effort",
+            Provider::Kiro | Provider::Fx => return None,
         };
-        json!({"instanceId":instance,"model":model,"options":[{"id":option,"value":effort}]})
+        Some(json!({"instanceId":instance,"model":model,"options":[{"id":option,"value":effort}]}))
     }
 }
 
@@ -205,11 +207,13 @@ mod tests {
                 (Provider::Codex, codex, "reasoningEffort"),
                 (Provider::Claude, claude, "effort"),
             ] {
-                let selection = tier.selection(provider, "configured-instance");
+                let selection = tier.selection(provider, "configured-instance").unwrap();
                 assert_eq!(selection["instanceId"], "configured-instance");
                 assert_eq!(selection["model"], model);
                 assert_eq!(selection["options"], json!([{"id":option,"value":effort}]));
             }
+            assert!(tier.selection(Provider::Kiro, "kiro").is_none());
+            assert!(tier.selection(Provider::Fx, "fx").is_none());
         }
     }
 

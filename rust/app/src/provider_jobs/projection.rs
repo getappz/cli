@@ -113,7 +113,7 @@ pub(super) fn select_model(tx: &Transaction, tid: &str, selection: &Value, provi
     payload["modelSelection"] = selection.clone();
     payload["providerInstanceId"] = instance.into();
     payload["updatedAt"] = at.into();
-    let driver = if provider == Provider::Codex { "codex" } else { "claudeAgent" };
+    let driver = provider.driver();
     tx.execute("UPDATE orchestration_v2_projection_threads SET provider_instance_id=?2,default_provider=?3,
          payload_json=?4,updated_at=?5 WHERE thread_id=?1", params![tid,instance,driver,payload.to_string(),at])?;
     event(tx, tid, None, if old == instance { "thread.model-selection-updated" } else { "thread.provider-switched" }, &payload, at)

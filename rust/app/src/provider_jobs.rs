@@ -31,7 +31,10 @@ mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
-pub(crate) use catalog::{ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, instances};
+pub(crate) use catalog::{
+    ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models, instances,
+    with_custom_models,
+};
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -73,8 +76,14 @@ fn settings(dir: &Path) -> Result<Value> {
 fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
     resolve(settings, instance, false)
 }
-fn disabled(item: &Value) -> bool {
-    item["enabled"] == false || item["config"]["enabled"] == false
+/// Whether an instance is off: the instance's own `enabled`, else its config's, else the
+/// driver's default (Kiro and fx are opt-in).
+fn disabled(item: &Value, provider: Provider) -> bool {
+    let enabled = item["enabled"].as_bool().or_else(|| item["config"]["enabled"].as_bool());
+    match provider {
+        Provider::Kiro | Provider::Fx => enabled != Some(true),
+        _ => item["enabled"] == false || item["config"]["enabled"] == false,
+    }
 }
 /// `driver`, or with `listed_if_disabled` the executable of a disabled instance too.
 fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result<(Provider, PathBuf)> {
@@ -83,9 +92,11 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
     let (provider, default) = match kind {
         "codex" => (Provider::Codex, "codex"),
         "claudeAgent" => (Provider::Claude, "claude"),
+        "kiro" => (Provider::Kiro, "kiro-cli"),
+        "fx" => (Provider::Fx, "fx"),
         _ => return Err("This provider driver has no standalone execution adapter".into()),
     };
-    if (!listed_if_disabled && disabled(item)) || item.get("environment").is_some() {
+    if (!listed_if_disabled && disabled(item, provider)) || item.get("environment").is_some() {
         return Err("Provider disabled or uses an unsupported environment override".into());
     }
     let cfg = &item["config"];
@@ -785,7 +796,9 @@ fn prepare_submission(
         if args["modelSelection"].is_null() && !args["routingTier"].is_null() {
             let tier: Tier = serde_json::from_value(args["routingTier"].clone())
                 .map_err(|_| "Invalid routing tier")?;
-            sel = tier.selection(provider, instance);
+            if let Some(routed) = tier.selection(provider, instance) {
+                sel = routed;
+            }
         }
         if !valid_launch_model(&sel) || model_options(&sel).is_err() {
             return Err("Invalid or unsupported model selection".into());
@@ -810,8 +823,7 @@ fn prepare_submission(
             sel = fallback;
             provider = fallback_provider;
         }
-        let driver = if provider == Provider::Codex { "codex" } else { "claudeAgent" };
-        (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), driver)
+        (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
     } else {
         let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         if rank(&mode)? > rank(ceiling)? {
@@ -839,11 +851,7 @@ fn prepare_submission(
             None,
             selection,
             mode,
-            if provider == Provider::Codex {
-                "codex"
-            } else {
-                "claudeAgent"
-            },
+            provider.driver(),
         )
     };
     let mut active = false;

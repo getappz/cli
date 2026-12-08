@@ -20,7 +20,7 @@ fn native_ref(driver: &str, id: Option<&str>, strength: &str) -> Value {
 
 /// Opens the attempt and provider turn once the provider names its session.
 pub(super) fn start(tx: &Transaction, rid: &str, provider: Provider, instance: &str, session: &str, at: &str) -> Result<Native> {
-    let driver = if provider == Provider::Codex { "codex" } else { "claudeAgent" };
+    let driver = provider.driver();
     let (tid, ordinal, raw): (String, i64, String) = tx.query_row(
         "SELECT thread_id,ordinal,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
         [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;

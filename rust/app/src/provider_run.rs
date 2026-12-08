@@ -8,8 +8,11 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub(crate) mod acp;
 mod claude_input;
 mod codex_fork;
+mod fx;
+mod kiro;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_limits, fork_codex, rewind_codex, run_initialized};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 #[cfg(windows)]
@@ -21,6 +24,28 @@ mod unix;
 pub(crate) enum Provider {
     Codex,
     Claude,
+    /// Kiro's `kiro-cli acp`, an ACP agent.
+    Kiro,
+    /// fx's `fx acp`, an ACP agent.
+    Fx,
+}
+
+impl Provider {
+    /// Node's driver kind.
+    pub(crate) fn driver(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claudeAgent",
+            Self::Kiro => "kiro",
+            Self::Fx => "fx",
+        }
+    }
+
+    pub(crate) fn from_driver(driver: &str) -> Option<Self> {
+        [Self::Codex, Self::Claude, Self::Kiro, Self::Fx]
+            .into_iter()
+            .find(|provider| provider.driver() == driver)
+    }
 }
 pub(crate) struct Turn {
     pub provider: Provider,
@@ -154,6 +179,7 @@ impl Turn {
         }
         let mut image_dir = None;
         match self.provider {
+            Provider::Kiro | Provider::Fx => return Err("ACP turns run through their own client".into()),
             Provider::Codex => {
                 let sandbox = match self.runtime_mode.as_str() {
                     "approval-required" => "read-only",
@@ -480,6 +506,7 @@ pub(crate) fn run(
     let (name, driver) = match turn.provider {
         Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
         Provider::Claude => ("ClaudeAdapterV2.startTurn", "claudeAgent"),
+        Provider::Kiro | Provider::Fx => ("AcpAdapterV2.startTurn", turn.provider.driver()),
     };
     let span = Span::start(
         name,
@@ -506,6 +533,11 @@ fn run_turn(
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
+    }
+    match turn.provider {
+        Provider::Kiro => return kiro::run(turn, active, emit),
+        Provider::Fx => return fx::run(turn, active, emit),
+        Provider::Codex | Provider::Claude => {}
     }
     let (mut cmd, _image_dir) = turn.command()?;
     let input = if turn.provider == Provider::Claude && !turn.images.is_empty() {
@@ -633,6 +665,7 @@ fn run_turn(
     }
     let session_id = state.session.ok_or("Missing native session id")?;
     let cursor = match turn.provider {
+        Provider::Kiro | Provider::Fx => None,
         Provider::Claude => state.cursor,
         Provider::Codex => started_at.zip(epoch_seconds()).zip(state.messages.last())
             .and_then(|((started, finished), reply)| {
@@ -700,6 +733,221 @@ mod tests {
             state.record(Provider::Claude, row, &mut |_| Ok(())).unwrap();
         }
         assert_eq!(state.cursor.as_deref(), Some(cursor));
+    }
+
+    #[test]
+    fn kiro_turns_open_a_session_set_its_options_and_answer_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir
+            .path()
+            .join(if cfg!(windows) { "kiro.exe" } else { "kiro" });
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
+        let status = Command::new("rustc")
+            .args(["--edition", "2024"])
+            .arg(fixture)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut turn = Turn {
+            provider: Provider::Kiro,
+            executable: exe,
+            cwd: dir.path().to_owned(),
+            model: Some("fixture-model".into()),
+            effort: None,
+            service_tier: None,
+            runtime_mode: "full-access".into(),
+            prompt: "fixture first".into(),
+            resume: None,
+            fork_session: false,
+            delivery_scope: None,
+            skill_state_dir: None,
+            resume_cursor: None,
+            images: Vec::new(),
+            preview: None,
+        };
+        let mut events = Vec::new();
+        let result = run(
+            &turn,
+            || true,
+            |event| {
+                events.push(match event {
+                    Event::Started(session) => serde_json::json!({"started":session}),
+                    Event::AssistantText(text) => serde_json::json!({"text":text}),
+                    Event::Item(item) => {
+                        serde_json::json!({"item":item["type"],"status":item["status"]})
+                    }
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (result.session_id.as_str(), result.text.as_str()),
+            ("kiro-session", "Kiro done")
+        );
+        assert_eq!(
+            events,
+            [
+                serde_json::json!({"started":"kiro-session"}),
+                serde_json::json!({"item":"reasoning","status":"completed"}),
+                serde_json::json!({"text":"Kiro response"}),
+                serde_json::json!({"item":"command_execution","status":"in_progress"}),
+                serde_json::json!({"item":"command_execution","status":"completed"}),
+                serde_json::json!({"text":"Kiro done"}),
+            ]
+        );
+        let log = fs::read_to_string(dir.path().join("acp-log")).unwrap();
+        assert!(
+            log.starts_with(
+                "args acp --agent-engine=v3 --auth-method=cli
+"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains(r#""configId":"model","value":"fixture-model""#),
+            "{log}"
+        );
+        assert!(
+            log.contains(r#""configId":"autopilot","value":"on""#),
+            "{log}"
+        );
+        assert!(log.contains(r#""optionId":"yes""#), "{log}");
+        assert!(
+            log.contains(r#""hooks":{"enabled":true,"v2":true}"#),
+            "{log}"
+        );
+        // A resumed turn loads the session; Approval required refuses the permission request.
+        turn.resume = Some("kiro-session".into());
+        turn.runtime_mode = "approval-required".into();
+        turn.model = None;
+        run(&turn, || true, |_| Ok(())).unwrap();
+        let log = fs::read_to_string(dir.path().join("acp-log")).unwrap();
+        assert!(log.contains(r#""method":"session/load""#), "{log}");
+        assert!(log.contains(r#""optionId":"no""#), "{log}");
+        // A stopped turn ends with its agent.
+        let error = run(&turn, || false, |_| Ok(())).err().unwrap();
+        assert_eq!(error, "Provider turn canceled");
+    }
+
+    #[test]
+    fn fx_turns_open_a_session_set_its_options_and_answer_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(if cfg!(windows) { "fx.exe" } else { "fx" });
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider.rs");
+        let status = Command::new("rustc")
+            .args(["--edition", "2024"])
+            .arg(fixture)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut turn = Turn {
+            provider: Provider::Fx,
+            executable: exe,
+            cwd: dir.path().to_owned(),
+            model: Some("codex:cx-model".into()),
+            effort: Some("high".into()),
+            service_tier: None,
+            runtime_mode: "full-access".into(),
+            prompt: "fixture first".into(),
+            resume: None,
+            fork_session: false,
+            delivery_scope: None,
+            skill_state_dir: None,
+            resume_cursor: None,
+            images: Vec::new(),
+            preview: None,
+        };
+        let log = || {
+            let log = fs::read_to_string(dir.path().join("acp-log")).unwrap();
+            fs::remove_file(dir.path().join("acp-log")).unwrap();
+            log
+        };
+        let mut events = Vec::new();
+        let result = run(
+            &turn,
+            || true,
+            |event| {
+                events.push(match event {
+                    Event::Started(session) => serde_json::json!({"started":session}),
+                    Event::AssistantText(text) => serde_json::json!({"text":text}),
+                    Event::Item(item) => {
+                        serde_json::json!({"item":item["type"],"status":item["status"]})
+                    }
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (result.session_id.as_str(), result.text.as_str()),
+            ("fx-session", "fx done")
+        );
+        // What fx replays is no part of the turn.
+        assert_eq!(
+            events,
+            [
+                serde_json::json!({"started":"fx-session"}),
+                serde_json::json!({"text":"fx response"}),
+                serde_json::json!({"item":"command_execution","status":"in_progress"}),
+                serde_json::json!({"item":"command_execution","status":"completed"}),
+                serde_json::json!({"text":"fx done"}),
+            ]
+        );
+        let first = log();
+        // fx loads the user's MCP servers when asked, and starts on the backend the model names.
+        assert!(first.contains(r#""_meta":{"fx":{"profileMcpServers":true}}"#), "{first}");
+        let at = |needle: &str| first.find(needle).unwrap_or_else(|| panic!("{needle} in {first}"));
+        assert!(
+            at(r#""configId":"provider","value":"codex""#) < at(r#""configId":"model","value":"cx-model""#)
+                && at(r#""configId":"model","value":"cx-model""#)
+                    < at(r#""configId":"effort","value":"high""#)
+                && at(r#""configId":"effort","value":"high""#)
+                    < at(r#""configId":"mode","value":"full-access""#),
+            "{first}"
+        );
+        assert!(first.contains(r#""optionId":"yes""#), "{first}");
+        // A resumed turn loads the session; Supervised asks about commands, which are refused, and
+        // writes the mode fx already reports. A thread without an effort starts at medium.
+        turn.resume = Some("fx-session".into());
+        turn.runtime_mode = "approval-required".into();
+        turn.model = Some("gateway:gw-model".into());
+        turn.effort = None;
+        run(&turn, || true, |_| Ok(())).unwrap();
+        let second = log();
+        assert!(second.contains(r#""method":"session/load""#), "{second}");
+        assert!(second.contains(r#""configId":"effort","value":"medium""#), "{second}");
+        assert!(second.contains(r#""configId":"mode","value":"ask""#), "{second}");
+        assert!(!second.contains(r#""configId":"model""#), "{second}");
+        assert!(second.contains(r#""optionId":"no""#), "{second}");
+        // Auto runs the mode fx 0.0.13 calls `code`, and asks about everything.
+        turn.runtime_mode = "auto".into();
+        run(&turn, || true, |_| Ok(())).unwrap();
+        let third = log();
+        assert!(third.contains(r#""configId":"mode","value":"code""#), "{third}");
+        assert!(third.contains(r#""optionId":"no""#), "{third}");
+        // A stopped turn cancels its prompt and waits for fx to answer it.
+        turn.prompt = "fixture hold".into();
+        let stopped = std::cell::Cell::new(false);
+        let error = run(
+            &turn,
+            || !stopped.get(),
+            |event| {
+                if matches!(event, Event::Item(_)) {
+                    stopped.set(true);
+                }
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, "Provider turn canceled");
+        let last = log();
+        assert!(last.contains(r#""method":"session/cancel""#), "{last}");
     }
 
     #[test]

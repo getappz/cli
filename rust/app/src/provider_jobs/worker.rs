@@ -365,10 +365,13 @@ fn execute(
         executable,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),
-        effort: super::model_option(&selection, match provider {
-            Provider::Codex => "reasoningEffort",
-            Provider::Claude => "effort",
-        }).map(str::to_owned),
+        effort: match provider {
+            Provider::Codex => super::model_option(&selection, "reasoningEffort"),
+            Provider::Claude => super::model_option(&selection, "effort"),
+            Provider::Fx => super::model_option(&selection, "effort"),
+            // Not ported: Kiro's reasoning effort.
+            Provider::Kiro => None,
+        }.map(str::to_owned),
         service_tier: (provider == Provider::Codex)
             .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
         runtime_mode: if compact { "approval-required".into() } else { mode },
@@ -424,6 +427,9 @@ fn execute(
                         Some(source.session)
                     }
                 }
+                // Not ported: native forks over ACP (`session/fork` at a prompt); the fork hands
+                // over the transcript instead.
+                Provider::Kiro | Provider::Fx => None,
             };
         }
         if turn.resume.is_some() {
@@ -506,10 +512,7 @@ fn execute(
         if !switching && resume.as_deref() == Some(result.session_id.as_str()) {
             return Err("Provider returned the existing session during a portable handoff".into());
         }
-        let driver = match provider {
-            Provider::Codex => "codex",
-            Provider::Claude => "claudeAgent",
-        };
+        let driver = provider.driver();
         return Ok(Execution {
             result,
             replacement: Some(Replacement {
@@ -670,7 +673,7 @@ fn end(
         checkpoint::record_boundary(tx, rid, result)?;
         if let Some(replacement) = &execution.replacement {
             let instance = replacement.selection["instanceId"].as_str().ok_or("Missing provider instance")?;
-            let provider = if replacement.driver == "codex" { Provider::Codex } else { Provider::Claude };
+            let provider = Provider::from_driver(replacement.driver).ok_or("Unknown provider driver")?;
             projection::select_model(tx, &tid, &replacement.selection, provider, &at)?;
             save_owner(tx, &tid, instance)?;
             if replacement.compacted {

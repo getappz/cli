@@ -30,6 +30,8 @@ const scenarios = [
   "provider-status",
   "provider-status-endpoint",
   "trace-format",
+  "provider-status-kiro",
+  "provider-status-fx",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -55,6 +57,18 @@ if (![...scenarios, "limits", "providers"].includes(scenario)) process.exit(2);
 // through a proxy named in Claude's settings.
 const statusScenario = scenario.startsWith("provider-status");
 const endpointScenario = scenario === "provider-status-endpoint";
+// The Kiro one probes only Kiro instances, each a fake `kiro-cli`.
+const kiroScenario = scenario === "provider-status-kiro";
+// And the fx one only fx instances, each a fake `fx`.
+const fxScenario = scenario === "provider-status-fx";
+// The drivers a status scenario compares.
+const statusDrivers = kiroScenario
+  ? ["kiro"]
+  : fxScenario
+    ? ["fx"]
+    : endpointScenario
+      ? ["claudeAgent"]
+      : ["codex", "claudeAgent"];
 
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-parity-"));
@@ -241,7 +255,231 @@ try {
     });
     instances.codex.config.binaryPath = fake;
   }
-  if (statusScenario) {
+  if (kiroScenario) {
+    // One fake kiro-cli per instance: a copy of the fixture beside the table of answers it reads.
+    const fixture = NodePath.join(base, `status-kiro-fixture${executableSuffix}`);
+    const source = NodeURL.fileURLToPath(new URL("./fixtures/status_kiro.rs", import.meta.url));
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", fixture, source], {
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    const table = (...lines) => lines.map((line) => `${line}${NL}`).join("");
+    const line = (key, ...fields) => [key, ...fields].join(TAB);
+    const json = (value) => JSON.stringify(value);
+    const version = line("--version", 0, "kiro-cli 1.25.3\\n");
+    const initialize = line(
+      "initialize",
+      json({ protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] }),
+    );
+    const template = (options) =>
+      line(
+        "template",
+        json({
+          configOptions: [
+            { id: "mode", type: "select", currentValue: "kiro_default", options },
+            { id: "autopilot", type: "boolean", currentValue: true },
+          ],
+        }),
+      );
+    const answers = {
+      // Signed in with an account: the model list and the agent picker come with it. An
+      // Identity Center login follows the JSON with a plain-text profile.
+      kiro: table(
+        version,
+        line(
+          "whoami",
+          0,
+          `${json({ accountType: "BuilderId", email: "fixture@example.test" })}\\nProfile:\\n  name: fixture`,
+        ),
+        line(
+          "models",
+          0,
+          json({
+            models: [
+              { model_id: "auto", model_name: "Auto" },
+              { model_id: "claude-opus-5.5", model_name: "Claude Opus 5.5" },
+              { model_id: "mystery" },
+            ],
+            default_model: "auto",
+          }),
+        ),
+        initialize,
+        template([
+          { value: "kiro_default", name: "Default", description: "The default agent" },
+          { value: "planner", name: " Planner ", description: null },
+          { value: " ", name: "blank" },
+        ]),
+      ),
+      // An API key, a failed model list and a single agent: the built-in model, no picker.
+      kiroApiKey: table(
+        version,
+        line("whoami", 0, json({ accountType: "ApiKey" })),
+        line("models", 1, "error"),
+        initialize,
+        template([{ value: "kiro_default", name: "Default" }]),
+      ),
+      // A model list whose default is not listed, and an agent that exits at once.
+      kiroNoAgents: table(
+        version,
+        line("whoami", 0, json({ email: null })),
+        line("models", 0, json({ models: [{ model_id: "kimi-k3" }], default_model: "hidden" })),
+        line("initialize", "EXIT"),
+      ),
+      kiroSignedOut: table(version, line("whoami", 1, json({ account: null }))),
+      kiroUnknown: table(version, line("whoami", 3, "boom")),
+      kiroBroken: table(line("--version", 2, "kiro-cli 1.25.3")),
+    };
+    await NodeFSP.mkdir(NodePath.join(base, "status"));
+    for (const [name, answer] of Object.entries(answers)) {
+      const binaryPath = NodePath.join(base, "status", `${name}${executableSuffix}`);
+      await NodeFSP.copyFile(fixture, binaryPath);
+      await NodeFSP.writeFile(NodePath.join(base, "status", `${name}.txt`), answer);
+      instances[name] = { driver: "kiro", enabled: true, config: { binaryPath } };
+    }
+    instances.kiro.config.customModels = [{ slug: "mystery", name: "Renamed" }, "fixture-kiro"];
+    instances.kiroApiKey.config.customModels = ["fixture-kiro"];
+    Object.assign(instances, {
+      kiroMissing: {
+        driver: "kiro",
+        enabled: true,
+        config: { binaryPath: NodePath.join(base, "status", `absent-kiro${executableSuffix}`) },
+      },
+      kiroDisabled: { driver: "kiro", enabled: false },
+      // Kiro is off unless enabled.
+      kiroDefaultOff: { driver: "kiro" },
+    });
+    editorEnv.unset.push("KIRO_API_KEY");
+    const emptyBin = NodePath.join(base, "empty-bin");
+    await NodeFSP.mkdir(emptyBin);
+    const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+    editorEnv.set.PATH = [
+      emptyBin,
+      ...(systemRoot ? [systemRoot, NodePath.join(systemRoot, "System32")] : []),
+    ].join(NodePath.delimiter);
+  }
+  if (fxScenario) {
+    // One fake fx per instance: a copy of the fixture beside the table of answers it reads.
+    const fixture = NodePath.join(base, `status-fx-fixture${executableSuffix}`);
+    const source = NodeURL.fileURLToPath(new URL("./fixtures/status_fx.rs", import.meta.url));
+    NodeChildProcess.execFileSync("rustc", ["--edition", "2024", "-o", fixture, source], {
+      windowsHide: true,
+      timeout: 30_000,
+    });
+    const table = (...lines) => lines.map((line) => `${line}${NL}`).join("");
+    const line = (key, ...fields) => [key, ...fields].join(TAB);
+    const json = (value) => JSON.stringify(value);
+    const version = line("--version", 0, "fx 0.0.18\\n");
+    // `fx status --json`: the default backend (`-`, no FX_PROVIDER) and each backend's own.
+    const status = (backend, value) => line("status", backend, 0, json(value));
+    const models = (backend, ...ids) => line("models", backend, 0, json({ ids }));
+    const allModes = [{ id: "ask" }, { id: "auto" }, { id: "full-access" }];
+    const answers = {
+      // Every backend that is signed in lists its models; a signed-out one says how to sign in,
+      // and an endpoint from fx's profile settings tells what it lacks.
+      fx: table(
+        version,
+        status("-", {
+          auth: "oauth",
+          model: "gpt-fixture",
+          model_source: "Codex subscription",
+          modes: allModes,
+        }),
+        status("gateway", { auth: "oauth" }),
+        models("gateway", "openai/gpt-x", "openai/gpt-x", "anthropic/claude-y", " "),
+        status("codex", { auth: "chatgpt" }),
+        models("codex", "gpt-fixture", "gpt-other"),
+        status("grok", { auth: "missing" }),
+        status("local", { auth: "missing", auth_help: "Set LOCAL_KEY." }),
+      ),
+      // The default backend is signed out, and one that lists nothing is not an error.
+      fxDefaultSignedOut: table(
+        version,
+        status("-", { auth: "oauth", model: "grok-x", model_source: "Grok subscription" }),
+        status("gateway", { auth: "oauth" }),
+        models("gateway", "openai/gpt-x"),
+        status("codex", { auth: "chatgpt" }),
+        models("codex"),
+        status("grok", { auth: "missing" }),
+        status("local", { auth: "oauth" }),
+        models("local", "qwen"),
+      ),
+      // A backend whose models fx failed to list leaves the list incomplete.
+      fxListingFailed: table(
+        version,
+        status("-", { auth: "oauth", model: "m" }),
+        status("gateway", { auth: "oauth" }),
+        line("models", "gateway", 1, "boom"),
+        status("codex", { auth: "chatgpt" }),
+        models("codex", "gpt-fixture"),
+        status("grok", { auth: "missing" }),
+        status("local", { auth: "missing" }),
+      ),
+      // The machine says it is signed out, but a backend has its own credential.
+      fxBackendSignedIn: table(
+        line("--version", 0, "fx dev build"),
+        status("-", { auth: "missing", modes: [{ id: "ask" }, { id: "code" }] }),
+        status("gateway", { auth: "missing" }),
+        status("codex", { auth: "chatgpt" }),
+        models("codex", "gpt-fixture"),
+        status("grok", { auth: "missing" }),
+        status("local", { auth: "missing" }),
+      ),
+      fxSignedOut: table(
+        version,
+        status("-", { auth: "missing" }),
+        status("gateway", { auth: "missing" }),
+        status("codex", { auth: "missing" }),
+        status("grok", { auth: "missing" }),
+        status("local", { auth: "missing" }),
+      ),
+      // Nothing it prints is fx's status.
+      fxUnknown: table(
+        version,
+        line("status", "-", 0, "not json"),
+        status("gateway", { auth: 3 }),
+        line("status", "codex", 1, "boom"),
+      ),
+      fxBroken: table(line("--version", 2, "fx 0.0.18")),
+    };
+    await NodeFSP.mkdir(NodePath.join(base, "status"));
+    for (const [name, answer] of Object.entries(answers)) {
+      const binaryPath = NodePath.join(base, "status", `${name}${executableSuffix}`);
+      await NodeFSP.copyFile(fixture, binaryPath);
+      await NodeFSP.writeFile(NodePath.join(base, "status", `${name}.txt`), answer);
+      instances[name] = { driver: "fx", enabled: true, config: { binaryPath } };
+    }
+    instances.fx.config.customModels = [
+      { slug: "gateway:openai/gpt-x", name: "Renamed" },
+      "fixture-fx",
+    ];
+    Object.assign(instances, {
+      fxMissing: {
+        driver: "fx",
+        enabled: true,
+        config: { binaryPath: NodePath.join(base, "status", `absent-fx${executableSuffix}`) },
+      },
+      fxDisabled: { driver: "fx", enabled: false },
+      // fx is off unless enabled.
+      fxDefaultOff: { driver: "fx" },
+    });
+    // fx's profile settings name the configured endpoints; the built-in names are reserved.
+    const home = NodePath.join(base, "home");
+    await NodeFSP.mkdir(NodePath.join(home, ".fx"), { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(home, ".fx", "settings.json"),
+      json({ providers: { local: {}, Gateway: {}, "1bad": {}, "bad id": {} } }),
+    );
+    editorEnv.set.HOME = home;
+    editorEnv.unset.push("FX_HOME");
+    const emptyBin = NodePath.join(base, "empty-bin");
+    await NodeFSP.mkdir(emptyBin);
+    const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+    editorEnv.set.PATH = [
+      emptyBin,
+      ...(systemRoot ? [systemRoot, NodePath.join(systemRoot, "System32")] : []),
+    ].join(NodePath.delimiter);
+  }
+  if (statusScenario && !kiroScenario && !fxScenario) {
     // One fake codex per instance: a copy of the fixture beside the table of answers it reads.
     const fixture = NodePath.join(base, `status-fixture${executableSuffix}`);
     const source = NodeURL.fileURLToPath(new URL("./fixtures/status_codex.rs", import.meta.url));
@@ -842,35 +1080,42 @@ try {
     // compared.
     const statuses = (providers) =>
       providers
-        .filter((provider) =>
-          (endpointScenario ? ["claudeAgent"] : ["codex", "claudeAgent"]).includes(provider.driver),
-        )
+        .filter((provider) => statusDrivers.includes(provider.driver))
         .map(
-          ({
-            instanceId,
-            enabled,
-            installed,
-            version,
-            status,
-            auth,
-            message,
-            models,
-            skills,
-            slashCommands,
-            updateRequiredModels,
-          }) => ({
-            updateRequiredModels,
-            instanceId,
-            enabled,
-            installed,
-            version,
-            status,
-            auth,
-            message,
-            models,
-            skills,
-            slashCommands,
-          }),
+          // Rust lists Kiro and fx only with their turns, so the whole entry is compared, apart
+          // from the version and compatibility advisories Rust reports for no driver yet.
+          kiroScenario || fxScenario
+            ? ({
+                checkedAt: _checkedAt,
+                versionAdvisory: _versionAdvisory,
+                compatibilityAdvisory: _compatibilityAdvisory,
+                ...entry
+              }) => entry
+            : ({
+                instanceId,
+                enabled,
+                installed,
+                version,
+                status,
+                auth,
+                message,
+                models,
+                skills,
+                slashCommands,
+                updateRequiredModels,
+              }) => ({
+                updateRequiredModels,
+                instanceId,
+                enabled,
+                installed,
+                version,
+                status,
+                auth,
+                message,
+                models,
+                skills,
+                slashCommands,
+              }),
         )
         .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
     const providers = statuses(config.value.providers);
@@ -878,7 +1123,26 @@ try {
     // Guard against both servers agreeing on nothing.
     const byId = Object.fromEntries(providers.map((provider) => [provider.instanceId, provider]));
     const slugs = (provider) => provider.models.map((model) => model.slug);
-    if (endpointScenario) {
+    if (kiroScenario) {
+      NodeAssert.default.equal(byId.kiro.status, "ready", JSON.stringify(byId.kiro));
+    } else if (fxScenario) {
+      NodeAssert.default.equal(byId.fx.status, "ready", JSON.stringify(byId.fx));
+      NodeAssert.default.deepEqual(byId.fx.supportedRuntimeModes, [
+        "approval-required",
+        "auto",
+        "full-access",
+      ]);
+      NodeAssert.default.equal(byId.fx.subProviders.length, 4);
+      NodeAssert.default.equal(byId.fxDefaultSignedOut.status, "warning");
+      NodeAssert.default.equal(byId.fxListingFailed.status, "warning");
+      NodeAssert.default.equal(byId.fxBackendSignedIn.auth.label, "Codex subscription");
+      NodeAssert.default.equal(byId.fxSignedOut.status, "error");
+      NodeAssert.default.equal(byId.fxUnknown.status, "warning");
+      NodeAssert.default.equal(byId.fxBroken.status, "error");
+      NodeAssert.default.equal(byId.fxMissing.installed, false);
+      NodeAssert.default.equal(byId.fxDisabled.status, "disabled");
+      NodeAssert.default.equal(byId.fxDefaultOff.status, "disabled");
+    } else if (endpointScenario) {
       // Claude's settings route every instance through a proxy, whose credentials Claude cannot
       // check: a signed-out account is ready, and Bedrock still names itself.
       NodeAssert.default.equal(byId.claudeAgent.status, "ready", JSON.stringify(byId.claudeAgent));
@@ -960,8 +1224,14 @@ try {
       event.type === "providerStatuses" &&
       event.payload.providers.some(
         (provider) =>
-          provider.instanceId === (endpointScenario ? "claudeAgent" : "codex") &&
-          provider.status === "ready",
+          provider.instanceId ===
+            (kiroScenario
+              ? "kiro"
+              : fxScenario
+                ? "fx"
+                : endpointScenario
+                  ? "claudeAgent"
+                  : "codex") && provider.status === "ready",
       );
     for (const end = Date.now() + 15_000; !events.some(probed);) {
       NodeAssert.default.ok(
@@ -972,9 +1242,21 @@ try {
     }
     // What the fake claude saw: the arguments, environment and request both servers start it with.
     const spawns = {};
-    for (const mode of ["version", "initialize"]) {
+    const [spawned, modes] = kiroScenario
+      ? ["kiro", ["version", "whoami", "models", "acp"]]
+      : fxScenario
+        ? [
+            "fx",
+            [
+              "version",
+              ...["-", "gateway", "codex", "grok", "local"].map((backend) => `status-${backend}`),
+              ...["gateway", "codex"].map((backend) => `models-${backend}`),
+            ],
+          ]
+        : ["claudeAgent", ["version", "initialize"]];
+    for (const mode of modes) {
       const text = await NodeFSP.readFile(
-        NodePath.join(base, "status", `claudeAgent.${mode}`),
+        NodePath.join(base, "status", `${spawned}.${mode}`),
         "utf8",
       );
       spawns[mode] = text
@@ -984,7 +1266,15 @@ try {
           const request = /^stdin: (.*)$/.exec(line);
           if (!request) return line;
           // The request id is random.
-          const { request_id: _id, ...rest } = JSON.parse(request[1]);
+          // Node's ACP client also adds its random tracing fields.
+          const {
+            request_id: _id,
+            id: _rpcId,
+            sampled: _sampled,
+            spanId: _spanId,
+            traceId: _traceId,
+            ...rest
+          } = JSON.parse(request[1]);
           return { stdin: rest };
         });
     }

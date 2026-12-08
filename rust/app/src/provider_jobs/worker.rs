@@ -604,7 +604,7 @@ fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<O
         return Ok(None);
     }
     let mid = id();
-    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], &now())?;
+    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], None, &now())?;
     Ok(Some(mid))
 }
 

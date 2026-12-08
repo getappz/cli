@@ -26,11 +26,13 @@ pub(super) fn create_thread(
     driver: &str,
     mode: &str,
     source:&str,
+    created_by: Option<&str>,
     worktree: Option<(&Path, &str)>,
     at: &str,
 ) -> Result<()> {
     let (path, branch) = worktree.unzip();
-    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":if source=="mcp"{"agent"}else{"user"},"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let created_by = created_by.unwrap_or(if source == "mcp" { "agent" } else { "user" });
+    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
     insert_thread(tx, &thread, driver, at)
 }
 
@@ -320,14 +322,18 @@ pub(super) fn message(
     source:&str,
     text: &str,
     attachments: &[Value],
+    scheduled: Option<&ScheduledDispatch>,
     at: &str,
 ) -> Result<()> {
     let root = format!("node:{rid}");
     let item = format!("item:{mid}");
     let user = role == "user";
-    let created_by = if user { "user" } else { "agent" };
+    let created_by = scheduled.map_or(if user { "user" } else { "agent" }, |task| task.created_by);
 
-    let message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":false,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
+    let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":false,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
+    if let Some(task) = scheduled {
+        message["scheduledTaskId"] = task.task_id.into();
+    }
     tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7,?8)",params![mid,tid,rid,root,role,at,message.to_string(),text])?;
     event(tx, tid, Some(rid), "message.updated", &message, at)?;
     let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",[tid],|r|r.get(0))?;
@@ -342,6 +348,9 @@ pub(super) fn message(
         v["attachments"] = json!(attachments);
         v["createdBy"] = created_by.into();
         v["creationSource"] = source.into();
+        if let Some(task) = scheduled {
+            v["scheduledTaskId"] = task.task_id.into();
+        }
     } else {
         v["streaming"] = false.into();
     }

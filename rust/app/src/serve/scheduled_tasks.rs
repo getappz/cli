@@ -1,5 +1,11 @@
 //! `scheduledTasks.subscribe`: the automation list, as Node's `ScheduledTaskService.list` builds it.
-//! Running, editing and webhook delivery are not ported yet; the table comes from Node's migrations.
+//! Firing automations on their schedule is `runner`. Editing and webhook delivery are not ported yet;
+//! the table comes from Node's migrations.
+
+mod runner;
+mod schedule;
+
+pub(super) use runner::run;
 
 use super::{Connection, Path, Value, json};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};

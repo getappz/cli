@@ -1,10 +1,14 @@
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashMap,
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -101,7 +105,30 @@ pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this con
     The next message starts a new session without the earlier conversation.";
 pub(crate) const FORK_CURSOR_UNAVAILABLE: &str = "Claude cannot open the selected native message";
 
+struct CachedBinary {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+static BINARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinary>>> = OnceLock::new();
+
 pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
+    let cache = BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .and_then(|entry| {
+            let meta = fs::metadata(&entry.path).ok()?;
+            (meta.is_file()
+                && meta.len() == entry.len
+                && meta.modified().ok() == entry.modified)
+                .then(|| entry.path.clone())
+        })
+    {
+        return Ok(cached);
+    }
     let candidate = if name.is_absolute() {
         name.to_owned()
     } else {
@@ -126,9 +153,9 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     let path = fs::canonicalize(&candidate)
         .map_err(|e| format!("Provider executable {}: {e}", candidate.display()))?;
     let mut first = [0; 4];
-    fs::File::open(&path)
-        .and_then(|mut f| f.read_exact(&mut first))
-        .map_err(|e| e.to_string())?;
+    let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    file.read_exact(&mut first).map_err(|e| e.to_string())?;
     if !matches!(
         &first,
         b"\x7fELF"
@@ -142,6 +169,14 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     {
         return Err("Provider executable must be a native binary".into());
     }
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        name.to_owned(),
+        CachedBinary {
+            path: path.clone(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        },
+    );
     Ok(path)
 }
 
@@ -660,6 +695,7 @@ fn run_turn(
     };
     let end = Instant::now() + Duration::from_secs(60 * 60);
     let mut closed = false;
+    let mut exit_wait_ms = 2u64;
     loop {
         if !active() {
             return Err("Provider turn canceled".into());
@@ -679,7 +715,8 @@ fn run_turn(
                 }
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(exit_wait_ms));
+            exit_wait_ms = (exit_wait_ms * 2).min(50);
             continue;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {

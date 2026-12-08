@@ -241,6 +241,7 @@ pub(super) fn commit(tx: Transaction, thread_id: &str, key: &str, input: &Value)
     let result = json!({"sequence":sequence});
     save_receipt(&tx, key, input, &result)?;
     tx.commit()?;
+    super::worker::notify();
     Ok(result)
 }
 

@@ -134,7 +134,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
                payload_json=json_set(payload_json,'$.modelSelection',json(?2),'$.providerInstanceId',?3)
              WHERE run_id=?1 RETURNING payload_json",
             params![edit.run_id, selection.to_string(), instance,
-                if selected_provider == Provider::Claude { "claudeAgent" } else { "codex" }], |row| row.get(0),
+                selected_provider.driver()], |row| row.get(0),
         )?;
         projection::event(
             &tx,

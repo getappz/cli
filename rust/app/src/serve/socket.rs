@@ -347,7 +347,7 @@ async fn process(
                         }
                         Err(reply) => reply,
                     }
-                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "orchestration.subscribeShell" | "orchestration.subscribeThread")) {
+                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe")) {
                     if streams.start(id, &input) {
                         continue;
                     }

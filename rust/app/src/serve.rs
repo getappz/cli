@@ -30,6 +30,7 @@ mod keybindings;
 mod models;
 pub(crate) mod preview;
 mod rpc_config;
+mod scheduled_tasks;
 mod shell;
 mod socket;
 mod thread_detail;

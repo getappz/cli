@@ -1,16 +1,54 @@
 //! `scheduledTasks.subscribe`: the automation list, as Node's `ScheduledTaskService.list` builds it.
-//! Firing automations on their schedule is `runner`. Editing and webhook delivery are not ported yet;
-//! the table comes from Node's migrations.
+//! Firing automations on their schedule is `runner`; creating, editing, pausing, deleting and
+//! running them by hand is `edit`. Webhook delivery is not ported yet; the table comes from Node's
+//! migrations.
 
+mod edit;
+mod input;
 mod runner;
 mod schedule;
 
+pub(in crate::serve) use edit::call;
 pub(super) use runner::run;
 
 use super::{Connection, Path, Value, json};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Node's `ScheduledTaskError`: what a failed call tells the client.
+#[derive(Debug)]
+pub(in crate::serve) struct TaskError {
+    pub(super) message: String,
+    pub(super) task_id: Option<String>,
+}
+
+impl TaskError {
+    fn new(message: impl Into<String>, task_id: &str) -> Self {
+        Self { message: message.into(), task_id: Some(task_id.to_owned()) }
+    }
+
+    fn general(message: &str) -> Self {
+        Self { message: message.to_owned(), task_id: None }
+    }
+
+    /// The error as the socket sends it.
+    pub(in crate::serve) fn wire(&self) -> Value {
+        let mut error = json!({"_tag": "ScheduledTaskError", "message": self.message});
+        if let Some(id) = &self.task_id {
+            error["taskId"] = id.as_str().into();
+        }
+        error
+    }
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TaskError {}
 
 /// JavaScript's `encodeURIComponent` set.
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -29,7 +67,7 @@ const WEBHOOK_ROUTE_PREFIX: &str = "/api/hooks";
 /// `withVisibleWebhookUrls`.
 pub(super) fn list(dir: &Path, operate: bool) -> Result<Value> {
     let db = super::shell::open(dir)?;
-    let tasks = read_tasks(&db, operate, webhook_policy_block().as_deref())?;
+    let tasks = read_tasks(&db, operate, webhook_policy_block().as_deref(), None)?;
     let mut result = json!({ "tasks": tasks });
     if let Ok(zone) = iana_time_zone::get_timezone() {
         result["timeZone"] = zone.into();
@@ -46,17 +84,18 @@ fn webhook_policy_block() -> Option<String> {
     })
 }
 
-fn read_tasks(db: &Connection, operate: bool, policy_block: Option<&str>) -> Result<Vec<Value>> {
+/// All tasks, or just `only`.
+fn read_tasks(db: &Connection, operate: bool, policy_block: Option<&str>, only: Option<&str>) -> Result<Vec<Value>> {
     // Not updated_at: toggles, runs and edits rewrite it, and clients render this order as-is.
     let mut query = db.prepare(
         "SELECT task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
                 workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,
                 created_by,creation_source,created_at,updated_at,next_run_at,last_run_at,
                 last_run_status,last_run_error,run_count,webhook_token,webhook_secret
-         FROM scheduled_tasks ORDER BY created_at DESC, task_id ASC",
+         FROM scheduled_tasks WHERE ?1 IS NULL OR task_id=?1 ORDER BY created_at DESC, task_id ASC",
     )?;
     // A row whose JSON columns do not parse fails the list, as Node's decode does.
-    let rows = query.query_map([], |row| {
+    let rows = query.query_map([only], |row| {
         let task = json!({
             "id": row.get::<_, String>(0)?, "title": row.get::<_, String>(1)?,
             "prompt": row.get::<_, String>(2)?, "enabled": row.get::<_, i64>(3)? == 1,
@@ -129,7 +168,7 @@ mod tests {
         db.execute(TABLE, []).unwrap();
         insert(&db, "older", r#"{"type":"once","runAt":"2026-12-07T15:54:29.657Z"}"#, "2026-12-01T00:00:00.000Z", None);
         insert(&db, "newer", r#"{"type":"interval","everyMinutes":5}"#, "2026-12-02T00:00:00.000Z", None);
-        let tasks = read_tasks(&db, true, None).unwrap();
+        let tasks = read_tasks(&db, true, None, None).unwrap();
         assert_eq!(tasks[0]["id"], "newer");
         assert_eq!(
             tasks[1],
@@ -154,13 +193,13 @@ mod tests {
         db.execute(TABLE, []).unwrap();
         insert(&db, "scheduled-task:a b", r#"{"type":"webhook","signature":null}"#, "2026-12-01T00:00:00.000Z", Some("tok"));
         let block = "Example Corp's policy does not allow webhook tasks.";
-        let operator = &read_tasks(&db, true, Some(block)).unwrap()[0];
+        let operator = &read_tasks(&db, true, Some(block), None).unwrap()[0];
         assert_eq!(
             operator["webhook"],
             json!({"path":"/api/hooks/scheduled-task%3Aa%20b/tok","url":null,"hasSecret":true})
         );
         assert_eq!(operator["blockedByPolicy"], block);
-        let reader = &read_tasks(&db, false, None).unwrap()[0];
+        let reader = &read_tasks(&db, false, None, None).unwrap()[0];
         assert!(reader.get("webhook").is_none() && reader.get("blockedByPolicy").is_none());
     }
 }

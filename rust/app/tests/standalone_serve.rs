@@ -1220,3 +1220,166 @@ fn runs_due_automations_on_their_schedule() {
     assert!(followed["error"].as_str().is_some_and(|error| error.contains("codex")), "{followed}");
     assert_eq!(followed["runCount"], 1, "{followed}");
 }
+
+type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
+/// One request and its reply; the frames of other requests are not expected in between.
+fn rpc(ws: &mut Socket, id: &str, tag: &str, payload: Value) -> Value {
+    let request = serde_json::json!({"_tag":"Request","id":id,"tag":tag,"payload":payload,"headers":[]});
+    ws.send(tungstenite::Message::Text(request.to_string().into())).unwrap();
+    let reply: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(reply["requestId"], id, "{reply}");
+    reply
+}
+
+/// The automations `scheduledTasks.subscribe` shows right now.
+fn listed_automations(ws: &mut Socket, id: &str) -> Vec<Value> {
+    let first = rpc(ws, id, "scheduledTasks.subscribe", serde_json::json!({}));
+    let tasks = first["values"][0]["tasks"].as_array().unwrap_or_else(|| panic!("{first}")).clone();
+    ws.send(tungstenite::Message::Text(format!(r#"{{"_tag":"Interrupt","requestId":"{id}"}}"#).into())).unwrap();
+    let closed: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(closed["exit"]["cause"][0]["_tag"], "Interrupt", "{closed}");
+    tasks
+}
+
+/// Automations are created, paused, run by hand and deleted over the socket as Node's RPCs do, the
+/// list stream shows each change, and a session that cannot operate changes nothing.
+#[test]
+fn edits_and_runs_automations_over_the_socket() {
+    use tungstenite::connect;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("home");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_t3"))
+            .args(["serve", "--port", &port.to_string(), "--base-dir"])
+            .arg(&base)
+            .args(["--host", "127.0.0.1", "--no-browser"])
+            .env("PATH", "")
+            .env("T3CODE_HOME", &base)
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let state = base.join("userdata");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !state.join("server-runtime.json").exists() {
+        assert!(Instant::now() < end, "server failed to publish readiness");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let at = "2026-12-01T00:00:00.000Z";
+    db.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('project-auto','Automations',?1,'[]',?2,?2)", rusqlite::params![project.to_str().unwrap(), at]).unwrap();
+    let socket = |scopes: &[&str]| -> Socket {
+        let mut issue = Command::new(env!("CARGO_BIN_EXE_t3"));
+        issue.args(["auth", "session", "issue", "--token-only", "--base-dir"]).arg(&base);
+        for scope in scopes {
+            issue.args(["--scope", scope]);
+        }
+        let issued = issue.env("PATH", "").env("HOME", &base).env("USERPROFILE", &base).output().unwrap();
+        assert!(issued.status.success(), "{}", String::from_utf8_lossy(&issued.stderr));
+        let token = std::str::from_utf8(&issued.stdout).unwrap().trim().to_owned();
+        let (status, _, ticket) = auth_request(port, "/api/auth/websocket-ticket/rpc", "POST", &format!("Authorization: Bearer {token}\r\n"), "");
+        assert_eq!(status, 200, "{ticket}");
+        let url = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2&wsTicket={}", ticket["ticket"].as_str().unwrap());
+        let (ws, _) = connect(url).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_ref() {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        }
+        ws
+    };
+    let mut operator = socket(&["orchestration:read", "orchestration:operate"]);
+    let task = |changes: Value| {
+        let mut payload = serde_json::json!({
+            "commandId": "e2e-create", "title": "Daily digest", "prompt": "Summarize the day", "enabled": true,
+            "schedule": {"type": "interval", "everyMs": 300000}, "projectId": "project-auto",
+            "workspaceStrategy": {"type": "root"}, "modelSelection": {"instanceId": "codex", "model": "gpt-test"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+
+    // Create: the reply and the list both carry the task, with its first run five minutes out.
+    let created = rpc(&mut operator, "create", "scheduledTasks.upsert", task(serde_json::json!({})));
+    assert_eq!(created["exit"]["_tag"], "Success", "{created}");
+    let created = &created["exit"]["value"]["task"];
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(id, "scheduled-task:e2e-create");
+    assert_eq!((created["enabled"].as_bool(), created["runCount"].as_i64()), (Some(true), Some(0)));
+    let first_run = chrono::DateTime::parse_from_rfc3339(created["nextRunAt"].as_str().unwrap()).unwrap();
+    let wait = (first_run.to_utc() - chrono::Utc::now()).num_seconds();
+    assert!((290..=300).contains(&wait), "first run is {wait}s away: {created}");
+    let tasks = listed_automations(&mut operator, "list-1");
+    assert_eq!((tasks.len(), tasks[0]["id"].as_str(), tasks[0]["title"].as_str()), (1, Some(id.as_str()), Some("Daily digest")));
+    assert!(tasks[0]["webhook"].is_null(), "{tasks:?}");
+
+    // Edit: a new title keeps the pending run; a new schedule restarts the clock.
+    let renamed = rpc(&mut operator, "rename", "scheduledTasks.upsert", task(serde_json::json!({"id": id, "title": "Renamed"})));
+    assert_eq!(renamed["exit"]["value"]["task"]["title"], "Renamed", "{renamed}");
+    assert_eq!(renamed["exit"]["value"]["task"]["nextRunAt"], created["nextRunAt"], "{renamed}");
+    let hourly = rpc(&mut operator, "hourly", "scheduledTasks.upsert", task(serde_json::json!({"id": id, "schedule": {"type": "interval", "everyMs": 3600000}})));
+    assert_ne!(hourly["exit"]["value"]["task"]["nextRunAt"], created["nextRunAt"], "{hourly}");
+
+    // Errors reach the client as Node's ScheduledTaskError; what the contract refuses is a defect.
+    let past = rpc(&mut operator, "past", "scheduledTasks.upsert", task(serde_json::json!({"commandId": "e2e-past", "schedule": {"type": "once", "runAt": "2020-01-01T00:00:00Z"}})));
+    assert_eq!(past["exit"]["cause"][0]["error"], serde_json::json!({
+        "_tag": "ScheduledTaskError", "message": "The run time has passed. Pick a time in the future.", "taskId": "scheduled-task:e2e-past",
+    }), "{past}");
+    let missing = rpc(&mut operator, "missing", "scheduledTasks.setEnabled", serde_json::json!({"id": "scheduled-task:none", "enabled": true}));
+    assert_eq!(missing["exit"]["cause"][0]["error"]["message"], "Schedule task not found.", "{missing}");
+    let invalid = rpc(&mut operator, "invalid", "scheduledTasks.upsert", task(serde_json::json!({"schedule": {"type": "interval", "everyMs": 1000}})));
+    assert_eq!(invalid["exit"]["cause"][0]["_tag"], "Die", "{invalid}");
+    assert_eq!(listed_automations(&mut operator, "list-2").len(), 1);
+
+    // Pause: the stream shows it off with no next run.
+    let paused = rpc(&mut operator, "pause", "scheduledTasks.setEnabled", serde_json::json!({"id": id, "enabled": false}));
+    assert_eq!(paused["exit"]["value"]["task"]["enabled"], false, "{paused}");
+    let tasks = listed_automations(&mut operator, "list-3");
+    assert_eq!((tasks[0]["enabled"].as_bool(), tasks[0]["nextRunAt"].is_null()), (Some(false), true), "{tasks:?}");
+
+    // Run now: a paused task runs on request, and the run is recorded.
+    let ran = rpc(&mut operator, "run", "scheduledTasks.runNow", serde_json::json!({"id": id}));
+    assert_eq!(ran["exit"]["_tag"], "Success", "{ran}");
+    let ran = &ran["exit"]["value"]["task"];
+    assert_eq!(ran["runCount"], 1, "{ran}");
+    assert!(["succeeded", "failed"].contains(&ran["lastRunStatus"].as_str().unwrap()), "{ran}");
+    assert!(ran["lastRunAt"].is_string() && ran["nextRunAt"].is_null(), "{ran}");
+    assert_eq!(listed_automations(&mut operator, "list-4")[0]["runCount"], 1);
+
+    // A session that can read but not operate is refused each call, and nothing changes.
+    let mut reader = socket(&["orchestration:read"]);
+    for (tag, payload) in [
+        ("scheduledTasks.upsert", task(serde_json::json!({"commandId": "e2e-denied"}))),
+        ("scheduledTasks.setEnabled", serde_json::json!({"id": id, "enabled": true})),
+        ("scheduledTasks.runNow", serde_json::json!({"id": id})),
+        ("scheduledTasks.delete", serde_json::json!({"id": id})),
+    ] {
+        let denied = rpc(&mut reader, "denied", tag, payload);
+        let error = &denied["exit"]["cause"][0]["error"];
+        assert_eq!(error["_tag"], "EnvironmentAuthorizationError", "{tag}: {denied}");
+        assert_eq!((error["requiredScope"].as_str(), error["requiredPermission"].as_str()), (Some("orchestration:operate"), Some("orchestration:operate")), "{tag}");
+    }
+    let (count, enabled, runs): (i64, bool, i64) = db
+        .query_row("SELECT count(*),max(enabled),max(run_count) FROM scheduled_tasks", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap();
+    assert_eq!((count, enabled, runs), (1, false, 1));
+    let seen = listed_automations(&mut reader, "reader-list");
+    assert_eq!(seen.len(), 1, "a reader still sees the list");
+
+    // Delete: the task, and the list, are empty again; deleting twice is not an error.
+    let deleted = rpc(&mut operator, "delete", "scheduledTasks.delete", serde_json::json!({"id": id}));
+    assert_eq!(deleted["exit"]["value"], serde_json::json!({"id": id}), "{deleted}");
+    assert_eq!(rpc(&mut operator, "delete-again", "scheduledTasks.delete", serde_json::json!({"id": id}))["exit"]["_tag"], "Success");
+    assert!(listed_automations(&mut operator, "list-5").is_empty());
+}

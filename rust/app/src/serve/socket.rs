@@ -151,6 +151,18 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
     }
 }
 
+/// `scheduledTasks.upsert`, `setEnabled`, `delete` and `runNow`: all need the operate scope.
+fn edit_automation(authority: &auth::Authority, session: &str, id: &RpcId, tag: &str, payload: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    match scheduled_tasks::call(authority.dir(), tag, payload) {
+        Some(Ok(value)) => exit(id, Some(value)),
+        Some(Err(error)) => failure(id, error.wire()),
+        None => exit(id, None),
+    }
+}
+
 fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
@@ -352,6 +364,14 @@ async fn process(
                         continue;
                     }
                     exit(id, None)
+                } else if matches!(input["tag"].as_str(), Some("scheduledTasks.upsert" | "scheduledTasks.setEnabled" | "scheduledTasks.delete" | "scheduledTasks.runNow")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || edit_automation(&a, &session, &request_id, &tag, &payload))
+                        .await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(input["tag"].as_str(), Some("orchestration.launchThread" | "orchestration.dispatchCommand")) {
                     let a = authority.clone();
                     let session = sid.clone();

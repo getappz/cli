@@ -208,7 +208,7 @@ fn require_project(dir: &Path, payload: &Value) -> Result<ProjectInfo, Value> {
     Err(unavailable_error("provider-unsupported", None, None))
 }
 
-fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
+pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
     let settings_path = dir.join("settings.json");
     if let Ok(text) = std::fs::read_to_string(&settings_path) {
         if let Ok(settings) = serde_json::from_str::<Value>(&text) {
@@ -292,7 +292,7 @@ fn rest_endpoint(host: &str, path: &str) -> String {
     }
 }
 
-fn github_graphql(host: &str, token: &str, query: &str, variables: Value) -> Result<Value, Value> {
+pub(super) fn github_graphql(host: &str, token: &str, query: &str, variables: Value) -> Result<Value, Value> {
     let url = graphql_endpoint(host);
     let body = json!({ "query": query, "variables": variables });
     let body_str = serde_json::to_string(&body)
@@ -337,7 +337,7 @@ fn github_graphql(host: &str, token: &str, query: &str, variables: Value) -> Res
     }
 }
 
-fn github_rest(
+pub(super) fn github_rest(
     method: &str,
     host: &str,
     token: &str,
@@ -647,8 +647,8 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         "pullRequests.reportState" => Ok(Value::Null),
         "pullRequests.changeBreakdown" => Ok(Value::Null),
         "pullRequests.stack" => Ok(Value::Null),
-        "pullRequests.filesViewed" => Ok(json!({ "files": [] })),
-        "pullRequests.setFilesViewed" => Ok(json!({ "files": [] })),
+        "pullRequests.filesViewed" => files_viewed(dir, payload),
+        "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),
         "pullRequests.reviewGuide" => Ok(Value::Null),
         "pullRequests.detail" => detail(dir, payload),
         "pullRequests.diffFileContents" => diff_file_contents(dir, payload),
@@ -663,13 +663,17 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         "pullRequests.routing" => Ok(json!({ "routes": [] })),
         "pullRequests.routingIdentity" => routing_identity(dir, payload),
         "pullRequests.comment" => comment(dir, payload),
+        "pullRequests.updateComment" => update_comment(dir, payload),
         "pullRequests.runAction" => run_action(dir, payload),
         "pullRequests.update" => update_pr(dir, payload),
         "pullRequests.setThreadResolution" => set_thread_resolution(dir, payload),
         "pullRequests.replyToThread" => reply_to_thread(dir, payload),
         "pullRequests.submitReview" => submit_review(dir, payload),
-        "pullRequests.reviewerCandidates" => Ok(json!({ "candidates": [] })),
-        "pullRequests.labelCandidates" => Ok(json!({ "candidates": [] })),
+        "pullRequests.setReaction" => set_reaction(dir, payload),
+        "pullRequests.reviewerCandidates" => reviewer_candidates(dir, payload),
+        "pullRequests.requestReviewers" => request_reviewers(dir, payload),
+        "pullRequests.labelCandidates" => label_candidates(dir, payload),
+        "pullRequests.setLabels" => set_labels(dir, payload),
         _ => Err(operation_error(tag, "Pull request operation not supported")),
     }
 }
@@ -1295,4 +1299,271 @@ fn diff_file_contents(dir: &Path, payload: &Value) -> Result<Value, Value> {
         "oldContents": old_contents,
         "newContents": new_contents,
     }))
+}
+
+fn files_viewed(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let (owner, name) = split_repo(&project.repository)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { files(first: 100) { pageInfo { hasNextPage } nodes { path viewerViewedState } } } } }";
+    let data = github_graphql(
+        &project.host,
+        &token,
+        query,
+        json!({ "owner": owner, "name": name, "number": number }),
+    )?;
+    let files_node = &data["repository"]["pullRequest"]["files"];
+    let files: Vec<Value> = files_node["nodes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let path = f["path"].as_str()?;
+                    let state = match f["viewerViewedState"].as_str().unwrap_or("UNVIEWED") {
+                        "VIEWED" => "viewed",
+                        "DISMISSED" => "dismissed",
+                        _ => "unviewed",
+                    };
+                    if state == "unviewed" {
+                        return None;
+                    }
+                    Some(json!({ "path": path, "state": state }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let truncated = files_node["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+    Ok(json!({ "files": files, "truncated": truncated }))
+}
+
+fn set_files_viewed(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let (owner, name) = split_repo(&project.repository)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let id_query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }";
+    let data = github_graphql(
+        &project.host,
+        &token,
+        id_query,
+        json!({ "owner": owner, "name": name, "number": number }),
+    )?;
+    let Some(pr_id) = data["repository"]["pullRequest"]["id"].as_str() else {
+        return Err(operation_error("setFilesViewed", "Pull request not found"));
+    };
+    if let Some(files) = payload["files"].as_array() {
+        for f in files {
+            let Some(path) = f["path"].as_str() else { continue };
+            let viewed = f["viewed"].as_bool().unwrap_or(true);
+            let mutation = if viewed {
+                "mutation($id: ID!, $path: String!) { markFileAsViewed(input: { pullRequestId: $id, path: $path }) { clientMutationId } }"
+            } else {
+                "mutation($id: ID!, $path: String!) { unmarkFileAsViewed(input: { pullRequestId: $id, path: $path }) { clientMutationId } }"
+            };
+            github_graphql(&project.host, &token, mutation, json!({ "id": pr_id, "path": path }))?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn update_comment(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let id = payload["commentId"].as_str().unwrap_or("");
+    let kind = payload["kind"].as_str().unwrap_or("issue-comment");
+    let body = payload["body"].as_str().unwrap_or("");
+    let mutation = if kind == "review-comment" {
+        "mutation($id: ID!, $body: String!) { updatePullRequestReviewComment(input: { pullRequestReviewCommentId: $id, body: $body }) { pullRequestReviewComment { id } } }"
+    } else {
+        "mutation($id: ID!, $body: String!) { updateIssueComment(input: { id: $id, body: $body }) { issueComment { id } } }"
+    };
+    github_graphql(&project.host, &token, mutation, json!({ "id": id, "body": body }))?;
+    Ok(Value::Null)
+}
+
+fn set_reaction(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let content = match payload["content"].as_str().unwrap_or("") {
+        "thumbs-up" => "THUMBS_UP",
+        "thumbs-down" => "THUMBS_DOWN",
+        "laugh" => "LAUGH",
+        "hooray" => "HOORAY",
+        "confused" => "CONFUSED",
+        "heart" => "HEART",
+        "rocket" => "ROCKET",
+        "eyes" => "EYES",
+        other => return Err(operation_error("setReaction", &format!("Unsupported reaction: {other}"))),
+    };
+    let reacted = payload["reacted"].as_bool().unwrap_or(true);
+    let subject_id = if let Some(sid) = payload["subjectId"].as_str().filter(|s| !s.is_empty()) {
+        sid.to_owned()
+    } else {
+        let (owner, name) = split_repo(&project.repository)?;
+        let number = payload["number"].as_u64().unwrap_or(0);
+        let id_query = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }";
+        let data = github_graphql(
+            &project.host,
+            &token,
+            id_query,
+            json!({ "owner": owner, "name": name, "number": number }),
+        )?;
+        data["repository"]["pullRequest"]["id"]
+            .as_str()
+            .ok_or_else(|| operation_error("setReaction", "Pull request not found"))?
+            .to_owned()
+    };
+    let mutation = if reacted {
+        "mutation($id: ID!, $content: ReactionContent!) { addReaction(input: { subjectId: $id, content: $content }) { clientMutationId } }"
+    } else {
+        "mutation($id: ID!, $content: ReactionContent!) { removeReaction(input: { subjectId: $id, content: $content }) { clientMutationId } }"
+    };
+    github_graphql(
+        &project.host,
+        &token,
+        mutation,
+        json!({ "id": subject_id, "content": content }),
+    )?;
+    Ok(Value::Null)
+}
+
+fn reviewer_candidates(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let (owner, name) = split_repo(&project.repository)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let search = payload["query"].as_str().unwrap_or("");
+    let query = "query($owner: String!, $name: String!, $number: Int!, $search: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } } } } } assignableUsers(first: 50, query: $search) { pageInfo { hasNextPage } nodes { login name avatarUrl } } } }";
+    let data = github_graphql(
+        &project.host,
+        &token,
+        query,
+        json!({ "owner": owner, "name": name, "number": number, "search": search }),
+    )?;
+    let requested: std::collections::HashSet<String> = data["repository"]["pullRequest"]["reviewRequests"]["nodes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n["requestedReviewer"]["login"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let users = &data["repository"]["assignableUsers"];
+    let candidates: Vec<Value> = users["nodes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| {
+                    let login = u["login"].as_str()?;
+                    Some(json!({
+                        "id": login,
+                        "kind": "user",
+                        "login": login,
+                        "name": u["name"],
+                        "avatarUrl": u["avatarUrl"],
+                        "isRequested": requested.contains(login),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let truncated = users["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+    Ok(json!({ "candidates": candidates, "truncated": truncated }))
+}
+
+fn request_reviewers(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let requested = payload["requested"].as_bool().unwrap_or(true);
+    let mut users = Vec::new();
+    let mut teams = Vec::new();
+    if let Some(arr) = payload["reviewers"].as_array() {
+        for r in arr {
+            let Some(id) = r["id"].as_str() else { continue };
+            if r["kind"].as_str() == Some("team") {
+                teams.push(id.to_owned());
+            } else {
+                users.push(id.to_owned());
+            }
+        }
+    }
+    let method = if requested { "POST" } else { "DELETE" };
+    github_rest(
+        method,
+        &project.host,
+        &token,
+        &format!("/repos/{}/pulls/{number}/requested_reviewers", project.repository),
+        Some(json!({ "reviewers": users, "team_reviewers": teams })),
+    )?;
+    Ok(Value::Null)
+}
+
+fn label_candidates(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let d = detail(dir, payload)?;
+    let applied: std::collections::HashSet<String> = d["labels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let res = github_rest(
+        "GET",
+        &project.host,
+        &token,
+        &format!("/repos/{}/labels?per_page=100", project.repository),
+        None,
+    )?;
+    let arr = res.as_array().cloned().unwrap_or_default();
+    let truncated = arr.len() >= 100;
+    let candidates: Vec<Value> = arr
+        .iter()
+        .filter_map(|l| {
+            let name = l["name"].as_str()?;
+            Some(json!({
+                "name": name,
+                "color": l["color"],
+                "description": l["description"],
+                "isApplied": applied.contains(name),
+            }))
+        })
+        .collect();
+    Ok(json!({ "candidates": candidates, "truncated": truncated }))
+}
+
+fn set_labels(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let number = payload["number"].as_u64().unwrap_or(0);
+    let applied = payload["applied"].as_bool().unwrap_or(true);
+    let changed: Vec<String> = payload["labels"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    if applied {
+        github_rest(
+            "POST",
+            &project.host,
+            &token,
+            &format!("/repos/{}/issues/{number}/labels", project.repository),
+            Some(json!({ "labels": changed })),
+        )?;
+    } else {
+        for label in changed {
+            let encoded = url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>();
+            let _ = github_rest(
+                "DELETE",
+                &project.host,
+                &token,
+                &format!("/repos/{}/issues/{number}/labels/{encoded}", project.repository),
+                None,
+            )?;
+        }
+    }
+    Ok(Value::Null)
 }

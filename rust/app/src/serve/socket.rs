@@ -817,6 +817,28 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("sourceControl.")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    let needs_operate = matches!(
+                        tag.as_str(),
+                        "sourceControl.cloneRepository" | "sourceControl.publishRepository" | "sourceControl.star"
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if needs_operate { OPERATE_SCOPE } else { READ_SCOPE };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::source_control::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else {
                     exit(id, None)
                 }

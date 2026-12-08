@@ -32,6 +32,10 @@ struct Subscription {
     dirty: bool,
     /// The `provider_status::generation` this stream last sent the providers for.
     statuses: u64,
+    source_updates: bool,
+    usage_commands: bool,
+    previous_coverage: Option<super::limit_sources::CommandCoverage>,
+    previous_sources: Option<Vec<Value>>,
 }
 
 pub(super) struct Subscriptions {
@@ -40,16 +44,18 @@ pub(super) struct Subscriptions {
     threads: thread_detail::Feed,
     active: BTreeMap<RpcId, Subscription>,
     lifecycle: Arc<Value>,
+    http_sources: bool,
 }
 
 impl Subscriptions {
-    pub(super) fn new(lifecycle: Arc<Value>) -> Self {
+    pub(super) fn new(lifecycle: Arc<Value>, http_sources: bool) -> Self {
         Self {
             feed: WorkflowFeed::default(),
             shell: shell::Feed::default(),
             threads: thread_detail::Feed::default(),
             active: BTreeMap::new(),
             lifecycle,
+            http_sources,
         }
     }
 
@@ -107,6 +113,10 @@ impl Subscriptions {
                 waiting_for_ack: false,
                 previous: None,
                 statuses: 0,
+                source_updates: matches!(kind, Kind::Config) && input["payload"]["usageLimitSources"] == true,
+                previous_sources: None,
+                usage_commands: matches!(kind, Kind::Config) && input["payload"]["usageLimitsCommand"] == true,
+                previous_coverage: None,
             },
         );
         true
@@ -194,6 +204,7 @@ impl Subscriptions {
         }
         let a = authority.clone();
         let sid = sid.to_owned();
+        let http_sources = self.http_sources;
         let mut feed = std::mem::take(&mut self.feed);
         let mut shell = std::mem::take(&mut self.shell);
         let mut threads = std::mem::take(&mut self.threads);
@@ -207,7 +218,9 @@ impl Subscriptions {
                 Ok([None, None])
             };
             let settings = settings.then(|| {
-                Arc::new(rpc_config::state(a.dir(), a.has_scope(&sid, "diagnostics:read")))
+                let mut state = rpc_config::state(a.dir(), a.has_scope(&sid, "diagnostics:read"));
+                super::limit_sources::shape_settings(&mut state["settings"], http_sources);
+                Arc::new(state)
             });
             let telemetry = (wants_telemetry && a.has_scope(&sid, "diagnostics:read"))
                 .then(super::super::diagnostics::resource_telemetry_snapshot);
@@ -276,6 +289,9 @@ impl Subscriptions {
         let snapshot = snapshot.unwrap_or_default();
         let tasks = tasks.unwrap_or_default();
         let mut details = details.unwrap_or_default();
+        let sources = self.active.values().any(|stream| (stream.source_updates || stream.usage_commands) && !stream.waiting_for_ack)
+            .then(|| super::limit_sources::current(authority.dir()));
+        let coverage = sources.as_deref().map(super::limit_sources::command_coverage);
         for (id, stream) in self
             .active
             .iter_mut()
@@ -310,7 +326,10 @@ impl Subscriptions {
             // A probe that finishes between snapshots arrives as `providerStatuses`, as in Node.
             let probed =
                 unchanged && matches!(stream.kind, Kind::Config) && stream.statuses != generation;
-            if unchanged && !probed {
+            let sources_changed = stream.source_updates
+                && stream.previous_sources.as_ref() != sources.as_ref();
+            let commands_changed = stream.usage_commands && stream.previous_coverage.as_ref() != coverage.as_ref();
+            if unchanged && !probed && !sources_changed && !commands_changed {
                 continue;
             }
             if matches!(stream.kind, Kind::Config) {
@@ -324,12 +343,16 @@ impl Subscriptions {
                 Kind::Lifecycle => value.as_array().cloned().unwrap_or_default(),
                 _ => replay.unwrap_or_default(),
             };
-            if !caught_up && items.is_empty() {
+            if !caught_up && items.is_empty() && (!unchanged || probed || commands_changed) {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
                     (_, Kind::Config) => {
                         let mut config = rpc_config::snapshot(authority.dir(), config, value.as_ref().clone());
-                        if probed {
+                        if stream.usage_commands && let Some(coverage) = &coverage {
+                            stream.previous_coverage = Some(coverage.clone());
+                            super::limit_sources::with_commands(&mut config["providers"], coverage.clone());
+                        }
+                        if probed || (commands_changed && unchanged) {
                             json!({"version":1,"type":"providerStatuses","payload":{"providers":config["providers"].take()}})
                         } else {
                             json!({"version":1,"type":"snapshot","config":config})
@@ -351,6 +374,10 @@ impl Subscriptions {
             {
                 items.push(json!({"kind":"synchronized"}));
             }
+            if sources_changed {
+                stream.previous_sources.clone_from(&sources);
+                items.push(json!({"version":1,"type":"usageLimitSourcesUpdated","payload":{"sources":sources}}));
+            }
             if !items.is_empty() {
                 let frame = json!({"_tag":"Chunk","requestId":id,"values":items});
                 if socket.send(reply_frame(frame)).await.is_err() {
@@ -370,7 +397,7 @@ mod tests {
 
     #[test]
     fn only_changed_threads_refresh_when_ready() {
-        let mut subscriptions = Subscriptions::new(Arc::new(Value::Null));
+        let mut subscriptions = Subscriptions::new(Arc::new(Value::Null), false);
         let id = RpcId::Text("request".into());
         let input = json!({
             "tag": "orchestration.subscribeThread",

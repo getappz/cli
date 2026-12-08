@@ -6,7 +6,7 @@
 //! sends it one `initialize` control request; with no prompt, nothing reaches the API. Rust sends
 //! the same request to the same arguments.
 //!
-//! Not ported: usage limits and reset credits, the models a Claude gateway reports
+//! Not ported: the models a Claude gateway reports
 //! (`claudeReportedModels` and `modelsIncomplete`), the effort caps of Claude's settings,
 //! workspace snapshots and skills, the wait for gateway model discovery, and the install
 //! channel's version advisory. The SDK's own `CLAUDE_AGENT_SDK_VERSION` and
@@ -787,6 +787,83 @@ fn initialize(
     entrypoint: Option<&str>,
     timeout: Duration,
 ) -> Result<Capabilities, Failure> {
+    control_probe(binary, dir, entrypoint, None, timeout, |request| {
+        request(INITIALIZE_ID, initialize_request()).map(|reply| Capabilities::from_response(&reply))
+    })
+}
+
+fn initialize_request() -> Value {
+    json!({"subtype":"initialize","systemPrompt":[""]})
+}
+
+pub(crate) struct Usage {
+    pub(crate) auth: Value,
+    pub(crate) response: Value,
+    pub(crate) saved_oauth: bool,
+    pub(crate) version: Option<String>,
+}
+
+pub(crate) fn usage_limits(
+    binary: &Path,
+    dir: &Path,
+    home: &Path,
+    active: impl Fn() -> bool,
+) -> Result<Option<Usage>, ()> {
+    let mut usage = control_probe(binary, dir, None, Some(home), Duration::from_secs(8), |request| {
+        if !active() {
+            return Err(Failure::Other);
+        }
+        let reply = request(INITIALIZE_ID, initialize_request())?;
+        let account = Capabilities::from_response(&reply);
+        if account.auth_status() != "authenticated" {
+            return Ok(None);
+        }
+        if !active() {
+            return Err(Failure::Other);
+        }
+        let first_party = account.api_provider.as_deref().is_none_or(|value| value == "firstParty");
+        let usage = if first_party {
+            request("t3-usage", json!({"subtype":"get_usage","skip_behaviors":true})).unwrap_or(Value::Null)
+        } else {
+            json!({"rate_limits_available":false})
+        };
+        let mut auth = account.api_provider_metadata().or_else(|| account.metadata())
+            .unwrap_or_else(|| json!({"label":"Claude"}));
+        auth["status"] = "authenticated".into();
+        if let Some(email) = account.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            auth["email"] = email.into();
+        }
+        Ok(Some(Usage {
+            auth,
+            response: usage,
+            saved_oauth: first_party && account.subscription_type.as_deref().is_some_and(|value| !value.is_empty())
+                && account.api_key_source.as_deref().is_none_or(str::is_empty)
+                && env::var("CLAUDE_CODE_OAUTH_TOKEN").ok().is_none_or(|token| token.trim().is_empty()),
+            version: None,
+        }))
+    }).map_err(|_| ())?;
+    if let Some(usage) = usage.as_mut()
+        && usage.saved_oauth
+        && usage.response["rate_limits_available"] == true
+        && !usage.response["rate_limits"].is_null()
+        && !cfg!(target_os = "macos")
+        && active()
+        && home.join(".credentials.json").is_file()
+        && let Version::Ran { success: true, output } = run_version(binary, dir, None)
+    {
+        usage.version = cli_version(&output);
+    }
+    Ok(usage)
+}
+
+fn control_probe<T>(
+    binary: &Path,
+    dir: &Path,
+    entrypoint: Option<&str>,
+    home: Option<&Path>,
+    timeout: Duration,
+    operation: impl FnOnce(&mut dyn FnMut(&str, Value) -> Result<Value, Failure>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let path = provider_run::binary(binary).map_err(|_| Failure::Other)?;
     let mut command = Command::new(path);
     command.args([
@@ -795,8 +872,11 @@ fn initialize(
         "--verbose",
         "--input-format",
         "stream-json",
-        "--setting-sources=user,project,local",
+        if home.is_some() { "--setting-sources=user" } else { "--setting-sources=user,project,local" },
     ]);
+    if let Some(home) = home {
+        command.env("CLAUDE_CONFIG_DIR", home);
+    }
     if !has_managed_mcp_config() {
         command.arg("--strict-mcp-config");
     }
@@ -843,33 +923,33 @@ fn initialize(
             }
         }
     });
-    let request = json!({"request_id":INITIALIZE_ID,"type":"control_request",
-        "request":{"subtype":"initialize","systemPrompt":[""]}});
-    writeln!(input, "{request}")
-        .and_then(|()| input.flush())
-        .map_err(|_| Failure::Other)?;
-    loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(Failure::TimedOut)?;
-        let line = match received.recv_timeout(left) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => return Err(Failure::TimedOut),
-            Err(RecvTimeoutError::Disconnected) => return Err(Failure::Other),
-        };
-        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let response = &frame["response"];
-        if frame["type"] != "control_response" || response["request_id"] != INITIALIZE_ID {
-            continue;
+    operation(&mut |id, request| {
+        let frame = json!({"request_id":id,"type":"control_request","request":request});
+        writeln!(input, "{frame}")
+            .and_then(|()| input.flush())
+            .map_err(|_| Failure::Other)?;
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(Failure::TimedOut)?;
+            let line = match received.recv_timeout(left) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => return Err(Failure::TimedOut),
+                Err(RecvTimeoutError::Disconnected) => return Err(Failure::Other),
+            };
+            let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame["type"] != "control_response" || frame["response"]["request_id"] != id {
+                continue;
+            }
+            return if frame["response"]["subtype"] == "success" {
+                Ok(frame["response"]["response"].take())
+            } else {
+                Err(Failure::Other)
+            };
         }
-        return if response["subtype"] == "success" {
-            Ok(Capabilities::from_response(&response["response"]))
-        } else {
-            Err(Failure::Other)
-        };
-    }
+    })
 }
 
 /// Probes one configured Claude instance, which runs in the server's state directory `dir`.

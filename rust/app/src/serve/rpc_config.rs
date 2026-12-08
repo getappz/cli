@@ -1,4 +1,4 @@
-use super::{Path, SystemTime, Value, env, fs, json};
+use super::{Path, SystemTime, Value, env, fs, json, limit_sources};
 use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
 use crate::project_scripts::{WORKTREE_SETTINGS, normalize_worktree_setting};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -110,6 +110,7 @@ pub(super) fn client_settings(saved: &Value) -> Value {
         "hiddenThreadTags": saved["hiddenThreadTags"].as_array().into_iter().flatten()
             .filter_map(Value::as_str).collect::<Vec<_>>(),
         "providerInstances": instances,
+        "usageLimitSources": limit_sources::client_settings(saved),
         "compactIdleThreads": idle_compaction_mode(saved) == "beforeCacheExpires",
     });
     for key in ["defaultTheme", "defaultThemeSetAt", "defaultAppearance", "defaultAppearanceSetAt"] {
@@ -212,6 +213,18 @@ pub(super) fn edit_settings(
     authorized: impl Fn() -> bool,
     update: impl Fn(&mut Value) -> Result<(), Value>,
 ) -> Result<Value, Value> {
+    edit_settings_inner(dir, managed_setting, authorized, |settings| {
+        update(settings)?;
+        Ok(limit_sources::SecretChanges::default())
+    })
+}
+
+fn edit_settings_inner(
+    dir: &Path,
+    managed_setting: &str,
+    authorized: impl Fn() -> bool,
+    update: impl Fn(&mut Value) -> Result<limit_sources::SecretChanges, Value>,
+) -> Result<Value, Value> {
     let path = dir.join("settings.json");
     let error = || settings_error(dir, "write-file");
     let _saving = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
@@ -235,7 +248,7 @@ pub(super) fn edit_settings(
             }
             failure
         })?;
-        update(&mut settings)?;
+        let secrets = update(&mut settings)?;
         let mut bytes = serde_json::to_vec_pretty(&settings).map_err(|_| error())?;
         bytes.push(b'\n');
         if read().map_err(|_| error())? != before {
@@ -249,7 +262,7 @@ pub(super) fn edit_settings(
         } else {
             path.clone()
         };
-        crate::theme_cli::atomic(&target, &bytes).map_err(|_| error())?;
+        secrets.commit(&target, &bytes).map_err(|_| error())?;
         return Ok(client_settings(&settings));
     }
     Err(error())
@@ -268,7 +281,9 @@ pub(super) fn save_settings(
     let Some(first_key) = patch.keys().next() else {
         return Ok(state(dir, false)["settings"].take());
     };
-    edit_settings(dir, first_key, authorized, |settings| {
+    let _source_lock = patch.contains_key("usageLimitSources").then(limit_sources::lock_settings);
+    edit_settings_inner(dir, first_key, authorized, |settings| {
+        let mut secrets = limit_sources::SecretChanges::default();
         // An older client may send both maps. Apply its canonical entry last.
         for (key, value) in patch.iter().filter(|(key, _)| *key != "projectSettingsOverrides") {
             match key.as_str() {
@@ -335,6 +350,9 @@ pub(super) fn save_settings(
                         }
                     }
                 }
+                "usageLimitSources" => {
+                    secrets.patch(dir, settings, value).ok_or_else(error)?;
+                }
                 "defaultProjectScripts" | "projectScriptOverrides" => {
                     crate::project_scripts::patch(settings, key, value).ok_or_else(error)?;
                 }
@@ -353,7 +371,7 @@ pub(super) fn save_settings(
                 saved.shift_remove(key);
             }
         }
-        Ok(())
+        Ok(secrets)
     })
 }
 
@@ -419,10 +437,18 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
         match providers.iter_mut().find(|p| p["instanceId"] == usage["instanceId"]) {
             Some(provider) => {
                 for key in ["auth", "checkedAt", "usageLimits"] {
-                    provider[key] = usage[key].clone();
+                    if let Some(value) = usage.get(key) {
+                        provider[key] = value.clone();
+                    }
                 }
             }
-            None => providers.push(usage.clone()),
+            None => {
+                let mut usage = usage.clone();
+                if usage.get("auth").is_none() {
+                    usage["auth"] = json!({"status":"unknown"});
+                }
+                providers.push(usage);
+            }
         }
     }
     config["providers"] = Value::Array(providers);

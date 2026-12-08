@@ -60,7 +60,7 @@ const BROWSER_PREFLIGHT_URL: &str = "https://example.invalid/t3-antigravity-brow
 /// The empty value of a select option (`ACP_EMPTY_OPTION_VALUE`).
 const EMPTY_OPTION_VALUE: &str = "_t3/empty";
 /// `removedEnvironmentKeys`: what agy must not inherit, compared case-insensitively.
-const REMOVED_ENV: [&str; 18] = [
+pub(crate) const REMOVED_ENV: [&str; 18] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -249,7 +249,7 @@ fn browser_command(node: &str) -> Result<String, String> {
 }
 
 /// `resolveAntigravityCaBundle`: a CA bundle for agy's bundled Python, on Linux only.
-fn ca_bundle(inherited: &[(String, String)]) -> Option<String> {
+pub(crate) fn ca_bundle(inherited: &[(String, String)]) -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
     }

@@ -1,9 +1,10 @@
+use super::grok::grok;
 use super::{Window, cache, timestamp};
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -19,14 +20,20 @@ pub(super) struct Record {
     pub timestamp: i64,
     pub session: String,
     pub model: String,
+    #[serde(default)]
+    pub rate_model: Option<String>,
     pub key: Option<String>,
     pub tokens: [u64; 5],
     pub one_hour: u64,
     pub cost: Option<f64>,
     pub fast: bool,
+    #[serde(default)]
+    pub ultrafast: bool,
+    #[serde(default)]
+    pub model_calls: u64,
 }
 
-fn text(value: &Value) -> &str {
+pub(super) fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
@@ -34,7 +41,7 @@ fn trimmed(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn tokens(value: &Value) -> u64 {
+pub(super) fn tokens(value: &Value) -> u64 {
     value
         .as_f64()
         .filter(|n| *n >= 0.0 && *n <= 9_007_199_254_740_991.0)
@@ -62,6 +69,7 @@ fn claude(row: &Value) -> Vec<Record> {
         timestamp,
         session: text(&row["sessionId"]).to_owned(),
         model: model.trim().to_owned(),
+        rate_model: None,
         key,
         tokens: [
             tokens(&usage["input_tokens"]),
@@ -72,7 +80,9 @@ fn claude(row: &Value) -> Vec<Record> {
         ],
         one_hour: tokens(&usage["cache_creation"]["ephemeral_1h_input_tokens"]),
         cost,
-        fast: usage["speed"] == "fast" || row["message"]["usage"]["speed"] == "fast",
+        fast: message["usage"]["speed"] == "fast",
+        ultrafast: false,
+        model_calls: 0,
     };
     let mut records = vec![record(model, usage, key.clone(), row["costUSD"].as_f64())];
     for (index, advisor) in usage["iterations"]
@@ -123,15 +133,13 @@ fn pi(row: &Value, session: &mut String) -> Option<Record> {
     if !usage.is_object() {
         return None;
     }
-    let model = if row["type"] == "usage" || source["role"] == "assistant" {
+    let (model, rate_model) = if row["type"] == "usage" || source["role"] == "assistant" {
         let provider = trimmed(&source["provider"])?;
         let model = trimmed(&source["model"])?;
-        format!(
-            "{provider}/{}",
-            trimmed(&source["responseModel"]).unwrap_or(model)
-        )
+        let rate_model = trimmed(&source["responseModel"]).unwrap_or(model);
+        (format!("{provider}/{rate_model}"), Some(rate_model.to_owned()))
     } else {
-        "Tools/summaries".to_owned()
+        ("Tools/summaries".to_owned(), None)
     };
     let output = tokens(&usage["output"]);
     let tokens = [
@@ -150,10 +158,13 @@ fn pi(row: &Value, session: &mut String) -> Option<Record> {
         session: session.clone(),
         key: Some(serde_json::json!([id, row["timestamp"], model]).to_string()),
         model,
+        rate_model,
         tokens,
         one_hour: 0,
         cost,
         fast: false,
+        ultrafast: false,
+        model_calls: 0,
     })
 }
 
@@ -207,6 +218,7 @@ fn muse(row: &Value) -> Option<Record> {
         timestamp: (recorded_at / 1_000) as i64,
         session: session.to_owned(),
         model: model.to_owned(),
+        rate_model: None,
         key: Some(source.to_owned()),
         tokens: [
             input - cached - written,
@@ -218,6 +230,8 @@ fn muse(row: &Value) -> Option<Record> {
         one_hour: 0,
         cost: None,
         fast: false,
+        ultrafast: false,
+        model_calls: 0,
     })
 }
 
@@ -230,6 +244,8 @@ struct Codex {
     fork_anchor: Option<i64>,
     ledger: bool,
     fast: bool,
+    #[serde(default)]
+    ultrafast: bool,
 }
 
 fn codex_tokens(value: &Value) -> Option<[u64; 6]> {
@@ -284,6 +300,7 @@ impl Codex {
         }
         if let Some(tier) = payload["thread_settings"]["service_tier"].as_str() {
             self.fast = matches!(tier, "priority" | "fast");
+            self.ultrafast = tier == "ultrafast";
         }
         let Some(at) = at.filter(|_| !self.model.is_empty()) else {
             return Ok(None);
@@ -364,11 +381,14 @@ impl Codex {
             timestamp: at,
             session: self.session.clone().unwrap_or_default(),
             model: self.model.clone(),
+            rate_model: None,
             key,
             tokens: [input - read - write, read, write, output, reasoning],
             one_hour: 0,
             cost: None,
             fast: self.fast,
+            ultrafast: self.ultrafast,
+            model_calls: 0,
         }))
     }
 }
@@ -396,6 +416,7 @@ impl Parser {
             "claude" => &["\"usage\""],
             "pi" => &["\"usage\"", "\"session\""],
             "muse" => &["\"model_completed\"", "\"automated_review_completed\""],
+            "grok" => &["\"turn_completed\""],
             _ => &[
                 "\"session_meta\"",
                 "\"turn_context\"",
@@ -427,6 +448,7 @@ impl Parser {
             "claude" => out.records.extend(claude(&row)),
             "pi" => out.records.extend(pi(&row, &mut self.pi_session)),
             "muse" => out.records.extend(muse(&row)),
+            "grok" => out.records.extend(grok(&row)),
             _ => match self.codex.read(&row) {
                 Ok(record) => out.records.extend(record),
                 Err(at) => out.errors.push(at),
@@ -437,31 +459,70 @@ impl Parser {
 
 pub(super) struct Scan {
     pub records: Vec<Record>,
+    pub file_starts: Vec<usize>,
     pub status: &'static str,
     pub message: Option<String>,
     pub scanned: usize,
     pub skipped: usize,
     pub malformed: usize,
+    pub host_id: Option<String>,
+    pub volume_id: Option<String>,
+    pub refreshing: bool,
 }
 
-pub(super) fn merge_muse_copies(scans: &mut [(PathBuf, Scan)], keep: impl Fn(&Record) -> bool) {
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            file_starts: Vec::new(),
+            status: "ok",
+            message: None,
+            scanned: 0,
+            skipped: 0,
+            malformed: 0,
+            host_id: None,
+            volume_id: None,
+            refreshing: false,
+        }
+    }
+}
+
+fn merge_record(held: &mut Record, copy: &Record, smaller: bool) {
+    let choose = if smaller { u64::min } else { u64::max };
+    held.tokens = std::array::from_fn(|i| choose(held.tokens[i], copy.tokens[i]));
+    held.one_hour = choose(held.one_hour, copy.one_hour);
+    held.model_calls = match (held.model_calls, copy.model_calls) {
+        (0, value) | (value, 0) => value,
+        (a, b) => choose(a, b),
+    };
+    held.cost = match (held.cost, copy.cost) {
+        (Some(a), Some(b)) => Some(if smaller { a.min(b) } else { a.max(b) }),
+        (a, b) => a.or(b),
+    };
+}
+
+pub(super) fn merge_copies(
+    scans: &mut [(PathBuf, Scan)],
+    provider: &str,
+    keep: impl Fn(&Record) -> bool,
+) {
     let mut keyed = HashMap::<String, (usize, usize)>::new();
     for source in 0..scans.len() {
         let (earlier, current) = scans.split_at_mut(source);
         let records = &mut current[0].1.records;
         let mut merged: Vec<Record> = Vec::with_capacity(records.len());
         for record in std::mem::take(records).into_iter().filter(&keep) {
-            let key = record
-                .key
-                .as_ref()
-                .expect("Muse records have an inference ID");
+            let Some(key) = &record.key else {
+                merged.push(record);
+                continue;
+            };
             if let Some(&(held_source, index)) = keyed.get(key) {
                 let held = if held_source == source {
                     &mut merged[index]
                 } else {
                     &mut earlier[held_source].1.records[index]
                 };
-                held.tokens = std::array::from_fn(|i| held.tokens[i].max(record.tokens[i]));
+                merge_record(held, &record, provider == "grok");
             } else {
                 keyed.insert(key.clone(), (source, merged.len()));
                 merged.push(record);
@@ -476,16 +537,10 @@ pub(super) fn scan(
     provider: &str,
     root: &Path,
     since: i64,
+    retained_since: i64,
     window: &Window<'_>,
 ) -> Scan {
-    let mut scan = Scan {
-        records: Vec::new(),
-        status: "ok",
-        message: None,
-        scanned: 0,
-        skipped: 0,
-        malformed: 0,
-    };
+    let mut scan = Scan::default();
     let mut listed = HashSet::new();
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
@@ -531,6 +586,9 @@ pub(super) fn scan(
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if provider == "muse" && name != "session.jsonl" {
+                continue;
+            }
+            if provider == "grok" && name != "updates.jsonl" {
                 continue;
             }
             let compressed = name.ends_with(".jsonl.zst");
@@ -600,16 +658,67 @@ pub(super) fn scan(
             fresh.push((files[i].0.clone(), entry.clone()));
         }
     }
-    cache::update(dir, provider, root, &listed, fresh);
+    let retained = cache::update_and_retain(dir, provider, root, &listed, fresh, retained_since);
+    if scan.status != "partial"
+        && entries.iter().all(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| !entry.done.partial && !entry.tail.partial)
+        })
+    {
+        cache::cover(dir, provider, root, since);
+    }
+    aggregate(
+        scan,
+        provider,
+        window,
+        entries
+            .into_iter()
+            .map(|entry| (true, entry))
+            .chain(retained.into_iter().map(|entry| (false, Some(entry)))),
+    )
+}
 
-    let mut keyed = BTreeMap::<String, usize>::new();
-    let mut copied = HashSet::new();
-    for entry in entries {
+pub(super) fn cached_scan(
+    dir: &Path,
+    provider: &str,
+    root: &Path,
+    retained_since: i64,
+    window: &Window<'_>,
+) -> Scan {
+    let mut scan = Scan::default();
+    if !root.exists() {
+        scan.status = "missing";
+        scan.message = Some("No transcript directory on this environment.".into());
+    }
+    let entries = cache::update_and_retain(
+        dir,
+        provider,
+        root,
+        &HashSet::new(),
+        Vec::new(),
+        retained_since,
+    );
+    aggregate(
+        scan,
+        provider,
+        window,
+        entries.into_iter().map(|entry| (false, Some(entry))),
+    )
+}
+
+fn aggregate(
+    mut scan: Scan,
+    provider: &str,
+    window: &Window<'_>,
+    entries: impl IntoIterator<Item = (bool, Option<Arc<cache::Entry>>)>,
+) -> Scan {
+    for (live, entry) in entries {
         let Some(entry) = entry else {
             scan.status = "partial";
             continue;
         };
-        if entry.done.partial || entry.tail.partial {
+        if live && (entry.done.partial || entry.tail.partial) {
             scan.status = "partial";
         }
         let malformed = entry
@@ -621,8 +730,15 @@ pub(super) fn scan(
             .count();
         scan.malformed += malformed;
         let mut found = false;
-        let mut occurrences = BTreeMap::new();
-        for record in entry.done.records.iter().chain(&entry.tail.records) {
+        let mut keyed = HashMap::<&str, usize>::new();
+        let start = scan.records.len();
+        for (index, record) in entry
+            .done
+            .records
+            .iter()
+            .chain(&entry.tail.records)
+            .enumerate()
+        {
             if record.key.is_none() && window.bucket(record.timestamp).is_none() {
                 continue;
             }
@@ -631,35 +747,26 @@ pub(super) fn scan(
                 scan.records.push(record.clone());
                 continue;
             }
-            if let Some(key) = &record.key {
+            if index < entry.done.records.len()
+                && let Some(key) = record.key.as_deref()
+            {
                 if let Some(&index) = keyed.get(key) {
                     let held = &mut scan.records[index];
-                    held.tokens = std::array::from_fn(|i| held.tokens[i].max(record.tokens[i]));
-                    held.one_hour = held.one_hour.max(record.one_hour);
-                    held.cost = match (held.cost, record.cost) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
+                    merge_record(held, record, false);
                     continue;
                 }
-                keyed.insert(key.clone(), scan.records.len());
-            } else if provider == "codex" && !record.session.is_empty() {
-                let signature = (
-                    record.session.clone(),
-                    record.timestamp,
-                    record.model.clone(),
-                    record.tokens,
-                );
-                let number = occurrences.entry(signature.clone()).or_insert(0);
-                *number += 1;
-                if !copied.insert((signature, *number)) {
-                    continue;
-                }
+                keyed.insert(key, scan.records.len());
             }
             scan.records.push(record.clone());
         }
+        if provider == "codex" && scan.records.len() > start {
+            scan.file_starts.push(start);
+        }
         scan.scanned += usize::from(found);
         scan.skipped += usize::from(malformed > 0 && !found);
+    }
+    if scan.status == "missing" && scan.scanned > 0 {
+        scan.status = "ok";
     }
     if scan.malformed > 0 {
         scan.status = "partial";
@@ -719,6 +826,68 @@ pub(super) fn volume_id(path: &Path) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grok_allocates_unitemized_cost_to_the_remaining_models() {
+        let row = json!({"timestamp":1_700_000_000,"params":{"sessionId":"s1","update":{
+            "sessionUpdate":"turn_completed","prompt_id":"p1","usage":{
+                "costUsdTicks":5_000_000_000_u64,"modelUsage":{
+                    "grok-a":{"inputTokens":10,"cachedReadTokens":3,"outputTokens":2,
+                        "reasoningTokens":4,"costUsdTicks":1_000_000_000,"modelCalls":2},
+                    "grok-b":{"inputTokens":20,"outputTokens":5}
+                }
+            }
+        }}});
+        let mut parsed = Parsed::default();
+        Parser::default().line(
+            "grok",
+            &serde_json::to_vec(&row).unwrap(),
+            &Parser::markers("grok"),
+            &mut parsed,
+        );
+        let [first, second] = parsed.records.as_slice() else {
+            panic!("expected two Grok model usage records");
+        };
+        assert_eq!(first.model, "grok-a");
+        assert_eq!(first.tokens, [7, 3, 0, 2, 2]);
+        assert_eq!(first.cost, Some(0.1));
+        assert_eq!(second.cost, Some(0.4));
+    }
+
+    #[test]
+    fn grok_merges_growing_rows_before_counting_the_smaller_file_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let row = |input| {
+            json!({"timestamp":1_700_000_000,"params":{"sessionId":"s","update":{
+                "sessionUpdate":"turn_completed","prompt_id":"p","usage":{"inputTokens":input}
+            }}})
+            .to_string()
+        };
+        for (session, rows) in [("a", vec![row(10), row(25)]), ("b", vec![row(20)])] {
+            let folder = root.join(session);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("updates.jsonl"), rows.join("\n") + "\n").unwrap();
+            fs::write(folder.join("unrelated.jsonl"), row(5)).unwrap();
+        }
+        let args = json!({"sinceDay":"2023-11-14","untilDay":"2023-11-14","timeZone":"UTC"});
+        let mut scans = [(
+            root.clone(),
+            scan(
+                dir.path(),
+                "grok",
+                &root,
+                0,
+                0,
+                &Window::read(&args).unwrap(),
+            ),
+        )];
+        merge_copies(&mut scans, "grok", |_| true);
+        let scan = &scans[0].1;
+        assert_eq!(scan.scanned, 2);
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.records[0].tokens[0], 20);
+    }
 
     fn pi_row(provider: &str, model: &str, response_model: &str) -> Value {
         json!({

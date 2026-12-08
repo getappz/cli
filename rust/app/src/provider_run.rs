@@ -13,13 +13,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub(crate) mod acp;
-mod antigravity;
+pub(crate) mod antigravity;
 mod claude_input;
 mod codex_fork;
 mod codex_turn;
 mod fx;
 mod kiro;
-pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_limits, fork_codex, rewind_codex, run_initialized};
+pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 pub(crate) use codex_turn::Pool as CodexPool;
 #[cfg(windows)]

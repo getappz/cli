@@ -51,6 +51,8 @@ type Key = (String, PathBuf);
 #[derive(Default)]
 struct Store {
     files: HashMap<Key, Arc<Entry>>,
+    covered_since: BTreeMap<Key, i64>,
+    sources: BTreeMap<Key, (PathBuf, String)>,
     dirty: bool,
     saved_at: Option<Instant>,
 }
@@ -61,24 +63,100 @@ static WRITTEN: Mutex<u64> = Mutex::new(0);
 
 fn with<T>(dir: &Path, f: impl FnOnce(&mut Store) -> T) -> T {
     let mut stores = STORES.lock().unwrap_or_else(|error| error.into_inner());
-    let store = stores.entry(dir.to_owned()).or_insert_with(|| Store {
-        files: load(dir).unwrap_or_default(),
-        ..Store::default()
-    });
+    let store = stores
+        .entry(dir.to_owned())
+        .or_insert_with(|| load(dir).unwrap_or_default());
     f(store)
 }
 
-fn load(dir: &Path) -> Option<HashMap<Key, Arc<Entry>>> {
+#[derive(Deserialize)]
+struct Saved(
+    u32,
+    Vec<(String, PathBuf, Entry)>,
+    #[serde(default)] Vec<(Key, i64)>,
+    #[serde(default)] Vec<(Key, (PathBuf, String))>,
+);
+
+#[cfg(test)]
+#[test]
+fn cache_without_coverage_still_loads() {
+    let Saved(version, entries, covered, sources) = serde_json::from_str("[1,[]]").unwrap();
+    assert_eq!(version, VERSION);
+    assert!(entries.is_empty());
+    assert!(covered.is_empty());
+    assert!(sources.is_empty());
+}
+
+fn load(dir: &Path) -> Option<Store> {
     let file = File::open(dir.join(FILE_NAME)).ok()?;
     let reader = BufReader::new(zstd::stream::read::Decoder::new(file).ok()?);
-    let (version, entries): (u32, Vec<(String, PathBuf, Entry)>) =
-        serde_json::from_reader(reader).ok()?;
-    (version == VERSION).then(|| {
-        entries
+    let Saved(version, entries, covered_since, sources) = serde_json::from_reader(reader).ok()?;
+    (version == VERSION).then(|| Store {
+        files: entries
             .into_iter()
             .map(|(provider, path, entry)| ((provider, path), Arc::new(entry)))
-            .collect()
+            .collect(),
+        covered_since: covered_since.into_iter().collect(),
+        sources: sources.into_iter().collect(),
+        ..Store::default()
     })
+}
+
+pub(super) fn source(dir: &Path, provider: &str, path: PathBuf, cutoff: i64) -> (PathBuf, String) {
+    let canonical = path.exists().then(|| super::canonical_root(path.clone()));
+    with(dir, |store| {
+        let key = (provider.to_owned(), path.clone());
+        let previous = store.sources.get(&key);
+        let root = canonical
+            .or_else(|| previous.map(|(root, _)| root.clone()))
+            .unwrap_or(path);
+        let mut volume = super::transcripts::volume_id(&root);
+        if let Some((old_root, old_volume)) = previous
+            && *old_root == root
+            && !old_volume.is_empty()
+            && volume != *old_volume
+            && (volume.is_empty()
+                || store.files.iter().any(|((owner, file), entry)| {
+                    owner == provider
+                        && file.starts_with(&root)
+                        && (entry.mtime / 1_000_000) as i64 >= cutoff
+                        && (!entry.done.records.is_empty()
+                            || !entry.tail.records.is_empty()
+                            || !entry.done.errors.is_empty()
+                            || !entry.tail.errors.is_empty())
+                }))
+        {
+            volume.clone_from(old_volume);
+        }
+        let source = (root, volume);
+        if previous != Some(&source) {
+            store.sources.insert(key, source.clone());
+            store.dirty = true;
+        }
+        source
+    })
+}
+
+pub(super) fn covers(dir: &Path, provider: &str, root: &Path, since: i64) -> bool {
+    with(dir, |store| {
+        store
+            .covered_since
+            .get(&(provider.into(), root.into()))
+            .is_some_and(|covered| *covered <= since)
+    })
+}
+
+pub(super) fn cover(dir: &Path, provider: &str, root: &Path, since: i64) {
+    with(dir, |store| {
+        let entry = store
+            .covered_since
+            .entry((provider.into(), root.into()))
+            .or_insert(i64::MAX);
+        if since < *entry {
+            *entry = since;
+            store.dirty = true;
+        }
+    });
 }
 
 /// Cached entries for `paths`, in order.
@@ -96,40 +174,69 @@ pub(super) fn lookup(dir: &Path, provider: &str, paths: &[&Path]) -> Vec<Option<
     })
 }
 
-/// Stores `fresh` entries and drops entries under `root` whose files are gone.
-pub(super) fn update(
+/// Keeps recent cached usage when a provider rotates or removes a transcript.
+pub(super) fn update_and_retain(
     dir: &Path,
     provider: &str,
     root: &Path,
     listed: &HashSet<PathBuf>,
     fresh: Vec<(PathBuf, Arc<Entry>)>,
-) {
+    since_ms: i64,
+) -> Vec<Arc<Entry>> {
     with(dir, |store| {
-        let before = store.files.len();
-        store.files.retain(|(owner, path), _| {
-            owner != provider || !path.starts_with(root) || listed.contains(path)
-        });
-        store.dirty |= store.files.len() != before || !fresh.is_empty();
+        store.dirty |= !fresh.is_empty();
         for (path, entry) in fresh {
             store.files.insert((provider.to_owned(), path), entry);
+        }
+        let retained: BTreeMap<_, _> = store
+            .files
+            .iter()
+            .filter_map(|((owner, path), entry)| {
+                (owner == provider
+                    && path.starts_with(root)
+                    && !listed.contains(path)
+                    && (entry.mtime / 1_000_000) as i64 >= since_ms)
+                    .then(|| (path, entry.clone()))
+            })
+            .collect();
+        retained.into_values().collect()
+    })
+}
+
+pub(super) fn prune(dir: &Path, cutoff_ms: i64) {
+    with(dir, |store| {
+        let before = store.files.len();
+        store
+            .files
+            .retain(|_, entry| (entry.mtime / 1_000_000) as i64 >= cutoff_ms);
+        if store.files.len() != before {
+            store.dirty = true;
+            for since in store.covered_since.values_mut() {
+                *since = (*since).max(cutoff_ms);
+            }
         }
     });
 }
 
 /// Saves the cache in the background if it changed and was not saved recently.
 pub(super) fn save(dir: &Path) {
-    let Some(snapshot) = with(dir, |store| {
+    let Some((snapshot, covered_since, sources)) = with(dir, |store| {
         let due = store
             .saved_at
             .is_none_or(|at| at.elapsed() >= SAVE_INTERVAL);
         (store.dirty && due).then(|| {
             store.dirty = false;
             store.saved_at = Some(Instant::now());
-            store
+            let files = store
                 .files
                 .iter()
                 .map(|(key, entry)| (key.clone(), entry.clone()))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (
+                files,
+                store.covered_since.clone().into_iter().collect::<Vec<_>>(),
+                store.sources.clone().into_iter().collect::<Vec<_>>(),
+            )
         })
     }) else {
         return;
@@ -150,7 +257,7 @@ pub(super) fn save(dir: &Path) {
         let write = || -> io::Result<()> {
             let mut file = tempfile::NamedTempFile::new_in(&dir)?;
             let mut encoder = zstd::stream::write::Encoder::new(&mut file, 3)?;
-            serde_json::to_writer(&mut encoder, &(VERSION, entries))?;
+            serde_json::to_writer(&mut encoder, &(VERSION, entries, covered_since, sources))?;
             encoder.finish()?;
             file.persist(dir.join(FILE_NAME))?;
             Ok(())
@@ -333,13 +440,15 @@ mod tests {
         let (size, mtime) = stat(&path);
         let entry = Arc::new(read("claude", &path, false, size, mtime, None).unwrap());
         let listed = HashSet::from([path.clone()]);
-        update(
+        let retained = update_and_retain(
             dir.path(),
             "claude",
             dir.path(),
             &listed,
             vec![(path.clone(), entry)],
+            0,
         );
+        assert!(retained.is_empty());
         save(dir.path());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let loaded = loop {
@@ -349,7 +458,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "cache was not saved");
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let entry = &loaded[&("claude".to_owned(), path)];
+        let entry = &loaded.files[&("claude".to_owned(), path)];
         assert!(entry.current(size, mtime));
         assert_eq!(entry.done.records.len(), 1);
     }

@@ -1002,6 +1002,7 @@ async fn run(config: Config) -> Result<()> {
         tokio::select! {
             result = server => result??,
             () = crate::project_coordination::schedule::run(&dir) => {}
+            () = scheduled_tasks::run(&dir) => {}
         }
     } else {
         server.await??;

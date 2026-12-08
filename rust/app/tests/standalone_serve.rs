@@ -1123,3 +1123,100 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         401
     );
 }
+
+/// An automation a Node server saved fires on its schedule: its prompt starts a thread, the row
+/// records the run and moves to its next run, and the run's outcome is followed.
+#[test]
+fn runs_due_automations_on_their_schedule() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("home");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_t3"))
+            .args(["serve", "--port", &port.to_string(), "--base-dir"])
+            .arg(&base)
+            .args(["--host", "127.0.0.1", "--no-browser"])
+            .env("PATH", "")
+            .env("T3CODE_HOME", &base)
+            .env("HOME", &base)
+            .env("USERPROFILE", &base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let state = base.join("userdata");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !state.join("server-runtime.json").exists() {
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited before readiness");
+        assert!(Instant::now() < end, "server failed to publish readiness");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let at = "2026-12-01T00:00:00.000Z";
+    db.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('project-auto','Automations',?1,'[]',?2,?2)", rusqlite::params![project.to_str().unwrap(), at]).unwrap();
+    // Saved by Node: an every-five-minutes task whose run time has come.
+    db.execute_batch("INSERT INTO scheduled_tasks (task_id,title,prompt,enabled,schedule_json,project_id,thread_id,
+        workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,created_at,
+        updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,webhook_token,webhook_secret,
+        last_run_webhook_delivery_id,thread_mode,pending_outcome_thread_id,pending_outcome_message_id)
+        VALUES ('scheduled-task:e2e','Daily digest','Summarize the day',1,'{\"type\":\"interval\",\"everyMs\":300000}',
+        'project-auto',NULL,'{\"type\":\"root\"}','{\"instanceId\":\"codex\",\"model\":\"gpt-test\"}','full-access','default',
+        'user','web','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z','2026-12-01T00:05:00.000Z',NULL,'never',NULL,0,NULL,NULL,
+        NULL,'continue',NULL,NULL);").unwrap();
+    let task = || {
+        db.query_row(
+            "SELECT run_count,last_run_status,last_run_error,next_run_at,last_run_at,thread_id,pending_outcome_message_id
+             FROM scheduled_tasks WHERE task_id='scheduled-task:e2e'",
+            [],
+            |row| Ok(serde_json::json!({
+                "runCount": row.get::<_, i64>(0)?, "status": row.get::<_, String>(1)?,
+                "error": row.get::<_, Option<String>>(2)?, "next": row.get::<_, Option<String>>(3)?,
+                "last": row.get::<_, Option<String>>(4)?, "thread": row.get::<_, Option<String>>(5)?,
+                "pending": row.get::<_, Option<String>>(6)?,
+            })),
+        )
+        .unwrap()
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while task()["runCount"] == 0 {
+        assert!(Instant::now() < end, "the due automation did not run: {}", task());
+        thread::sleep(Duration::from_millis(100));
+    }
+    let fired = task();
+    assert!(["succeeded", "failed"].contains(&fired["status"].as_str().unwrap()), "{fired}");
+    assert_eq!(fired["runCount"], 1, "{fired}");
+    // Five minutes after the run, and the first run of a continuing task binds its thread.
+    let at = |key: &str| chrono::DateTime::parse_from_rfc3339(fired[key].as_str().unwrap()).unwrap();
+    let wait = (at("next") - at("last")).num_seconds();
+    assert!((300..310).contains(&wait), "next run is {wait}s after the run: {fired}");
+    let thread_id = fired["thread"].as_str().unwrap_or_else(|| panic!("the run's thread was not bound: {fired}"));
+    let (title, message): (String, String) = db
+        .query_row(
+            "SELECT t.title, m.payload_json FROM orchestration_v2_projection_threads t
+             JOIN orchestration_v2_projection_messages m ON m.thread_id=t.thread_id WHERE t.thread_id=?1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let message: Value = serde_json::from_str(&message).unwrap();
+    assert_eq!(title, "Daily digest");
+    assert_eq!(message["text"], "Summarize the day");
+    assert_eq!(message["scheduledTaskId"], "scheduled-task:e2e");
+    assert_eq!((message["createdBy"].as_str(), message["creationSource"].as_str()), (Some("user"), Some("web")));
+    // No provider is installed here, so the turn fails; the failure is followed back onto the row.
+    let end = Instant::now() + Duration::from_secs(30);
+    while task()["pending"] != Value::Null {
+        assert!(Instant::now() < end, "the run's outcome was not followed: {}", task());
+        thread::sleep(Duration::from_millis(100));
+    }
+    let followed = task();
+    assert_eq!(followed["status"], "failed", "{followed}");
+    assert!(followed["error"].as_str().is_some_and(|error| error.contains("codex")), "{followed}");
+    assert_eq!(followed["runCount"], 1, "{followed}");
+}

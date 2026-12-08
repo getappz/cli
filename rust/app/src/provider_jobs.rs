@@ -132,6 +132,57 @@ struct BrowserIds<'a> {
     input: &'a Value,
     title_seed: Option<&'a str>,
     worktree: Option<(&'a Path, &'a str)>,
+    scheduled: Option<&'a ScheduledDispatch<'a>>,
+}
+
+/// An automation firing: the thread and its message record the task they came from.
+pub(crate) struct ScheduledDispatch<'a> {
+    pub(crate) task_id: &'a str,
+    pub(crate) created_by: &'a str,
+    pub(crate) creation_source: &'a str,
+    pub(crate) command_id: &'a str,
+    pub(crate) message_id: &'a str,
+}
+
+/// Launches a thread with the automation's prompt (`args` has `projectId`) or queues it behind the
+/// bound thread's active run. The same command id replays the same result.
+pub(crate) fn dispatch_scheduled(dir: &Path, args: &Value, task: &ScheduledDispatch) -> Result<Value> {
+    let launch = args.get("projectId").is_some();
+    let mut args = args.clone();
+    let strategy = &args["workspaceStrategy"];
+    // As Node does, a worktree strategy on a folder that is not a Git repository runs in the folder.
+    if launch && strategy["type"] == "worktree" && strategy["repositories"].as_array().is_none_or(Vec::is_empty) {
+        let root: Option<String> = open(dir)?.query_row(
+            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [args["projectId"].as_str()], |row| row.get(0),
+        ).optional()?;
+        if root.is_some_and(|root| git_project_value(Path::new(&root), &["rev-parse", "--git-dir"]).is_err()) {
+            args["workspaceStrategy"] = json!({"type":"root"});
+        }
+    }
+    if [task.command_id, task.message_id].into_iter().any(|id| !valid_browser_id(id)) {
+        return Err("Invalid automation identifier".into());
+    }
+    let browser = BrowserIds {
+        thread: None,
+        message: Some(task.message_id),
+        attachments: &[],
+        model_selection: None,
+        source: task.creation_source,
+        command_id: task.command_id,
+        input: &args,
+        title_seed: None,
+        worktree: None,
+        scheduled: Some(task),
+    };
+    submit_browser(dir, if launch { "t3_thread_launch" } else { "t3_thread_send" }, &args, &browser, || true)
+        .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::QueryReturnedNoRows) => {
+                let missing = if launch { "The project was not found." } else { "The thread was not found." };
+                missing.into()
+            }
+            _ => error,
+        })
 }
 
 pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
@@ -183,6 +234,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         input,
         title_seed: None,
         worktree: None,
+        scheduled: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
         .into_iter()
@@ -288,6 +340,7 @@ pub(crate) fn dispatch_browser_command(
         input,
         title_seed: command.title_seed.as_deref().map(str::trim).filter(|seed| !seed.is_empty()),
         worktree: None,
+        scheduled: None,
     };
     let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode,"design":command.design});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
@@ -308,6 +361,7 @@ pub(crate) fn project_submission(
         input: args,
         title_seed: None,
         worktree: workspace.map(|(path, branch, _)| (path, branch)),
+        scheduled: None,
     };
     let scopes = ["orchestration:operate".into()];
     match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser))? {
@@ -742,7 +796,8 @@ fn submit_tx(
     let at = now();
     if let Some(title) = &title {
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
-            browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.worktree), &at)?;
+            browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.scheduled).map(|task| task.created_by),
+            browser.and_then(|b| b.worktree), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);
@@ -763,7 +818,7 @@ fn submit_tx(
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
         projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
-        projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,&at)?;
+        projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,browser.and_then(|b|b.scheduled),&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,text])?;
         if args["design"] == true && !text.trim_start().starts_with('/') {
             let selected = crate::design::selection(dir, &project)?

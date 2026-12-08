@@ -28,11 +28,13 @@ pub(crate) mod auth;
 mod development;
 mod diagnostics;
 pub(crate) mod editors;
+mod git_vcs;
 mod keybindings;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
 pub(crate) mod preview;
+mod pull_requests;
 mod rpc_config;
 mod scheduled_tasks;
 mod shell;
@@ -959,7 +961,7 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"T3 Code".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":false,"linkFence":true,"mcpModeLimitHeader":true}});
+    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"T3 Code".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();

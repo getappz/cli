@@ -423,7 +423,7 @@ async fn process(
                         }
                         Err(reply) => reply,
                     }
-                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "subscribeResourceTelemetry" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe")) {
+                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "subscribeResourceTelemetry" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe" | "pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeVcsStatus" | "subscribeWorktreeSetup")) {
                     if streams.start(id, &input) {
                         // A subscription runs on after this; its span records the request.
                         rpc.finish(Exit::Success);
@@ -755,6 +755,68 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if input["tag"] == "projects.mutate" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match crate::project_cli::mutate_request(a.dir(), &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(message) => failure(&request_id, json!({"_tag":"ProjectMutationError","message":message})),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| {
+                    t.starts_with("vcs.") || t.starts_with("git.") || t.starts_with("review.")
+                }) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    let needs_operate = matches!(
+                        tag.as_str(),
+                        "vcs.init" | "vcs.pull" | "vcs.createWorktree" | "vcs.removeWorktree" | "vcs.createRef" | "vcs.switchRef" | "git.runStackedAction" | "git.preparePullRequestThread"
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if needs_operate { OPERATE_SCOPE } else { READ_SCOPE };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::git_vcs::handle(&tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("pullRequests.")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    let needs_operate = matches!(
+                        tag.as_str(),
+                        "pullRequests.setFilesViewed" | "pullRequests.runAction" | "pullRequests.update" | "pullRequests.comment" | "pullRequests.updateComment" | "pullRequests.submitReview" | "pullRequests.replyToThread" | "pullRequests.setThreadResolution" | "pullRequests.setReaction" | "pullRequests.requestReviewers" | "pullRequests.setLabels"
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if needs_operate { OPERATE_SCOPE } else { READ_SCOPE };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::pull_requests::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else {
                     exit(id, None)
                 }

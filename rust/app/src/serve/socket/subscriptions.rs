@@ -27,6 +27,8 @@ struct Subscription {
     thread: Option<thread_detail::Selection>,
     waiting_for_ack: bool,
     previous: Option<Arc<Value>>,
+    /// The `provider_status::generation` this stream last sent the providers for.
+    statuses: u64,
 }
 
 pub(super) struct Subscriptions {
@@ -98,6 +100,7 @@ impl Subscriptions {
                 thread,
                 waiting_for_ack: false,
                 previous: None,
+                statuses: 0,
             },
         );
         true
@@ -127,6 +130,7 @@ impl Subscriptions {
             self.threads = thread_detail::Feed::default();
             return true;
         }
+        let generation = crate::provider_status::generation();
         let mut runs = false;
         let mut counts = false;
         let mut settings = false;
@@ -256,11 +260,18 @@ impl Subscriptions {
             let Some(value) = value else {
                 continue;
             };
-            if stream.previous.as_ref().is_some_and(|previous| {
+            let unchanged = stream.previous.as_ref().is_some_and(|previous| {
                 Arc::ptr_eq(previous, value)
                     || (matches!(stream.kind, Kind::Config) && previous == value)
-            }) {
+            });
+            // A probe that finishes between snapshots arrives as `providerStatuses`, as in Node.
+            let probed =
+                unchanged && matches!(stream.kind, Kind::Config) && stream.statuses != generation;
+            if unchanged && !probed {
                 continue;
+            }
+            if matches!(stream.kind, Kind::Config) {
+                stream.statuses = generation;
             }
             let initial = stream.previous.is_none();
             let caught_up = initial
@@ -273,8 +284,14 @@ impl Subscriptions {
             if !caught_up && items.is_empty() {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
-                    (_, Kind::Config) => json!({"version":1,"type":"snapshot",
-                    "config":rpc_config::snapshot(config, value.as_ref().clone())}),
+                    (_, Kind::Config) => {
+                        let mut config = rpc_config::snapshot(authority.dir(), config, value.as_ref().clone());
+                        if probed {
+                            json!({"version":1,"type":"providerStatuses","payload":{"providers":config["providers"].take()}})
+                        } else {
+                            json!({"version":1,"type":"snapshot","config":config})
+                        }
+                    }
                     (_, Kind::Shell { .. }) => json!({"kind":"snapshot","snapshot":value.as_ref()}),
                     _ => value.as_ref().clone(),
                 });

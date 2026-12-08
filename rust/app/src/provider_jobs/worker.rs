@@ -365,6 +365,12 @@ fn execute(
         executable,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),
+        effort: super::model_option(&selection, match provider {
+            Provider::Codex => "reasoningEffort",
+            Provider::Claude => "effort",
+        }).map(str::to_owned),
+        service_tier: (provider == Provider::Codex)
+            .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
         runtime_mode: if compact { "approval-required".into() } else { mode },
         prompt,
         resume: None,

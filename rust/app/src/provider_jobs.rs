@@ -459,21 +459,78 @@ fn valid_browser_id(id: &str) -> bool {
     !id.is_empty() && id == id.trim()
 }
 
+/// Validates a selection's `options` (`[{id, value}]`, value a string or boolean). Values reach
+/// provider command lines, so strings are limited to plain identifiers.
+fn option_ident(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+fn model_options(selection: &Value) -> Result<Option<Value>> {
+    let ident = option_ident;
+    match selection.get("options") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) if map.is_empty() => Ok(None),
+        Some(Value::Array(items)) if items.len() <= 16 && items.iter().all(|item| {
+            item.as_object().is_some_and(|o| o.len() == 2)
+                && item["id"].as_str().is_some_and(ident)
+                && (item["value"].is_boolean() || item["value"].as_str().is_some_and(ident))
+        }) => Ok((!items.is_empty()).then(|| Value::Array(items.clone()))),
+        _ => Err("Invalid provider model options".into()),
+    }
+}
+
+/// The string value of option `id`; stored selections may predate validation, so check again.
+fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
+    selection["options"].as_array()?.iter()
+        .find(|item| item["id"] == id)?["value"].as_str()
+        .filter(|value| option_ident(value) && !value.starts_with('-'))
+}
+
+#[cfg(test)]
+mod model_option_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_and_keeps_offered_options() {
+        let mut selection = json!({"instanceId":"codex","model":"old"});
+        let requested = json!({"instanceId":"codex","model":"gpt-6.2-sol","options":[
+            {"id":"reasoningEffort","value":"low"},{"id":"serviceTier","value":"default"},
+            {"id":"fastMode","value":true}]});
+        update_follow_up_model(&mut selection, &requested).unwrap();
+        assert_eq!(selection["options"], requested["options"]);
+        assert_eq!(model_option(&selection, "reasoningEffort"), Some("low"));
+        assert_eq!(model_option(&selection, "fastMode"), None);
+        update_follow_up_model(&mut selection, &json!({"instanceId":"codex","model":"m","options":[]})).unwrap();
+        assert!(selection.get("options").is_none());
+    }
+
+    #[test]
+    fn rejects_unsafe_options() {
+        for options in [json!([{"id":"effort","value":"high\"; x"}]), json!([{"id":"effort"}]),
+            json!("high"), json!([{"id":"a b","value":"x"}])] {
+            assert!(model_options(&json!({"options":options})).is_err(), "{options}");
+        }
+        assert_eq!(model_option(&json!({"options":[{"id":"effort","value":"--x"}]}), "effort"), None);
+    }
+}
+
 fn update_follow_up_model(selection: &mut Value, requested: &Value) -> Result<()> {
     let instance = requested["instanceId"].as_str().filter(|value| valid_browser_id(value))
         .ok_or("Invalid provider instance")?;
-    if requested.get("options").is_some_and(|options| {
-            !options.is_null() && !options.as_array().is_some_and(Vec::is_empty)
-                && !options.as_object().is_some_and(serde_json::Map::is_empty)
-        })
-    {
-        return Err("Provider model options are unavailable on the standalone server".into());
-    }
+    let options = model_options(requested)?;
     let model = requested["model"].as_str().map(str::trim)
         .filter(|model| !model.is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control))
         .ok_or("Invalid provider model")?;
     selection["model"] = model.into();
     selection["instanceId"] = instance.into();
+    match options {
+        Some(options) => selection["options"] = options,
+        None => {
+            if let Some(map) = selection.as_object_mut() {
+                map.remove("options");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -714,9 +771,7 @@ fn prepare_submission(
         if sel["model"]
             .as_str()
             .is_none_or(|s| s.is_empty() || s.starts_with('-'))
-            || sel
-                .get("options")
-                .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            || model_options(&sel).is_err()
         {
             return Err("Invalid or unsupported model selection".into());
         }

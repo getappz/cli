@@ -27,6 +27,10 @@ pub(crate) struct Turn {
     pub executable: PathBuf,
     pub cwd: PathBuf,
     pub model: Option<String>,
+    /// Codex `model_reasoning_effort` or Claude `--effort`.
+    pub effort: Option<String>,
+    /// Codex `service_tier`.
+    pub service_tier: Option<String>,
     pub runtime_mode: String,
     pub prompt: String,
     pub resume: Option<String>,
@@ -175,6 +179,12 @@ impl Turn {
                 if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
                 }
+                if let Some(effort) = &self.effort {
+                    cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
+                }
+                if let Some(tier) = self.service_tier.as_deref().filter(|tier| *tier != "default") {
+                    cmd.arg("-c").arg(format!("service_tier=\"{tier}\""));
+                }
                 if let Some(preview) = &self.preview {
                     preview.configure_codex(&mut cmd);
                 }
@@ -231,6 +241,9 @@ impl Turn {
                 }
                 if let Some(model) = self.model.as_deref().filter(|model| *model != "default") {
                     cmd.args(["--model", model]);
+                }
+                if let Some(effort) = &self.effort {
+                    cmd.args(["--effort", effort]);
                 }
                 if let Some(preview) = &self.preview {
                     mcp_servers.insert("t3-preview".into(), preview.claude_server(&mut cmd));
@@ -684,6 +697,8 @@ mod tests {
             executable: exe,
             cwd: dir.path().to_owned(),
             model: Some("fixture-model".into()),
+            effort: None,
+            service_tier: None,
             runtime_mode: "approval-required".into(),
             prompt: "fixture first".into(),
             resume: None,

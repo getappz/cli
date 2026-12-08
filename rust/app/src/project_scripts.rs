@@ -5,6 +5,39 @@ const DEFAULTS: &str = "defaultProjectScripts";
 const OVERRIDES: &str = "projectSettingsOverrides";
 const LEGACY: &str = "projectScriptOverrides";
 const FOLDED: &str = "projectSettingsFolded";
+pub(crate) const WORKTREE_SETTINGS: [&str; 5] = [
+    "newWorktreesStartFromOrigin",
+    "worktreeSubmodules",
+    "branchNamingMode",
+    "branchNamePrefix",
+    "branchNameInstructions",
+];
+
+pub(crate) fn normalize_worktree_setting(key: &str, value: &Value) -> Option<Value> {
+    match key {
+        "newWorktreesStartFromOrigin" => value.as_bool().map(Value::from),
+        "worktreeSubmodules"
+            if value.is_null()
+                || matches!(value.as_str(), Some("recursive" | "top-level" | "none")) =>
+        {
+            Some(value.clone())
+        }
+        "branchNamingMode" if matches!(value.as_str(), Some("static" | "semantic" | "custom")) => {
+            Some(value.clone())
+        }
+        "branchNamePrefix" | "branchNameInstructions" => {
+            value.as_str().map(|text| text.trim().into())
+        }
+        _ => None,
+    }
+}
+
+fn override_field(key: &str, value: &Value) -> Option<Value> {
+    if key == DEFAULTS {
+        return scripts(value);
+    }
+    normalize_worktree_setting(key, value).filter(|value| !value.is_null())
+}
 
 fn resolve<'a>(settings: &'a Value, project: &str, stored: &'a Value) -> &'a Value {
     if let Some(scripts) = settings[OVERRIDES][project].get(DEFAULTS) {
@@ -35,10 +68,10 @@ pub(crate) fn expose(saved: &Value, client: &mut Value) {
     client[OVERRIDES] = Value::Object(
         entries(&saved[OVERRIDES])
             .filter_map(|(id, entry)| {
-                Some((
-                    id.clone(),
-                    json!({ "defaultProjectScripts": scripts(entry.get(DEFAULTS)?)? }),
-                ))
+                let fields: Map<String, Value> = entries(entry)
+                    .filter_map(|(key, value)| Some((key.clone(), override_field(key, value)?)))
+                    .collect();
+                (!fields.is_empty()).then(|| (id.clone(), Value::Object(fields)))
             })
             .collect(),
     );
@@ -63,36 +96,38 @@ pub(crate) fn patch(saved: &mut Value, key: &str, value: &Value) -> Option<()> {
     }
     for (id, entry) in value.as_object()? {
         nonempty(id)?;
-        let next = match (key, entry) {
-            (_, Value::Null) => None,
-            (LEGACY, list) => Some(scripts(list)?),
-            (OVERRIDES, Value::Object(fields)) if fields.keys().all(|key| key == DEFAULTS) => {
-                match fields.get(DEFAULTS) {
-                    Some(list) => Some(scripts(list)?),
-                    None => None,
+        let mut next = Map::new();
+        match (key, entry) {
+            (_, Value::Null) => {}
+            (LEGACY, list) => {
+                next.insert(DEFAULTS.into(), scripts(list)?);
+            }
+            (OVERRIDES, Value::Object(fields)) => {
+                for (field, value) in fields {
+                    next.insert(field.clone(), override_field(field, value)?);
                 }
             }
             _ => return None,
-        };
+        }
+        let inherits_scripts = !next.contains_key(DEFAULTS);
         let overrides = object(saved, OVERRIDES)?;
-        if let Some(next) = next {
-            overrides
+        if !next.is_empty() || overrides.contains_key(id) {
+            let entry = overrides
                 .entry(id.clone())
                 .or_insert_with(|| json!({}))
-                .as_object_mut()?
-                .insert(DEFAULTS.into(), next);
-        } else {
-            if let Some(entry) = overrides.get_mut(id) {
-                let entry = entry.as_object_mut()?;
-                entry.remove(DEFAULTS);
-                if entry.is_empty() {
-                    overrides.remove(id);
-                }
+                .as_object_mut()?;
+            entry.remove(DEFAULTS);
+            if key == OVERRIDES {
+                entry.retain(|field, _| !WORKTREE_SETTINGS.contains(&field.as_str()));
             }
-            // Until legacy rows are folded, null means inherit instead of restoring old scripts.
-            if saved[FOLDED] != true {
-                object(saved, LEGACY)?.insert(id.clone(), Value::Null);
+            entry.extend(next);
+            if entry.is_empty() {
+                overrides.remove(id);
             }
+        }
+        // Until legacy rows are folded, null means inherit instead of restoring old scripts.
+        if inherits_scripts && saved[FOLDED] != true {
+            object(saved, LEGACY)?.insert(id.clone(), Value::Null);
         }
     }
     Some(())

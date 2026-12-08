@@ -1,5 +1,5 @@
 use super::{Provider, json, provider_run, resolve, settings};
-use crate::provider_status::{self, ClaudeStatus, KiroStatus, Status};
+use crate::provider_status::{self, ClaudeStatus, FxStatus, KiroStatus, Status};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -280,7 +280,7 @@ fn continuation_key(provider: Provider, instance: &str) -> Option<String> {
     let home = env::home_dir()?;
     Some(match provider {
         // Kiro keeps its sessions per instance (`kiro:instance:<id>`).
-        Provider::Kiro => format!("kiro:instance:{instance}"),
+        Provider::Kiro | Provider::Fx => format!("{}:instance:{instance}", provider.driver()),
         Provider::Codex => format!(
             "codex:home:{}",
             std::path::absolute(home.join(".codex")).ok()?.display()
@@ -317,6 +317,7 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
             Provider::Codex => "Codex",
             Provider::Claude => "Claude",
             Provider::Kiro => "Kiro",
+            Provider::Fx => "fx",
         };
         let item = &settings["providerInstances"][instance];
         let custom = &item["config"]["customModels"];
@@ -327,6 +328,7 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
                 with_custom_models(claude.to_vec(), custom, &json!({"optionDescriptors":[]}))
             }
             Provider::Kiro => KiroStatus::pending(enabled).models(custom),
+            Provider::Fx => FxStatus::pending(enabled).models(custom),
         };
         let mut entry = json!({
             "instanceId":instance,"driver":kind,
@@ -340,12 +342,17 @@ fn from_settings(settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Va
             Provider::Codex => Status::pending(enabled).fields(enabled, checked_at),
             Provider::Claude => ClaudeStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Kiro => KiroStatus::pending(enabled).fields(enabled, checked_at),
+            Provider::Fx => FxStatus::pending(enabled).fields(enabled, checked_at),
         };
-        if provider == Provider::Kiro {
-            // `KIRO_SUPPORTED_RUNTIME_MODES`; Kiro has no plan mode and reports no context window.
+        if matches!(provider, Provider::Kiro | Provider::Fx) {
+            // Neither has a plan mode or reports a context window; fx's status brings its runtime
+            // modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
             entry["showInteractionModeToggle"] = false.into();
-            entry["supportedRuntimeModes"] = json!(provider_status::KIRO_RUNTIME_MODES);
-            entry["slashCommands"] = provider_status::kiro_slash_commands();
+            if provider == Provider::Kiro {
+                // `KIRO_SUPPORTED_RUNTIME_MODES`.
+                entry["supportedRuntimeModes"] = json!(provider_status::KIRO_RUNTIME_MODES);
+                entry["slashCommands"] = provider_status::kiro_slash_commands();
+            }
             if let Some(entry) = entry.as_object_mut() {
                 entry.remove("reportsContextWindow");
             }
@@ -435,6 +442,35 @@ mod tests {
             json!([{"slug":"fixture-model","name":"fixture-model","isCustom":true,"capabilities":null},
                 {"slug":"second","name":"Second","isCustom":true,"capabilities":null}])
         );
+    }
+
+    #[test]
+    fn fx_is_opt_in_with_its_runtime_modes_and_its_own_continuation_group() {
+        let exe = std::env::current_exe().unwrap();
+        let settings = json!({"providerInstances":{
+            "fx":{"driver":"fx","enabled":true,"config":{"binaryPath":exe,"customModels":["mine"]}},
+            "fxOff":{"driver":"fx","config":{"binaryPath":exe}},
+            "fxArgs":{"driver":"fx","enabled":true,"config":{"binaryPath":exe,"launchArgs":"--x"}}
+        }});
+        let providers = from_settings(&settings, &[], "2026-12-08T00:00:00.000Z");
+        let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
+        // Provider-specific options Rust cannot run keep an instance out of the list.
+        assert_eq!(ids, ["claudeAgent", "codex", "fx", "fxOff"]);
+        let fx = &providers[2];
+        assert_eq!(fx["driver"], "fx");
+        assert_eq!(fx["displayName"], "fx");
+        assert_eq!(fx["status"], "warning");
+        assert_eq!(fx["message"], "Checking fx CLI availability...");
+        assert_eq!(fx["showInteractionModeToggle"], false);
+        assert_eq!(fx["supportedRuntimeModes"], json!(["approval-required", "auto"]));
+        assert_eq!(fx["supportsTextGeneration"], false);
+        assert!(fx.get("reportsContextWindow").is_none());
+        assert_eq!(fx["continuation"]["groupKey"], "fx:instance:fx");
+        let slugs: Vec<_> = fx["models"].as_array().unwrap().iter().map(|m| m["slug"].as_str().unwrap()).collect();
+        assert_eq!(slugs, ["default", "mine"]);
+        // fx is off unless enabled.
+        assert_eq!(providers[3]["status"], "disabled");
+        assert_eq!(providers[3]["message"], "fx is disabled in T3 Code settings.");
     }
 
     #[test]

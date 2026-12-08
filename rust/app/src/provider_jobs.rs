@@ -76,11 +76,11 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
     resolve(settings, instance, false)
 }
 /// Whether an instance is off: the instance's own `enabled`, else its config's, else the
-/// driver's default (Kiro is opt-in).
+/// driver's default (Kiro and fx are opt-in).
 fn disabled(item: &Value, provider: Provider) -> bool {
     let enabled = item["enabled"].as_bool().or_else(|| item["config"]["enabled"].as_bool());
     match provider {
-        Provider::Kiro => enabled != Some(true),
+        Provider::Kiro | Provider::Fx => enabled != Some(true),
         _ => item["enabled"] == false || item["config"]["enabled"] == false,
     }
 }
@@ -92,6 +92,7 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
         "codex" => (Provider::Codex, "codex"),
         "claudeAgent" => (Provider::Claude, "claude"),
         "kiro" => (Provider::Kiro, "kiro-cli"),
+        "fx" => (Provider::Fx, "fx"),
         _ => return Err("This provider driver has no standalone execution adapter".into()),
     };
     if (!listed_if_disabled && disabled(item, provider)) || item.get("environment").is_some() {

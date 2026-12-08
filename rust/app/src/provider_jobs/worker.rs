@@ -368,6 +368,7 @@ fn execute(
         effort: match provider {
             Provider::Codex => super::model_option(&selection, "reasoningEffort"),
             Provider::Claude => super::model_option(&selection, "effort"),
+            Provider::Fx => super::model_option(&selection, "effort"),
             // Not ported: Kiro's reasoning effort.
             Provider::Kiro => None,
         }.map(str::to_owned),
@@ -426,9 +427,9 @@ fn execute(
                         Some(source.session)
                     }
                 }
-                // Not ported: Kiro's native fork (`session/fork` at a prompt); the fork hands
+                // Not ported: native forks over ACP (`session/fork` at a prompt); the fork hands
                 // over the transcript instead.
-                Provider::Kiro => None,
+                Provider::Kiro | Provider::Fx => None,
             };
         }
         if turn.resume.is_some() {

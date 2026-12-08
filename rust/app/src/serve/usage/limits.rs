@@ -1,19 +1,21 @@
-use super::{Path, PathBuf, Value, enabled, fs, instances, iso, json, now, provider_root};
+use super::{Path, PathBuf, Value, enabled, fs, instances, iso, json, now, provider_root, timestamp};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::{LazyLock, Mutex},
+    sync::{Condvar, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
 struct Reading {
     signature: [u8; 32],
     attempted: Instant,
+    refreshing: bool,
     provider: Option<Value>,
 }
 
 static READINGS: LazyLock<Mutex<BTreeMap<(PathBuf, String), Reading>>> =
     LazyLock::new(Mutex::default);
+static READING_READY: Condvar = Condvar::new();
 
 fn signature(instance: &Value) -> [u8; 32] {
     Sha256::digest(instance.to_string().as_bytes()).into()
@@ -69,7 +71,7 @@ fn windows(response: &Value) -> Vec<Value> {
     windows
 }
 
-pub(in crate::serve) fn refresh_codex_limits(
+pub(crate) fn refresh_codex_limits(
     dir: &Path,
     selected: Option<&str>,
     active: impl Fn() -> bool,
@@ -113,8 +115,15 @@ pub(in crate::serve) fn refresh_codex_limits(
         let executable = crate::policy_cli::expand(executable);
         let key = (dir.to_owned(), id);
         let signature = signature(&instance);
-        {
-            let mut readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
+        let attempted = {
+            let readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
+            let (mut readings, _) = READING_READY
+                .wait_timeout_while(readings, Duration::from_secs(8), |readings| {
+                    readings.get(&key).is_some_and(|entry| {
+                        entry.signature == signature && entry.refreshing
+                    })
+                })
+                .unwrap_or_else(|error| error.into_inner());
             let previous = readings
                 .get(&key)
                 .filter(|entry| entry.signature == signature);
@@ -122,23 +131,28 @@ pub(in crate::serve) fn refresh_codex_limits(
                 continue;
             }
             let provider = previous.and_then(|entry| entry.provider.clone());
+            let attempted = Instant::now();
             readings.insert(
                 key.clone(),
                 Reading {
                     signature,
-                    attempted: Instant::now(),
+                    attempted,
+                    refreshing: true,
                     provider,
                 },
             );
-        }
+            attempted
+        };
         let response = crate::provider_run::codex_limits(&executable, home);
         let mut readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
+        READING_READY.notify_all();
         let Some(entry) = readings
             .get_mut(&key)
-            .filter(|entry| entry.signature == signature)
+            .filter(|entry| entry.signature == signature && entry.attempted == attempted)
         else {
             continue;
         };
+        entry.refreshing = false;
         match response {
             Ok(Some((account, response))) if active() => {
                 let mut auth =
@@ -173,6 +187,29 @@ pub(super) fn get(dir: &Path, id: &str, instance: &Value) -> Option<Value> {
         .filter(|entry| entry.signature == signature(instance))?
         .provider
         .clone()
+}
+
+pub(crate) fn exhausted_codex_window(dir: &Path, id: &str, instance: &Value) -> Option<Value> {
+    let report = get(dir, id, instance)?;
+    let limits = &report["usageLimits"];
+    let now = now();
+    let checked = timestamp(&limits["checkedAt"])?;
+    if now.saturating_sub(checked) > 60_000 {
+        return None;
+    }
+    let windows = limits["windows"].as_array()?;
+    let has_plan_windows = windows
+        .iter()
+        .any(|window| matches!(window["id"].as_str(), Some("primary" | "secondary")));
+    windows
+        .iter()
+        .filter(|window| {
+            window["usedPercent"].as_f64().is_some_and(|used| used >= 100.0)
+                && (window["id"] != "individual" || !has_plan_windows)
+                && timestamp(&window["resetsAt"]).is_none_or(|reset| reset > now)
+        })
+        .max_by_key(|window| timestamp(&window["resetsAt"]).unwrap_or(i64::MAX))
+        .cloned()
 }
 
 #[cfg(test)]

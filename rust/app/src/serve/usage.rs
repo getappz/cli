@@ -17,7 +17,7 @@ mod pricing;
 mod transcripts;
 
 pub(super) use consent::{client_instances, client_providers, is_consent_request, save_consent};
-pub(super) use limits::refresh_codex_limits;
+pub(crate) use limits::{exhausted_codex_window, refresh_codex_limits};
 
 const PROVIDERS: [(&str, &str); 4] = [
     ("claudeAgent", "claude"),

@@ -12,6 +12,8 @@ import * as NodeURL from "node:url";
 const args = process.argv.slice(2);
 // ".exe" on Windows: the fixtures are built for the platform running this script.
 const executableSuffix = NodePath.extname(process.execPath);
+const TAB = String.fromCharCode(9);
+const NL = String.fromCharCode(10);
 const scenarios = [
   "daily",
   "hourly",
@@ -26,6 +28,7 @@ const scenarios = [
   "keybindings",
   "editors",
   "provider-status",
+  "provider-status-endpoint",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -47,6 +50,10 @@ if (args[0] === "--compare") {
 const native = args[0] === "--native" ? NodePath.resolve(args.splice(0, 2)[1]) : null;
 const [scenario] = args;
 if (![...scenarios, "limits", "providers"].includes(scenario)) process.exit(2);
+// Both probe the instances their fake programs stand in for; the endpoint one routes Claude
+// through a proxy named in Claude's settings.
+const statusScenario = scenario.startsWith("provider-status");
+const endpointScenario = scenario === "provider-status-endpoint";
 
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-usage-parity-"));
@@ -233,7 +240,7 @@ try {
     });
     instances.codex.config.binaryPath = fake;
   }
-  if (scenario === "provider-status") {
+  if (statusScenario) {
     // One fake codex per instance: a copy of the fixture beside the table of answers it reads.
     const fixture = NodePath.join(base, `status-fixture${executableSuffix}`);
     const source = NodeURL.fileURLToPath(new URL("./fixtures/status_codex.rs", import.meta.url));
@@ -344,6 +351,7 @@ try {
       ),
     };
     await NodeFSP.mkdir(NodePath.join(base, "status"));
+    if (endpointScenario) for (const name of Object.keys(answers)) delete answers[name];
     for (const [name, answer] of Object.entries(answers)) {
       const binaryPath = NodePath.join(base, "status", `${name}${executableSuffix}`);
       await NodeFSP.copyFile(fixture, binaryPath);
@@ -355,7 +363,7 @@ try {
       { slug: "gpt-5.6-sol", name: "Sol Renamed" },
       "fixture-custom",
     ];
-    instances.codexFailing.config.customModels = ["fixture-custom"];
+    if (instances.codexFailing) instances.codexFailing.config.customModels = ["fixture-custom"];
     Object.assign(instances, {
       codexMissing: {
         driver: "codex",
@@ -365,6 +373,87 @@ try {
       codexNoPath: { driver: "codex" },
       codexDisabled: { driver: "codex", enabled: false },
     });
+    // One fake claude per instance, the same way: `--version` and the answer to `initialize`.
+    const claudeFixture = NodePath.join(base, `status-claude-fixture${executableSuffix}`);
+    NodeChildProcess.execFileSync(
+      "rustc",
+      [
+        "--edition",
+        "2024",
+        "-o",
+        claudeFixture,
+        NodeURL.fileURLToPath(new URL("./fixtures/status_claude.rs", import.meta.url)),
+      ],
+      { windowsHide: true, timeout: 30_000 },
+    );
+    const claudeAnswer = (version, account) =>
+      table(
+        ...(version ? [`--version${TAB}${version}`] : []),
+        `initialize${TAB}${JSON.stringify({
+          // Claude Code's own `compact` is merged into T3 Code's.
+          commands: [
+            { name: "init", description: "Set up CLAUDE.md", argumentHint: "" },
+            { name: "review", description: " Review a pull request ", argumentHint: "[pr]" },
+            { name: "Compact", description: "", argumentHint: "[focus]" },
+            { name: "REVIEW", description: "later", argumentHint: "later" },
+          ],
+          models: [],
+          account,
+          output_style: "default",
+          available_output_styles: [],
+        })}`,
+      );
+    const claudeAnswers = {
+      claudeAgent: claudeAnswer("2.1.300 (Claude Code)", {
+        email: "fixture@example.test",
+        subscriptionType: "max",
+        tokenSource: "claudeai",
+        apiKeySource: "none",
+      }),
+      claudeApiKey: claudeAnswer("v2.1.150", {
+        tokenSource: "none",
+        apiKeySource: "ANTHROPIC_API_KEY",
+      }),
+      claudeSignedOut: claudeAnswer("2.1.400 (Claude Code)", {
+        tokenSource: "none",
+        apiKeySource: "none",
+      }),
+      claudeBedrock: claudeAnswer("2.1.400", { apiProvider: "bedrock", email: "aws@example.test" }),
+      claudeFailing: table(`--version${TAB}2.1.400`, `initialize${TAB}ERROR${TAB}fixture failure`),
+      claudeExits: table(`--version${TAB}2.1.400`, `initialize${TAB}EXIT`),
+      // Without a --version line the fixture exits 1.
+      claudeBroken: claudeAnswer(undefined, { tokenSource: "claudeai" }),
+    };
+    for (const [name, answer] of Object.entries(claudeAnswers)) {
+      const binaryPath = NodePath.join(base, "status", `${name}${executableSuffix}`);
+      await NodeFSP.copyFile(claudeFixture, binaryPath);
+      await NodeFSP.writeFile(NodePath.join(base, "status", `${name}.txt`), answer);
+      instances[name] = { driver: "claudeAgent", config: { binaryPath } };
+    }
+    // A custom name renames a built-in model; one Claude Code is too old for becomes a custom row.
+    instances.claudeAgent.config.customModels = [
+      { slug: "claude-haiku-4-5", name: "Renamed Haiku" },
+      "fixture-claude",
+    ];
+    instances.claudeApiKey.config.customModels = [{ slug: "claude-opus-5-5", name: "Pinned Opus" }];
+    Object.assign(instances, {
+      claudeMissing: {
+        driver: "claudeAgent",
+        config: { binaryPath: NodePath.join(base, "status", `absent-claude${executableSuffix}`) },
+      },
+      claudeDisabled: { driver: "claudeAgent", enabled: false },
+    });
+    // Claude's home: a signed-out instance names it, and its settings can name a proxy.
+    const claudeConfig = NodePath.join(base, "claude-config");
+    await NodeFSP.mkdir(claudeConfig);
+    editorEnv.set.CLAUDE_CONFIG_DIR = claudeConfig;
+    editorEnv.unset.push("ANTHROPIC_BASE_URL");
+    if (endpointScenario) {
+      await NodeFSP.writeFile(
+        NodePath.join(claudeConfig, "settings.json"),
+        `{${NL}  // route through a proxy${NL}  "env": { "ANTHROPIC_BASE_URL": "https://llm.example.test:8443/v1", },${NL}}${NL}`,
+      );
+    }
     const emptyBin = NodePath.join(base, "empty-bin");
     await NodeFSP.mkdir(emptyBin);
     const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
@@ -718,7 +807,7 @@ try {
       _tag: "Success",
       value: { availableEditors, shellRevealInFileManager, shellRevealInFileManagerKind, order },
     };
-  } else if (scenario === "provider-status") {
+  } else if (statusScenario) {
     // A subscriber learns of a finished probe from a `providerStatuses` event.
     const events = [];
     socket.addEventListener("message", (message) => {
@@ -741,7 +830,7 @@ try {
       NodeAssert.default.ok(Date.now() < end, "no config snapshot");
       await NodeTimersPromises.setTimeout(50);
     }
-    // Both servers probe their Codex instances in the background. A refresh waits for every probe.
+    // Both servers probe their instances in the background. A refresh waits for every probe.
     const refreshed = await rpc("server.refreshProviders", {});
     NodeAssert.default.equal(refreshed._tag, "Success", JSON.stringify(refreshed));
     const config = await rpc("server.getConfig", {});
@@ -750,7 +839,9 @@ try {
     // compared.
     const statuses = (providers) =>
       providers
-        .filter((provider) => provider.driver === "codex")
+        .filter((provider) =>
+          (endpointScenario ? ["claudeAgent"] : ["codex", "claudeAgent"]).includes(provider.driver),
+        )
         .map(
           ({
             instanceId,
@@ -783,36 +874,91 @@ try {
     NodeAssert.default.deepEqual(statuses(refreshed.value.providers), providers);
     // Guard against both servers agreeing on nothing.
     const byId = Object.fromEntries(providers.map((provider) => [provider.instanceId, provider]));
-    NodeAssert.default.equal(providers.length, 8, JSON.stringify(providers));
-    NodeAssert.default.equal(byId.codex.status, "ready");
-    NodeAssert.default.equal(byId.codex.auth.label, "ChatGPT Pro 200 Subscription");
-    NodeAssert.default.equal(byId.codexApiKey.auth.endpoint, "https://llm.example.test:8443");
-    NodeAssert.default.equal(byId.codexSignedOut.auth.status, "unauthenticated");
-    NodeAssert.default.equal(byId.codexFailing.version, "0.149.1");
-    NodeAssert.default.equal(byId.codexMissing.installed, false);
-    NodeAssert.default.equal(byId.codexDisabled.status, "disabled");
-    NodeAssert.default.deepEqual(
-      byId.codex.models.map((model) => [model.slug, model.name, model.isDefault ?? false]),
-      [
-        ["gpt-5.6-terra", "GPT-5.6-Terra", false],
-        ["gpt-5.6-sol", "Sol Renamed", false],
-        ["openai.gpt-6-astra", "openai.gpt-6-Astra", true],
-        ["fixture-custom", "fixture-custom", false],
-      ],
-    );
-    NodeAssert.default.equal(byId.codex.models[0].isLegacy, true);
-    // Codex 0.150.0 is too old for the manifest's newest models; a failed probe's 0.149.1 too.
-    NodeAssert.default.ok(byId.codex.updateRequiredModels.length > 0);
-    NodeAssert.default.ok(byId.codexFailing.updateRequiredModels.length > 0);
-    NodeAssert.default.equal(byId.codex.skills[0].name, "fixture-skill");
-    NodeAssert.default.equal(byId.codex.slashCommands.length, 3);
-    NodeAssert.default.deepEqual(byId.codexFailing.models, [
-      { slug: "fixture-custom", name: "fixture-custom", isCustom: true, capabilities: null },
-    ]);
+    const slugs = (provider) => provider.models.map((model) => model.slug);
+    if (endpointScenario) {
+      // Claude's settings route every instance through a proxy, whose credentials Claude cannot
+      // check: a signed-out account is ready, and Bedrock still names itself.
+      NodeAssert.default.equal(byId.claudeAgent.status, "ready", JSON.stringify(byId.claudeAgent));
+      NodeAssert.default.deepEqual(byId.claudeAgent.auth, {
+        status: "authenticated",
+        email: "fixture@example.test",
+        type: "customEndpoint",
+        label: "Custom API endpoint",
+        endpoint: "https://llm.example.test:8443",
+      });
+      NodeAssert.default.equal(byId.claudeSignedOut.status, "ready");
+      NodeAssert.default.equal(byId.claudeSignedOut.auth.type, "customEndpoint");
+      NodeAssert.default.equal(byId.claudeBedrock.auth.type, "bedrock");
+    } else {
+      NodeAssert.default.equal(providers.length, 17, JSON.stringify(providers));
+      NodeAssert.default.equal(byId.codex.status, "ready");
+      NodeAssert.default.equal(byId.codex.auth.label, "ChatGPT Pro 200 Subscription");
+      NodeAssert.default.equal(byId.codexApiKey.auth.endpoint, "https://llm.example.test:8443");
+      NodeAssert.default.equal(byId.codexSignedOut.auth.status, "unauthenticated");
+      NodeAssert.default.equal(byId.codexFailing.version, "0.149.1");
+      NodeAssert.default.equal(byId.codexMissing.installed, false);
+      NodeAssert.default.equal(byId.codexDisabled.status, "disabled");
+      NodeAssert.default.deepEqual(
+        byId.codex.models.map((model) => [model.slug, model.name, model.isDefault ?? false]),
+        [
+          ["gpt-5.6-terra", "GPT-5.6-Terra", false],
+          ["gpt-5.6-sol", "Sol Renamed", false],
+          ["openai.gpt-6-astra", "openai.gpt-6-Astra", true],
+          ["fixture-custom", "fixture-custom", false],
+        ],
+      );
+      NodeAssert.default.equal(byId.codex.models[0].isLegacy, true);
+      // Codex 0.150.0 is too old for the manifest's newest models; a failed probe's 0.149.1 too.
+      NodeAssert.default.ok(byId.codex.updateRequiredModels.length > 0);
+      NodeAssert.default.ok(byId.codexFailing.updateRequiredModels.length > 0);
+      NodeAssert.default.equal(byId.codex.skills[0].name, "fixture-skill");
+      NodeAssert.default.equal(byId.codex.slashCommands.length, 3);
+      NodeAssert.default.deepEqual(byId.codexFailing.models, [
+        { slug: "fixture-custom", name: "fixture-custom", isCustom: true, capabilities: null },
+      ]);
+      const claude = byId.claudeAgent;
+      NodeAssert.default.equal(claude.status, "ready", JSON.stringify(claude));
+      NodeAssert.default.equal(claude.version, "2.1.300");
+      NodeAssert.default.equal(claude.auth.label, "Claude Max Subscription");
+      NodeAssert.default.deepEqual(
+        claude.slashCommands.map((command) => command.name),
+        ["compact", "init", "review"],
+      );
+      // 2.1.300 cannot run the newest model, and its upgrade is named.
+      NodeAssert.default.deepEqual(
+        claude.updateRequiredModels.map((model) => model.slug),
+        ["claude-fable-5-2"],
+      );
+      NodeAssert.default.ok(claude.message.includes("Claude Fable 5.2"), claude.message);
+      NodeAssert.default.ok(!slugs(claude).includes("claude-fable-5-2"));
+      NodeAssert.default.ok(slugs(claude).includes("fixture-claude"));
+      NodeAssert.default.equal(
+        claude.models.find((model) => model.slug === "claude-haiku-4-5").name,
+        "Renamed Haiku",
+      );
+      NodeAssert.default.equal(byId.claudeApiKey.auth.type, "apiKey");
+      NodeAssert.default.equal(byId.claudeApiKey.version, "2.1.150");
+      // Claude Code 2.1.150 cannot run Opus 5.5, so the pinned name makes it a custom row.
+      NodeAssert.default.equal(
+        byId.claudeApiKey.models.find((model) => model.slug === "claude-opus-5-5")?.isCustom,
+        true,
+      );
+      NodeAssert.default.equal(byId.claudeSignedOut.auth.status, "unauthenticated");
+      NodeAssert.default.ok(byId.claudeSignedOut.message.includes("CLAUDE_CONFIG_DIR"));
+      NodeAssert.default.equal(byId.claudeBedrock.auth.type, "bedrock");
+      NodeAssert.default.equal(byId.claudeFailing.status, "warning");
+      NodeAssert.default.equal(byId.claudeExits.status, "warning");
+      NodeAssert.default.equal(byId.claudeBroken.status, "error");
+      NodeAssert.default.equal(byId.claudeBroken.installed, true);
+      NodeAssert.default.equal(byId.claudeMissing.installed, false);
+      NodeAssert.default.equal(byId.claudeDisabled.status, "disabled");
+    }
     const probed = (event) =>
       event.type === "providerStatuses" &&
       event.payload.providers.some(
-        (provider) => provider.instanceId === "codex" && provider.status === "ready",
+        (provider) =>
+          provider.instanceId === (endpointScenario ? "claudeAgent" : "codex") &&
+          provider.status === "ready",
       );
     for (const end = Date.now() + 15_000; !events.some(probed);) {
       NodeAssert.default.ok(
@@ -821,7 +967,25 @@ try {
       );
       await NodeTimersPromises.setTimeout(100);
     }
-    exit = { _tag: "Success", value: { providers } };
+    // What the fake claude saw: the arguments, environment and request both servers start it with.
+    const spawns = {};
+    for (const mode of ["version", "initialize"]) {
+      const text = await NodeFSP.readFile(
+        NodePath.join(base, "status", `claudeAgent.${mode}`),
+        "utf8",
+      );
+      spawns[mode] = text
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const request = /^stdin: (.*)$/.exec(line);
+          if (!request) return line;
+          // The request id is random.
+          const { request_id: _id, ...rest } = JSON.parse(request[1]);
+          return { stdin: rest };
+        });
+    }
+    exit = { _tag: "Success", value: { providers, spawns } };
   } else if (scenario === "providers") {
     const config = await rpc("server.getConfig", {});
     NodeAssert.default.equal(config._tag, "Success", JSON.stringify(config));
@@ -904,6 +1068,8 @@ try {
       : field,
   )
     .replaceAll(JSON.stringify(base).slice(1, -1), "<fixture>")
+    // A path quoted inside a message is escaped twice.
+    .replaceAll(JSON.stringify(JSON.stringify(base).slice(1, -1)).slice(1, -1), "<fixture>")
     .replaceAll(day + "T", "2000-01-01T")
     .replaceAll(JSON.stringify(day), '"2000-01-01"')
     .replaceAll(`'${day}'`, "'2000-01-01'");

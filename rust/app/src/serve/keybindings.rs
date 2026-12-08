@@ -264,7 +264,7 @@ fn parse_when(expression: &str) -> Option<Value> {
 
 /// `fromLenientJson` (packages/shared/src/schemaJson.ts): `//` and `/* */` comments and trailing
 /// commas are accepted. A comma right after an opener trails nothing, so it stays and fails.
-fn parse_lenient_json(text: &str) -> Option<Value> {
+pub(crate) fn parse_lenient_json(text: &str) -> Option<Value> {
     // A string literal; JS `.` excludes line terminators.
     const STRING: &str = r#""(?:[^"\\]|\\[^\n\r\x{2028}\x{2029}])*""#;
     static COMMENTS: LazyLock<Regex> =

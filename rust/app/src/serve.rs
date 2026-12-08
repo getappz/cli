@@ -27,6 +27,7 @@ pub(crate) mod auth;
 mod development;
 pub(crate) mod editors;
 mod keybindings;
+pub(crate) use keybindings::parse_lenient_json;
 mod models;
 pub(crate) mod preview;
 mod rpc_config;

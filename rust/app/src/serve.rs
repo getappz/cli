@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod development;
+mod diagnostics;
 pub(crate) mod editors;
 mod keybindings;
 pub(crate) use keybindings::parse_lenient_json;

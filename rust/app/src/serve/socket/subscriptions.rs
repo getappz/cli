@@ -13,6 +13,7 @@ enum Kind {
     Counts,
     Config,
     Lifecycle,
+    ResourceTelemetry,
     ScheduledTasks,
     Shell {
         completion: bool,
@@ -69,6 +70,7 @@ impl Subscriptions {
             Some("workflows.counts") => Kind::Counts,
             Some("subscribeServerConfig") => Kind::Config,
             Some("subscribeServerLifecycle") => Kind::Lifecycle,
+            Some("subscribeResourceTelemetry") => Kind::ResourceTelemetry,
             Some("scheduledTasks.subscribe") => Kind::ScheduledTasks,
             Some("orchestration.subscribeShell") => Kind::Shell {
                 completion: input["payload"]["requestCompletionMarker"] == true,
@@ -137,6 +139,7 @@ impl Subscriptions {
         let mut counts = false;
         let mut settings = false;
         let mut automations = false;
+        let mut wants_telemetry = false;
         let mut wants_shell = false;
         let active_threads: BTreeSet<_> = self
             .active
@@ -154,6 +157,7 @@ impl Subscriptions {
                 Kind::Counts => counts = true,
                 Kind::Config => settings = true,
                 Kind::Lifecycle => {}
+                Kind::ResourceTelemetry => wants_telemetry = true,
                 Kind::ScheduledTasks => automations = true,
                 Kind::Shell { .. } => wants_shell = true,
                 Kind::Thread { after_sequence, .. } => {
@@ -185,6 +189,8 @@ impl Subscriptions {
             let settings = settings.then(|| {
                 Arc::new(rpc_config::state(a.dir(), a.has_scope(&sid, "diagnostics:read")))
             });
+            let telemetry = (wants_telemetry && a.has_scope(&sid, "diagnostics:read"))
+                .then(super::super::diagnostics::resource_telemetry_snapshot);
             let tasks = automations
                 .then(|| scheduled_tasks::list(a.dir(), a.has_scope(&sid, OPERATE_SCOPE)).map(Arc::new).map_err(|_| ()))
                 .transpose();
@@ -195,15 +201,15 @@ impl Subscriptions {
                 .read(a.dir(), &active_threads, &requested_threads)
                 .map_err(|_| ());
             a.has_scope(&sid, READ_SCOPE)
-                .then_some((feed, shell, threads, values, settings, tasks, snapshot, details))
+                .then_some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))
         })
         .await;
-        let (values, settings, tasks, snapshot, details) = match result {
-            Ok(Some((feed, shell, threads, values, settings, tasks, snapshot, details))) => {
+        let (values, settings, telemetry, tasks, snapshot, details) = match result {
+            Ok(Some((feed, shell, threads, values, settings, telemetry, tasks, snapshot, details))) => {
                 self.feed = feed;
                 self.shell = shell;
                 self.threads = threads;
-                (values, settings, tasks, snapshot, details)
+                (values, settings, telemetry, tasks, snapshot, details)
             }
             failure => {
                 let denied = matches!(failure, Ok(None));
@@ -232,6 +238,7 @@ impl Subscriptions {
                     Err(()) => true,
                 },
                 Kind::Config | Kind::Lifecycle => false,
+                Kind::ResourceTelemetry => telemetry.is_none(),
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -263,6 +270,7 @@ impl Subscriptions {
                 Kind::Counts => &values[1],
                 Kind::Config => &settings,
                 Kind::Lifecycle => &lifecycle,
+                Kind::ResourceTelemetry => &telemetry,
                 Kind::ScheduledTasks => &tasks,
                 Kind::Shell { .. } => &snapshot,
                 Kind::Thread { .. } => &thread_snapshot,
@@ -273,6 +281,8 @@ impl Subscriptions {
             let unchanged = stream.previous.as_ref().is_some_and(|previous| {
                 Arc::ptr_eq(previous, value)
                     || (matches!(stream.kind, Kind::Config | Kind::ScheduledTasks) && previous == value)
+                    || (matches!(stream.kind, Kind::ResourceTelemetry)
+                        && previous["readAt"] == value["readAt"])
             });
             // A probe that finishes between snapshots arrives as `providerStatuses`, as in Node.
             let probed =

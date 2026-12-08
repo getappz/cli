@@ -1,13 +1,20 @@
-use super::{Window, timestamp};
+use super::{Window, cache, timestamp};
+use memchr::memmem::Finder;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Read},
+    fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
     time::UNIX_EPOCH,
 };
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     pub timestamp: i64,
     pub session: String,
@@ -214,7 +221,7 @@ fn muse(row: &Value) -> Option<Record> {
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Codex {
     session: Option<String>,
     model: String,
@@ -366,6 +373,68 @@ impl Codex {
     }
 }
 
+/// What a run of transcript lines produced, before any window is applied.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Parsed {
+    pub records: Vec<Record>,
+    /// Timestamps of Codex usage rows that failed validation.
+    pub errors: Vec<i64>,
+    /// A line was too long or the file failed mid-read.
+    pub partial: bool,
+}
+
+/// State carried from one transcript line to the next.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Parser {
+    codex: Codex,
+    pi_session: String,
+}
+
+impl Parser {
+    pub(super) fn markers(provider: &str) -> Vec<Finder<'static>> {
+        let markers: &[&str] = match provider {
+            "claude" => &["\"usage\""],
+            "pi" => &["\"usage\"", "\"session\""],
+            "muse" => &["\"model_completed\"", "\"automated_review_completed\""],
+            _ => &[
+                "\"session_meta\"",
+                "\"turn_context\"",
+                "\"token_count\"",
+                "\"token_usage_record\"",
+                "\"thread_settings\"",
+            ],
+        };
+        markers
+            .iter()
+            .map(|marker| Finder::new(marker.as_bytes()).into_owned())
+            .collect()
+    }
+
+    pub(super) fn line(
+        &mut self,
+        provider: &str,
+        line: &[u8],
+        markers: &[Finder<'_>],
+        out: &mut Parsed,
+    ) {
+        if !markers.iter().any(|marker| marker.find(line).is_some()) {
+            return;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        match provider {
+            "claude" => out.records.extend(claude(&row)),
+            "pi" => out.records.extend(pi(&row, &mut self.pi_session)),
+            "muse" => out.records.extend(muse(&row)),
+            _ => match self.codex.read(&row) {
+                Ok(record) => out.records.extend(record),
+                Err(at) => out.errors.push(at),
+            },
+        }
+    }
+}
+
 pub(super) struct Scan {
     pub records: Vec<Record>,
     pub status: &'static str,
@@ -402,19 +471,13 @@ pub(super) fn merge_muse_copies(scans: &mut [(PathBuf, Scan)], keep: impl Fn(&Re
     }
 }
 
-pub(super) fn scan(provider: &str, root: &Path, since: i64, window: &Window<'_>) -> Scan {
-    let markers: &[&[u8]] = match provider {
-        "claude" => &[b"\"usage\""],
-        "pi" => &[b"\"usage\"", b"\"session\""],
-        "muse" => &[b"\"model_completed\"", b"\"automated_review_completed\""],
-        _ => &[
-            b"\"session_meta\"",
-            b"\"turn_context\"",
-            b"\"token_count\"",
-            b"\"token_usage_record\"",
-            b"\"thread_settings\"",
-        ],
-    };
+pub(super) fn scan(
+    dir: &Path,
+    provider: &str,
+    root: &Path,
+    since: i64,
+    window: &Window<'_>,
+) -> Scan {
     let mut scan = Scan {
         records: Vec::new(),
         status: "ok",
@@ -423,14 +486,14 @@ pub(super) fn scan(provider: &str, root: &Path, since: i64, window: &Window<'_>)
         skipped: 0,
         malformed: 0,
     };
-    let mut keyed = BTreeMap::<String, usize>::new();
-    let mut copied = HashSet::new();
+    let mut listed = HashSet::new();
+    let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let entries = match fs::read_dir(&dir) {
+    while let Some(folder) = pending.pop() {
+        let entries = match fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(error) => {
-                scan.status = if dir == root && error.kind() == io::ErrorKind::NotFound {
+                scan.status = if folder == root && error.kind() == io::ErrorKind::NotFound {
                     "missing"
                 } else {
                     "partial"
@@ -477,6 +540,7 @@ pub(super) fn scan(provider: &str, root: &Path, since: i64, window: &Window<'_>)
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            listed.insert(path.clone());
             let mtime = meta
                 .modified()
                 .ok()
@@ -484,119 +548,118 @@ pub(super) fn scan(provider: &str, root: &Path, since: i64, window: &Window<'_>)
             if mtime.is_some_and(|time| (time.as_millis() as i64) < since) {
                 continue;
             }
-            let read = (|| -> io::Result<Box<dyn BufRead>> {
-                let file = File::open(&path)?;
-                if compressed {
-                    let mut stream = zstd::stream::read::Decoder::new(file)?;
-                    stream.window_log_max(27)?;
-                    Ok(Box::new(BufReader::new(stream)))
-                } else {
-                    Ok(Box::new(BufReader::new(file)))
-                }
-            })();
-            let Ok(mut read) = read else {
-                scan.status = "partial";
-                continue;
-            };
-            let mut codex = Codex::default();
-            let mut pi_session = String::new();
-            let mut line = Vec::new();
-            let mut found = false;
-            let mut malformed = false;
-            let mut occurrences = BTreeMap::new();
-            loop {
-                line.clear();
-                // Cap memory for invalid or unexpectedly large transcript lines.
-                const MAX_LINE: u64 = 16 * 1024 * 1024;
-                match read.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
-                    Ok(0) => break,
-                    Ok(n) if n as u64 == MAX_LINE && line.last() != Some(&b'\n') => {
-                        loop {
-                            line.clear();
-                            let read_more =
-                                read.by_ref().take(MAX_LINE).read_until(b'\n', &mut line);
-                            if !matches!(read_more, Ok(n) if n as u64 == MAX_LINE && line.last() != Some(&b'\n'))
-                            {
-                                break;
-                            }
-                        }
-                        scan.status = "partial";
-                        continue;
-                    }
-                    Err(_) => {
-                        scan.status = "partial";
-                        break;
-                    }
-                    Ok(_) => {}
-                }
-                if !markers
-                    .iter()
-                    .any(|marker| line.windows(marker.len()).any(|bytes| bytes == *marker))
-                {
-                    continue;
-                }
-                let Ok(row) = serde_json::from_slice::<Value>(&line) else {
-                    continue;
-                };
-                let records = match provider {
-                    "claude" => claude(&row),
-                    "pi" => pi(&row, &mut pi_session).into_iter().collect(),
-                    "muse" => muse(&row).into_iter().collect(),
-                    _ => match codex.read(&row) {
-                        Ok(record) => record.into_iter().collect(),
-                        Err(at) => {
-                            if window.bucket(at).is_some() {
-                                scan.malformed += 1;
-                                malformed = true;
-                            }
-                            continue;
-                        }
-                    },
-                };
-                for record in records {
-                    if record.key.is_none() && window.bucket(record.timestamp).is_none() {
-                        continue;
-                    }
-                    found = true;
-                    if provider == "muse" {
-                        scan.records.push(record);
-                        continue;
-                    }
-                    if let Some(key) = &record.key {
-                        if let Some(&index) = keyed.get(key) {
-                            let held = &mut scan.records[index];
-                            held.tokens =
-                                std::array::from_fn(|i| held.tokens[i].max(record.tokens[i]));
-                            held.one_hour = held.one_hour.max(record.one_hour);
-                            held.cost = match (held.cost, record.cost) {
-                                (Some(a), Some(b)) => Some(a.max(b)),
-                                (a, b) => a.or(b),
-                            };
-                            continue;
-                        }
-                        keyed.insert(key.clone(), scan.records.len());
-                    } else if provider == "codex" && !record.session.is_empty() {
-                        let signature = (
-                            record.session.clone(),
-                            record.timestamp,
-                            record.model.clone(),
-                            record.tokens,
-                        );
-                        let number = occurrences.entry(signature.clone()).or_insert(0);
-                        *number += 1;
-                        if !copied.insert((signature, *number)) {
-                            continue;
-                        }
-                    }
-                    scan.records.push(record);
-                }
-            }
-            scan.scanned += usize::from(found);
-            scan.skipped += usize::from(malformed && !found);
+            let mtime = mtime.map_or(0, |time| time.as_nanos() as u64);
+            files.push((path, compressed, meta.len(), mtime));
         }
         if provider == "muse" {
             pending[nested..].reverse();
         }
+    }
+
+    let paths: Vec<_> = files.iter().map(|(path, ..)| path.as_path()).collect();
+    let mut entries = cache::lookup(dir, provider, &paths);
+    let stale: Vec<_> = (0..files.len())
+        .filter(|&i| {
+            let (_, _, size, mtime) = files[i];
+            entries[i]
+                .as_ref()
+                .is_none_or(|entry| !entry.current(size, mtime))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let workers = thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(stale.len());
+    let parsed: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some(&i) = stale.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let (path, compressed, size, mtime) = &files[i];
+                        let prior = entries[i].as_deref();
+                        done.push((
+                            i,
+                            cache::read(provider, path, *compressed, *size, *mtime, prior),
+                        ));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    let mut fresh = Vec::new();
+    for (i, result) in parsed {
+        entries[i] = result.ok().map(Arc::new);
+        if let Some(entry) = &entries[i] {
+            fresh.push((files[i].0.clone(), entry.clone()));
+        }
+    }
+    cache::update(dir, provider, root, &listed, fresh);
+
+    let mut keyed = BTreeMap::<String, usize>::new();
+    let mut copied = HashSet::new();
+    for entry in entries {
+        let Some(entry) = entry else {
+            scan.status = "partial";
+            continue;
+        };
+        if entry.done.partial || entry.tail.partial {
+            scan.status = "partial";
+        }
+        let malformed = entry
+            .done
+            .errors
+            .iter()
+            .chain(&entry.tail.errors)
+            .filter(|at| window.bucket(**at).is_some())
+            .count();
+        scan.malformed += malformed;
+        let mut found = false;
+        let mut occurrences = BTreeMap::new();
+        for record in entry.done.records.iter().chain(&entry.tail.records) {
+            if record.key.is_none() && window.bucket(record.timestamp).is_none() {
+                continue;
+            }
+            found = true;
+            if provider == "muse" {
+                scan.records.push(record.clone());
+                continue;
+            }
+            if let Some(key) = &record.key {
+                if let Some(&index) = keyed.get(key) {
+                    let held = &mut scan.records[index];
+                    held.tokens = std::array::from_fn(|i| held.tokens[i].max(record.tokens[i]));
+                    held.one_hour = held.one_hour.max(record.one_hour);
+                    held.cost = match (held.cost, record.cost) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    continue;
+                }
+                keyed.insert(key.clone(), scan.records.len());
+            } else if provider == "codex" && !record.session.is_empty() {
+                let signature = (
+                    record.session.clone(),
+                    record.timestamp,
+                    record.model.clone(),
+                    record.tokens,
+                );
+                let number = occurrences.entry(signature.clone()).or_insert(0);
+                *number += 1;
+                if !copied.insert((signature, *number)) {
+                    continue;
+                }
+            }
+            scan.records.push(record.clone());
+        }
+        scan.scanned += usize::from(found);
+        scan.skipped += usize::from(malformed > 0 && !found);
     }
     if scan.malformed > 0 {
         scan.status = "partial";

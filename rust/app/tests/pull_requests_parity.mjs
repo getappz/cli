@@ -128,7 +128,15 @@ try {
   if (native) {
     const paired = execFileSync(
       native,
-      ["pair", "--scope", "orchestration:read", "--scope", "orchestration:operate", "--base-dir", base],
+      [
+        "pair",
+        "--scope",
+        "orchestration:read",
+        "--scope",
+        "orchestration:operate",
+        "--base-dir",
+        base,
+      ],
       { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
     );
     credential = /^Token: (.+)$/m.exec(paired)?.[1];

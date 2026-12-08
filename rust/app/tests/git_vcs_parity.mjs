@@ -109,7 +109,15 @@ try {
   if (native) {
     const paired = execFileSync(
       native,
-      ["pair", "--scope", "orchestration:read", "--scope", "orchestration:operate", "--base-dir", base],
+      [
+        "pair",
+        "--scope",
+        "orchestration:read",
+        "--scope",
+        "orchestration:operate",
+        "--base-dir",
+        base,
+      ],
       { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
     );
     credential = /^Token: (.+)$/m.exec(paired)?.[1];
@@ -161,7 +169,10 @@ try {
   });
   assert.equal(createdProj._tag, "Success", JSON.stringify(createdProj));
 
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "test@example.com"], {
+    cwd: repoDir,
+    windowsHide: true,
+  });
   execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, windowsHide: true });
   await writeFile(join(repoDir, "README.md"), "hello\n");
   execFileSync("git", ["add", "README.md"], { cwd: repoDir, windowsHide: true });

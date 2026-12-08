@@ -5,6 +5,8 @@
 //!
 //! Requests block until their answer, a deadline, or the agent's exit; what the agent sends
 //! meanwhile (its notifications and its own requests) goes to the caller's handler in order.
+pub(super) mod turn;
+
 use super::Tree;
 use serde_json::{Value, json};
 use std::{
@@ -166,11 +168,34 @@ impl Connection {
         params: Value,
         deadline: Instant,
         active: impl Fn() -> bool,
-        mut handle: impl FnMut(&mut Self, Incoming) -> Result<(), Failure>,
+        handle: impl FnMut(&mut Self, Incoming) -> Result<(), Failure>,
     ) -> Result<Value, Failure> {
+        let id = self.send(method, params)?;
+        self.wait_for(id, deadline, active, handle)
+    }
+
+    /// Sends a request without waiting; [`Self::wait_for`] takes its answer, now or after the
+    /// caller gave up on it.
+    pub(crate) fn send(&mut self, method: &str, params: Value) -> Result<u64, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        Ok(id)
+    }
+
+    /// Sends a notification, which has no answer.
+    pub(crate) fn notify(&mut self, method: &str, params: Value) -> Result<(), Failure> {
+        self.write(&json!({"jsonrpc":"2.0","method":method,"params":params}))
+    }
+
+    /// Waits for the answer to request `id` like [`Self::request_while`].
+    pub(crate) fn wait_for(
+        &mut self,
+        id: u64,
+        deadline: Instant,
+        active: impl Fn() -> bool,
+        mut handle: impl FnMut(&mut Self, Incoming) -> Result<(), Failure>,
+    ) -> Result<Value, Failure> {
         loop {
             if !active() {
                 return Err(Failure::Stopped("canceled".into()));

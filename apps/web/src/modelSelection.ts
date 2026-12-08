@@ -41,7 +41,33 @@ import { sortModelsForProviderInstance } from "./modelOrdering";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 
 export const MAX_CUSTOM_MODEL_LENGTH = 256;
+export const AUTO_MODEL_SLUG = "auto";
 const DEFAULT_TEXT_GENERATION_INSTANCE_ID = ProviderInstanceId.make("codex");
+
+export function supportsAutoModelRouter(driverKind: ProviderDriverKind): boolean {
+  return driverKind === "codex" || driverKind === "claudeAgent";
+}
+
+export function withAutoModelOption(
+  options: ReadonlyArray<AppModelOption>,
+  driverKind: ProviderDriverKind,
+): AppModelOption[] {
+  if (!supportsAutoModelRouter(driverKind)) {
+    return [...options];
+  }
+  if (options.some((option) => option.slug === AUTO_MODEL_SLUG)) {
+    return [...options];
+  }
+  return [
+    {
+      slug: AUTO_MODEL_SLUG,
+      name: "Auto",
+      shortName: "Auto",
+      isCustom: false,
+    },
+    ...options,
+  ];
+}
 
 // Legacy per-driver buckets would leak custom-instance models into stock instances.
 export function readInstanceCustomModels(
@@ -268,6 +294,9 @@ export function resolveAppModelSelectionForInstance(
     (candidate) => candidate.instanceId === instanceId,
   );
   if (!entry) return null;
+  if (supportsAutoModelRouter(entry.driverKind) && selectedModel?.trim() === AUTO_MODEL_SLUG) {
+    return AUTO_MODEL_SLUG;
+  }
   const options = getAppModelOptionsForInstance(
     settings,
     entry,

@@ -550,14 +550,19 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         "_tag":"Request", "id":id, "tag":"server.updateSettings", "headers":[],
         "payload":{"patch":patch},
     }).to_string().into());
+    let default_model = serde_json::json!({
+        "instanceId":"codex", "model":"gpt-test",
+        "options":[{"id":"reasoningEffort","value":"high"}],
+    });
     ws.send(settings_patch("settings-save", serde_json::json!({
+        "defaultModelSelection":default_model,
         "addProjectBaseDirectory":"  ~/workspace  ",
         "newWorktreesStartFromOrigin":false,
         "worktreeSubmodules":"top-level",
         "branchNamingMode":"static",
         "branchNamePrefix":"  topic  ",
         "branchNameInstructions":"  Use short names.  ",
-        "projectSettingsOverrides":{"project-shell":{"branchNamePrefix":"  project  ","defaultProjectScripts":[]}},
+        "projectSettingsOverrides":{"project-shell":{"branchNamePrefix":"  project  ","defaultProjectScripts":[],"defaultModelSelection":default_model}},
         "workflowsEnabled":false,
         "usageHistoryRetentionDays":30,
         "usageModelAliases":{"old":null,"new":"model"},
@@ -570,6 +575,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert!(!saved.to_string().contains("fixture-secret"));
     let written = fs::read(&settings_path).unwrap();
     let on_disk: Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(saved["exit"]["value"]["defaultModelSelection"], default_model);
+    assert_eq!(on_disk["defaultModelSelection"], default_model);
     assert_eq!(saved["exit"]["value"]["addProjectBaseDirectory"], "~/workspace");
     assert_eq!(saved["exit"]["value"]["newWorktreesStartFromOrigin"], false);
     assert_eq!(saved["exit"]["value"]["worktreeSubmodules"], "top-level");
@@ -577,11 +584,12 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(saved["exit"]["value"]["branchNamePrefix"], "topic");
     assert_eq!(saved["exit"]["value"]["branchNameInstructions"], "Use short names.");
     assert_eq!(saved["exit"]["value"]["projectSettingsOverrides"]["project-shell"], serde_json::json!({
-        "branchNamePrefix":"project", "defaultProjectScripts":[]
+        "branchNamePrefix":"project", "defaultProjectScripts":[], "defaultModelSelection":default_model
     }));
     assert_eq!(on_disk["addProjectBaseDirectory"], "~/workspace");
     assert_eq!(on_disk["branchNamePrefix"], "topic");
     assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["branchNamePrefix"], "project");
+    assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["defaultModelSelection"], default_model);
     assert_eq!(on_disk["workflowsEnabled"], false);
     assert_eq!(on_disk["usageHistoryRetentionDays"], 30);
     assert_eq!(on_disk["usageModelAliases"], serde_json::json!({"keep":"other","new":"model"}));
@@ -590,6 +598,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     ws.send(Message::Text(r#"{"_tag":"Ack","requestId":98}"#.into())).unwrap();
     let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(update["requestId"], 98);
+    assert_eq!(update["values"][0]["config"]["settings"]["defaultModelSelection"], default_model);
     assert_eq!(update["values"][0]["config"]["settings"]["addProjectBaseDirectory"], "~/workspace");
     assert_eq!(update["values"][0]["config"]["settings"]["branchNamePrefix"], "topic");
     assert_eq!(update["values"][0]["config"]["settings"]["workflowsEnabled"], false);
@@ -615,7 +624,14 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(rejected["exit"]["cause"][0]["error"]["operation"], "normalize");
     assert_eq!(fs::read(&settings_path).unwrap(), written);
+    ws.send(settings_patch("settings-invalid-model", serde_json::json!({
+        "defaultModelSelection":{"instanceId":"codex","model":"gpt-test","options":[{"id":"reasoningEffort","value":42}]},
+    }))).unwrap();
+    let rejected: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(rejected["exit"]["cause"][0]["error"]["operation"], "normalize");
+    assert_eq!(fs::read(&settings_path).unwrap(), written);
     ws.send(settings_patch("settings-reset", serde_json::json!({
+        "defaultModelSelection":null,
         "addProjectBaseDirectory":"",
         "worktreeSubmodules":null,
         "projectSettingsOverrides":{"project-shell":{"defaultProjectScripts":[]}},
@@ -627,6 +643,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         "defaultProjectScripts":[]
     }));
     let reset_on_disk: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(reset["exit"]["value"].get("defaultModelSelection"), Some(&Value::Null));
+    assert_eq!(reset_on_disk.get("defaultModelSelection"), Some(&Value::Null));
     assert_eq!(reset_on_disk["projectSettingsOverrides"]["project-shell"], serde_json::json!({
         "defaultAutoPull":true, "defaultProjectScripts":[]
     }));

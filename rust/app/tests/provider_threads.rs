@@ -989,10 +989,15 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             pending_image = minted["value"]["attachmentId"].clone();
             let attachment = json!({"type":"image","id":pending_image,"name":"pixel.png",
                 "mimeType":"image/png","sizeBytes":image.len()});
+            // The composer sends an image record with every pasted image.
+            let context = json!({"version":1,"records":[{"contextId":"ctx-pixel","kind":"image",
+                "attachmentId":pending_image,"name":"pixel.png","mimeType":"image/png","sizeBytes":image.len()}]});
             payload["initialMessage"]["text"] = "fixture image launch".into();
             payload["initialMessage"]["attachments"] = json!([attachment]);
+            payload["initialMessage"]["context"] = context.clone();
             browser_follow_up["text"] = "".into();
             browser_follow_up["attachments"] = json!([attachment]);
+            browser_follow_up["context"] = context;
         }
         let launched = rpc("1", "orchestration.launchThread", &payload);
         if !operate {
@@ -1010,6 +1015,8 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         assert_eq!(result["projection"]["messages"][0]["id"], "browser-message");
         let attachment = result["projection"]["messages"][0]["attachments"][0]["id"].as_str().unwrap();
         assert!(attachment.starts_with("browser-thread-"));
+        let context = &result["projection"]["messages"][0]["context"]["records"][0];
+        assert_eq!((context["contextId"].as_str(), context["attachmentId"].as_str()), (Some("ctx-pixel"), Some(attachment)));
         let claimed = home.join("userdata/attachments").join(format!("{attachment}.png"));
         let run_id = result["projection"]["runs"][0]["id"].as_str().unwrap();
         let retry = rpc("2", "orchestration.launchThread", &payload);

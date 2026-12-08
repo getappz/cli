@@ -322,15 +322,17 @@ pub(super) fn message(
     source:&str,
     text: &str,
     attachments: &[Value],
+    context: Option<&Value>,
     scheduled: Option<&ScheduledDispatch>,
     at: &str,
 ) -> Result<()> {
-    message_state(tx, tid, rid, mid, role, source, text, attachments, scheduled, at, false)
+    message_state(tx, tid, rid, mid, role, source, text, attachments, context, scheduled, at, false)
 }
 
 pub(super) fn message_state(
     tx: &Transaction, tid: &str, rid: &str, mid: &str, role: &str, source: &str, text: &str,
-    attachments: &[Value], scheduled: Option<&ScheduledDispatch>, at: &str, streaming: bool,
+    attachments: &[Value], context: Option<&Value>, scheduled: Option<&ScheduledDispatch>, at: &str,
+    streaming: bool,
 ) -> Result<()> {
     let status = if streaming { "running" } else { "completed" };
     let completed = (!streaming).then_some(at);
@@ -342,6 +344,9 @@ pub(super) fn message_state(
     let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":streaming,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
     if let Some(task) = scheduled {
         message["scheduledTaskId"] = task.task_id.into();
+    }
+    if let Some(context) = context {
+        message["context"] = context.clone();
     }
     tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json,search_text) VALUES (?1,?2,?3,?4,?5,?9,?6,?6,?7,?8)",params![mid,tid,rid,root,role,at,message.to_string(),text,streaming])?;
     event(tx, tid, Some(rid), "message.updated", &message, at)?;
@@ -357,6 +362,9 @@ pub(super) fn message_state(
         v["attachments"] = json!(attachments);
         v["createdBy"] = created_by.into();
         v["creationSource"] = source.into();
+        if let Some(context) = context {
+            v["context"] = context.clone();
+        }
         if let Some(task) = scheduled {
             v["scheduledTaskId"] = task.task_id.into();
         }

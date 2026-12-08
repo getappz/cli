@@ -265,6 +265,9 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         message_id: Option<String>,
         text: String,
         attachments: Vec<Value>,
+        // Read from the raw input in `submit_tx`, which stores it on the message.
+        #[serde(rename = "context")]
+        _context: Option<Value>,
     }
 
     let launch: Launch = serde_json::from_value(input.clone())?;
@@ -347,6 +350,9 @@ pub(crate) fn dispatch_browser_command(
         delivery_intent: Option<String>,
         dispatch_mode: Value,
         manual_continuation_of_run_id: Option<String>,
+        // Read from the raw input in `submit_tx`, which stores it on the message.
+        #[serde(rename = "context")]
+        _context: Option<Value>,
     }
 
     let command: Dispatch = serde_json::from_value(input.clone())?;
@@ -990,6 +996,32 @@ fn image_sizes(attachments: &[Value]) -> impl Iterator<Item = u64> {
         .map(|attachment| attachment["sizeBytes"].as_u64().unwrap_or(0))
 }
 
+/// The composer context a browser sent with the message (`context`, or `initialMessage.context`
+/// on a launch), with image and file records bound to the stored attachments, as Node's
+/// `remapComposerContextAttachments` does.
+// shortcut: records are stored for display; the provider prompt gets the text as written.
+fn message_context(browser: &BrowserIds, stored: &[Value]) -> Result<Option<Value>> {
+    let input = browser.input;
+    let Some(context) = input.get("context").or_else(|| input["initialMessage"].get("context"))
+        .filter(|context| !context.is_null()) else { return Ok(None) };
+    let mut context = context.clone();
+    let version = context["version"] == 1;
+    let records = match context["records"].as_array_mut() {
+        Some(records) if version && records.len() <= 200 => records,
+        _ => return Err("Invalid message context".into()),
+    };
+    let ids: std::collections::HashMap<&str, &Value> = browser.attachments.iter().zip(stored)
+        .filter_map(|(sent, stored)| Some((sent["id"].as_str()?, &stored["id"])))
+        .collect();
+    for record in records {
+        if !matches!(record["kind"].as_str(), Some("image" | "file")) { continue }
+        if let Some(id) = record["attachmentId"].as_str().and_then(|id| ids.get(id)) {
+            record["attachmentId"] = (*id).clone();
+        }
+    }
+    Ok(Some(context))
+}
+
 fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
     browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
@@ -1024,7 +1056,8 @@ fn submit_tx(
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
         projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
-        projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,browser.and_then(|b|b.scheduled),&at)?;
+        let context = browser.map(|b| message_context(b, &claimed.metadata)).transpose()?.flatten();
+        projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,text])?;
         if args["design"] == true && !text.trim_start().starts_with('/') {
             let selected = crate::design::selection(dir, &project)?

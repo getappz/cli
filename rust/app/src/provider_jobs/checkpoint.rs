@@ -1,5 +1,7 @@
 use super::*;
+use std::collections::HashMap;
 use std::process::Command;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 pub(super) fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
@@ -127,6 +129,14 @@ fn require_isolated_worktree(tx: &Transaction, thread: &str, root: &Path) -> Res
     Ok(())
 }
 
+type FolderLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
+
+fn folder_lock(root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<FolderLocks> = LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.entry(root.to_owned()).or_default().clone()
+}
+
 pub(super) struct Capture {
     root: PathBuf,
     reference: String,
@@ -146,6 +156,9 @@ pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
         return Err("Invalid native checkpoint run identifier".into());
     }
     let reference = format!("refs/t3/orchestration-v2/checkpoints/rust/{rid}");
+    // Turns sharing a folder run at once, as in Node; their captures queue on the folder's lock.
+    let lock = folder_lock(&root);
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let tree = snapshot(&root)?;
     let commit = String::from_utf8(run(git(&root).args([
         "-c",

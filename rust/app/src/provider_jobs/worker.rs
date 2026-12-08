@@ -85,8 +85,9 @@ pub(crate) fn prepare(
         activation: Arc::new(OnceLock::new()),
         handles: vec![],
     };
-    // Like the Node orchestrator, every thread may run one turn at a time with no global cap:
-    // `take` claims at most one job per thread, and each claimed job gets its own thread.
+    // Like the Node orchestrator, every thread may run one turn at a time with no global or
+    // per-project cap: `take` claims at most one job per thread, and each claimed job gets its
+    // own thread. Threads sharing a folder only queue on its lock while capturing checkpoints.
     let dir = dir.to_owned();
     let stop = workers.stop.clone();
     let activation = workers.activation.clone();
@@ -231,7 +232,7 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
         WHERE j.state='queued' AND coalesce(json_extract(r.payload_json,'$.queueHeld'),0)=0
         AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits w JOIN native_provider_jobs waiting USING(run_id)
                        WHERE waiting.thread_id=j.thread_id AND waiting.state='queued')
-        AND NOT EXISTS(SELECT 1 FROM native_provider_jobs k WHERE k.project_id=j.project_id AND k.state='running')
+        AND NOT EXISTS(SELECT 1 FROM native_provider_jobs k WHERE k.thread_id=j.thread_id AND k.state='running')
         ORDER BY j.rowid LIMIT 1";
     if db.query_row(NEXT_THREAD, [], |_| Ok(())).optional()?.is_none() {
         return Ok(None);

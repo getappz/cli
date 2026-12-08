@@ -262,7 +262,7 @@ fn traced_http(method: &Method, path: &str) -> bool {
 
 /// The attributes Node's HTTP server puts on a request span. Credentials in the query are
 /// redacted by the trace sink.
-fn http_attributes(request: &Request, peer: std::net::SocketAddr) -> Value {
+fn http_attributes(request: &Request) -> Value {
     let uri = request.uri();
     let header = |name| request.headers().get(name).and_then(|value| value.to_str().ok());
     let host = header(header::HOST).unwrap_or_default();
@@ -275,7 +275,6 @@ fn http_attributes(request: &Request, peer: std::net::SocketAddr) -> Value {
     let address = address.trim_start_matches('[').trim_end_matches(']');
     let path = uri.path();
     let mut attributes = json!({
-        "client.address": peer.ip().to_string(),
         "http.request.method": request.method().as_str(),
         "http.route": if path.starts_with("/api/auth/websocket-ticket/") {
             "/api/auth/websocket-ticket/:use"
@@ -288,6 +287,10 @@ fn http_attributes(request: &Request, peer: std::net::SocketAddr) -> Value {
         "url.scheme": "http",
     });
     let extra = attributes.as_object_mut().unwrap();
+    // Missing when the router runs without connect info.
+    if let Some(peer) = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        extra.insert("client.address".into(), peer.0.ip().to_string().into());
+    }
     if let Some(port) = port {
         extra.insert("server.port".into(), port.into());
     }
@@ -300,11 +303,7 @@ fn http_attributes(request: &Request, peer: std::net::SocketAddr) -> Value {
     attributes
 }
 
-async fn handle(
-    state: State<Shared>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    mut request: Request,
-) -> Response {
+async fn handle(state: State<Shared>, mut request: Request) -> Response {
     if !observability::enabled() || !traced_http(request.method(), request.uri().path()) {
         return route(state, request).await;
     }
@@ -312,7 +311,7 @@ async fn handle(
     let span = Handoff::new(Span::start(
         request.method().as_str(),
         Kind::Server,
-        http_attributes(&request, peer),
+        http_attributes(&request),
         None,
     ));
     request.extensions_mut().insert(span.clone());

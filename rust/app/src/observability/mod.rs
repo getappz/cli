@@ -14,6 +14,7 @@ pub(crate) use paths::{logs_dir, server_trace_path};
 use serde_json::{Map, Value, json};
 use sink::{Settings, Sink};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,7 +96,9 @@ pub(crate) fn init(state_dir: &Path) {
         path: server_trace_path(state_dir),
         max_bytes: env_number("T3CODE_TRACE_MAX_BYTES", 10 * 1024 * 1024),
         max_files: env_number("T3CODE_TRACE_MAX_FILES", 10),
-        batch_window: Duration::from_millis(env_number("T3CODE_TRACE_BATCH_WINDOW_MS", 1_000)),
+        batch_window: Duration::from_millis(
+            env_number("T3CODE_TRACE_BATCH_WINDOW_MS", 1_000).max(1),
+        ),
     };
     let min_level = std::env::var("T3CODE_TRACE_MIN_LEVEL")
         .ok()
@@ -126,15 +129,24 @@ fn now_nanos() -> u128 {
         .map_or(0, |time| time.as_nanos())
 }
 
+/// Ids for when the system source fails: it must not stop the server, so they only need to be
+/// distinct. A process-wide counter keeps two calls in one clock tick apart.
+fn fallback_bytes(buffer: &mut [u8]) {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let calls = u128::from(CALLS.fetch_add(1, Ordering::Relaxed));
+    let seed = now_nanos()
+        .wrapping_add(calls.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .to_le_bytes();
+    buffer
+        .iter_mut()
+        .zip(seed.iter().cycle())
+        .for_each(|(byte, seed)| *byte = *seed);
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
     if getrandom::fill(&mut buffer).is_err() {
-        // A failing system source must not stop the server; the id only needs to be distinct.
-        let seed = now_nanos().to_le_bytes();
-        buffer
-            .iter_mut()
-            .zip(seed.iter().cycle())
-            .for_each(|(byte, seed)| *byte = *seed);
+        fallback_bytes(&mut buffer);
     }
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -265,7 +277,7 @@ impl Span {
             json!([message, details])
         };
         let event = json!({
-            "name": serde_json::to_string_pretty(&entries).unwrap_or_default(),
+            "name": truncate_string(&serde_json::to_string_pretty(&truncate(entries)).unwrap_or_default()),
             "timeUnixNano": now_nanos().to_string(),
             "attributes": {"effect.logLevel": level.label()},
         });
@@ -305,8 +317,10 @@ fn record(live: &Live, body: Body, end: u128, exit: Exit) -> Value {
     };
     let exit = match exit {
         Exit::Success => json!({"_tag": "Success"}),
-        Exit::Failure(cause) => json!({"_tag": "Failure", "cause": cause}),
-        Exit::Interrupted(cause) => json!({"_tag": "Interrupted", "cause": cause}),
+        Exit::Failure(cause) => json!({"_tag": "Failure", "cause": truncate_string(&cause)}),
+        Exit::Interrupted(cause) => {
+            json!({"_tag": "Interrupted", "cause": truncate_string(&cause)})
+        }
     };
     json!({
         "type": "effect-span",
@@ -495,6 +509,25 @@ mod tests {
             .count(),
             1
         );
+    }
+
+    #[test]
+    fn long_causes_are_cut_and_credentials_in_them_are_redacted() {
+        let cause = format!("GET /ws?wsTicket=secret failed: {}", "x".repeat(2_000));
+        let value = record(&live("w"), body(json!({})), 2, Exit::Failure(cause));
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(text.len() < 1_200, "{}", text.len());
+        assert!(text.contains("…[truncated]"));
+        let redacted = sink::redact(&text);
+        assert!(redacted.contains("wsTicket=<redacted>") && !redacted.contains("secret"));
+    }
+
+    #[test]
+    fn fallback_ids_differ_between_calls() {
+        let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
+        fallback_bytes(&mut a);
+        fallback_bytes(&mut b);
+        assert_ne!(a, b);
     }
 
     #[test]

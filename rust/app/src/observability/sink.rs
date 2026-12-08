@@ -5,7 +5,7 @@ use regex::Regex;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -57,6 +57,9 @@ impl Rotating {
             max_files: settings.max_files,
             size: 0,
         };
+        if !file.path.exists() {
+            let _ = fs::rename(file.staged(), &file.path);
+        }
         file.prune_overflow();
         file.size = file.current_size();
         Ok(file)
@@ -96,31 +99,53 @@ impl Rotating {
         }
     }
 
+    /// Where the active file waits while the backups shift.
+    fn staged(&self) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".rotating");
+        name.into()
+    }
+
+    /// Moves the active file to `.1` and every backup up by one. The active file is renamed
+    /// first: if that fails (on Windows, a reader may hold it open) nothing else has moved, so
+    /// no backup is lost and the caller can try again later.
     fn rotate(&self) -> io::Result<()> {
         if !self.path.exists() {
             return Ok(());
         }
-        let oldest = self.backup(self.max_files);
-        if oldest.is_dir() {
-            fs::remove_dir_all(&oldest)?;
-        } else if oldest.exists() {
-            fs::remove_file(&oldest)?;
-        }
-        for index in (1..self.max_files).rev() {
-            let source = self.backup(index);
-            if source.exists() {
-                fs::rename(source, self.backup(index + 1))?;
+        let staged = self.staged();
+        // Left by a rotation that died half way; the active file is the newer data.
+        let _ = fs::remove_file(&staged);
+        fs::rename(&self.path, &staged)?;
+        let shifted = (|| {
+            let oldest = self.backup(self.max_files);
+            if oldest.is_dir() {
+                fs::remove_dir_all(&oldest)?;
+            } else if oldest.exists() {
+                fs::remove_file(&oldest)?;
             }
+            for index in (1..self.max_files).rev() {
+                let source = self.backup(index);
+                if source.exists() {
+                    fs::rename(source, self.backup(index + 1))?;
+                }
+            }
+            fs::rename(&staged, self.backup(1))
+        })();
+        if shifted.is_err() && !self.path.exists() {
+            let _ = fs::rename(&staged, &self.path);
         }
-        fs::rename(&self.path, self.backup(1))
+        shifted
     }
 
     fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
+        // A rotation that fails is skipped: the chunk is appended to the full file and the next
+        // write tries again.
+        if self.size > 0 && self.size + chunk.len() as u64 > self.max_bytes && self.rotate().is_ok()
+        {
+            self.size = 0;
+        }
         let result = (|| {
-            if self.size > 0 && self.size + chunk.len() as u64 > self.max_bytes {
-                self.size = 0;
-                self.rotate()?;
-            }
             OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -178,9 +203,12 @@ impl Shared {
     }
 }
 
+/// How long `close` waits for the last flush before it gives up and lets the process exit.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) struct Sink {
     shared: Arc<Shared>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<(JoinHandle<()>, mpsc::Receiver<()>)>>,
 }
 
 impl Sink {
@@ -193,11 +221,13 @@ impl Sink {
             file: Mutex::new(file),
             max_bytes,
             max_buffer_bytes: max_bytes.max(MIN_BUFFER_BYTES),
-            window: settings.batch_window,
+            // A zero window would make the worker spin.
+            window: settings.batch_window.max(Duration::from_millis(1)),
         });
+        let (finished, done) = mpsc::channel();
         let worker = {
             let shared = shared.clone();
-            // Joined by `close`.
+            // Joined by `close`, unless a flush stalls past its timeout.
             thread::Builder::new()
                 .name("trace-sink".into())
                 .spawn(move || {
@@ -218,11 +248,12 @@ impl Sink {
                             break;
                         }
                     }
+                    let _ = finished.send(());
                 })?
         };
         Ok(Self {
             shared,
-            worker: Mutex::new(Some(worker)),
+            worker: Mutex::new(Some((worker, done))),
         })
     }
 
@@ -236,7 +267,7 @@ impl Sink {
             return;
         }
         let mut buffer = lock(&self.shared.buffer);
-        if buffer.bytes + line.len() > self.shared.max_buffer_bytes {
+        if buffer.closed || buffer.bytes + line.len() > self.shared.max_buffer_bytes {
             return;
         }
         buffer.bytes += line.len();
@@ -247,17 +278,23 @@ impl Sink {
         }
     }
 
-    /// Writes everything queued, then stops the background flusher.
+    /// Stops accepting records and writes what is queued, as the background flusher's last act.
+    /// A stalled write cannot hold the caller up for longer than the timeout.
     pub(super) fn close(&self) {
+        self.close_within(CLOSE_TIMEOUT);
+    }
+
+    fn close_within(&self, timeout: Duration) {
         {
             let mut buffer = lock(&self.shared.buffer);
             buffer.closed = true;
             self.shared.wake.notify_one();
         }
-        if let Some(worker) = lock(&self.worker).take() {
+        if let Some((worker, done)) = lock(&self.worker).take()
+            && done.recv_timeout(timeout).is_ok()
+        {
             let _ = worker.join();
         }
-        self.shared.flush();
     }
 
     #[cfg(test)]
@@ -410,6 +447,68 @@ mod tests {
             lines += backup.lines().count();
         }
         assert_eq!(lines, 4);
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_the_backups_and_the_chunk_and_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(dir.path(), 10, 2, 60_000);
+        let mut file = Rotating::open(&settings).unwrap();
+        file.write(b"aaaaaaaa\n").unwrap();
+        file.write(b"bbbbbbbb\n").unwrap();
+        assert_eq!(read(&file.backup(1)), "aaaaaaaa\n");
+        // A directory where the active file would be staged makes the first rename fail, as an
+        // open reader does on Windows.
+        fs::create_dir(file.staged()).unwrap();
+        file.write(b"cccccccc\n").unwrap();
+        assert_eq!(
+            read(&settings.path),
+            "bbbbbbbb\ncccccccc\n",
+            "the chunk is appended"
+        );
+        assert_eq!(
+            read(&file.backup(1)),
+            "aaaaaaaa\n",
+            "no backup moved or was lost"
+        );
+        assert!(!file.backup(2).exists());
+        fs::remove_dir(file.staged()).unwrap();
+        file.write(b"dddddddd\n").unwrap();
+        assert_eq!(read(&settings.path), "dddddddd\n");
+        assert_eq!(read(&file.backup(1)), "bbbbbbbb\ncccccccc\n");
+        assert_eq!(read(&file.backup(2)), "aaaaaaaa\n");
+    }
+
+    #[test]
+    fn a_closed_sink_takes_no_more_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(dir.path(), 1 << 20, 3, 60_000);
+        let sink = Sink::open(&settings).unwrap();
+        sink.push(&json!({"n": 1}));
+        sink.close();
+        sink.push(&json!({"n": 2}));
+        assert_eq!(sink.buffered(), 0);
+        assert_eq!(read(&settings.path), "{\"n\":1}\n");
+    }
+
+    #[test]
+    fn a_zero_window_does_not_spin_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Sink::open(&settings(dir.path(), 1 << 20, 3, 0)).unwrap();
+        assert!(sink.shared.window >= Duration::from_millis(1));
+        sink.close();
+    }
+
+    #[test]
+    fn close_gives_up_on_a_stalled_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Sink::open(&settings(dir.path(), 1 << 20, 3, 60_000)).unwrap();
+        sink.push(&json!({"n": 1}));
+        let stalled = lock(&sink.shared.file);
+        let started = Instant::now();
+        sink.close_within(Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(stalled);
     }
 
     #[test]

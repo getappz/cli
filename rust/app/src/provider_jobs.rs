@@ -120,6 +120,17 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
     ))
 }
 pub(crate) use worker::prepare;
+
+static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+pub(crate) fn projection_commits() -> tokio::sync::broadcast::Receiver<String> {
+    PROJECTION_COMMITS.subscribe()
+}
+
+fn publish_projection(thread: &str) {
+    let _ = PROJECTION_COMMITS.send(thread.to_owned());
+}
 pub(crate) fn submit(
     dir: &Path,
     tool: &str,
@@ -130,7 +141,11 @@ pub(crate) fn submit(
         let mut db=open(dir)?;let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed)?;
-        tx.commit()?;claimed.keep();Ok(result)
+        tx.commit()?;claimed.keep();
+        if let Some(thread) = result["threadId"].as_str() {
+            publish_projection(thread);
+        }
+        Ok(result)
     };op().map_err(|e|e.to_string())
 }
 struct BrowserIds<'a> {
@@ -646,6 +661,9 @@ fn submit_browser(
     )?;
     tx.commit()?;
     claimed.keep();
+    if let Some(thread) = result["threadId"].as_str() {
+        publish_projection(thread);
+    }
     Ok(result)
 }
 

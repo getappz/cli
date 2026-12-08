@@ -1,9 +1,101 @@
-use super::{codex_fork::{AppServer, turn_client}, *};
+use super::{
+    codex_fork::{AppServer, turn_client},
+    *,
+};
+use std::{collections::VecDeque, sync::Mutex};
+
+const IDLE_LIMIT: usize = 8;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(PartialEq)]
+struct Key {
+    instance: String,
+    cwd: PathBuf,
+    executable: PathBuf,
+}
+
+struct Idle {
+    key: Key,
+    server: AppServer,
+    session: String,
+    unsubscribe: u64,
+    since: Instant,
+}
+
+impl Idle {
+    fn ready(&mut self, active: &mut impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut acknowledged = false;
+        let mut closed = false;
+        while Instant::now() < deadline && active() && self.server.running() {
+            match self.server.receive() {
+                Ok(Some(frame)) => {
+                    if frame["id"] == self.unsubscribe && frame["method"].is_null() {
+                        match frame["result"]["status"].as_str() {
+                            Some("notLoaded") => return true,
+                            Some("unsubscribed") => acknowledged = true,
+                            _ => return false,
+                        }
+                    }
+                    if frame["method"] == "thread/closed" && frame["params"]["threadId"] == self.session {
+                        closed = true;
+                    }
+                    if acknowledged && closed {
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Pool {
+    idle: Mutex<VecDeque<Idle>>,
+}
+
+impl Pool {
+    pub(crate) fn prune(&self) {
+        // Drop expired processes outside the lock so checkout never waits on process teardown.
+        let expired: Vec<_> = {
+            let mut idle = self.idle.lock().unwrap();
+            let count = idle.iter().take_while(|entry| entry.since.elapsed() >= IDLE_TIMEOUT).count();
+            idle.drain(..count).collect()
+        };
+        drop(expired);
+    }
+
+    fn take(&self, key: &Key) -> Option<Idle> {
+        let mut idle = self.idle.lock().unwrap();
+        let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
+        idle.remove(index)
+    }
+
+    fn put(&self, key: Key, mut server: AppServer, session: String) {
+        let unsubscribe = server.next_id();
+        // A cold resume inside the warm process applies the next run's MCP configuration.
+        if server.send(json!({"id":unsubscribe,"method":"thread/unsubscribe","params":{"threadId":session}})).is_err() {
+            return;
+        }
+        let evicted = {
+            let mut idle = self.idle.lock().unwrap();
+            let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
+            idle.push_back(Idle { key, server, session, unsubscribe, since: Instant::now() });
+            evicted
+        };
+        drop(evicted);
+    }
+}
 
 pub(super) fn run(
+    pool: &Pool,
+    instance: &str,
     turn: &Turn,
     mut active: impl FnMut() -> bool,
-    mut emit: impl FnMut(&Event) -> Result<(), String>,
+    emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -15,10 +107,56 @@ pub(super) fn run(
         _ => return Err("Unknown runtime mode".into()),
     };
     let (command, _) = turn.command(true)?;
-    let mut server = AppServer::spawn(command)?;
+    let key = Key {
+        instance: instance.into(),
+        cwd: command.get_current_dir().unwrap_or(&turn.cwd).to_owned(),
+        executable: command.get_program().into(),
+    };
     let startup = Instant::now() + Duration::from_secs(25);
-    server.initialize(turn_client(), startup, &mut active)?;
-    let mut params = json!({"cwd":turn.cwd,"approvalPolicy":"never","sandbox":match sandbox {
+    let warm = pool.take(&key).and_then(|mut idle| {
+        if idle.ready(&mut active) { Some(idle.server) } else { None }
+    });
+    let warm = match warm {
+        Some(mut server) => match open_thread(&mut server, turn, sandbox, startup, &mut active) {
+            Ok(session) => Some((server, session)),
+            Err(error) if error == "Codex app server exited" || !server.running() => None,
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
+    let (mut server, session) = match warm {
+        Some(connection) => connection,
+        None => {
+            if !active() {
+                return Err("Provider turn canceled".into());
+            }
+            let mut server = AppServer::spawn(command)?;
+            server.initialize(turn_client(), startup, &mut active)?;
+            let session = open_thread(&mut server, turn, sandbox, startup, &mut active)?;
+            (server, session)
+        }
+    };
+    let result = run_on(&mut server, turn, session, sandbox, startup, active, emit);
+    if let Ok(completed) = &result {
+        pool.put(key, server, completed.session_id.clone());
+    }
+    result
+}
+
+fn open_thread(
+    server: &mut AppServer,
+    turn: &Turn,
+    sandbox: &str,
+    startup: Instant,
+    active: &mut impl FnMut() -> bool,
+) -> Result<String, String> {
+    let mut config: Map<_, _> = turn.mcp_servers()?.into_iter()
+        .map(|(name, config)| (format!("mcp_servers.{name}"), config))
+        .collect();
+    if let Some(preview) = &turn.preview {
+        config.insert("mcp_servers.t3-preview".into(), preview.codex_server());
+    }
+    let mut params = json!({"cwd":turn.cwd,"approvalPolicy":"never","config":config,"sandbox":match sandbox {
         "workspaceWrite" => "workspace-write",
         "dangerFullAccess" => "danger-full-access",
         _ => "read-only",
@@ -30,11 +168,12 @@ pub(super) fn run(
     } else {
         "thread/start"
     };
+    let request_id = server.next_id();
     let result = server.request(
-        json!({"id":1,"method":method,"params":params}),
-        1,
+        json!({"id":request_id,"method":method,"params":params}),
+        request_id,
         startup,
-        &mut active,
+        active,
     )?;
     let session = result["thread"]["id"]
         .as_str()
@@ -48,6 +187,18 @@ pub(super) fn run(
     {
         return Err("Provider returned a different session".into());
     }
+    Ok(session)
+}
+
+fn run_on(
+    server: &mut AppServer,
+    turn: &Turn,
+    session: String,
+    sandbox: &str,
+    startup: Instant,
+    mut active: impl FnMut() -> bool,
+    mut emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
     }
@@ -69,7 +220,8 @@ pub(super) fn run(
     if let Some(tier) = &turn.service_tier {
         params["serviceTier"] = json!(tier);
     }
-    server.send(json!({"id":2,"method":"turn/start","params":params}))?;
+    let start_id = server.next_id();
+    server.send(json!({"id":start_id,"method":"turn/start","params":params}))?;
 
     let mut turn_id = None::<String>;
     let mut tokens = None;
@@ -86,7 +238,8 @@ pub(super) fn run(
                 return Err("Provider turn canceled".into());
             }
             if !interrupt_sent && let Some(id) = &turn_id {
-                server.send(json!({"id":3,"method":"turn/interrupt","params":{"threadId":session,"turnId":id}}))?;
+                let interrupt_id = server.next_id();
+                server.send(json!({"id":interrupt_id,"method":"turn/interrupt","params":{"threadId":session,"turnId":id}}))?;
                 interrupt_sent = true;
             }
         } else if now >= end || (turn_id.is_none() && now >= startup) {
@@ -98,7 +251,7 @@ pub(super) fn run(
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return Err(error),
         };
-        if frame["id"] == 2 && frame["method"].is_null() {
+        if frame["id"] == start_id && frame["method"].is_null() {
             let result = AppServer::result(frame)?;
             let id = result["turn"]["id"]
                 .as_str()

@@ -316,9 +316,10 @@ fn with_app_server<T>(
 pub(crate) const APP_SERVER_TIMED_OUT: &str = "Codex app-server request timed out or was cancelled";
 
 pub(super) struct AppServer {
-    _process: Tree,
+    process: Tree,
     input: std::process::ChildStdin,
     receiver: mpsc::Receiver<Result<Vec<u8>, String>>,
+    next_id: u64,
 }
 
 impl AppServer {
@@ -343,7 +344,17 @@ impl AppServer {
                 }
             }
         });
-        Ok(Self { _process: process, input, receiver })
+        Ok(Self { process, input, receiver, next_id: 1 })
+    }
+
+    pub(super) fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub(super) fn running(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
     }
 
     pub(super) fn send(&mut self, message: Value) -> Result<(), String> {

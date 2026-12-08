@@ -9,6 +9,7 @@ const TURN: &str = "12345678-1234-4abc-8123-123456789ab0";
 pub fn run(args: &[String]) {
     let mut session = SESSION.to_owned();
     let mut resumed = false;
+    let mut config = Value::Null;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let params = &request["params"];
@@ -16,10 +17,9 @@ pub fn run(args: &[String]) {
         match request["method"].as_str() {
             Some("initialize") => println!("{}", json!({"id":id,"result":{}})),
             Some("thread/start" | "thread/resume") => {
-                if let Some(thread) = params["threadId"].as_str() {
-                    session = thread.into();
-                    resumed = true;
-                }
+                resumed = request["method"] == "thread/resume";
+                session = params["threadId"].as_str().unwrap_or(SESSION).into();
+                config = params["config"].clone();
                 println!("{}", json!({"id":id,"result":{"thread":{"id":session}}}));
             }
             Some("turn/start") => {
@@ -43,6 +43,15 @@ pub fn run(args: &[String]) {
                     child.args(["resume", &session]);
                 }
                 child.args(&args[1..]);
+                if let Some(config) = config.as_object() {
+                    for (server, settings) in config {
+                        for field in ["command", "args"] {
+                            if let Some(value) = settings.get(field) {
+                                child.arg("-c").arg(format!("{server}.{field}={value}"));
+                            }
+                        }
+                    }
+                }
                 if let Some(model) = params["model"].as_str() {
                     child.args(["--model", model]);
                 }
@@ -141,6 +150,10 @@ pub fn run(args: &[String]) {
                         );
                     }
                 });
+            }
+            Some("thread/unsubscribe") => {
+                println!("{}", json!({"id":id,"result":{"status":"unsubscribed"}}));
+                notification("thread/closed", &session, json!({}));
             }
             Some("turn/interrupt") => {
                 println!("{}", json!({"id":id,"result":{}}));

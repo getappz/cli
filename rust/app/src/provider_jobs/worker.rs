@@ -96,20 +96,23 @@ pub(crate) fn prepare(
             .name("t3-provider-dispatch".into())
             .spawn(move || {
                 activation.wait();
+                let codex = Arc::new(provider_run::CodexPool::default());
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
                 let mut check_rebases_at = Instant::now();
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
+                        codex.prune();
                         check_rebases_at = Instant::now() + Duration::from_secs(1);
                     }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
                         Ok(Some((rid, tid))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
+                            let codex = codex.clone();
                             let spawned = thread::Builder::new()
                                 .name("t3-provider-turn".into())
-                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref()));
+                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex));
                             match spawned {
                                 Ok(turn) => turns.push(turn),
                                 // The claimed job stays running; the next start marks it interrupted.
@@ -134,8 +137,9 @@ fn run_turn(
     tid: &str,
     stop: &AtomicBool,
     preview: Option<&Arc<crate::serve::preview::Preview>>,
+    codex: &provider_run::CodexPool,
 ) {
-    let result = execute(dir, rid, tid, stop, preview);
+    let result = execute(dir, rid, tid, stop, preview, codex);
     let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
     let status = if stop.load(Ordering::Acquire) {
         "interrupted"
@@ -163,6 +167,7 @@ fn run_turn(
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase)?;
             tx.commit()?;
+            publish_projection(tid);
             Ok(())
         })();
         if saved.is_ok() || stop.load(Ordering::Acquire) {
@@ -255,6 +260,7 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     projection::apply_job_model(&tx, &rid, &at)?;
     projection::status(&tx, &rid, "running", &at)?;
     tx.commit()?;
+    publish_projection(&tid);
     Ok(Some((rid, tid)))
 }
 struct Execution {
@@ -276,6 +282,7 @@ fn execute(
     tid: &str,
     stop: &AtomicBool,
     preview: Option<&Arc<crate::serve::preview::Preview>>,
+    codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
     let (raw, mode, prompt, workspace, resume, check_worktree, branch, design):
@@ -411,7 +418,7 @@ fn execute(
                         turn.resume = Some(source.session.clone());
                         turn.fork_session = true;
                         turn.resume_cursor = Some(cursor);
-                        match provider_run::run(&turn, active, |_| Ok(())) {
+                        match provider_run::run_exec(&turn, active, |_| Ok(())) {
                             Ok(result) => historical_claude = Some(result),
                             Err(error)
                                 if matches!(
@@ -497,6 +504,7 @@ fn execute(
                         provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. } => {}
                     }
                     tx.commit()?;
+                    publish_projection(tid);
                     Ok(())
                 };
                 // Work items only show progress: a failed write must not fail the provider turn.
@@ -528,7 +536,7 @@ fn execute(
     let mut seen = String::new();
     let mut native: Option<provider_turn::Native> = None;
     let mut assistant_messages = std::collections::HashMap::<String, String>::new();
-    let result = provider_run::run(&turn, active, |event| {
+    let result = provider_run::run(&turn, (codex, instance), active, |event| {
         let mut apply = || -> Result<()> {
             match event {
                 provider_run::Event::Started(session) => {
@@ -580,6 +588,7 @@ fn execute(
                     }
                 }
             }
+            publish_projection(tid);
             Ok(())
         };
         // Work items only show progress: a failed write must not fail the provider turn.
@@ -603,6 +612,7 @@ fn execute(
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         save_response(&tx, tid, rid, &result.text)?;
         tx.commit()?;
+        publish_projection(tid);
     }
     Ok(Execution {
         result,

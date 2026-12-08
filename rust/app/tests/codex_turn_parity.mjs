@@ -61,6 +61,9 @@ const fallback = NodePath.join(scratch, "fallback.log");
 if (build) {
   NodeFS.writeFileSync(fallback, "");
   env.RUST_ANYTHING_FALLBACK_LOG = fallback;
+  env.T3_OBSCURA_EXE = provider;
+  delete env.T3_TAURI_PREVIEW_BACKEND;
+  for (const key of ["RELAY", "SECRET", "GATES"]) delete env["T3_STANDALONE_PREVIEW_" + key];
 }
 NodeFS.writeFileSync(
   NodePath.join(home, "userdata", "settings.json"),
@@ -261,7 +264,30 @@ try {
       .filter(({ method }) => method === "thread/resume")
       .every(({ threadId }) => threadId === native[0].threadId),
   );
-  if (build) NodeAssert.default.ok(calls.some(({ method }) => method === "thread/resume"));
+  if (build) {
+    NodeAssert.default.equal(new Set(native.map(({ pid }) => pid)).size, 1);
+    const opened = calls.filter(({ method }) => ["thread/start", "thread/resume"].includes(method));
+    NodeAssert.default.deepEqual(
+      opened.map(({ deliveryRun }) => deliveryRun),
+      [fresh.runId, resumed.runId, cancelled.runId],
+    );
+    NodeAssert.default.deepEqual(
+      opened.map(({ previewStatus }) => previewStatus),
+      [200, 200, 200],
+    );
+    NodeAssert.default.deepEqual(
+      opened.map(({ previousPreviewStatus }) => previousPreviewStatus),
+      [undefined, 401, 401],
+    );
+    const recovered = cli("thread", "send", fresh.threadId, "parity resumed", "--wait");
+    NodeAssert.default.equal(status(recovered.runId), "completed");
+    NodeAssert.default.notEqual(
+      requests()
+        .filter(({ method }) => method === "turn/start")
+        .at(-1).pid,
+      native[0].pid,
+    );
+  }
   NodeAssert.default.equal(interrupt.threadId, native[0].threadId);
   NodeAssert.default.equal(interrupt.turnId, "12345678-1234-4abc-8123-123456789ab2");
   const replies = db

@@ -22,6 +22,17 @@ async function waitForFile(path) {
   }
 }
 let active;
+let preview;
+async function previewStatus(config) {
+  if (config === undefined) return undefined;
+  const response = await fetch(config.url, {
+    method: "POST",
+    headers: { ...config.http_headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+  });
+  await response.body?.cancel();
+  return response.status;
+}
 for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   const reply = (result) => write({ id, result });
@@ -37,11 +48,22 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
   } else if (method === "account/read") {
     reply({ account: { type: "apiKey" }, requiresOpenaiAuth: false });
   } else if (method === "thread/start" || method === "thread/resume") {
+    const previousPreviewStatus = await previewStatus(preview);
+    preview = params.config?.["mcp_servers.t3-preview"];
     NodeFS.appendFileSync(
       process.env.T3_CODEX_TURN_TRACE,
-      JSON.stringify({ method, threadId: params.threadId }) + "\n",
+      JSON.stringify({
+        method,
+        threadId: params.threadId,
+        deliveryRun: params.config?.["mcp_servers.t3_delivered_files"]?.args?.at(-1),
+        previewStatus: await previewStatus(preview),
+        previousPreviewStatus,
+      }) + "\n",
     );
     reply(responses.threadStart);
+  } else if (method === "thread/unsubscribe") {
+    reply({ status: "unsubscribed" });
+    notify("thread/closed", {});
   } else if (method === "turn/start") {
     const prompt = params.input
       .find((item) => item.type === "text")
@@ -51,7 +73,7 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       );
     NodeFS.appendFileSync(
       process.env.T3_CODEX_TURN_TRACE,
-      JSON.stringify({ method, threadId: params.threadId, prompt }) + "\n",
+      JSON.stringify({ method, threadId: params.threadId, prompt, pid: process.pid }) + "\n",
     );
     active = {
       ...responses.turnStart.turn,

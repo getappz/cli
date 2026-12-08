@@ -253,14 +253,28 @@ async fn process(
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
     let mut streams = subscriptions::Subscriptions::new(lifecycle);
+    let mut commits = crate::provider_jobs::projection_commits();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if streams.needs_refresh() {
+            if !streams.update(&authority, &config, &sid, &mut socket, true).await {
+                break;
+            }
+        }
         let message = tokio::select! {
+            commit=commits.recv(), if streams.has_threads()=> {
+                match commit {
+                    Ok(thread) => streams.mark_dirty(Some(&thread)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => streams.mark_dirty(None),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                continue;
+            }
             _=timer.tick()=> {
                 let a=authority.clone();let id=sid.clone();
                 if !tokio::task::spawn_blocking(move||a.still_active(&id)).await.unwrap_or(false){break}
-                if !streams.update(&authority, &config, &sid, &mut socket).await {break}
+                if !streams.update(&authority, &config, &sid, &mut socket, false).await {break}
                 continue;
             }
             outcome=async{(&mut pending.as_mut().unwrap().task).await}, if pending.is_some()=>{

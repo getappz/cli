@@ -91,6 +91,14 @@ impl Credential {
         ));
     }
 
+    pub(crate) fn codex_server(&self) -> Value {
+        json!({
+            "url": self.state.url,
+            "http_headers": {"Authorization": format!("Bearer {}", self.token)},
+            "tool_timeout_sec": 35,
+        })
+    }
+
     pub(crate) fn claude_server(&self, cmd: &mut std::process::Command) -> Value {
         cmd.env(TOKEN_ENV, &self.token);
         json!({

@@ -28,6 +28,7 @@ struct Subscription {
     thread: Option<thread_detail::Selection>,
     waiting_for_ack: bool,
     previous: Option<Arc<Value>>,
+    dirty: bool,
     /// The `provider_status::generation` this stream last sent the providers for.
     statuses: u64,
 }
@@ -99,6 +100,7 @@ impl Subscriptions {
             id.clone(),
             Subscription {
                 kind,
+                dirty: thread.is_some(),
                 thread,
                 waiting_for_ack: false,
                 previous: None,
@@ -114,6 +116,22 @@ impl Subscriptions {
         }
     }
 
+    pub(super) fn has_threads(&self) -> bool {
+        self.active.values().any(|stream| stream.thread.is_some())
+    }
+
+    pub(super) fn mark_dirty(&mut self, thread: Option<&str>) {
+        for stream in self.active.values_mut() {
+            if stream.thread.as_ref().is_some_and(|selection| thread.is_none_or(|id| selection.id == id)) {
+                stream.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn needs_refresh(&self) -> bool {
+        self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
+    }
+
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
         self.active.remove(id)?;
         Some(
@@ -127,6 +145,7 @@ impl Subscriptions {
         config: &Value,
         sid: &str,
         socket: &mut WebSocket,
+        dirty_only: bool,
     ) -> bool {
         if self.active.is_empty() {
             self.threads = thread_detail::Feed::default();
@@ -146,9 +165,10 @@ impl Subscriptions {
         let mut requested_threads = BTreeMap::new();
         for (request_id, stream) in self
             .active
-            .iter()
-            .filter(|(_, stream)| !stream.waiting_for_ack)
+            .iter_mut()
+            .filter(|(_, stream)| !stream.waiting_for_ack && (!dirty_only || stream.dirty))
         {
+            stream.dirty = false;
             match stream.kind {
                 Kind::Runs { .. } => runs = true,
                 Kind::Counts => counts = true,
@@ -254,6 +274,9 @@ impl Subscriptions {
             .iter_mut()
             .filter(|(_, stream)| !stream.waiting_for_ack)
         {
+            if dirty_only && !details.contains_key(id) {
+                continue;
+            }
             let (thread_snapshot, replay) =
                 details.remove(id).flatten().map_or((None, None), |update| {
                     (Some(update.snapshot), update.replay)
@@ -328,6 +351,34 @@ impl Subscriptions {
             stream.previous = Some(value.clone());
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_threads_refresh_when_ready() {
+        let mut subscriptions = Subscriptions::new(Arc::new(Value::Null));
+        let id = RpcId::Text("request".into());
+        let input = json!({
+            "tag": "orchestration.subscribeThread",
+            "payload": { "threadId": "thread" }
+        });
+        assert!(subscriptions.start(&id, &input));
+        assert!(subscriptions.needs_refresh());
+
+        let stream = subscriptions.active.get_mut(&id).unwrap();
+        stream.dirty = false;
+        stream.waiting_for_ack = true;
+        subscriptions.mark_dirty(Some("unrelated"));
+        assert!(!subscriptions.active[&id].dirty);
+        subscriptions.mark_dirty(Some("thread"));
+        assert!(!subscriptions.needs_refresh());
+
+        subscriptions.ack(&id);
+        assert!(subscriptions.needs_refresh());
     }
 }
 

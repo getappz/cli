@@ -24,6 +24,8 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
     let mut wait = false;
     let mut generate = false;
     let mut design = false;
+    let mut auto = false;
+    let mut jev = false;
     while let Some(arg) = args.next() {
         if arg == "--" {
             positionals.extend(args);
@@ -36,7 +38,9 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
         let (k, v) = option
             .split_once('=')
             .map_or((option, None), |(k, v)| (k, Some(v)));
-        if matches!(k, "wait" | "json" | "design") || k == "generate-title" && action == "start" {
+        if matches!(k, "wait" | "json" | "design")
+            || action == "start" && matches!(k, "auto" | "jev" | "generate-title")
+        {
             let yes = match v {
                 None | Some("true") => true,
                 Some("false") => false,
@@ -46,6 +50,8 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
                 "wait" => wait = yes,
                 "design" => design = yes,
                 "json" => as_json = yes,
+                "auto" => auto = yes,
+                "jev" => jev = yes,
                 _ => generate = yes,
             }
             continue;
@@ -95,6 +101,9 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
         input["outputSchema"] = schema;
     }
     if action == "start" {
+        if jev && !auto {
+            return Err("--jev needs --auto.".into());
+        }
         if flags.contains_key("branch") && !flags.contains_key("worktree") {
             return Err("--branch needs --worktree <base-ref>.".into());
         }
@@ -163,7 +172,10 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
     )?;
     let mut follow = action == "start";
     if action == "start" {
-        input["projectId"] = project_id(&mut client, target)?.into()
+        input["projectId"] = project_id(&mut client, target)?.into();
+        if auto && input.get("modelSelection").is_none() {
+            input["routingTier"] = json!(crate::model_router::route(&message, design, jev));
+        }
     } else if wait {
         follow = client.tool(
             "t3_thread_wait",

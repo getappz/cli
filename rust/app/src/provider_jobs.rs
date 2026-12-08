@@ -1,6 +1,7 @@
 use crate::{
+    model_router::Tier,
     provider_run::{self, Provider, Turn},
-    serve::{attachments::{ClaimedAttachments, provider_inputs}, auth::McpPrincipal},
+    serve::{attachments::{ClaimedAttachments, provider_inputs}, auth::McpPrincipal, usage},
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -127,7 +128,14 @@ pub(crate) fn submit(
     principal: &McpPrincipal,
 ) -> std::result::Result<Value, String> {
     let op=||->Result<Value>{
-        let mut db=open(dir)?;let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut db = open(dir)?;
+        if tool == "t3_thread_launch" && args["modelSelection"].is_null() && args["message"].is_string() {
+            // Read usage before taking the write lock, then recheck settings and receipts in the transaction.
+            let _ = prepare_submission(
+                &db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, true,
+            );
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed)?;
         tx.commit()?;claimed.keep();Ok(result)
@@ -373,7 +381,7 @@ pub(crate) fn project_submission(
         scheduled: None,
     };
     let scopes = ["orchestration:operate".into()];
-    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser))? {
+    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser), false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
         PreparedSubmission::New(_) => (),
     }
@@ -615,7 +623,7 @@ fn submit_browser(
         }
         let mut prepare = || -> Result<PreparedSubmission> {
             let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let result = prepare_submission(&read, dir, tool, args, &scopes, "full-access", Some(browser))?;
+            let result = prepare_submission(&read, dir, tool, args, &scopes, "full-access", Some(browser), false)?;
             read.commit()?;
             Ok(result)
         };
@@ -668,7 +676,7 @@ enum PreparedSubmission {
 
 fn prepare_submission(
     db: &Connection, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
-    browser: Option<&BrowserIds>,
+    browser: Option<&BrowserIds>, refresh_limits: bool,
 ) -> Result<PreparedSubmission> {
     if !scopes.iter().any(|s| s == "orchestration:operate") {
         return Err("Missing orchestration:operate permission".into());
@@ -693,6 +701,7 @@ fn prepare_submission(
                     "projectId"
                         | "title"
                         | "modelSelection"
+                        | "routingTier"
                         | "runtimeMode"
                         | "interactionMode"
                         | "workspaceStrategy"
@@ -769,8 +778,9 @@ fn prepare_submission(
             return Err("Project workspace is unavailable".into());
         }
         let overrides = &settings["projectSettingsOverrides"][target];
-        let sel = args
+        let mut sel = args
             .get("modelSelection")
+            .filter(|value| !value.is_null())
             .cloned()
             .or(project_selection
                 .map(|s| serde_json::from_str(&s))
@@ -779,18 +789,20 @@ fn prepare_submission(
             .or_else(|| settings.get("defaultModelSelection").cloned())
             .filter(|v| !v.is_null())
             .unwrap_or_else(|| json!({"instanceId":"codex","model":"gpt-6-astra"}));
-        if sel["model"]
-            .as_str()
-            .is_none_or(|s| s.is_empty() || s.starts_with('-'))
-            || model_options(&sel).is_err()
-        {
-            return Err("Invalid or unsupported model selection".into());
-        }
         let instance = sel["instanceId"]
             .as_str()
             .ok_or("Missing provider instance")?;
-        let (provider, _) = driver(&settings, instance)?;
-        let driver = provider.driver();
+        let (mut provider, _) = driver(&settings, instance)?;
+        if args["modelSelection"].is_null() && !args["routingTier"].is_null() {
+            let tier: Tier = serde_json::from_value(args["routingTier"].clone())
+                .map_err(|_| "Invalid routing tier")?;
+            if let Some(routed) = tier.selection(provider, instance) {
+                sel = routed;
+            }
+        }
+        if !valid_launch_model(&sel) || model_options(&sel).is_err() {
+            return Err("Invalid or unsupported model selection".into());
+        }
         let mode = args["runtimeMode"]
             .as_str()
             .or(overrides["defaultRuntimeMode"].as_str())
@@ -804,7 +816,14 @@ fn prepare_submission(
             [&tid], |row| row.get(0))? {
             return Err(THREAD_ID_TAKEN.into());
         }
-        (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), driver)
+        if args["modelSelection"].is_null() && prompt.is_some()
+            && let Some((fallback, fallback_provider)) =
+                quota_fallback(dir, &settings, overrides, &sel, provider, refresh_limits)?
+        {
+            sel = fallback;
+            provider = fallback_provider;
+        }
+        (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
     } else {
         let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         if rank(&mode)? > rank(ceiling)? {
@@ -851,6 +870,62 @@ fn prepare_submission(
     }))
 }
 
+fn valid_launch_model(selection: &Value) -> bool {
+    selection["model"].as_str().is_some_and(|model| {
+        !model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
+    })
+}
+
+fn quota_fallback(
+    dir: &Path, settings: &Value, overrides: &Value, preferred: &Value,
+    provider: Provider, refresh_limits: bool,
+) -> Result<Option<(Value, Provider)>> {
+    if provider != Provider::Codex {
+        return Ok(None);
+    }
+    let exhausted = |instance: &str| {
+        if refresh_limits {
+            usage::refresh_codex_limits(dir, Some(instance), || true);
+        }
+        usage::exhausted_codex_window(dir, instance, &settings["providerInstances"][instance])
+    };
+    let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
+    let Some(window) = exhausted(instance) else {
+        return Ok(None);
+    };
+    let describe = |instance: &str, window: &Value| match window["resetsAt"].as_str() {
+        Some(reset) => format!("Provider {instance} has exhausted its quota until {reset}"),
+        None => format!("Provider {instance} has exhausted its quota"),
+    };
+    let error = describe(instance, &window);
+    let fallback = overrides.get("fallbackModelSelection").unwrap_or(&settings["fallbackModelSelection"]);
+    let Some(fallback_id) = fallback["instanceId"].as_str() else {
+        return Err(error.into());
+    };
+    if overrides["providerInstances"][fallback_id]["enabled"] == false {
+        return Err(format!("{error}. Configured fallback {fallback_id} is disabled for this project.").into());
+    }
+    let fallback_provider = driver(settings, fallback_id)
+        .ok()
+        .filter(|(_, executable)| {
+            valid_launch_model(fallback)
+                && model_options(fallback).is_ok()
+                && provider_run::binary(executable).is_ok()
+        })
+        .map(|(provider, _)| provider)
+        .ok_or_else(|| format!("{error}. Configured fallback {fallback_id} is unavailable."))?;
+    if fallback_provider == Provider::Codex
+        && let Some(blocked) = if fallback_id == instance { Some(window) } else { exhausted(fallback_id) }
+    {
+        return Err(if fallback_id == instance {
+            error.into()
+        } else {
+            format!("{error}. {}", describe(fallback_id, &blocked)).into()
+        });
+    }
+    Ok(Some((fallback.clone(), fallback_provider)))
+}
+
 fn image_sizes(attachments: &[Value]) -> impl Iterator<Item = u64> {
     attachments.iter().filter(|attachment| attachment["type"] == "image")
         .map(|attachment| attachment["sizeBytes"].as_u64().unwrap_or(0))
@@ -860,7 +935,7 @@ fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
     browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
 ) -> Result<Value> {
-    let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser)? {
+    let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser, false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
         PreparedSubmission::New(plan) => plan,
     };

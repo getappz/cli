@@ -219,6 +219,8 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Val
 struct Pending {
     id: RpcId,
     canceled: Arc<std::sync::atomic::AtomicBool>,
+    /// The task's value is the whole reply frame rather than the success value.
+    framed: bool,
     task: tokio::task::JoinHandle<Option<Value>>,
 }
 impl Drop for Pending {
@@ -255,7 +257,11 @@ async fn process(
             outcome=async{(&mut pending.as_mut().unwrap().task).await}, if pending.is_some()=>{
                 let active=pending.take().unwrap();
                 if !active.canceled.load(std::sync::atomic::Ordering::Acquire) {
-                    let reply=exit(&active.id,outcome.ok().flatten());
+                    let value=outcome.ok().flatten();
+                    let reply=match value {
+                        Some(frame) if active.framed => frame,
+                        value => exit(&active.id, value),
+                    };
                     if socket.send(reply_frame(reply)).await.is_err(){break}
                 }
                 continue;
@@ -343,6 +349,28 @@ async fn process(
                     pending = Some(Pending {
                         id: id.clone(),
                         canceled,
+                        framed: false,
+                        task,
+                    });
+                    continue;
+                }
+                // A manual run dispatches a provider turn, which can take a while: the socket keeps
+                // reading frames meanwhile. A second one while this is out runs inline below.
+                if input["tag"] == "scheduledTasks.runNow" && pending.is_none() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let task = tokio::task::spawn_blocking(move || {
+                        let reply = edit_automation(&a, &session, &request_id, "scheduledTasks.runNow", &payload);
+                        // The run is already out; an answer is still only for a session that may operate.
+                        Some(if a.has_scope(&session, OPERATE_SCOPE) { reply } else { scope_denied(&request_id, OPERATE_SCOPE) })
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled,
+                        framed: true,
                         task,
                     });
                     continue;

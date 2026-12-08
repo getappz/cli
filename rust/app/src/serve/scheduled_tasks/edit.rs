@@ -6,6 +6,7 @@
 use super::input::{NewSchedule, RUNTIME_MODES, Upsert};
 use super::schedule::{self, Schedule, iso};
 use super::{Result, TaskError, read_tasks, runner, webhook_policy_block};
+use crate::provider_jobs::{is_worktree_without_repositories, resolve_workspace_strategy};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -214,6 +215,23 @@ fn upsert(
                 .unwrap_or_else(|| Uuid::new_v4().to_string())
         )
     });
+    // Node's `resolveWorkspaceStrategy`, checked before the write lock is taken: a worktree on a
+    // folder that is not a Git repository is saved, and shown, as running in the folder.
+    let workspace_strategy = if is_worktree_without_repositories(&input.workspace_strategy) {
+        let root: Option<String> = db
+            .query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+                [&input.project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        root.map_or_else(
+            || input.workspace_strategy.clone(),
+            |root| resolve_workspace_strategy(&input.workspace_strategy, &root),
+        )
+    } else {
+        input.workspace_strategy.clone()
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Looked up by the resolved id, so a replayed create keeps its run history.
     let existing = Stored::read(&tx, &id)?;
@@ -233,6 +251,15 @@ fn upsert(
         }
         .to_owned()
     });
+    // A run in a fresh provider session needs the provider runtime to restart its context, which
+    // this server cannot do yet: say so when saving, not on every run.
+    if thread_mode == "fresh_session" && input.enabled {
+        return Err(TaskError::new(
+            "Automations that start each run in a fresh session are not supported by this server yet.",
+            &id,
+        )
+        .into());
+    }
     let kept_thread = input.thread_id.clone().or_else(|| {
         if input.unbind_thread {
             None
@@ -378,7 +405,7 @@ fn upsert(
              RETURNING task_id",
             params![
                 id, input.title, input.prompt, input.enabled, schedule.to_string(), input.project_id, thread_id,
-                thread_mode, input.workspace_strategy.to_string(), input.model_selection.to_string(),
+                thread_mode, workspace_strategy.to_string(), input.model_selection.to_string(),
                 input.runtime_mode, input.interaction_mode,
                 existing.as_ref().map_or_else(|| input.created_by.as_deref().unwrap_or("user"), |stored| stored.created_by.as_str()),
                 input.creation_source.as_deref().unwrap_or("web"),
@@ -407,18 +434,21 @@ fn upsert(
 
 /// Node's `setEnabled`.
 fn set_enabled(
-    db: &Connection,
+    db: &mut Connection,
     id: &str,
     enabled: bool,
     now: DateTime<Utc>,
     zone: Tz,
     policy: &Policy,
 ) -> Result<Value> {
+    // One transaction from the read to the write, so a save that lands between them cannot have its
+    // next run overwritten by one worked out from the schedule it replaced.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing =
-        Stored::read(db, id)?.ok_or_else(|| TaskError::new("Schedule task not found.", id))?;
+        Stored::read(&tx, id)?.ok_or_else(|| TaskError::new("Schedule task not found.", id))?;
     let parsed = existing.parsed(id)?;
     if existing.enabled == enabled {
-        return task(db, id, policy);
+        return task(&tx, id, policy);
     }
     if enabled
         && parsed == Schedule::Webhook
@@ -435,13 +465,14 @@ fn set_enabled(
     require_future_once(enabled, &parsed, now, zone, id)?;
     let next = schedule::next_run_at(enabled, &parsed, now, zone);
     // A task deleted since the read is a visible not-found, not a false success.
-    let updated = db.execute(
+    let updated = tx.execute(
         "UPDATE scheduled_tasks SET enabled=?1, next_run_at=?2, updated_at=?3 WHERE task_id=?4",
         params![enabled, next, iso(now), id],
     )?;
     if updated == 0 {
         return Err(TaskError::new("Schedule task not found.", id).into());
     }
+    tx.commit()?;
     task(db, id, policy)
 }
 
@@ -487,8 +518,8 @@ pub(in crate::serve) fn call(
         }
         "scheduledTasks.setEnabled" => {
             let (id, enabled) = (named(payload)?, payload["enabled"].as_bool()?);
-            let result =
-                runner::open(dir).and_then(|db| set_enabled(&db, &id, enabled, now, zone, &policy));
+            let result = runner::open(dir)
+                .and_then(|mut db| set_enabled(&mut db, &id, enabled, now, zone, &policy));
             ("Could not update schedule task.", Some(id), result)
         }
         "scheduledTasks.delete" => {
@@ -536,6 +567,7 @@ mod tests {
                 last_run_webhook_delivery_id TEXT, thread_mode TEXT, pending_outcome_thread_id TEXT,
                 pending_outcome_message_id TEXT);
              CREATE TABLE scheduled_task_webhook_deliveries (delivery_id TEXT PRIMARY KEY, task_id TEXT NOT NULL);
+             CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL);
              CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
                 archived_at TEXT, deleted_at TEXT);
              INSERT INTO orchestration_v2_projection_threads VALUES ('live','project-1',NULL,NULL),
@@ -711,6 +743,138 @@ mod tests {
             at(Duration::zero()),
         );
         assert_eq!(future["schedule"]["runAt"], "2026-12-08T11:00:00.000Z");
+    }
+
+    #[test]
+    fn a_worktree_on_a_folder_that_is_not_a_git_repository_is_saved_and_shown_as_root() {
+        let mut db = db();
+        let plain = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(repository.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (project, root) in [("plain", plain.path()), ("repo", repository.path())] {
+            db.execute(
+                "INSERT INTO projection_projects VALUES (?1,?2)",
+                rusqlite::params![project, root.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let worktree = json!({"type": "worktree", "baseRef": "main", "branch": "topic"});
+        let strategy = |db: &mut Connection, project: &str, strategy: &Value| {
+            let id = format!("scheduled-task:{project}");
+            let task = saved(
+                db,
+                json!({"id": id, "projectId": project, "workspaceStrategy": strategy}),
+                at(Duration::zero()),
+            );
+            let stored: String = db
+                .query_row(
+                    "SELECT workspace_strategy_json FROM scheduled_tasks WHERE task_id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            // What is answered is what is stored.
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored).unwrap(),
+                task["workspaceStrategy"]
+            );
+            task["workspaceStrategy"].clone()
+        };
+        assert_eq!(
+            strategy(&mut db, "plain", &worktree),
+            json!({"type": "root"})
+        );
+        assert_eq!(strategy(&mut db, "repo", &worktree), worktree);
+        // Named repositories get worktrees whether or not the folder is a repository; other
+        // strategies and projects the table does not know are left alone.
+        let named =
+            json!({"type": "worktree", "baseRef": "main", "repositories": [{"path": "/a"}]});
+        assert_eq!(strategy(&mut db, "plain", &named), named);
+        let existing = json!({"type": "existing_worktree", "worktreePath": "/w"});
+        assert_eq!(strategy(&mut db, "plain", &existing), existing);
+        assert_eq!(strategy(&mut db, "unknown", &worktree), worktree);
+    }
+
+    #[test]
+    fn a_fresh_session_task_is_refused_when_saved_enabled_not_on_every_run() {
+        let mut db = db();
+        let message = "Automations that start each run in a fresh session are not supported by this server yet.";
+        let fresh = json!({"id": "scheduled-task:fresh", "threadMode": "fresh_session"});
+        assert_eq!(
+            refused(save(&mut db, fresh.clone(), at(Duration::zero()))),
+            message
+        );
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM scheduled_tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        // Paused, it can still be kept (a Node-saved one can be edited or turned off) but not resumed.
+        let paused =
+            json!({"id": "scheduled-task:fresh", "threadMode": "fresh_session", "enabled": false});
+        let kept = saved(&mut db, paused, at(Duration::zero()));
+        assert_eq!(kept["threadMode"], "fresh_session");
+        assert_eq!(
+            refused(save(
+                &mut db,
+                json!({"id": "scheduled-task:fresh"}),
+                at(Duration::zero())
+            )),
+            message
+        );
+    }
+
+    #[test]
+    fn setting_enabled_reads_and_writes_under_one_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let mut db = Connection::open(&path).unwrap();
+        let schema: String = self::db()
+            .query_row(
+                "SELECT group_concat(sql, ';') FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute_batch(&schema).unwrap();
+        saved(
+            &mut db,
+            json!({"id": "scheduled-task:lock"}),
+            at(Duration::zero()),
+        );
+        // Another writer is mid-save: even a no-change toggle waits behind it instead of reading a
+        // schedule the writer is about to replace.
+        let mut writer = Connection::open(&path).unwrap();
+        let held = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let error = set_enabled(
+            &mut db,
+            "scheduled-task:lock",
+            true,
+            at(Duration::zero()),
+            UTC,
+            &Policy::default(),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<TaskError>().is_none(), "{error}");
+        drop(held);
+        set_enabled(
+            &mut db,
+            "scheduled-task:lock",
+            false,
+            at(Duration::minutes(1)),
+            UTC,
+            &Policy::default(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -958,26 +1122,26 @@ mod tests {
         let id = "scheduled-task:toggle";
         saved(&mut db, json!({"id": id}), at(Duration::zero()));
         let policy = Policy::default();
-        let paused =
-            set_enabled(&db, id, false, at(Duration::minutes(1)), UTC, &policy).unwrap()["task"]
-                .take();
+        let paused = set_enabled(&mut db, id, false, at(Duration::minutes(1)), UTC, &policy)
+            .unwrap()["task"]
+            .take();
         assert_eq!(
             (paused["enabled"].as_bool(), paused["nextRunAt"].is_null()),
             (Some(false), true)
         );
         assert_eq!(paused["updatedAt"], "2026-12-08T10:01:00.000Z");
-        let resumed =
-            set_enabled(&db, id, true, at(Duration::minutes(2)), UTC, &policy).unwrap()["task"]
-                .take();
+        let resumed = set_enabled(&mut db, id, true, at(Duration::minutes(2)), UTC, &policy)
+            .unwrap()["task"]
+            .take();
         assert_eq!(resumed["nextRunAt"], "2026-12-08T10:07:00.000Z");
         // Setting what it already is changes nothing, not even updated_at.
-        let same =
-            set_enabled(&db, id, true, at(Duration::minutes(3)), UTC, &policy).unwrap()["task"]
-                .take();
+        let same = set_enabled(&mut db, id, true, at(Duration::minutes(3)), UTC, &policy).unwrap()
+            ["task"]
+            .take();
         assert_eq!(same["updatedAt"], "2026-12-08T10:02:00.000Z");
         assert_eq!(
             refused(set_enabled(
-                &db,
+                &mut db,
                 "scheduled-task:none",
                 true,
                 at(Duration::zero()),
@@ -1000,7 +1164,7 @@ mod tests {
         let policy = Policy::default();
         assert_eq!(
             refused(set_enabled(
-                &db,
+                &mut db,
                 "past",
                 true,
                 at(Duration::zero()),
@@ -1020,7 +1184,7 @@ mod tests {
         };
         assert_eq!(
             refused(set_enabled(
-                &db,
+                &mut db,
                 "hook",
                 true,
                 at(Duration::zero()),
@@ -1040,7 +1204,7 @@ mod tests {
         };
         assert_eq!(
             refused(set_enabled(
-                &db,
+                &mut db,
                 "full",
                 true,
                 at(Duration::zero()),
@@ -1050,7 +1214,7 @@ mod tests {
             "Corp limits threads to Auto."
         );
         // Pausing is always allowed.
-        set_enabled(&db, "hook", false, at(Duration::zero()), UTC, &blocked).unwrap();
+        set_enabled(&mut db, "hook", false, at(Duration::zero()), UTC, &blocked).unwrap();
     }
 
     #[test]

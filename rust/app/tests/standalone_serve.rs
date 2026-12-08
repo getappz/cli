@@ -1338,6 +1338,20 @@ fn edits_and_runs_automations_over_the_socket() {
     }), "{past}");
     let missing = rpc(&mut operator, "missing", "scheduledTasks.setEnabled", serde_json::json!({"id": "scheduled-task:none", "enabled": true}));
     assert_eq!(missing["exit"]["cause"][0]["error"]["message"], "Schedule task not found.", "{missing}");
+    // A worktree on a folder that is not a Git repository is saved, and shown, as running in the folder.
+    let worktree = rpc(&mut operator, "worktree", "scheduledTasks.upsert", task(serde_json::json!({
+        "commandId": "e2e-worktree", "enabled": false,
+        "workspaceStrategy": {"type": "worktree", "baseRef": "main"},
+    })));
+    assert_eq!(worktree["exit"]["value"]["task"]["workspaceStrategy"], serde_json::json!({"type": "root"}), "{worktree}");
+    let fresh = rpc(&mut operator, "fresh", "scheduledTasks.upsert", task(serde_json::json!({"commandId": "e2e-fresh", "threadMode": "fresh_session"})));
+    assert_eq!(
+        fresh["exit"]["cause"][0]["error"]["message"],
+        "Automations that start each run in a fresh session are not supported by this server yet.",
+        "{fresh}"
+    );
+    let removed = rpc(&mut operator, "unworktree", "scheduledTasks.delete", serde_json::json!({"id": "scheduled-task:e2e-worktree"}));
+    assert_eq!(removed["exit"]["_tag"], "Success", "{removed}");
     let invalid = rpc(&mut operator, "invalid", "scheduledTasks.upsert", task(serde_json::json!({"schedule": {"type": "interval", "everyMs": 1000}})));
     assert_eq!(invalid["exit"]["cause"][0]["_tag"], "Die", "{invalid}");
     assert_eq!(listed_automations(&mut operator, "list-2").len(), 1);

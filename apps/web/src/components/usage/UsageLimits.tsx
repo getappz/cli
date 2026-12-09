@@ -375,21 +375,24 @@ export function ResetCredits({
 }
 
 /** Advance now only on explicit refresh to avoid page repaints from ticking. */
-function selectPresentations(
-  presentations: ReturnType<
-    typeof useAtomValue<typeof environmentPresentations.presentationsWithProvidersAtom>
-  >,
-  selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
-  hiddenProviders: ReadonlySet<UsageProviderKind>,
-) {
+export function UsageLimitsSection({
+  selectedEnvironmentIds,
+  hiddenProviders,
+  now,
+}: {
+  readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
+  readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
+  readonly now: number;
+}) {
+  const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
   if (selectedEnvironmentIds === null && hiddenProviders.size === 0) {
-    return presentations;
+    return <UsageLimitsPooled presentations={presentations} now={now} />;
   }
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
     [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
   );
   const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
-  return new Map(
+  const selected = new Map(
     [...presentations].flatMap(([id, presentation]) => {
       if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
       const config = presentation.serverConfig;
@@ -414,18 +417,5 @@ function selectPresentations(
       ];
     }),
   );
-}
-
-export function UsageLimitsSection({
-  selectedEnvironmentIds,
-  hiddenProviders,
-  now,
-}: {
-  readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
-  readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
-  readonly now: number;
-}) {
-  const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
-  const selected = selectPresentations(presentations, selectedEnvironmentIds, hiddenProviders);
   return <UsageLimitsPooled presentations={selected} now={now} />;
 }

@@ -1,0 +1,4 @@
+bin.name = "t3"
+args = ["serve", "--mode", "bogus"]
+status.code = 1
+fs.sandbox = true

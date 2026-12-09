@@ -8,3 +8,11 @@
 {"name":"access-denied","args":["access-denied"]}
 {"name":"script-denied","args":["script-denied"]}
 {"name":"reset-file","args":["reset-file"]}
+{"name":"labs","args":["labs"]}
+{"name":"settings-panels","args":["settings-panels"]}
+{"name":"background-activity","args":["background-activity"]}
+{"name":"project-preferences","args":["project-preferences"]}
+{"name":"model-preferences","args":["model-preferences"]}
+{"name":"text-generators","args":["text-generators"]}
+{"name":"offered-source-control-providers","args":["offered-source-control-providers"]}
+{"name":"provider-map","args":["provider-map"]}

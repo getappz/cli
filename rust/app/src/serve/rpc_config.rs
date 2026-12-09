@@ -1,10 +1,77 @@
 use super::{Path, SystemTime, Value, env, fs, json, limit_sources};
 use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
-use crate::project_scripts::{WORKTREE_SETTINGS, normalize_worktree_setting};
+use crate::project_scripts::{LEGACY_OVERRIDES, WORKTREE_SETTINGS, normalize_worktree_setting};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::sync::{Mutex, OnceLock};
 
 static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
+
+const ORDINARY_SETTINGS: &[&str] = &[
+    "agentFeedback",
+    "autoResumeLimitedThreads",
+    "continueThreadsAfterServerUpdate",
+    "defaultAutoPull",
+    "defaultRuntimeMode",
+    "deviceOnboardingCompleted",
+    "disabledSkills",
+    "enableAgentBrowserAccess",
+    "enableAgentDeviceAccess",
+    "enableDeviceSupport",
+    "enableProviderUpdateChecks",
+    "fastWorktreeCheckout",
+    "favorites",
+    "guestSharingEnabled",
+    "keepAwakeWhileAgentsWork",
+    "offeredSourceControlProviders",
+    "promptSuggestionsEnabled",
+    "providerModelPreferences",
+    "pullRequestMergeMethod",
+    "removeAgentCreditsOnMerge",
+    "responseStreamingMode",
+    "reviewGuidesEnabled",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "sidebarAutoSettleOnMerge",
+    "simlockDeviceHostsEnabled",
+    "snoozeLimitedThreads",
+    "snoozePresets",
+    "speechAcceleration",
+    "speechModelId",
+    "speechModelUnloadTimeout",
+    "speechProjectCustomWords",
+    "workflowSkippedRunsKept",
+];
+
+const MERGED_SETTINGS: &[&str] = &[
+    "storageCleanup",
+    "sourceControlWritingStyle",
+    "observability",
+];
+const MODEL_SETTINGS: &[&str] = &[
+    DEFAULT_MODEL_SELECTION,
+    "fallbackModelSelection",
+    "sourceControlWriterModelSelection",
+    "speechPostProcessingModelSelection",
+    "reviewGuideModelSelection",
+];
+const TRIMMED_SETTINGS: &[&str] = &[
+    "addProjectBaseDirectory",
+    "reviewGuideInstructions",
+    "threadTitleInstructions",
+    "worktreesDirectory",
+];
+const BACKGROUND_KEYS: [&str; 4] = [
+    "backgroundActivity",
+    "backgroundActivityProfile",
+    "automaticGitFetchInterval",
+    "providerHealthRefreshInterval",
+];
+const MODEL_PREFERENCE_EDITS: [&str; 4] = [
+    "migrateModelPreferences",
+    "setModelFavorites",
+    "setModelsHidden",
+    "setProviderModelOrder",
+];
 
 pub(super) fn base(
     dir: &Path,
@@ -93,8 +160,10 @@ fn with_defaults(saved: &Value, mut projected: Value) -> Value {
             settings.insert("idleCompaction".into(), idle_compaction_mode(saved).into());
         }
     }
-    if let Some(filter) = projected.get("usageModelFilter") {
-        settings.insert("usageModelFilter".into(), filter.clone());
+    for key in ["defaultThreadEnvMode", "usageModelFilter"] {
+        if let Some(value) = projected.get_mut(key) {
+            settings.insert(key.into(), value.take());
+        }
     }
     Value::Object(settings)
 }
@@ -131,15 +200,59 @@ pub(super) fn client_settings(saved: &Value) -> Value {
             .filter_map(Value::as_str).collect::<Vec<_>>(),
         "providerInstances": instances,
         "usageLimitSources": limit_sources::client_settings(saved),
+        "textGenerators": super::models::client_generators(saved),
         "compactIdleThreads": idle_compaction_mode(saved) == "beforeCacheExpires",
     });
-    for key in ["defaultTheme", "defaultThemeSetAt", "defaultAppearance", "defaultAppearanceSetAt"] {
+    for key in [
+        "defaultTheme",
+        "defaultThemeSetAt",
+        "defaultAppearance",
+        "defaultAppearanceSetAt",
+    ] {
         if let Some(value) = saved[key].as_str() {
             settings[key] = value.into();
         }
     }
     crate::project_scripts::expose(saved, &mut settings);
-    settings[DEFAULT_MODEL_SELECTION] = normalize_default(&saved[DEFAULT_MODEL_SELECTION]).unwrap_or_default();
+    for &key in ORDINARY_SETTINGS.iter().chain(MERGED_SETTINGS) {
+        if let Some(value) = saved
+            .get(key)
+            .and_then(|value| ordinary_setting(key, value))
+        {
+            settings[key] = value;
+        }
+    }
+    for &key in MODEL_SETTINGS {
+        settings[key] = normalize_default(&saved[key]).unwrap_or_default();
+    }
+    if let Some(selection) =
+        crate::model_selection::normalize(&saved["textGenerationModelSelection"])
+    {
+        settings["textGenerationModelSelection"] = selection;
+    }
+    for &key in TRIMMED_SETTINGS {
+        if let Some(text) = saved[key].as_str() {
+            settings[key] = text.trim().into();
+        }
+    }
+    if let Some(value) = saved.get("defaultThreadEnvMode").and_then(thread_env_mode) {
+        settings["defaultThreadEnvMode"] = value;
+    }
+    if let Some(value) = saved.get("environmentIcon").and_then(environment_icon) {
+        settings["environmentIcon"] = value;
+    }
+    update_background(&mut settings, background_settings(saved, &json!({})));
+    if let Some(value) = saved
+        .get("worktreeCleanup")
+        .and_then(|value| crate::policy_cli::validate_setting("worktreeCleanup", value))
+    {
+        settings["worktreeCleanup"] = value;
+    }
+    if let Some(value) = saved.get("previousWorktreesDirectories").and_then(|value| {
+        crate::policy_cli::validate_setting("previousWorktreesDirectories", value)
+    }) {
+        settings["previousWorktreesDirectories"] = value;
+    }
     for key in WORKTREE_SETTINGS {
         if let Some(value) = normalize_worktree_setting(key, &saved[key]) {
             settings[key] = value;
@@ -156,6 +269,199 @@ pub(super) fn client_settings(saved: &Value) -> Value {
         }
     }
     with_defaults(saved, settings)
+}
+
+fn ordinary_setting(key: &str, value: &Value) -> Option<Value> {
+    // The persisted policy schema accepts null for some defaulted fields. The RPC
+    // accepts null only for fields whose settings contract allows it.
+    if key != "sidebarAutoSettleAfterDays"
+        && value.is_null()
+        && defaults()
+            .get(key)
+            .is_some_and(|default| !default.is_null())
+    {
+        return None;
+    }
+    if key == "speechAcceleration"
+        && !value.as_str().is_some_and(|value| {
+            matches!(value, "auto" | "cpu")
+                || value
+                    .strip_prefix("gpu:")
+                    .is_some_and(|id| !id.is_empty() && !id.contains(['\n', '\r']))
+        })
+    {
+        return None;
+    }
+    let mut normalized = crate::policy_cli::validate_setting(key, value)?;
+    if MERGED_SETTINGS.contains(&key) {
+        let mut merged = defaults().get(key)?.as_object()?.clone();
+        for (field, value) in normalized.as_object_mut()? {
+            let default = merged.get(field)?;
+            if !default.is_null() && value.is_null() {
+                return None;
+            }
+            if matches!(key, "sourceControlWritingStyle" | "observability")
+                && let Some(text) = value.as_str()
+            {
+                *value = text.trim().into();
+            }
+            merged.insert(field.clone(), value.take());
+        }
+        normalized = Value::Object(merged);
+    }
+    Some(normalized)
+}
+
+fn thread_env_mode(value: &Value) -> Option<Value> {
+    (value.is_null() || matches!(value.as_str(), Some("local" | "worktree"))).then(|| value.clone())
+}
+
+fn environment_icon(value: &Value) -> Option<Value> {
+    (value.is_null()
+        || matches!(
+            value.as_str(),
+            Some("server" | "cloud" | "linux" | "desktop" | "laptop" | "mac-mini" | "mac-studio")
+        ))
+    .then(|| value.clone())
+}
+
+fn background_preset(profile: &str) -> Option<Value> {
+    let (git, provider, active, idle, low_power, on_battery) = match profile {
+        "balanced" => (30_000, 300_000, 30_000, 300_000, true, false),
+        "performance" => (15_000, 60_000, 30_000, 120_000, false, false),
+        "battery-saver" => (0, 900_000, 60_000, 600_000, true, true),
+        _ => return None,
+    };
+    Some(json!({
+        "automaticGitFetchInterval":git, "providerHealthRefreshInterval":provider,
+        "hostPowerMonitorActiveInterval":active, "hostPowerMonitorIdleInterval":idle,
+        "pauseWhenHostLocked":true, "pauseWhenHostLowPower":low_power,
+        "pauseWhenClientLowPower":low_power, "pauseWhenOnBattery":on_battery,
+    }))
+}
+
+fn background_settings(saved: &Value, patch: &Value) -> Option<(Value, Value)> {
+    let current = saved
+        .get("backgroundActivity")
+        .filter(|value| value.is_object());
+    let mut next = current
+        .cloned()
+        .unwrap_or_else(|| defaults()["backgroundActivity"].clone());
+    if current.is_none()
+        && BACKGROUND_KEYS[1..]
+            .iter()
+            .any(|key| saved.get(*key).is_some())
+    {
+        next = background_settings(&json!({}), saved)?.0;
+    }
+    if let Some(activity) = patch.get("backgroundActivity") {
+        next.as_object_mut()?.extend(activity.as_object()?.clone());
+    } else if BACKGROUND_KEYS[1..]
+        .iter()
+        .any(|key| patch.get(*key).is_some())
+    {
+        let base = patch
+            .get("backgroundActivityProfile")
+            .map(Value::as_str)
+            .unwrap_or_else(|| {
+                let field = if next["profile"] == "custom" {
+                    "baseProfile"
+                } else {
+                    "profile"
+                };
+                next[field].as_str()
+            })?
+            .to_owned();
+        let intervals: serde_json::Map<_, _> = BACKGROUND_KEYS[2..]
+            .iter()
+            .filter_map(|key| Some(((*key).to_owned(), patch.get(*key)?.clone())))
+            .collect();
+        if intervals.is_empty() {
+            next = json!({"schemaVersion":1,"profile":base,"overrides":{}});
+        } else {
+            if next["profile"] != "custom" || patch.get("backgroundActivityProfile").is_some() {
+                next["overrides"] = json!({});
+            }
+            next["profile"] = "custom".into();
+            next["baseProfile"] = base.into();
+            next["overrides"].as_object_mut()?.extend(intervals);
+        }
+    }
+    let validated = crate::policy_cli::validate_setting("backgroundActivity", &next)?;
+    if validated["schemaVersion"] != 1 {
+        return None;
+    }
+    let profile = validated["profile"].as_str()?;
+    let base = if profile == "custom" {
+        validated["baseProfile"].as_str().unwrap_or("balanced")
+    } else {
+        profile
+    };
+    let preset = background_preset(base)?;
+    let mut resolved = preset.as_object()?.clone();
+    if profile == "custom" {
+        for (key, value) in validated["overrides"].as_object()? {
+            if !resolved.contains_key(key) || (value.is_number() && value.as_f64()? < 0.0) {
+                return None;
+            }
+            resolved.insert(key.clone(), value.clone());
+        }
+    }
+    let resolved = Value::Object(resolved);
+    for profile in [base, "balanced", "performance", "battery-saver"] {
+        if background_preset(profile).as_ref() == Some(&resolved) {
+            return Some((
+                json!({"schemaVersion":1,"profile":profile,"overrides":{}}),
+                resolved,
+            ));
+        }
+    }
+    let overrides: serde_json::Map<_, _> = resolved
+        .as_object()?
+        .iter()
+        .filter(|(key, value)| preset.get(*key) != Some(*value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Some((
+        json!({"schemaVersion":1,"profile":"custom","baseProfile":base,"overrides":overrides}),
+        resolved,
+    ))
+}
+
+fn update_background(settings: &mut Value, background: Option<(Value, Value)>) {
+    if let Some((activity, mut resolved)) = background {
+        settings["backgroundActivityProfile"] = activity
+            .get("baseProfile")
+            .unwrap_or(&activity["profile"])
+            .clone();
+        for key in &BACKGROUND_KEYS[2..] {
+            settings[*key] = resolved[*key].take();
+        }
+        settings["backgroundActivity"] = activity;
+    }
+}
+
+fn worktree_cleanup(settings: &Value, patch: &Value) -> Option<Value> {
+    if patch["mode"] != "custom" {
+        return crate::policy_cli::validate_setting("worktreeCleanup", patch);
+    }
+    let storage = ordinary_setting(
+        "storageCleanup",
+        settings
+            .get("storageCleanup")
+            .unwrap_or(&defaults()["storageCleanup"]),
+    )?;
+    let mut rules: serde_json::Map<_, _> = storage
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.starts_with("worktree"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(saved) = settings["worktreeCleanup"]["rules"].as_object() {
+        rules.extend(saved.clone());
+    }
+    rules.extend(patch["rules"].as_object()?.clone());
+    crate::policy_cli::validate_setting("worktreeCleanup", &json!({"mode":"custom","rules":rules}))
 }
 
 pub(super) fn settings_error(dir: &Path, operation: &str) -> Value {
@@ -278,7 +584,10 @@ pub(super) fn write_scopes(payload: &Value) -> Vec<&'static str> {
 }
 
 fn entries(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_object().into_iter().flat_map(serde_json::Map::values)
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
 }
 
 fn contains_secret_reference(value: &Value) -> bool {
@@ -286,7 +595,9 @@ fn contains_secret_reference(value: &Value) -> bool {
         !provider.is_empty()
             && provider.len() <= 64
             && provider.as_bytes()[0].is_ascii_alphanumeric()
-            && provider.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && provider
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     });
     let reference = value["reference"].as_str().is_some_and(|reference| {
         !reference.is_empty()
@@ -370,21 +681,92 @@ pub(super) fn save_settings(
     let error = || settings_error(dir, "normalize");
     let patch = payload["patch"].as_object().ok_or_else(error)?;
     let mutation = payload.get("providerInstanceMutation");
-    if patch.is_empty() && mutation.is_none() {
-        return Ok(get_settings(dir));
-    }
-    let first_key = patch.keys().next().map_or("providerInstances", String::as_str);
-    let _source_lock = patch.contains_key("usageLimitSources").then(limit_sources::lock_settings);
+    let first_key = match (patch.keys().next(), mutation) {
+        (Some(key), _) => key.as_str(),
+        (None, Some(_)) => "providerInstances",
+        (None, None) => return Ok(get_settings(dir)),
+    };
+    let _source_lock = (patch.contains_key("usageLimitSources")
+        || patch.contains_key("textGenerators"))
+    .then(limit_sources::lock_settings);
     edit_settings_inner(dir, first_key, authorized, |settings| {
         let mut secrets = limit_sources::SecretChanges::default();
         // An older client may send both maps. Apply its canonical entry last.
-        for (key, value) in patch.iter().filter(|(key, _)| *key != "projectSettingsOverrides") {
+        for (key, value) in patch.iter().filter(|(key, _)| {
+            !matches!(key.as_str(), "projectSettingsOverrides" | "worktreeCleanup")
+                && !BACKGROUND_KEYS.contains(&key.as_str())
+                && !MODEL_PREFERENCE_EDITS.contains(&key.as_str())
+        }) {
             match key.as_str() {
-                DEFAULT_MODEL_SELECTION => {
+                key if MODEL_SETTINGS.contains(&key) => {
                     settings[key] = normalize_default(value).ok_or_else(error)?;
                 }
-                "addProjectBaseDirectory" => {
-                    settings[key] = value.as_str().ok_or_else(error)?.trim().into();
+                "textGenerationModelSelection" => {
+                    let current = settings.get(key).unwrap_or(&defaults()[key]);
+                    settings[key] =
+                        edit_text_generation_selection(current, value).ok_or_else(error)?;
+                }
+                key if TRIMMED_SETTINGS.contains(&key) => {
+                    let text = value.as_str().ok_or_else(error)?.trim();
+                    if key == "worktreesDirectory" {
+                        let previous = settings[key].as_str().unwrap_or_default();
+                        if previous != text {
+                            let mut directories = settings["previousWorktreesDirectories"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
+                            directories.retain(|directory| directory != text);
+                            if !previous.is_empty()
+                                && !directories.iter().any(|dir| dir == previous)
+                            {
+                                directories.push(previous.into());
+                            }
+                            settings["previousWorktreesDirectories"] = directories.into();
+                        }
+                    }
+                    settings[key] = text.into();
+                }
+                "defaultThreadEnvMode" => {
+                    settings[key] = thread_env_mode(value).ok_or_else(error)?;
+                }
+                "environmentIcon" => {
+                    settings[key] = environment_icon(value).ok_or_else(error)?;
+                }
+                "idleCompaction" | "compactIdleThreads" => {
+                    if key == "compactIdleThreads" && patch.contains_key("idleCompaction") {
+                        continue;
+                    }
+                    let mode = match (key.as_str(), value.as_str(), value.as_bool()) {
+                        (_, Some("off" | "beforeCacheExpires" | "onReturn"), _) => value.clone(),
+                        ("compactIdleThreads", _, Some(true)) => "beforeCacheExpires".into(),
+                        ("compactIdleThreads", _, Some(false))
+                            if idle_compaction_mode(settings) == "off" =>
+                        {
+                            "off".into()
+                        }
+                        ("compactIdleThreads", _, Some(false)) => "onReturn".into(),
+                        _ => return Err(error()),
+                    };
+                    settings["idleCompaction"] = mode;
+                    settings
+                        .as_object_mut()
+                        .ok_or_else(error)?
+                        .shift_remove("compactIdleThreads");
+                }
+                key if MERGED_SETTINGS.contains(&key) => {
+                    let mut merged = settings[key].as_object().cloned().unwrap_or_default();
+                    merged.extend(value.as_object().ok_or_else(error)?.clone());
+                    settings[key] =
+                        ordinary_setting(key, &Value::Object(merged)).ok_or_else(error)?;
+                }
+                "offeredSourceControlProviders" => {
+                    let mut offered = settings[key].as_object().cloned().unwrap_or_default();
+                    let patch = ordinary_setting(key, value).ok_or_else(error)?;
+                    offered.extend(patch.as_object().ok_or_else(error)?.clone());
+                    settings[key] = Value::Object(offered);
+                }
+                key if ORDINARY_SETTINGS.contains(&key) => {
+                    settings[key] = ordinary_setting(key, value).ok_or_else(error)?;
                 }
                 "idleCompaction" => {
                     settings[key] = parse_idle_compaction_mode(value).ok_or_else(error)?.into();
@@ -457,15 +839,54 @@ pub(super) fn save_settings(
                 "usageLimitSources" => {
                     secrets.patch(dir, settings, value).ok_or_else(error)?;
                 }
-                "defaultProjectScripts" | "projectScriptOverrides" => {
+                "providerInstances" => {
+                    let mut instances = serde_json::Map::new();
+                    for (id, instance) in value.as_object().ok_or_else(error)? {
+                        let id =
+                            provider_instance_id(&Value::from(id.as_str())).ok_or_else(error)?;
+                        let entry = edit_provider_instance_fields(instance, &settings[key][&id])
+                            .ok_or_else(error)?;
+                        instances.insert(id, entry);
+                    }
+                    settings[key] = Value::Object(instances);
+                }
+                "textGenerators" => {
+                    super::models::patch_generators(dir, settings, value, &mut secrets)
+                        .ok_or_else(error)?;
+                }
+                "defaultProjectScripts" => {
                     crate::project_scripts::patch(settings, key, value).ok_or_else(error)?;
+                }
+                key if LEGACY_OVERRIDES.iter().any(|(legacy, _)| *legacy == key) => {
+                    let mut entries = value.as_object().ok_or_else(error)?.clone();
+                    entries.retain(|id, _| {
+                        payload["patch"]["projectSettingsOverrides"]
+                            .get(id)
+                            .is_none()
+                    });
+                    crate::project_scripts::patch(settings, key, &Value::Object(entries))
+                        .ok_or_else(error)?;
                 }
                 // shortcut: only settings the standalone server already reads are writable.
                 _ => return Err(error()),
             }
         }
+        if BACKGROUND_KEYS.iter().any(|key| patch.contains_key(*key)) {
+            let background = background_settings(settings, &payload["patch"]).ok_or_else(error)?;
+            update_background(settings, Some(background));
+        }
+        if let Some(value) = patch.get("worktreeCleanup") {
+            settings["worktreeCleanup"] = worktree_cleanup(settings, value).ok_or_else(error)?;
+        }
         if let Some(value) = patch.get("projectSettingsOverrides") {
-            crate::project_scripts::patch(settings, "projectSettingsOverrides", value).ok_or_else(error)?;
+            crate::project_scripts::patch(settings, "projectSettingsOverrides", value)
+                .ok_or_else(error)?;
+        }
+        if MODEL_PREFERENCE_EDITS
+            .iter()
+            .any(|key| patch.contains_key(*key))
+        {
+            edit_model_preferences(settings, &payload["patch"]).ok_or_else(error)?;
         }
         if let Some(mutation) = mutation {
             mutate_provider_instance(dir, settings, mutation)?;
@@ -473,13 +894,178 @@ pub(super) fn save_settings(
         let idle_compaction = idle_compaction_mode(settings).to_owned();
         settings["idleCompaction"] = idle_compaction.into();
         let saved = settings.as_object_mut().ok_or_else(error)?;
-        for key in ["ghqCloneLayout", "addProjectBaseDirectory", "hiddenThreadTags", "hideTaggedThreads"] {
-            if patch.contains_key(key) && saved.get(key) == defaults().get(key) {
+        for key in patch.keys() {
+            if defaults()
+                .get(key)
+                .is_some_and(|default| saved.get(key) == Some(default))
+            {
                 saved.shift_remove(key);
             }
         }
         Ok(secrets)
     })
+}
+
+fn edit_model_preferences(settings: &mut Value, patch: &Value) -> Option<()> {
+    let migrate = &patch["migrateModelPreferences"];
+    if patch.get("migrateModelPreferences").is_some() {
+        migrate.as_object()?;
+        for key in ["favorites", "providerModelPreferences"] {
+            if let Some(value) = migrate.get(key) {
+                let normalized = ordinary_setting(key, value)?;
+                if settings[key].is_null() {
+                    settings[key] = normalized;
+                }
+            }
+        }
+    }
+    if let Some(changes) = patch.get("setModelFavorites") {
+        let mut favorites = settings["favorites"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for change in changes.as_array()? {
+            let provider = provider_instance_id(&change["provider"])?;
+            let model = crate::model_selection::trimmed(&change["model"])?;
+            let favorite = json!({"provider":provider,"model":model});
+            if change["favorite"].as_bool()? {
+                if !favorites.contains(&favorite) {
+                    favorites.push(favorite);
+                }
+            } else {
+                favorites.retain(|saved| saved != &favorite);
+            }
+        }
+        settings["favorites"] = favorites.into();
+    }
+    if let Some(changes) = patch.get("setModelsHidden") {
+        for change in changes.as_array()? {
+            let provider = provider_instance_id(&change["provider"])?;
+            let model = crate::model_selection::trimmed(&change["model"])?;
+            let entry = model_preferences(settings, provider)?;
+            let hidden = entry["hiddenModels"].as_array_mut()?;
+            hidden.retain(|saved| saved != &model);
+            if change["hidden"].as_bool()? {
+                hidden.push(model.into());
+            }
+        }
+    }
+    if let Some(order) = patch.get("setProviderModelOrder") {
+        let provider = provider_instance_id(&order["provider"])?;
+        let models = order["modelOrder"]
+            .as_array()?
+            .iter()
+            .map(|model| model.as_str().map(str::trim))
+            .collect::<Option<Vec<_>>>()?;
+        model_preferences(settings, provider)?["modelOrder"] = json!(models);
+    }
+    Some(())
+}
+
+pub(super) fn provider_instance_id(value: &Value) -> Option<String> {
+    crate::model_selection::trimmed(value).filter(|id| instance_slug(id))
+}
+
+fn edit_text_generation_selection(current: &Value, patch: &Value) -> Option<Value> {
+    let mut selection = crate::model_selection::normalize(current)?;
+    let patch = patch.as_object()?;
+    let replace = patch.contains_key("instanceId") || patch.contains_key("model");
+    for key in ["instanceId", "model"] {
+        if let Some(value) = patch.get(key) {
+            selection[key] = value.clone();
+        }
+    }
+    if replace {
+        selection.as_object_mut()?.shift_remove("options");
+    }
+    if let Some(options) = patch.get("options") {
+        if options.as_array()?.is_empty() {
+            selection.as_object_mut()?.shift_remove("options");
+        } else {
+            let mut merged = serde_json::Map::new();
+            for option in selection["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(options.as_array()?)
+            {
+                let id = crate::model_selection::trimmed(&option["id"])?;
+                merged.insert(id, option["value"].clone());
+            }
+            selection["options"] = json!(
+                merged
+                    .into_iter()
+                    .map(|(id, value)| json!({"id":id,"value":value}))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    crate::model_selection::normalize(&selection)
+}
+
+fn model_preferences(settings: &mut Value, provider: String) -> Option<&mut Value> {
+    if settings["providerModelPreferences"].is_null() {
+        settings["providerModelPreferences"] = json!({});
+    }
+    let entry = settings["providerModelPreferences"]
+        .as_object_mut()?
+        .entry(provider)
+        .or_insert_with(|| json!({}));
+    let fields = entry.as_object_mut()?;
+    for key in ["hiddenModels", "modelOrder"] {
+        fields.entry(key).or_insert_with(|| json!([]));
+    }
+    Some(entry)
+}
+
+fn provider_instance_envelope(instance: &Value) -> Option<Value> {
+    let driver = provider_instance_id(&instance["driver"])?;
+    let mut next = json!({"driver":driver});
+    for key in ["enabled", "usageAccess", "displayName", "accentColor"] {
+        if let Some(value) = instance.get(key) {
+            next[key] = match key {
+                "enabled" if value.is_boolean() => value.clone(),
+                "usageAccess" if matches!(value.as_str(), Some("allowed" | "denied")) => {
+                    value.clone()
+                }
+                "displayName" | "accentColor" => crate::model_selection::trimmed(value)?.into(),
+                _ => return None,
+            };
+        }
+    }
+    Some(next)
+}
+
+fn edit_provider_instance_fields(instance: &Value, saved: &Value) -> Option<Value> {
+    let mut next = provider_instance_envelope(instance)?;
+    // Keep stored driver config and credentials when editing the public envelope.
+    for key in ["config", "environment"] {
+        let previous = saved.get(key);
+        if instance
+            .get(key)
+            .is_some_and(|value| previous != Some(value))
+        {
+            return None;
+        }
+        if let Some(previous) = previous {
+            if saved["driver"] != next["driver"] {
+                return None;
+            }
+            next[key] = previous.clone();
+        }
+    }
+    Some(next)
+}
+
+fn instance_slug(value: &str) -> bool {
+    value.len() <= 64
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn usage_price(value: &Value) -> bool {
@@ -507,20 +1093,25 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
     let mut config = base.clone();
     // `availableEditors` is followed by the file-manager reveal fields when there are any.
     if let (Some(fields), Some(entries)) = (state["editors"].as_object(), base.as_object()) {
-        config = Value::Object(entries.iter().fold(serde_json::Map::new(), |mut map, (key, value)| {
-            if key == "availableEditors" {
-                map.extend(fields.clone());
-            } else {
-                map.insert(key.clone(), value.clone());
-            }
-            map
-        }));
+        config = Value::Object(entries.iter().fold(
+            serde_json::Map::new(),
+            |mut map, (key, value)| {
+                if key == "availableEditors" {
+                    map.extend(fields.clone());
+                } else {
+                    map.insert(key.clone(), value.clone());
+                }
+                map
+            },
+        ));
     }
     let mut providers = base["providers"].as_array().cloned().unwrap_or_default();
     let mut settings = state["settings"].take();
     for provider in &providers {
         // The picker rebuilds custom rows from settings so a stale catalog cannot restore them.
-        let Some(id) = provider["instanceId"].as_str() else { continue };
+        let Some(id) = provider["instanceId"].as_str() else {
+            continue;
+        };
         let models: Vec<_> = provider["models"]
             .as_array()
             .into_iter()
@@ -541,7 +1132,10 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
     crate::provider_status::overlay(dir, &mut providers);
     // Usage data belongs to the same instance as its catalog entry, when there is one.
     for usage in state["providers"].take().as_array().into_iter().flatten() {
-        match providers.iter_mut().find(|p| p["instanceId"] == usage["instanceId"]) {
+        match providers
+            .iter_mut()
+            .find(|p| p["instanceId"] == usage["instanceId"])
+        {
             Some(provider) => {
                 for key in ["auth", "checkedAt", "usageLimits"] {
                     if let Some(value) = usage.get(key) {
@@ -625,5 +1219,27 @@ mod tests {
                 text
             );
         }
+    }
+
+    #[test]
+    fn rejected_settings_patch_keeps_the_entire_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = r#"{"compactIdleThreads":"off","futureSetting":true}"#;
+        fs::write(&path, original).unwrap();
+        let payload =
+            json!({"patch":{"promptSuggestionsEnabled":true,"storageCleanup":{"logsAfterDays":0}}});
+        let error = save_settings(dir.path(), &payload, || true).unwrap_err();
+        assert_eq!(error["operation"], "normalize");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let payload = json!({"patch":{"compactIdleThreads":false}});
+        let updated = save_settings(dir.path(), &payload, || true).unwrap();
+        assert_eq!(updated["idleCompaction"], "off");
+        assert_eq!(updated["compactIdleThreads"], false);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["futureSetting"], true);
+        assert_eq!(saved["idleCompaction"], "off");
+        assert!(saved.get("compactIdleThreads").is_none());
     }
 }

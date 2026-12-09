@@ -13,6 +13,7 @@ mod platform;
 pub(crate) use platform::alive;
 #[path = "policy/validation.rs"]
 mod validation;
+pub(crate) use validation::{validate_project_override, validate_setting};
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "policy" {

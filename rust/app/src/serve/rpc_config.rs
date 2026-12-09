@@ -768,17 +768,6 @@ pub(super) fn save_settings(
                 key if ORDINARY_SETTINGS.contains(&key) => {
                     settings[key] = ordinary_setting(key, value).ok_or_else(error)?;
                 }
-                "idleCompaction" => {
-                    settings[key] = parse_idle_compaction_mode(value).ok_or_else(error)?.into();
-                }
-                "compactIdleThreads" => {
-                    let mode = parse_idle_compaction_mode(value).or_else(|| {
-                        value.as_bool().map(|enabled| if enabled { "beforeCacheExpires" } else { "onReturn" })
-                    }).ok_or_else(error)?;
-                    if !patch.contains_key("idleCompaction") {
-                        settings["idleCompaction"] = mode.into();
-                    }
-                }
                 key if WORKTREE_SETTINGS.contains(&key) => {
                     settings[key] = normalize_worktree_setting(key, value).ok_or_else(error)?;
                 }

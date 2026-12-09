@@ -228,6 +228,7 @@ describe("searchSettings", () => {
       "days-before-auto-settle",
       "linked-environments",
       "agent-feedback",
+      "lean-ctx-workspaces",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
   });

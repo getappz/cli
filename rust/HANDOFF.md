@@ -4,6 +4,17 @@ The source baseline is T3 Code `22f4ae05` with server version `0.1.13`. See [MAP
 
 ## Reproduce on Windows
 
+### Automatic repository context for native provider threads
+
+Install the lean-ctx executable on the server's PATH. In **Settings → Threads → Lean-CTX**, enter one absolute workspace path per line. Changes apply to new threads immediately. Remove a path to turn retrieval off for that workspace. Operators can also enable paths through the server environment. Those entries remain active until the environment changes and the server restarts. For example, in PowerShell:
+
+```powershell
+$env:T3CODE_LEAN_CTX_WORKSPACES = (Resolve-Path .).Path
+appz-code serve
+```
+
+Separate multiple paths with the platform PATH separator. Each worktree needs its own entry. On the first ordinary turn, the shared worker sends the task to the local `ctx_compose` command and appends up to 4 KiB of repository data to the provider prompt. The thread keeps the original user message. Resumes skip retrieval. A missing helper, failed lookup, or 12-second timeout lets the turn continue with its original context.
+
 ### Desktop startup RPC replay
 
 Run from the checkout with the Node server dependencies installed. Set

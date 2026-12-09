@@ -78,6 +78,7 @@
   "newWorktreesStartFromOrigin": true,
   "worktreeSubmodules": null,
   "addProjectBaseDirectory": "",
+  "leanCtxWorkspaces": [],
   "ghqCloneLayout": false,
   "textGenerationModelSelection": {
     "instanceId": "codex",

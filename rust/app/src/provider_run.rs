@@ -57,6 +57,7 @@ impl Provider {
             .find(|provider| provider.driver() == driver)
     }
 }
+pub(crate) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub(crate) struct Turn {
     pub provider: Provider,
     pub executable: PathBuf,
@@ -212,7 +213,7 @@ impl Turn {
     }
 
     fn command(&self, app_server: bool) -> Result<(Command, Option<tempfile::TempDir>), String> {
-        if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > 1024 * 1024 {
+        if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > MAX_PROMPT_BYTES {
             return Err("Invalid provider prompt".into());
         }
         if let Some(id) = &self.resume

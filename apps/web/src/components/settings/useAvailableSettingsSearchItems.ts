@@ -89,6 +89,11 @@ export function useAvailableSettingsSearchItems() {
     managedTunnelActive,
     hasPeerLinkHost,
     hasFastWorktreeCheckoutEnvironment,
+    hasLeanCtxEnvironment: environments.some(
+      (env) =>
+        env.connection.phase === "connected" &&
+        env.serverConfig?.environment.capabilities.leanCtxWorkspaces === true,
+    ),
     hasAgentFeedbackEnvironment,
     hasTextGeneratorsEnvironment,
     hasPrimaryEnvironment: primaryEnvironmentId !== null,

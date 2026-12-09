@@ -1051,6 +1051,7 @@
       "newWorktreesStartFromOrigin": { "anyOf": [{ "type": "boolean" }, { "type": "null" }] },
       "worktreeSubmodules": { "anyOf": [{}, { "type": "null" }] },
       "addProjectBaseDirectory": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+      "leanCtxWorkspaces": { "type": "array", "items": { "type": "string" } },
       "ghqCloneLayout": { "anyOf": [{ "type": "boolean" }, { "type": "null" }] },
       "textGenerationModelSelection": {
         "anyOf": [

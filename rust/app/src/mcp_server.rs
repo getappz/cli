@@ -370,7 +370,7 @@ fn cancel_workflow_tree(db: &mut Connection, id: &str, reason: Option<&str>) -> 
         .map_err(|e| e.to_string())?;
     for (run, _) in runs {
         tx.execute(
-            "UPDATE workflow_runs SET status = 'cancelled', detail = ?2, result_json = NULL,
+            "UPDATE workflow_runs SET status = 'cancelled', detail = ?2, result_json = 'null',
              pauses = 0, updated_at = ?3, ended_at = ?3 WHERE run_id = ?1",
             params![run, reason, at],
         ).map_err(|e| e.to_string())?;
@@ -903,6 +903,14 @@ mod workflow_tests {
         let result = workflow(dir.path(), &operator(), &request).unwrap();
         assert_eq!(result["run"]["status"], "cancelled");
         assert_eq!(result["run"]["detail"], "obsolete");
+        let persisted_result: Option<String> = db
+            .query_row(
+                "SELECT result_json FROM workflow_runs WHERE run_id = 'parent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_result.as_deref(), Some("null"));
         let child = workflow_run_detail(dir.path(), "child").unwrap();
         assert_eq!(child["run"]["status"], "cancelled");
         assert_eq!(child["steps"][0]["status"], "failed");

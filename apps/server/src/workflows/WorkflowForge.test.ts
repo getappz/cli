@@ -15,10 +15,11 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { StepReferences } from "./runReferences.ts";
 import { text } from "./workflow.ts";
 import * as WorkflowForge from "./WorkflowForge.ts";
+import * as WorkflowForgeLive from "./WorkflowForgeLive.ts";
 import type { ReferenceInput } from "./WorkflowStore.ts";
 
 const projectId = ProjectId.make("project-1");
-const forge = WorkflowForge.layer.pipe(
+const forge = WorkflowForgeLive.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(IssueService.IssueService)({ comment: () => Effect.void }),
@@ -122,7 +123,7 @@ it("a step's pull requests are the ones its thread was linked to while it ran", 
     linkedAt,
     snapshot: null,
   });
-  const references = WorkflowForge.linkedPullRequestReferences(
+  const references = WorkflowForgeLive.linkedPullRequestReferences(
     {
       projectId,
       pullRequests: [
@@ -152,7 +153,7 @@ it.effect("a forge failure keeps what went wrong as its cause, out of its messag
     };
     const { issues } = yield* Effect.provide(
       WorkflowForge.WorkflowForge,
-      WorkflowForge.layer.pipe(
+      WorkflowForgeLive.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectService.ProjectService)({}),

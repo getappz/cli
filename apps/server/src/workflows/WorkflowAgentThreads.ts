@@ -37,7 +37,8 @@ import {
   WorkflowAgents,
 } from "./WorkflowAgents.ts";
 import { noteReference } from "./runReferences.ts";
-import { type IssueAddress, linkedPullRequestReferences, WorkflowForge } from "./WorkflowForge.ts";
+import { type IssueAddress, WorkflowForge } from "./WorkflowForge.ts";
+import { linkedPullRequestReferences } from "./WorkflowForgeLive.ts";
 import { withoutRoutineSpans } from "@t3tools/shared/observability";
 
 // A turn can run for hours. Each look is bounded so a wait that lost its event is asked again.

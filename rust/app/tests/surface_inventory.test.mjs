@@ -24,7 +24,9 @@ NodeTest.test("discovers each migration surface from current source", () => {
 });
 
 NodeTest.test("tracks declarations without a mapped case and names the HTTP comparisons", () => {
-  const { node, withoutMappedCases, anonymousHttpComparisons } = inventory();
+  const { node, withoutCliFixture, withoutMappedCases, anonymousHttpComparisons } = inventory();
+  NodeAssert.ok(!withoutCliFixture.includes("app"));
+  NodeAssert.ok(withoutMappedCases.commands.includes("app"));
   NodeAssert.ok(withoutMappedCases.commands.includes("workflow store delete"));
   NodeAssert.ok(!withoutMappedCases.commands.includes("project add"));
   NodeAssert.deepEqual(withoutMappedCases.flags, node.flags);
@@ -43,4 +45,26 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
     "RPC WebSocket ticket",
     "media WebSocket ticket",
   ]);
+});
+
+NodeTest.test("keeps reviewed implementation gaps in the unresolved inventory", () => {
+  const { reviewedGaps, withoutMappedCases, withoutRustMcpDeclaration, withoutRustRpcLiteral } =
+    inventory();
+  NodeAssert.deepEqual(
+    reviewedGaps.map(({ name }) => name),
+    ["terminal.open", "orchestration.getThreadFamily", "t3_thread_search", "t3_queue"],
+  );
+  for (const { surface, name, status } of reviewedGaps) {
+    NodeAssert.equal(status, "missing-rust-handler");
+    if (surface === "rpc") {
+      NodeAssert.ok(withoutMappedCases.rpc.includes(name), name);
+      NodeAssert.ok(withoutRustRpcLiteral.includes(name), name);
+    } else {
+      NodeAssert.ok(
+        withoutMappedCases.mcp.some(({ value }) => value === name),
+        name,
+      );
+      NodeAssert.ok(withoutRustMcpDeclaration.includes(name), name);
+    }
+  }
 });

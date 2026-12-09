@@ -1,0 +1,34 @@
+[
+  {
+    "surface": "rpc",
+    "name": "terminal.open",
+    "status": "missing-rust-handler",
+    "nodeSource": "apps/server/src/ws.ts",
+    "rustSource": "rust/app/src/serve/socket.rs",
+    "evidence": "Node prepares and opens a terminal session. An authenticated Rust WebSocket request hits the unavailable RPC response. The terminal.cleanup label in project deletion belongs to the deletion workflow."
+  },
+  {
+    "surface": "rpc",
+    "name": "orchestration.getThreadFamily",
+    "status": "missing-rust-handler",
+    "nodeSource": "apps/server/src/ws.ts",
+    "rustSource": "rust/app/src/serve/socket.rs",
+    "evidence": "Node reads shell rows for the requested thread family. An authenticated Rust WebSocket request hits the unavailable RPC response."
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_thread_search",
+    "status": "missing-rust-handler",
+    "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
+    "rustSource": "rust/app/src/mcp_server.rs",
+    "evidence": "Node invokes project-scoped message search. Rust maintains search indexes in migrations but the HTTP MCP dispatcher has no tool entry."
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_queue",
+    "status": "missing-rust-handler",
+    "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
+    "rustSource": "rust/app/src/mcp_server.rs",
+    "evidence": "Node exposes queue reads and mutations as a toolkit tool. Rust has some queued-run operations in provider_jobs.rs, but the HTTP MCP dispatcher has no tool entry."
+  }
+]

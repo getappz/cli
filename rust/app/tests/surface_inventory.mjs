@@ -229,7 +229,10 @@ export function inventory() {
     ),
   };
   const recordedCli = recordedCommands(sorted([...node.commands, ...rust.commands]));
-  const withoutCliRecording = node.commands.filter((path) => !Object.hasOwn(recordedCli, path));
+  const withoutCliFixture = node.commands.filter((path) => !Object.hasOwn(recordedCli, path));
+  const withoutCliRecording = node.commands.filter(
+    (path) => !recordedCli[path]?.some(({ listedInManifest }) => listedInManifest),
+  );
   const recordedCliFlags = sorted(
     Object.values(recordedCli)
       .flat()
@@ -246,7 +249,9 @@ export function inventory() {
     rust,
     recordedCli,
     helpMissingInRust: node.commands.filter((path) => !rust.commands.includes(path)),
+    withoutCliFixture,
     withoutCliRecording,
+    reviewedGaps: JSON.parse(read("rust/app/tests/surface_gaps.json")),
     recordedCliFlags,
     anonymousHttpComparisons,
     // Flag spellings alone do not identify a declaration. HTTP rejection

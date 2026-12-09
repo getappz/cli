@@ -32,16 +32,20 @@ fn path(dir: &Path, slot: &str) -> PathBuf {
     let file = format!("{slot}.bin");
     let directory = dir.join("secrets");
     let canonical = directory.join(&file);
-    // Node uses the base64url slot directly. Keep a private fallback for filenames the OS aliases.
-    if slot.len() > 240
-        || (cfg!(windows)
-            && canonical.exists()
+    // An existing Node slot takes precedence over the legacy length cutoff.
+    if canonical.exists() {
+        if cfg!(windows)
             && !fs::read_dir(&directory).is_ok_and(|entries| {
                 entries
                     .flatten()
                     .any(|entry| entry.file_name() == file.as_str())
-            }))
-    {
+            })
+        {
+            return legacy_path(dir, slot);
+        }
+        return canonical;
+    }
+    if file.len() > 255 {
         legacy_path(dir, slot)
     } else {
         canonical
@@ -51,7 +55,7 @@ fn path(dir: &Path, slot: &str) -> PathBuf {
 fn read(dir: &Path, slot: &str) -> Option<String> {
     fs::read_to_string(path(dir, slot))
         .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound && cfg!(windows) {
+            if error.kind() == std::io::ErrorKind::NotFound {
                 fs::read_to_string(legacy_path(dir, slot))
             } else {
                 Err(error)
@@ -62,14 +66,12 @@ fn read(dir: &Path, slot: &str) -> Option<String> {
 
 fn stage(secrets: &mut SecretChanges, dir: &Path, slot: &str, value: Option<String>) {
     let mut path = path(dir, slot);
-    if cfg!(windows) {
-        let legacy = legacy_path(dir, slot);
-        if secrets.contains_case_alias(&path) {
-            path = legacy.clone();
-        }
-        if legacy != path && legacy.exists() {
-            secrets.stage(legacy, None);
-        }
+    let legacy = legacy_path(dir, slot);
+    if cfg!(windows) && !path.exists() && secrets.contains_case_alias(&path) {
+        path = legacy.clone();
+    }
+    if legacy != path && legacy.exists() {
+        secrets.stage(legacy, None);
     }
     secrets.stage(path, value);
 }
@@ -514,6 +516,38 @@ mod tests {
             dir.path()
                 .join("secrets/provider-env-Zml4dHVyZQ-VE9LRU4.bin")
         );
+    }
+
+    #[test]
+    fn rotates_and_removes_existing_node_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().join("secrets");
+        fs::create_dir(&directory).unwrap();
+        for slot in [
+            env_slot("fixture", "TOKEN"),
+            env_slot(&"a".repeat(120), &"B".repeat(50)),
+        ] {
+            let canonical = directory.join(format!("{slot}.bin"));
+            let legacy = legacy_path(dir.path(), &slot);
+            fs::write(&canonical, "from-node").unwrap();
+            fs::write(&legacy, "old-rust-copy").unwrap();
+            let settings = dir.path().join("settings.json");
+            assert_eq!(read(dir.path(), &slot).as_deref(), Some("from-node"));
+            let mut changes = SecretChanges::default();
+            stage(&mut changes, dir.path(), &slot, Some("rotated".into()));
+            changes.commit(&settings, b"{}").unwrap();
+            assert_eq!(fs::read_to_string(&canonical).unwrap(), "rotated");
+            assert!(!legacy.exists());
+            let mut changes = SecretChanges::default();
+            stage(&mut changes, dir.path(), &slot, None);
+            assert!(changes.commit(&directory, b"{}").is_err());
+            assert_eq!(fs::read_to_string(&canonical).unwrap(), "rotated");
+            let mut changes = SecretChanges::default();
+            stage(&mut changes, dir.path(), &slot, None);
+            changes.commit(&settings, b"{}").unwrap();
+            assert!(!canonical.exists());
+            assert!(read(dir.path(), &slot).is_none());
+        }
     }
 
     #[test]

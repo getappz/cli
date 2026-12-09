@@ -636,10 +636,9 @@ struct SettingsEnv {
 }
 
 /// `claudeSettingsPaths` without a workspace: the user's settings file, then the managed ones.
-fn settings_paths(dir: &Path) -> Vec<PathBuf> {
+fn settings_paths(dir: &Path, environment: &[(String, String)]) -> Vec<PathBuf> {
     let variable = |name: &str| {
-        env::var(name)
-            .ok()
+        super::environment_value(environment, name)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
@@ -719,7 +718,12 @@ pub(super) fn drain(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> 
 }
 
 /// `claude --version`.
-fn run_version(binary: &Path, dir: &Path, entrypoint: Option<&str>) -> Version {
+fn run_version(
+    binary: &Path,
+    dir: &Path,
+    entrypoint: Option<&str>,
+    environment: &[(String, String)],
+) -> Version {
     let Ok(path) = provider_run::binary(binary) else {
         return Version::Missing;
     };
@@ -730,6 +734,7 @@ fn run_version(binary: &Path, dir: &Path, entrypoint: Option<&str>) -> Version {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    provider_run::apply_environment(&mut command, environment);
     configure(&mut command, entrypoint);
     let mut tree = match Tree::new(&mut command) {
         Ok(tree) => tree,
@@ -786,10 +791,20 @@ fn initialize(
     dir: &Path,
     entrypoint: Option<&str>,
     timeout: Duration,
+    environment: &[(String, String)],
 ) -> Result<Capabilities, Failure> {
-    control_probe(binary, dir, entrypoint, None, timeout, |request| {
-        request(INITIALIZE_ID, initialize_request()).map(|reply| Capabilities::from_response(&reply))
-    })
+    control_probe(
+        binary,
+        dir,
+        entrypoint,
+        None,
+        environment,
+        timeout,
+        |request| {
+            request(INITIALIZE_ID, initialize_request())
+                .map(|reply| Capabilities::from_response(&reply))
+        },
+    )
 }
 
 fn initialize_request() -> Value {
@@ -809,7 +824,7 @@ pub(crate) fn usage_limits(
     home: &Path,
     active: impl Fn() -> bool,
 ) -> Result<Option<Usage>, ()> {
-    let mut usage = control_probe(binary, dir, None, Some(home), Duration::from_secs(8), |request| {
+    let mut usage = control_probe(binary, dir, None, Some(home), &[], Duration::from_secs(8), |request| {
         if !active() {
             return Err(Failure::Other);
         }
@@ -849,7 +864,7 @@ pub(crate) fn usage_limits(
         && !cfg!(target_os = "macos")
         && active()
         && home.join(".credentials.json").is_file()
-        && let Version::Ran { success: true, output } = run_version(binary, dir, None)
+        && let Version::Ran { success: true, output } = run_version(binary, dir, None, &[])
     {
         usage.version = cli_version(&output);
     }
@@ -861,11 +876,13 @@ fn control_probe<T>(
     dir: &Path,
     entrypoint: Option<&str>,
     home: Option<&Path>,
+    environment: &[(String, String)],
     timeout: Duration,
     operation: impl FnOnce(&mut dyn FnMut(&str, Value) -> Result<Value, Failure>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let path = provider_run::binary(binary).map_err(|_| Failure::Other)?;
     let mut command = Command::new(path);
+    provider_run::apply_environment(&mut command, environment);
     command.args([
         "--output-format",
         "stream-json",
@@ -953,26 +970,24 @@ fn control_probe<T>(
 }
 
 /// Probes one configured Claude instance, which runs in the server's state directory `dir`.
-/// `driver` refuses a `homePath` and an environment, so a listed instance always runs with the
-/// default home.
-pub(crate) fn probe(dir: &Path, binary: &str) -> Status {
+pub(super) fn probe(dir: &Path, binary: &str, environment: &[(String, String)]) -> Status {
     let SettingsEnv {
         base_url,
         entrypoint,
-    } = settings_env(settings_paths(dir));
+    } = settings_env(settings_paths(dir, environment));
     let entrypoint = entrypoint.as_deref().filter(|name| !name.is_empty());
     let cwd = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
     let context = Context {
-        base_url: base_url.or_else(|| env::var("ANTHROPIC_BASE_URL").ok()),
-        config_dir: env::var("CLAUDE_CONFIG_DIR").ok(),
+        base_url: base_url.or_else(|| super::environment_value(environment, "ANTHROPIC_BASE_URL")),
+        config_dir: super::environment_value(environment, "CLAUDE_CONFIG_DIR"),
         cwd: cwd.to_string_lossy().into_owned(),
         timeout: probe_timeout("CLAUDE", CAPABILITIES_TIMEOUT_MS),
     };
     let binary = Path::new(binary);
     status(
         &claude_catalog(),
-        run_version(binary, dir, entrypoint),
-        || initialize(binary, dir, entrypoint, context.timeout),
+        run_version(binary, dir, entrypoint, environment),
+        || initialize(binary, dir, entrypoint, context.timeout, environment),
         &context,
     )
 }
@@ -1458,9 +1473,35 @@ mod tests {
             .status()
             .unwrap();
         assert!(built.success());
+        let home = dir.path().join("claude-profile");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join("settings.json"),
+            r#"{"env":{"CLAUDE_CODE_ENTRYPOINT":"fixture-entrypoint"}}"#,
+        )
+        .unwrap();
+        let settings = json!({"providerInstances":{"fixture":{
+            "driver":"claudeAgent", "config":{"binaryPath":exe,"homePath":home},
+            "environment":[{"name":"T3_TEST_CLAUDE_PROBE","value":"fixture-env"}]
+        }}});
+        fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        fs::write(
+            exe.with_extension("txt"),
+            "--version	2.1.150 (Claude Code)
+initialize	{}
+",
+        )
+        .unwrap();
+        crate::provider_status::refresh(dir.path(), Some("fixture"));
+        for mode in ["version", "initialize"] {
+            let seen = fs::read_to_string(exe.with_extension(mode)).unwrap();
+            assert!(seen.contains(r#"entrypoint: Some("fixture-entrypoint")"#));
+            assert!(seen.contains(r#"probe marker: Some("fixture-env")"#));
+            assert!(seen.contains(&format!("config dir: Some({:?})", home.to_str().unwrap())));
+        }
         let run = |table: &str| {
             fs::write(exe.with_extension("txt"), table).unwrap();
-            probe(dir.path(), exe.to_str().unwrap())
+            probe(dir.path(), exe.to_str().unwrap(), &[])
         };
         let account = r#"{"commands":[{"name":"init","description":"Set up","argumentHint":"[path]"},{"name":"compact","description":"x"}],"models":[],"account":{"email":"me@example.test","subscriptionType":"max","tokenSource":"claudeai","apiKeySource":"none"}}"#;
         let ready = run(&format!(
@@ -1513,7 +1554,7 @@ mod tests {
             "Claude Agent CLI is installed but failed to run."
         );
         assert_eq!(
-            probe(dir.path(), "missing-claude-for-status-test").fields(true, "now")["installed"],
+            probe(dir.path(), "missing-claude-for-status-test", &[]).fields(true, "now")["installed"],
             false
         );
     }

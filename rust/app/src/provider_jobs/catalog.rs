@@ -24,6 +24,7 @@ pub(crate) struct Instance {
     pub enabled: bool,
     /// The configured executable name or path, not yet resolved.
     pub binary: String,
+    pub settings: Value,
 }
 
 pub(crate) fn instances(dir: &Path) -> Vec<Instance> {
@@ -37,6 +38,7 @@ pub(crate) fn instances(dir: &Path) -> Vec<Instance> {
             provider,
             enabled,
             binary: executable.to_string_lossy().into_owned(),
+            settings: settings["providerInstances"][id].clone(),
         })
         .collect()
 }

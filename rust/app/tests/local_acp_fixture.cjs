@@ -3,6 +3,7 @@ const readline = require("node:readline");
 assert.equal(process.env.PARITY_TOKEN, "fixture-token");
 assert.equal(process.argv[2], "literal argument");
 let stage = 0;
+const setupMethod = process.argv[3] === "resume" ? "session/load" : "session/new";
 const send = (body) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
 const model = {
   id: "model",
@@ -41,14 +42,38 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   assert.equal(
     method,
-    ["initialize", "session/new", "session/set_config_option", "session/prompt"][stage++],
+    [
+      "initialize",
+      setupMethod,
+      "authenticate",
+      setupMethod,
+      "session/set_config_option",
+      "session/prompt",
+    ][stage++],
   );
   switch (method) {
     case "initialize":
-      send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      send({
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+          authMethods: [{ id: "default" }, { id: "preferred", type: "agent" }],
+        },
+      });
+      break;
+    case "authenticate":
+      assert.deepEqual(params, { methodId: "preferred" });
+      send({ id, result: {} });
       break;
     case "session/new":
-      send({ id, result: { sessionId: "fixture", configOptions: [model, mode] } });
+    case "session/load":
+      assert.equal(params.sessionId, method === "session/load" ? "fixture" : undefined);
+      if (stage === 2) {
+        send({ id, error: { code: -32000, message: "Authentication required" } });
+      } else {
+        send({ id, result: { sessionId: "fixture", configOptions: [model, mode] } });
+      }
       break;
     case "session/set_config_option":
       assert.deepEqual(params, { sessionId: "fixture", configId: "model", value: "new" });

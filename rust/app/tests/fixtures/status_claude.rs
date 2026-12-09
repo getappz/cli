@@ -26,12 +26,14 @@ fn main() {
     };
     let variable = |name: &str| std::env::var(name).ok();
     let mut seen = format!(
-        "args: [{}]\nentrypoint: {:?}\nclaudecode: {:?}\nmise: {:?}\nmcp: {:?}\nide: {:?} {:?}\nterminal: {:?}\ncwd: {}\n",
+        "args: [{}]\nentrypoint: {:?}\nconfig dir: {:?}\nprobe marker: {:?}\nclaudecode: {:?}\nmise: {:?}\nmcp: {:?}\nide: {:?} {:?}\nterminal: {:?}\ncwd: {}\n",
         args.iter()
             .map(|arg| quote(arg))
             .collect::<Vec<_>>()
             .join(","),
         variable("CLAUDE_CODE_ENTRYPOINT"),
+        variable("CLAUDE_CONFIG_DIR"),
+        variable("T3_TEST_CLAUDE_PROBE"),
         variable("CLAUDECODE"),
         variable("MISE_OFFLINE"),
         variable("ENABLE_CLAUDEAI_MCP_SERVERS"),

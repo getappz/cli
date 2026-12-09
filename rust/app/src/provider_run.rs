@@ -261,7 +261,7 @@ pub(crate) fn valid_model(model: &str) -> bool {
     !model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
 }
 
-fn apply_environment(command: &mut Command, environment: &[(String, String)]) {
+pub(crate) fn apply_environment(command: &mut Command, environment: &[(String, String)]) {
     command.envs(environment.iter().map(|(name, value)| (name, value)));
     for key in crate::serve::preview::RELAY_ENV {
         command.env_remove(key);

@@ -13,7 +13,19 @@ fn main() {
             .lines()
             .find_map(|line| line.strip_prefix(method)?.strip_prefix('\t'))
     };
-    if std::env::args().any(|arg| arg == "--version") {
+    let version = std::env::args().any(|arg| arg == "--version");
+    let mode = if version { "version" } else { "app-server" };
+    let home = std::env::var("CODEX_HOME").unwrap_or_default();
+    let marker = std::env::var("T3_TEST_CODEX_PROBE").unwrap_or_default();
+    std::fs::write(
+        std::env::current_exe().unwrap().with_extension(mode),
+        format!(
+            "{home}
+{marker}"
+        ),
+    )
+    .unwrap();
+    if version {
         match answer("--version") {
             Some(text) => println!("{text}"),
             None => std::process::exit(1),

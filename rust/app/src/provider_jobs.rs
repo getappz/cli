@@ -37,9 +37,8 @@ pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
 pub(crate) use catalog::{
-    ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models, instance_config,
-    instances,
-    valid_instance_id, with_custom_models,
+    ClaudeModel, Instance, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models,
+    instance_config, instances, valid_instance_id, with_custom_models,
 };
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);

@@ -18,6 +18,7 @@ pub(crate) struct Options {
     registry: Option<(std::path::PathBuf, Value)>,
     remote: Option<super::opencode_remote::Remote>,
     server_password: Option<String>,
+    auth_method_id: Option<String>,
     args: Vec<String>,
     options: Vec<Value>,
 }
@@ -30,6 +31,11 @@ impl Options {
             server_password: config["serverPassword"]
                 .as_str()
                 .filter(|password| !password.is_empty())
+                .map(str::to_owned),
+            auth_method_id: config["authMethodId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
                 .map(str::to_owned),
             args: command_args(config.get("commandArgs"))?,
             options: selection["options"].as_array().cloned().unwrap_or_default(),
@@ -157,37 +163,44 @@ pub(super) fn run(
     let mcp_servers: Vec<_> = turn.mcp_servers()?.into_iter().map(|(name, server)| {
         json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
     }).collect();
-    let (session, opened) = if let Some(id) = &turn.resume {
+    let (method, params) = if let Some(id) = &turn.resume {
         if initialized["agentCapabilities"]["loadSession"] != true {
             return Err("Local ACP agent cannot resume this conversation".into());
         }
-        let opened = connection
-            .request_while(
-                "session/load",
-                json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}),
-                setup,
-                active,
-                ignore,
-            )
-            .map_err(|error| failure("session/load", error))?;
-        (id.clone(), opened)
+        (
+            "session/load",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}),
+        )
     } else {
-        let opened = connection
-            .request_while(
-                "session/new",
-                json!({"cwd":cwd,"mcpServers":mcp_servers}),
-                setup,
-                active,
-                ignore,
-            )
-            .map_err(|error| failure("session/new", error))?;
-        let id = opened["sessionId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or("Local ACP agent returned no session ID")?
-            .to_owned();
-        (id, opened)
+        ("session/new", json!({"cwd":cwd,"mcpServers":mcp_servers}))
     };
+    let open = |connection: &mut Connection| {
+        connection.request_while(method, params.clone(), setup, active, ignore)
+    };
+    let opened = match open(&mut connection) {
+        Err(Failure::Error(error)) if error["code"] == -32000 => {
+            let auth_method = auth_method(&initialized, options.auth_method_id.as_deref())?
+                .ok_or_else(|| failure(method, Failure::Error(error)))?;
+            connection
+                .request_while(
+                    "authenticate",
+                    json!({"methodId":auth_method}),
+                    setup,
+                    active,
+                    ignore,
+                )
+                .map_err(|error| failure("authenticate", error))?;
+            open(&mut connection)
+        }
+        result => result,
+    }
+    .map_err(|error| failure(method, error))?;
+    let session = turn
+        .resume
+        .as_deref()
+        .or_else(|| opened["sessionId"].as_str().filter(|id| !id.is_empty()))
+        .ok_or("Local ACP agent returned no session ID")?
+        .to_owned();
 
     emit(&Event::Started(session.clone()))?;
     let mut config = opened["configOptions"].clone();
@@ -367,6 +380,31 @@ pub(super) fn permission_choices(options: &Value) -> Vec<(&str, &str, &str)> {
     choices
 }
 
+fn auth_method<'a>(
+    initialized: &'a Value,
+    preferred: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let Some(methods) = initialized.get("authMethods") else {
+        return Ok(preferred);
+    };
+    let is_agent = |method: &Value| method.get("type").is_none() || method["type"] == "agent";
+    let method = methods
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|method| preferred.map_or_else(|| is_agent(method), |id| method["id"] == id));
+    match method {
+        Some(method) if is_agent(method) => Ok(method["id"].as_str().filter(|id| !id.is_empty())),
+        Some(_) => {
+            Err("The configured ACP authentication method requires an interactive client".into())
+        }
+        None if preferred.is_some() => {
+            Err("ACP agent did not advertise the configured authentication method".into())
+        }
+        None => Ok(None),
+    }
+}
+
 fn option_offered(option: &Value, value: &Value) -> bool {
     match option["type"].as_str() {
         Some("select") => value
@@ -394,7 +432,7 @@ mod tests {
     fn local_acp_fake_process() {
         let workspace = tempfile::tempdir().unwrap();
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/local_acp_fixture.cjs");
-        let turn = Turn {
+        let mut turn = Turn {
             provider: super::super::Provider::LocalAcp,
             executable: std::env::var_os("T3_TEST_NODE")
                 .map(std::path::PathBuf::from)
@@ -403,7 +441,7 @@ mod tests {
             pi_launch_args: Vec::new(),
             local_acp: Some(
                 Options::new(
-                    &json!({"commandArgs":[fixture,"literal argument"]}),
+                    &json!({"commandArgs":[fixture,"literal argument"],"authMethodId":" preferred "}),
                     &json!({"options":[{"id":"mode","value":"unoffered"}]}),
                 )
                 .unwrap(),
@@ -426,5 +464,26 @@ mod tests {
         let result = run(&turn, || true, |_| Ok(())).unwrap();
         assert_eq!(result.session_id, "fixture");
         assert_eq!(result.text, "answer");
+
+        turn.resume = Some("fixture".into());
+        turn.local_acp.as_mut().unwrap().args.push("resume".into());
+        let result = run(&turn, || true, |_| Ok(())).unwrap();
+        assert_eq!(result.session_id, "fixture");
+        assert_eq!(result.text, "answer");
+    }
+
+    #[test]
+    fn local_acp_uses_only_headless_authentication_methods() {
+        let initialized = json!({"authMethods":[
+            {"id":"browser","type":"terminal"},
+            {"id":"agent","type":"agent"}
+        ]});
+        assert_eq!(auth_method(&initialized, None).unwrap(), Some("agent"));
+        assert!(auth_method(&initialized, Some("browser")).is_err());
+        assert!(auth_method(&initialized, Some("unknown")).is_err());
+        assert_eq!(
+            auth_method(&json!({}), Some("agent")).unwrap(),
+            Some("agent")
+        );
     }
 }

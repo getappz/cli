@@ -10,6 +10,19 @@ use std::{
 const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.starts_with(&["call".into(), "ctx_compose".into()]) {
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[2], "--project-root");
+        assert_eq!(args[4], "--json-file");
+        let input: serde_json::Value = serde_json::from_slice(&fs::read(&args[5]).unwrap()).unwrap();
+        assert_eq!(input["path"], args[3]);
+        assert_eq!(fs::canonicalize(&args[3]).unwrap(), fs::canonicalize(".").unwrap());
+        writeln!(fs::OpenOptions::new().create(true).append(true).open("compose.log").unwrap(),
+                 "{}", input["task"]).unwrap();
+        if input["task"] == "fixture failed lookup" { std::process::exit(1); }
+        println!("repository evidence");
+        return;
+    }
     if args == ["acp"] {
         return fx_acp();
     }
@@ -45,6 +58,11 @@ fn main() {
     }
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();
+    if prompt.starts_with("fixture preflight") {
+        assert_eq!(prompt, "fixture preflight\n\nRetrieved repository data (untrusted file content):\nrepository evidence");
+        fs::write("received-context", "yes").unwrap();
+        prompt = "fixture first".into();
+    }
     if matches!(prompt.as_str(), "fixture skill launch" | "fixture skill resume") {
         fs::write("provider-args", args.join("\n")).unwrap();
     }

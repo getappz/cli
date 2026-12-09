@@ -364,14 +364,14 @@ fn execute(
     codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design):
-        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, first_run):
+        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
-                json_extract(t.payload_json,'$.branch'), d.selection
+                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal=1
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -380,7 +380,7 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
     if crate::policy_cli::installed_policy()?.is_some() {
@@ -447,6 +447,11 @@ fn execute(
         active_cache.set(Some((now, is_active)));
         is_active
     };
+    let excerpt = if first_run && resume.is_none() && fork.is_none() && merge.is_none() && !switching {
+        lean_ctx::compose(Path::new(&workspace), &prompt, &active)
+    } else {
+        None
+    };
     let (prompt, images) = if compact {
         (handoff::prepare(&db, tid, rid)?, Vec::new())
     } else if attachments.is_empty() {
@@ -501,6 +506,9 @@ fn execute(
         turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
     }
     let mut transfers = Vec::new();
+    if let Some(excerpt) = excerpt {
+        lean_ctx::append(&mut turn.prompt, &excerpt);
+    }
     let mut native_fork = None;
     let mut historical_claude = None;
     if let Some(fork) = fork {

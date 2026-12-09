@@ -49,13 +49,60 @@ fn command(home:&Path,bin:&Path,args:&[&str])->String{
     String::from_utf8(out.stdout).unwrap()
 }
 fn server(home:&Path,bin:&Path)->Server{
+    server_with_command(home, cli(home,bin))
+}
+fn server_with_command(home:&Path,mut command:Command)->Server{
     let port=TcpListener::bind(("127.0.0.1",0)).unwrap().local_addr().unwrap().port();
-    let mut server=Server(cli(home,bin).args(["serve","--host","127.0.0.1","--port",&port.to_string(),"--no-browser"]).stdout(Stdio::null()).spawn().unwrap());
+    let mut server=Server(command.args(["serve","--host","127.0.0.1","--port",&port.to_string(),"--no-browser"]).stdout(Stdio::null()).spawn().unwrap());
     let end=Instant::now()+Duration::from_secs(30);
     loop{
         if let Ok(bytes)=fs::read(home.join("userdata/server-runtime.json")) && serde_json::from_slice::<Value>(&bytes).unwrap()["pid"]==server.0.id(){return server}
         assert!(Instant::now()<end && server.0.try_wait().unwrap().is_none());thread::sleep(Duration::from_millis(30));
     }
+}
+
+#[test]
+fn lean_context_is_scoped_to_the_first_turn_across_providers() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let other = home.join("other");
+    fs::create_dir(&bin).unwrap();
+    for name in ["codex", "claude", "lean-ctx"] {
+        compiler::copy_fixture("provider", &bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)));
+    }
+    for cwd in [&project, &other] {
+        fs::create_dir(cwd).unwrap();
+        fs::write(cwd.join("workspace"), "test").unwrap();
+        command(home, &bin, &["project", "add", cwd.to_str().unwrap()]);
+    }
+    fs::write(home.join("userdata/settings.json"), r#"{"defaultRuntimeMode":"approval-required"}"#).unwrap();
+    let mut host = cli(home, &bin);
+    host.env("T3CODE_LEAN_CTX_WORKSPACES", &project);
+    let _server = server_with_command(home, host);
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let start = |cwd: &Path, provider: &str, prompt: &str| {
+        let value: Value = serde_json::from_str(&command(home, &bin, &["thread","start",
+            cwd.to_str().unwrap(),prompt,"--provider",provider,"--model","fixture-model","--json"])).unwrap();
+        wait(&db,value["runId"].as_str().unwrap(),"completed");
+        value["threadId"].as_str().unwrap().to_owned()
+    };
+    for provider in ["codex","claudeAgent"] {
+        let tid = start(&project,provider,"fixture preflight");
+        assert!(project.join("received-context").is_file());
+        fs::remove_file(project.join("received-context")).unwrap();
+        command(home,&bin,&["thread","send",&tid,"fixture continuation","--wait","--json"]);
+    }
+    start(&project,"codex","fixture failed lookup");
+    start(&other,"codex","fixture first");
+    assert!(!other.join("compose.log").exists());
+    assert_eq!(fs::read_to_string(project.join("compose.log")).unwrap().lines().collect::<Vec<_>>(),
+        [r#""fixture preflight""#,r#""fixture preflight""#,r#""fixture failed lookup""#]);
+    let stored: i64 = db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages
+        WHERE role='user' AND json_extract(payload_json,'$.text')='fixture preflight'",[],|r|r.get(0)).unwrap();
+    assert_eq!(stored,2);
 }
 
 #[test]

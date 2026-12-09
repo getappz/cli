@@ -37,10 +37,15 @@ impl Entry {
     }
 }
 
+// Older native jobs wrote 'turn_start' for their queued prompt.
 pub(crate) const LOCAL_VISIBILITY: &str = "
     NOT (i.type='user_message'
        AND CASE WHEN json_valid(i.payload_json) THEN
-           json_extract(i.payload_json,'$.inputIntent') IS 'queued_turn' ELSE 0 END
+           json_extract(i.payload_json,'$.inputIntent') IS 'queued_turn'
+           OR (json_extract(i.payload_json,'$.inputIntent') IS 'turn_start'
+               AND i.turn_item_id IS 'item:' || json_extract(r.payload_json,'$.userMessageId')
+               AND i.node_id IS 'node:' || r.run_id)
+           ELSE 0 END
        AND (r.status IS 'queued' OR
             (r.status IS 'cancelled' AND json_extract(r.payload_json,'$.startedAt') IS NULL) OR
             (r.status IS 'rolled_back' AND ?2 IS NOT NULL

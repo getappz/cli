@@ -358,7 +358,13 @@ pub(super) fn message_state(
     };
     let mut v = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":root,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"type":kind,"status":status,"title":null,"startedAt":at,"completedAt":completed,"updatedAt":at,"messageId":mid,"text":text});
     if user {
-        v["inputIntent"] = "turn_start".into();
+        let queued: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 AND run_id=?2 AND status='queued')",
+            params![tid, rid],
+            |row| row.get(0),
+        )?;
+        v["inputIntent"] = if queued { "queued_turn" } else { "turn_start" }.into();
         v["attachments"] = json!(attachments);
         v["createdBy"] = created_by.into();
         v["creationSource"] = source.into();

@@ -1487,6 +1487,12 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-discarded-message'",
             [], |row| row.get(0),
         ).unwrap();
+        let queued_intent: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.inputIntent') FROM orchestration_v2_projection_turn_items
+             WHERE turn_item_id='item:browser-discarded-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(queued_intent, "queued_turn");
         let cancel = json!({"type":"queued-run.cancel","commandId":"browser-cancel-queued",
             "threadId":"browser-thread","runId":discarded_run});
         for (key, value) in [("threadId", "browser-claude"), ("runId", held_run.as_str())] {
@@ -1654,6 +1660,16 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let projection = rpc("after-cancel", "orchestration.getThreadProjection", &json!({"threadId":"browser-thread"}));
         assert_eq!(projection["_tag"], "Success");
         assert!(!projection["value"]["visibleTurnItems"].as_array().unwrap().iter()
+            .any(|item| item["item"]["runId"] == discarded_run));
+        db.execute(
+            "UPDATE orchestration_v2_projection_turn_items
+             SET payload_json=json_set(payload_json,'$.inputIntent','turn_start')
+             WHERE turn_item_id='item:browser-discarded-message'",
+            [],
+        ).unwrap();
+        let legacy = rpc("after-legacy-cancel", "orchestration.getThreadProjection", &json!({"threadId":"browser-thread"}));
+        assert_eq!(legacy["_tag"], "Success");
+        assert!(!legacy["value"]["visibleTurnItems"].as_array().unwrap().iter()
             .any(|item| item["item"]["runId"] == discarded_run));
 
         let switch = json!({"type":"thread.model-selection.set","commandId":"switch-to-claude",

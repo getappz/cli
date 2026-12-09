@@ -95,6 +95,8 @@ pub(crate) fn run(command: &str, args: &[&str], limit: Duration) -> Ran {
         return Ran::Failed;
     };
     let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return Ran::Failed;
     };
     let (send, receive) = std::sync::mpsc::channel();
@@ -121,7 +123,11 @@ pub(crate) fn run(command: &str, args: &[&str], limit: Duration) -> Ran {
                 let _ = child.wait();
                 return Ran::TimedOut;
             }
-            Err(_) => return Ran::Failed,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ran::Failed;
+            }
         }
     }
 }

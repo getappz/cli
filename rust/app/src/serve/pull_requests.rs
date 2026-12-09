@@ -245,28 +245,72 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
 
     let mut cmd = Command::new("gh");
     cmd.args(["auth", "token", "--hostname", host]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
     cmd.env("GH_ENTERPRISE_TOKEN", "");
     cmd.env("GITHUB_ENTERPRISE_TOKEN", "");
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !token.is_empty() {
-                if let Ok(mut guard) = token_cache().lock() {
-                    guard.insert(host.to_owned(), (token.clone(), Instant::now()));
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(unavailable_error(
+                            "cli-unavailable",
+                            Some("github"),
+                            Some("Timed out waiting for `gh auth token`."),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(unavailable_error(
+                            "cli-unavailable",
+                            Some("github"),
+                            Some(&format!("Failed waiting for `gh auth token`: {err}")),
+                        ));
+                    }
                 }
-                return Ok(token);
+            };
+            match status {
+                Ok(st) if st.success() => {
+                    let mut buf = Vec::new();
+                    if let Some(out) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = out.take(4096).read_to_end(&mut buf);
+                    }
+                    let token = String::from_utf8_lossy(&buf).trim().to_owned();
+                    if !token.is_empty() {
+                        if let Ok(mut guard) = token_cache().lock() {
+                            guard.retain(|_, (_, at)| at.elapsed() < TOKEN_TTL);
+                            if guard.len() >= 64 {
+                                guard.clear();
+                            }
+                            guard.insert(host.to_owned(), (token.clone(), Instant::now()));
+                        }
+                        return Ok(token);
+                    }
+                    Err(unavailable_error(
+                        "cli-unauthenticated",
+                        Some("github"),
+                        Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
+                    ))
+                }
+                Ok(_) => Err(unavailable_error(
+                    "cli-unauthenticated",
+                    Some("github"),
+                    Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
+                )),
+                Err(e) => Err(e),
             }
-            Err(unavailable_error(
-                "cli-unauthenticated",
-                Some("github"),
-                Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
-            ))
         }
-        Ok(_) => Err(unavailable_error(
-            "cli-unauthenticated",
-            Some("github"),
-            Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
-        )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(unavailable_error(
             "cli-missing",
             Some("github"),

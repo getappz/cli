@@ -3,11 +3,15 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
+
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 
 fn now_iso() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -15,16 +19,66 @@ fn now_iso() -> String {
 
 pub(crate) fn git_cmd(cwd: &Path, args: &[&str]) -> std::result::Result<(i32, String, String), String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(cwd);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0");
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         cmd.env_remove(key);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let read_pipe = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(GIT_OUTPUT_LIMIT).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let read_err = |pipe: Option<std::process::ChildStderr>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(GIT_OUTPUT_LIMIT).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_thread = read_pipe(stdout_pipe);
+    let err_thread = read_err(stderr_pipe);
+    let deadline = Instant::now() + GIT_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err("git command timed out".to_owned());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!("Failed to wait for git: {e}"));
+            }
+        }
+    };
+    let stdout_bytes = out_thread.join().unwrap_or_default();
+    let stderr_bytes = err_thread.join().unwrap_or_default();
+    let code = status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     Ok((code, stdout, stderr))
 }
 
@@ -902,7 +956,12 @@ fn review_diff_file_contents(
             .map(|(_, o, _)| o)
             .unwrap_or_default()
     } else {
-        fs::read_to_string(cwd.join(new_path)).unwrap_or_default()
+        let path = cwd.join(new_path);
+        if fs::metadata(&path).is_ok_and(|m| m.len() <= GIT_OUTPUT_LIMIT) {
+            fs::read_to_string(&path).unwrap_or_default()
+        } else {
+            String::new()
+        }
     };
 
     Ok(json!({

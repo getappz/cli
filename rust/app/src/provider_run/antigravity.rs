@@ -442,7 +442,11 @@ fn prepare_profile(
                 let _ = child.wait();
                 return Err("Antigravity browser suppression verification timed out.".into());
             }
-            Err(_) => return Err(unverified()),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(unverified());
+            }
         }
     }
     let output = child.wait_with_output().map_err(|_| unverified())?;

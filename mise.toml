@@ -1,0 +1,125 @@
+# Common development tasks. List them with `mise tasks`; run one with `mise run <task>`.
+
+[tools]
+# Provides `cargo tauri` for the desktop-tauri app.
+"cargo:tauri-cli" = "2"
+
+# --- Setup -------------------------------------------------------------------
+
+[tasks.install]
+description = "Install JS dependencies"
+run = "pnpm install"
+
+# --- Build -------------------------------------------------------------------
+
+[tasks."build:web"]
+description = "Build the web client and the Node server (apps/web/dist, apps/server/dist)"
+run = "pnpm exec vp run --filter @t3tools/web --filter t3 build"
+
+[tasks."build:cli"]
+description = "Build the release Rust t3 CLI (rust/app/target/release/t3)"
+run = "cargo build --locked --release --manifest-path rust/app/Cargo.toml --bin t3"
+
+[tasks."build:cli:debug"]
+description = "Build the debug Rust t3 CLI"
+run = "cargo build --locked --manifest-path rust/app/Cargo.toml --bin t3"
+
+[tasks."build:desktop"]
+description = "Build the Tauri desktop installer with the Rust CLI and web client bundled"
+depends = ["build:web", "build:cli"]
+dir = "apps/desktop-tauri"
+run = "cargo tauri build --bundles nsis --config tauri.rust-bundle.conf.json -- --locked"
+
+# --- Install locally -----------------------------------------------------------
+
+[tasks."install:cli"]
+description = "Build and install the Rust t3 CLI into the desktop app (`t3 dev-install`)"
+shell = "pwsh -NoProfile -Command"
+run = '''
+$installed = "$env:LOCALAPPDATA\T3 Code\standalone-rust\t3.exe"
+if (Test-Path $installed) { & $installed dev-install } else { cargo run --locked --release --manifest-path rust/app/Cargo.toml --bin t3 -- dev-install }
+exit $LASTEXITCODE
+'''
+
+[tasks."install:desktop"]
+description = "Build the desktop installer, close the running app, and install it silently"
+depends = ["build:desktop"]
+shell = "pwsh -NoProfile -Command"
+run = '''
+$setup = Get-ChildItem apps/desktop-tauri/target/release/bundle/nsis/*-setup.exe | Sort-Object LastWriteTime | Select-Object -Last 1
+if (-not $setup) { throw "no NSIS installer found" }
+Get-Process t3-desktop-tauri, t3 -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:LOCALAPPDATA\T3 Code\*" } | Stop-Process -Force
+Start-Process $setup.FullName -ArgumentList '/S' -Wait
+'''
+
+[tasks.refresh]
+description = "Rebuild and reinstall the desktop app and the Rust CLI"
+depends = ["install:desktop"]
+run = "mise run install:cli"
+
+# --- Run -----------------------------------------------------------------------
+
+[tasks.dev]
+description = "Run the Node server and web client in dev mode"
+run = "pnpm run dev"
+
+[tasks."dev:desktop"]
+description = "Run the Tauri desktop app in dev mode"
+depends = ["build:web"]
+dir = "apps/desktop-tauri"
+run = "cargo tauri dev"
+
+[tasks.serve]
+description = "Run the standalone Rust server (`t3 serve`)"
+run = "cargo run --locked --manifest-path rust/app/Cargo.toml --bin t3 -- serve"
+
+# --- Test & check ----------------------------------------------------------------
+
+[tasks.test]
+description = "Run all tests"
+depends = ["test:js", "test:rust", "test:desktop"]
+
+[tasks."test:js"]
+description = "Run the JS/TS workspace tests"
+run = "pnpm run test"
+
+[tasks."test:rust"]
+description = "Run the Rust t3 CLI tests"
+run = "cargo test --locked --manifest-path rust/app/Cargo.toml"
+
+[tasks."test:desktop"]
+description = "Run the Tauri desktop tests (Rust and Node)"
+dir = "apps/desktop-tauri"
+run = ["cargo test --locked", "node --test \"test/*.test.mjs\""]
+
+[tasks.lint]
+description = "Lint JS/TS and clippy the Rust crates"
+run = [
+  "pnpm run lint",
+  "cargo clippy --locked --manifest-path rust/app/Cargo.toml --all-targets",
+  "cargo clippy --locked --manifest-path apps/desktop-tauri/Cargo.toml --all-targets",
+]
+
+[tasks.fmt]
+description = "Format JS/TS and Rust"
+run = [
+  "pnpm run fmt",
+  "cargo fmt --manifest-path rust/app/Cargo.toml",
+  "cargo fmt --manifest-path apps/desktop-tauri/Cargo.toml",
+]
+
+[tasks."fmt:check"]
+description = "Check formatting without changing files"
+run = [
+  "pnpm run fmt:check",
+  "cargo fmt --manifest-path rust/app/Cargo.toml --check",
+  "cargo fmt --manifest-path apps/desktop-tauri/Cargo.toml --check",
+]
+
+[tasks.typecheck]
+description = "Typecheck the JS/TS workspace"
+run = "pnpm run typecheck"
+
+[tasks.check]
+description = "Run formatting, lint, typecheck and tests"
+depends = ["fmt:check", "lint", "typecheck", "test"]

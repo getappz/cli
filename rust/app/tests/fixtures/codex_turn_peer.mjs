@@ -21,6 +21,11 @@ async function waitForFile(path) {
     watcher.close();
   }
 }
+const testPrompts = [
+  "parity first", "parity resumed", "parity cancel", "parity replacement",
+  "parity accept", "parity decline", "parity input yes", "parity input null",
+  "parity steer target", "parity title", "parity input stop", "parity permission",
+];
 let active;
 let preview;
 async function previewStatus(config) {
@@ -34,11 +39,17 @@ async function previewStatus(config) {
   return response.status;
 }
 for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result, error } = JSON.parse(line);
   const reply = (result) => write({ id, result });
   const notify = (method, params) =>
     write({ method, params: { threadId: rootThreadId, ...params } });
-  if (method === "initialize") {
+  if (typeof id === "string" && id.startsWith("fixture-request:")) {
+    NodeFS.appendFileSync(
+      process.env.T3_CODEX_TURN_TRACE,
+      JSON.stringify({ method: "request-reply", ...result, error }) + "\n",
+    );
+    notify("turn/completed", { turn: { ...active, status: "completed" } });
+  } else if (method === "initialize") {
     reply({
       userAgent: "codex-cli/0.159.0",
       codexHome: process.cwd(),
@@ -77,13 +88,31 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     );
     active = {
       ...responses.turnStart.turn,
-      id:
-        "12345678-1234-4abc-8123-123456789ab" +
-        ["parity first", "parity resumed", "parity cancel"].indexOf(prompt),
+      id: `12345678-1234-4abc-8123-123456789a${(0xb0 + testPrompts.indexOf(prompt)).toString(16)}`,
     };
     reply({ ...responses.turnStart, turn: active });
     notify("turn/started", { turn: active });
-    if (prompt === "parity cancel") continue;
+    if (prompt === "parity cancel" || prompt === "parity steer target") continue;
+    const question = prompt.startsWith("parity input");
+    const permission = prompt === "parity permission";
+    if (question || permission || prompt === "parity accept" || prompt === "parity decline") {
+      write({
+        id: `fixture-request:${active.id}`,
+        method: question ? "item/tool/requestUserInput"
+          : permission ? "item/permissions/requestApproval" : "item/fileChange/requestApproval",
+        params: {
+          threadId: rootThreadId,
+          turnId: active.id,
+          itemId: "fixture-item",
+          ...(question ? { questions: [{
+            id: "choice", header: "Choice", question: "Continue?",
+            isOther: false, isSecret: false, options: [{ label: "yes", description: "Continue" }],
+          }] } : permission ? { permissions: { network: { enabled: true } } }
+            : { reason: "Allow fixture edit?" }),
+        },
+      });
+      continue;
+    }
     const item = {
       id: `reply-${active.id}`,
       type: "agentMessage",
@@ -128,6 +157,17 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     });
     notify("turn/completed", { turn: { ...active, status: "completed" } });
     notify("thread/status/changed", { status: { type: "idle" } });
+  } else if (method === "turn/steer") {
+    NodeFS.appendFileSync(
+      process.env.T3_CODEX_TURN_TRACE,
+      JSON.stringify({ method, ...params }) + "\n",
+    );
+    if (params.expectedTurnId !== active.id || params.input[0]?.text !== "parity steering input") {
+      write({ id, error: { code: -32602, message: "Wrong steering target or input" } });
+      continue;
+    }
+    reply({ turnId: active.id });
+    notify("turn/completed", { turn: { ...active, status: "completed" } });
   } else if (method === "turn/interrupt") {
     NodeFS.appendFileSync(
       process.env.T3_CODEX_TURN_TRACE,

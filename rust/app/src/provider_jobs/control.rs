@@ -208,6 +208,54 @@ fn dispatch_command(
     commit(tx, thread_id, &key, input)
 }
 
+pub(super) fn active_codex(db: &Connection, tid: &str) -> Result<Option<(String, Value)>> {
+    let active: Option<(String, String)> = db.query_row(
+        "SELECT j.run_id, j.selection FROM native_provider_jobs j
+         JOIN orchestration_v2_projection_runs r USING(run_id)
+         JOIN orchestration_v2_projection_run_attempts a ON a.run_id=j.run_id AND a.status='running'
+         WHERE j.thread_id=?1 AND j.state='running' AND r.status='running' AND a.provider='codex'
+           AND ltrim(j.prompt) NOT LIKE '/%'
+           AND NOT EXISTS(SELECT 1 FROM native_provider_restarts restart WHERE restart.run_id=j.run_id)
+           AND EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_turns t
+                      WHERE t.run_attempt_id=a.attempt_id AND t.status='running')",
+        [tid], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    active.map(|(rid, raw)| Ok((rid, serde_json::from_str(&raw)?))).transpose()
+}
+
+pub(super) fn enqueue_steer(tx: &Transaction, tid: &str, rid: &str, mid: &str, prompt: &str, at: &str) -> Result<()> {
+    tx.execute("INSERT INTO native_provider_steers(message_id,run_id,prompt) VALUES (?1,?2,?3)",
+        params![mid, rid, prompt])?;
+    let raw: String = tx.query_row(
+        "UPDATE orchestration_v2_projection_turn_items SET status='pending',
+           payload_json=json_set(payload_json,'$.inputIntent','steer','$.status','pending','$.completedAt',NULL)
+         WHERE turn_item_id=?1 RETURNING payload_json",
+        [format!("item:{mid}")], |row| row.get(0),
+    )?;
+    projection::event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, at)
+}
+
+pub(super) fn steer_finished(tx: &Transaction, tid: &str, rid: &str, mid: &str, status: &str, at: &str) -> Result<()> {
+    tx.execute("DELETE FROM native_provider_steers WHERE message_id=?1 AND run_id=?2", params![mid, rid])?;
+    let raw: String = tx.query_row(
+        "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,
+           payload_json=json_set(payload_json,'$.status',?2,'$.completedAt',?3,'$.updatedAt',?3)
+         WHERE turn_item_id=?1 RETURNING payload_json",
+        params![format!("item:{mid}"), status, at], |row| row.get(0),
+    )?;
+    projection::event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, at)
+}
+
+pub(super) fn cancel_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
+    let ids = tx.prepare("SELECT message_id FROM native_provider_steers WHERE run_id=?1 ORDER BY rowid")?
+        .query_map([rid], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for mid in ids {
+        steer_finished(tx, tid, rid, &mid, "cancelled", at)?;
+    }
+    Ok(())
+}
+
 pub(super) fn set_queue_held(tx: &Transaction, thread_id: &str, hold: bool, at: &str) -> Result<()> {
     let updates = tx.prepare(
             "UPDATE orchestration_v2_projection_runs AS run

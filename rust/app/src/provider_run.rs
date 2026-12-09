@@ -94,6 +94,8 @@ pub(crate) enum Event {
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
     /// starts, updates or completes.
     Item(Value),
+    SteerFinished { id: String, error: Option<String> },
+    Request { id: String, kind: &'static str, params: Value },
 }
 pub(crate) struct Completed {
     pub session_id: String,
@@ -560,13 +562,17 @@ impl Transcript {
         Ok(())
     }
 }
+pub(crate) type Steer = (String, Vec<Value>);
+
 pub(crate) fn run(
     turn: &Turn,
     codex: (&CodexPool, &str),
     active: impl FnMut() -> bool,
+    response: impl FnMut(&str) -> Result<Option<Value>, String>,
+    steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    run_with_transport(turn, Some(codex), active, emit)
+    run_with_transport(turn, Some(codex), active, response, steer, emit)
 }
 
 pub(crate) fn run_exec(
@@ -574,13 +580,15 @@ pub(crate) fn run_exec(
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    run_with_transport(turn, None, active, emit)
+    run_with_transport(turn, None, active, |_| Ok(None), || Ok(None), emit)
 }
 
 fn run_with_transport(
     turn: &Turn,
     codex: Option<(&CodexPool, &str)>,
     active: impl FnMut() -> bool,
+    response: impl FnMut(&str) -> Result<Option<Value>, String>,
+    steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
     use crate::observability::{Exit, Kind, Level, Span};
@@ -598,7 +606,7 @@ fn run_with_transport(
     );
     let result = match codex {
         Some((pool, instance)) if turn.provider == Provider::Codex => {
-            codex_turn::run(pool, instance, turn, active, emit)
+            codex_turn::run(pool, instance, turn, active, response, steer, emit)
         }
         _ => run_turn(turn, active, emit),
     };
@@ -861,6 +869,7 @@ mod tests {
             || true,
             |event| {
                 events.push(match event {
+                    Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
@@ -954,6 +963,7 @@ mod tests {
             || true,
             |event| {
                 events.push(match event {
+                    Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
@@ -1079,7 +1089,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_) | Event::AssistantOutput { .. } => {}
+                            Event::Item(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
                         }
                         Ok(())
                     },
@@ -1107,7 +1117,7 @@ mod tests {
         turn.prompt = "fixture large Codex output".into();
         let pool = CodexPool::default();
         let mut large_items = 0;
-        let completed = run(&turn, (&pool, "codex"), || true, |event| {
+        let completed = run(&turn, (&pool, "codex"), || true, |_| Ok(None), || Ok(None), |event| {
             if let Event::Item(item) = event {
                 assert_eq!(item["aggregated_output"].as_str().unwrap().len(), 2 * 1024 * 1024);
                 large_items += 1;
@@ -1118,7 +1128,7 @@ mod tests {
         assert_eq!(completed.text, "Codex response");
         turn.prompt = "fixture malformed".into();
         assert_eq!(
-            run(&turn, (&pool, "codex"), || true, |_| Ok(())).err().as_deref(),
+            run(&turn, (&pool, "codex"), || true, |_| Ok(None), || Ok(None), |_| Ok(())).err().as_deref(),
             Some(CODEX_JSON_ERROR)
         );
         let fixture_mode = dir.path().join("codex-app-server-fixture");

@@ -30,6 +30,19 @@ NodeFS.writeFileSync(
         println!("codex-cli 0.159.0");
         return;
     }
+    if args.windows(3).any(|args| args == ["mcp", "list", "--json"]) {
+        println!("[]");
+        return;
+    }
+    if args.first().map(String::as_str) == Some("exec") {
+        let output = args.iter().position(|arg| arg == "--output-last-message").unwrap();
+        assert!(args.iter().any(|arg| arg == "--ephemeral"));
+        assert!(args.iter().any(|arg| arg == "read-only"));
+        let prompt = std::io::read_to_string(std::io::stdin()).unwrap();
+        assert!(prompt.contains("parity title"));
+        std::fs::write(&args[output + 1], r#"{"title":"Generated fixture title"}"#).unwrap();
+        return;
+    }
     if args.first().map(String::as_str) != Some("app-server") {
         eprintln!("fixture requires codex app-server");
         std::process::exit(42);
@@ -200,7 +213,7 @@ try {
 
   const pair = NodeChildProcess.execFileSync(
     executable,
-    [...prefix, "pair", "--scope", "orchestration:operate"],
+    [...prefix, "pair", "--scope", "orchestration:operate", "--scope", "orchestration:read"],
     {
       env,
       cwd,
@@ -311,6 +324,173 @@ try {
     NodeFS.readFileSync(new URL("./fixtures/codex_turn_oracle.json", import.meta.url)),
   );
   NodeAssert.default.deepEqual(outcome, expected);
+  const controlTicket = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { cookie },
+  }).then((response) => response.json());
+  const control = new WebSocket(
+    `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(controlTicket.ticket)}`,
+  );
+  try {
+    await NodeEvents.once(control, "open", { signal: AbortSignal.timeout(5000) });
+    const dispatch = async (payload, tag = "orchestration.dispatchCommand") => {
+      const reply = NodeEvents.once(control, "message", { signal: AbortSignal.timeout(10_000) });
+      control.send(JSON.stringify({
+        _tag: "Request",
+        id: payload.commandId,
+        tag,
+        headers: [],
+        payload: { threadId: fresh.threadId, ...payload },
+      }));
+      const [event] = await reply;
+      NodeAssert.default.equal(JSON.parse(event.data).exit._tag, "Success", event.data);
+    };
+    const pending = (run, kind) => db.prepare(
+      `SELECT q.runtime_request_id FROM orchestration_v2_projection_runtime_requests q
+        JOIN orchestration_v2_projection_nodes n USING(node_id)
+        WHERE n.run_id=? AND q.status='pending' AND q.kind=?`,
+    ).get(run, kind)?.runtime_request_id;
+    for (const decision of ["accept", "decline"]) {
+      const approval = cli("thread", "send", fresh.threadId, `parity ${decision}`);
+      await dispatch({
+        type: "runtime-request.respond",
+        commandId: `fixture-${decision}`,
+        requestId: await waitFor(() => pending(approval.runId, "file-change"), "Approval was not projected"),
+        decision,
+      });
+      await waitFor(() => status(approval.runId) === "completed", "Approval reply did not settle");
+      NodeAssert.default.ok(requests().some((call) => call.decision === decision));
+    }
+    const permission = cli("thread", "send", fresh.threadId, "parity permission");
+    await dispatch({
+      type: "runtime-request.respond",
+      commandId: "fixture-permission",
+      requestId: await waitFor(() => pending(permission.runId, "command"), "Permission request was not projected"),
+      decision: "decline",
+    });
+    await waitFor(() => status(permission.runId) === "completed", "Permission reply did not settle");
+    NodeAssert.default.deepEqual(
+      requests().find((call) => call.permissions !== undefined)?.permissions,
+      {},
+    );
+    for (const answer of ["yes", null]) {
+      const question = cli("thread", "send", fresh.threadId, `parity input ${answer}`);
+      const requestId = await waitFor(() => pending(question.runId, "user_input"), "Question was not projected");
+      const request = db.prepare(
+        "SELECT node_id FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
+      ).get(requestId);
+      const item = JSON.parse(db.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE node_id=?",
+      ).get(request.node_id).payload_json);
+      await dispatch(answer === null ? {
+        type: "runtime-request.respond",
+        decision: "cancel",
+        commandId: "fixture-input-dismiss",
+        requestId,
+      } : {
+        type: "runtime-request.respond",
+        commandId: "fixture-input-answer",
+        requestId,
+        answers: { [item.questions[0].id]: [answer] },
+      });
+      await waitFor(() => status(question.runId) === "completed", "Question did not settle");
+      NodeAssert.default.ok(requests().some((call) => JSON.stringify(call.answers) ===
+        JSON.stringify(answer === null ? {} : { choice: { answers: [answer] } })));
+    }
+    const steered = cli("thread", "send", fresh.threadId, "parity steer target");
+    await waitFor(() => db.prepare(
+      "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+    ).get(steered.runId), "Steer target was not projected");
+    await dispatch({
+      type: "message.dispatch",
+      commandId: "fixture-steer",
+      messageId: "fixture-steer-message",
+      createdBy: "user",
+      creationSource: "web",
+      text: "parity steering input",
+      attachments: [],
+      dispatchMode: { type: "steer_active", targetRunId: steered.runId },
+    });
+    await waitFor(
+      () => requests().find(({ method }) => method === "turn/steer"),
+      "Steering did not reach the in-flight Codex turn",
+    );
+    await waitFor(() => status(steered.runId) === "completed", "Steered run did not settle");
+    NodeAssert.default.equal(db.prepare(
+      "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
+    ).get("fixture-steer-message").run_id, steered.runId);
+    const stopped = cli("thread", "send", fresh.threadId, "parity cancel");
+    await waitFor(() => requests().filter(({ prompt }) => prompt === "parity cancel").length === 2);
+    await waitFor(() => db.prepare(
+      "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+    ).get(stopped.runId), "Active attempt was not projected");
+    await dispatch({
+      type: "message.dispatch",
+      commandId: "fixture-restart",
+      messageId: "fixture-restart-message",
+      createdBy: "user",
+      creationSource: "web",
+      text: "parity replacement",
+      attachments: [],
+      deliveryIntent: "restart",
+      dispatchMode: { type: "start_immediately" },
+    });
+    await waitFor(
+      () => requests().filter(({ method }) => method === "turn/interrupt").length === 2,
+      "Restart did not interrupt the active turn",
+    );
+    await waitFor(
+      () => requests().find(({ prompt }) => prompt === "parity replacement")?.threadId === interrupt.threadId,
+      "Restart did not send the replacement in the existing Codex session",
+    );
+    await waitFor(() => status(stopped.runId) === "completed", "Replacement did not complete the original run");
+    NodeAssert.default.equal(db.prepare(
+      "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
+    ).get("fixture-restart-message").run_id, stopped.runId);
+    NodeAssert.default.deepEqual(db.prepare(
+      "SELECT status FROM orchestration_v2_projection_run_attempts WHERE run_id=? ORDER BY attempt_ordinal",
+    ).all(stopped.runId).map(({ status }) => status), ["superseded", "completed"]);
+    const waiting = cli("thread", "send", fresh.threadId, "parity input stop");
+    const waitingRequest = await waitFor(
+      () => pending(waiting.runId, "user_input"),
+      "Input request was not projected before stopping",
+    );
+    await dispatch({
+      type: "run.interrupt",
+      commandId: "fixture-interrupt-pending-input",
+      runId: waiting.runId,
+    });
+    await waitFor(() => db.prepare(
+      "SELECT status FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
+    ).get(waitingRequest).status === "cancelled", "Stopping did not cancel the outstanding input");
+    const titleThread = "fixture-auto-title";
+    const projectId = db.prepare("SELECT project_id FROM projection_projects").get().project_id;
+    await dispatch({
+      commandId: "fixture-title-launch",
+      threadId: titleThread,
+      projectId,
+      title: "Title seed",
+      generateTitle: true,
+      modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+      initialMessage: { text: "parity title", attachments: [] },
+    }, "orchestration.launchThread");
+    const titleState = db.prepare(
+      `SELECT t.title, r.status, json_extract(t.payload_json, '$.titleRegeneration') AS pending,
+        json_extract(t.payload_json, '$.lastTitleRegeneration') AS outcome
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_runs r USING(thread_id) WHERE t.thread_id=?`,
+    );
+    const titled = await waitFor(() => {
+      observation = titleState.get(titleThread);
+      return observation?.outcome && observation;
+    }, "Automatic title generation did not settle");
+    NodeAssert.default.equal(titled.title, "Generated fixture title", titled.outcome);
+  } finally {
+    control.close();
+  }
   console.log(JSON.stringify(outcome, null, 2));
 } finally {
   NodeFS.writeFileSync(startTool, "");

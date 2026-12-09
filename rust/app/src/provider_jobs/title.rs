@@ -1,0 +1,271 @@
+use super::*;
+use std::{
+    io::Read,
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+pub(super) fn begin(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<()> {
+    let raw: String = tx.query_row(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.titleRegeneration',json_object('requestId',?2,'startedAt',?3))
+         WHERE thread_id=?1 RETURNING payload_json",
+        params![tid, rid, at], |row| row.get(0),
+    )?;
+    projection::event(
+        tx,
+        tid,
+        None,
+        "thread.metadata-updated",
+        &serde_json::from_str(&raw)?,
+        at,
+    )
+}
+
+pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result<()> {
+    let mut db = open(dir)?;
+    let row: Option<(String, String, String, String, String)> = db.query_row(
+        "SELECT t.title,p.project_id,p.title,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
+                m.payload_json
+         FROM orchestration_v2_projection_threads t
+         JOIN projection_projects p ON p.project_id=t.project_id
+         JOIN orchestration_v2_projection_runs r ON r.thread_id=t.thread_id
+         JOIN orchestration_v2_projection_messages m ON m.message_id=(
+             SELECT message_id FROM orchestration_v2_projection_messages
+             WHERE run_id=r.run_id AND role='user' ORDER BY created_at,rowid LIMIT 1
+         )
+         WHERE t.thread_id=?1 AND r.run_id=?2
+           AND json_extract(t.payload_json,'$.titleRegeneration.requestId')=?2
+           AND r.status IN ('completed','failed','interrupted')
+           AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL",
+        params![tid, rid], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+    ).optional()?;
+    let Some((seed, project, project_title, cwd, raw)) = row else {
+        return Ok(());
+    };
+    let generated = generate(
+        dir,
+        tid,
+        &project,
+        &project_title,
+        Path::new(&cwd),
+        &serde_json::from_str(&raw)?,
+        stop,
+    );
+    let at = now();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (new_title, outcome) = match generated {
+        Ok(title) if title != "New thread" && title != seed => (
+            title,
+            json!({"requestId":rid,"status":"renamed","completedAt":at}),
+        ),
+        Ok(_) => (
+            seed.clone(),
+            json!({"requestId":rid,"status":"unchanged","completedAt":at}),
+        ),
+        Err(error) => (
+            seed.clone(),
+            json!({"requestId":rid,"status":"failed","completedAt":at,"message":error.to_string()}),
+        ),
+    };
+    let raw: Option<String> = tx.query_row(
+        "UPDATE orchestration_v2_projection_threads SET title=?3,updated_at=?4,
+           payload_json=json_set(payload_json,'$.title',?3,'$.updatedAt',?4,'$.titleRegeneration',NULL,'$.lastTitleRegeneration',json(?5))
+         WHERE thread_id=?1 AND json_extract(payload_json,'$.titleRegeneration.requestId')=?2 AND title=?6
+           AND archived_at IS NULL AND deleted_at IS NULL RETURNING payload_json",
+        params![tid, rid, new_title, at, outcome.to_string(), seed], |row| row.get(0),
+    ).optional()?;
+    if let Some(raw) = raw {
+        projection::event(
+            &tx,
+            tid,
+            None,
+            "thread.metadata-updated",
+            &serde_json::from_str(&raw)?,
+            &at,
+        )?;
+        tx.commit()?;
+        publish_projection(tid);
+    }
+    Ok(())
+}
+
+fn generate(
+    dir: &Path,
+    tid: &str,
+    project: &str,
+    project_title: &str,
+    cwd: &Path,
+    message: &Value,
+    stop: &AtomicBool,
+) -> Result<String> {
+    if crate::policy_cli::installed_policy()?.is_some() {
+        return Err("Managed title generation is unavailable".into());
+    }
+    let config = settings(dir)?;
+    let overrides = &config["projectSettingsOverrides"][project];
+    let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
+    let selection = overrides
+        .get("textGenerationModelSelection")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            config
+                .get("textGenerationModelSelection")
+                .filter(|value| !value.is_null())
+        })
+        .unwrap_or(&defaults["textGenerationModelSelection"]);
+    let instance = selection["instanceId"]
+        .as_str()
+        .ok_or("Missing title provider")?;
+    let (provider, executable) = driver(&config, instance)?;
+    if provider != Provider::Codex {
+        return Err(
+            "The configured title provider is unavailable for Rust title generation".into(),
+        );
+    }
+    let model = selection["model"]
+        .as_str()
+        .filter(|model| provider_run::valid_model(model))
+        .ok_or("Invalid title model")?;
+    let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
+    let instructions = overrides["threadTitleInstructions"]
+        .as_str()
+        .or_else(|| config["threadTitleInstructions"].as_str())
+        .unwrap_or("");
+    let attachments = message["attachments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let text = message["text"].as_str().unwrap_or("").to_owned();
+    let (text, images) = provider_inputs(dir, tid, text, attachments, None)?;
+    let text = &text[..text.floor_char_boundary(text.len().min(32 * 1024))];
+    let prompt = format!(
+        "Generate a short thread title describing the subject and outcome of the request. Return a compact phrase. Avoid repeating the project name, claiming completion, or copying the opening sentence.
+
+Project: {project_title}
+Title instructions: {instructions}
+
+User request:
+{text}"
+    );
+    let temp = tempfile::tempdir()?;
+    let schema = temp.path().join("schema.json");
+    let input = temp.path().join("prompt");
+    let output = temp.path().join("title.json");
+    let listed = temp.path().join("mcp.json");
+    fs::write(
+        &schema,
+        r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#,
+    )?;
+    fs::write(&input, prompt)?;
+    let binary = provider_run::binary(&executable)?;
+    let command = || {
+        let mut command = Command::new(&binary);
+        command
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for key in crate::serve::preview::RELAY_ENV {
+            command.env_remove(key);
+        }
+        command.env_remove(crate::serve::preview::TOKEN_ENV);
+        command
+    };
+    const DISABLE_EXTENSIONS: &[&str] = &[
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.connectors=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        "features.codex_hooks=false",
+    ];
+    // Fail closed when installed MCP servers cannot be enumerated.
+    wait(
+        command()
+            .args(DISABLE_EXTENSIONS)
+            .args(["mcp", "list", "--json"])
+            .stdout(fs::File::create(&listed)?),
+        stop,
+        Duration::from_secs(10),
+    )?;
+    let names: Vec<Value> = serde_json::from_str(&read(&listed)?)?;
+    let overrides: Vec<_> = names
+        .iter()
+        .map(|server| {
+            let name = server["name"]
+                .as_str()
+                .ok_or("Invalid Codex MCP server name")?;
+            Ok(format!(
+                "{}={{enabled=false}}",
+                serde_json::to_string(name)?
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let mut exec = command();
+    exec.arg("exec")
+        .args(DISABLE_EXTENSIONS)
+        .args(["-c", &format!("mcp_servers={{{}}}", overrides.join(","))])
+        .args([
+            "-c",
+            r#"approval_policy="never""#,
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--model",
+            model,
+            "-c",
+            &format!(r#"model_reasoning_effort="{effort}""#),
+        ])
+        .arg("--output-schema")
+        .arg(schema)
+        .arg("--output-last-message")
+        .arg(&output);
+    for image in images {
+        exec.arg("--image").arg(image);
+    }
+    wait(
+        exec.arg("-").stdin(fs::File::open(input)?),
+        stop,
+        Duration::from_secs(60),
+    )?;
+    let payload: Value = serde_json::from_str(&read(&output)?)?;
+    payload["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|title| {
+            !title.is_empty()
+                && title.chars().count() <= 120
+                && !title.chars().any(char::is_control)
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| "Codex returned an invalid thread title".into())
+}
+
+fn read(path: &Path) -> Result<String> {
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(64 * 1024)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn wait(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<()> {
+    let mut process = provider_run::Tree::new(command)?;
+    let deadline = Instant::now() + timeout;
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+        if let Some(status) = process.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("Codex title command failed".into())
+            };
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err("Codex title generation was stopped or timed out".into())
+}

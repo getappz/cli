@@ -501,13 +501,29 @@ try {
         defaultModelSelection: { instanceId: "codex", model: "gpt-5.4" },
         providerInstances: {
           codex: { driver: "codex", config: { binaryPath: NodePath.join(base, "missing-codex") } },
+          ...(terminal
+            ? {
+                "fixture-provider": {
+                  driver: "codex",
+                  config: {
+                    binaryPath: NodePath.join(base, "missing-codex"),
+                    homePath: NodePath.join(base, "codex-home"),
+                    shadowHomePath: NodePath.join(base, "codex-shadow"),
+                  },
+                  environment: [
+                    { name: "T3_PARITY_TERMINAL_MARKER", value: "from-provider", sensitive: false },
+                    { name: "GROK_HOME", value: "~/fixture-grok", sensitive: false },
+                  ],
+                },
+              }
+            : {}),
         },
       }),
     );
   }
   await start();
   if (terminal) {
-    output.push(...(await terminalLifecycleCases({ rpc, success, workspace })));
+    output.push(...(await terminalLifecycleCases({ base, rpc, success, workspace })));
   } else if (desktop) {
     output.push(...(await desktopDiscoveryCases(rpc, env.T3CODE_PORT_DISCOVERY === "0")));
   } else if (mcpIsolation) {

@@ -29,7 +29,7 @@ mod lean_ctx;
 mod merge_back;
 mod projection;
 mod provider_turn;
-mod settlement;
+pub(crate) mod settlement;
 mod visit;
 mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
@@ -339,7 +339,7 @@ pub(crate) fn dispatch_browser_command(
         return select_model(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
-        return settlement::dispatch(dir, input, authorized);
+        return settlement::dispatch(dir, input, authorized, |_| {});
     }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);

@@ -359,7 +359,7 @@ impl Authority {
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),
-            terminals: super::terminal::Manager::default(),
+            terminals: super::terminal::Manager::new(dir),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {

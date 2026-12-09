@@ -182,9 +182,14 @@ fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payl
     else {
         return exit(id, None);
     };
-    let dispatched = crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, || {
-        authority.has_scope(session, OPERATE_SCOPE)
-    });
+    let authorized = || authority.has_scope(session, OPERATE_SCOPE);
+    let dispatched = if matches!(command_type, "thread.settle" | "thread.unsettle") {
+        crate::provider_jobs::settlement::dispatch(authority.dir(), payload, authorized, |thread| {
+            authority.terminals.close_on_settle(thread);
+        })
+    } else {
+        crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
+    };
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }

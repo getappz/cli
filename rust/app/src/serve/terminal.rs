@@ -1,8 +1,11 @@
+mod history;
+mod provider_environment;
+
 use super::diagnostics::process::scan_process_tree;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -96,6 +99,8 @@ fn stamp() -> String {
 #[derive(Default)]
 struct Buffer {
     history: String,
+    history_dirty: bool,
+    closed: bool,
     sequence: u64,
     events: VecDeque<(u64, Value)>,
 }
@@ -111,6 +116,10 @@ impl Buffer {
     }
 
     fn output(&mut self, key: &Key, data: &str) {
+        if self.closed {
+            return;
+        }
+        self.history_dirty = true;
         self.history.push_str(data);
         let start = self
             .history
@@ -166,6 +175,7 @@ struct Session {
     cwd: String,
     worktree: Option<String>,
     env: BTreeMap<String, String>,
+    stop_on_settle: bool,
     size: PtySize,
     process: Option<Process>,
     buffer: Arc<Mutex<Buffer>>,
@@ -292,25 +302,26 @@ fn unix_signal(name: &str) -> Option<i32> {
 #[derive(Default)]
 struct State {
     sessions: Sessions,
+    closed: BTreeSet<Key>,
     stopped: bool,
     last_scan: Option<Instant>,
 }
 
 pub(super) struct Manager {
     pub(super) id: String,
+    dir: PathBuf,
     state: Mutex<State>,
 }
 
-impl Default for Manager {
-    fn default() -> Self {
+impl Manager {
+    pub(super) fn new(dir: &Path) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            dir: dir.to_owned(),
             state: Mutex::default(),
         }
     }
-}
 
-impl Manager {
     pub(super) async fn reap(authority: Option<&Arc<super::auth::Authority>>) {
         let Some(authority) = authority else {
             std::future::pending::<()>().await;
@@ -325,6 +336,11 @@ impl Manager {
                 let mut state = authority.terminals.state.lock().unwrap();
                 for (key, session) in &mut state.sessions {
                     session.refresh(key);
+                    history::flush(
+                        &authority.terminals.dir,
+                        key,
+                        &mut session.buffer.lock().unwrap(),
+                    );
                 }
             })
             .await
@@ -336,12 +352,11 @@ impl Manager {
     }
 
     pub(super) fn shutdown(&self) {
-        let sessions = {
-            let mut state = self.state.lock().unwrap();
-            state.stopped = true;
-            std::mem::take(&mut state.sessions)
-        };
-        drop(sessions);
+        let mut state = self.state.lock().unwrap();
+        state.stopped = true;
+        for (key, mut session) in std::mem::take(&mut state.sessions) {
+            self.close_session(&key, &mut session, false);
+        }
     }
 
     fn inspect(state: &mut State) {
@@ -354,7 +369,6 @@ impl Manager {
         {
             return;
         }
-        state.last_scan = Some(Instant::now());
         if !state
             .sessions
             .values()
@@ -365,6 +379,7 @@ impl Manager {
         let Ok(tree) = scan_process_tree(std::process::id()) else {
             return;
         };
+        state.last_scan = Some(Instant::now());
         let parents: BTreeMap<_, _> = tree
             .processes
             .iter()
@@ -429,19 +444,62 @@ impl Manager {
             .collect()
     }
 
+    fn close_session(&self, key: &Key, session: &mut Session, delete_history: bool) {
+        session.process.take();
+        let mut buffer = session.buffer.lock().unwrap();
+        buffer.closed = true;
+        if !delete_history {
+            history::flush(&self.dir, key, &mut buffer);
+        }
+        buffer.add(key.event("closed"));
+    }
+
+    pub(super) fn close_on_settle(&self, thread: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.last_scan = None;
+        Self::inspect(&mut state);
+        let scan_succeeded = state.last_scan.is_some();
+        let State {
+            sessions, closed, ..
+        } = &mut *state;
+        sessions.retain(|key, session| {
+            if key.0 == thread
+                && (session.stop_on_settle
+                    || (scan_succeeded && session.process.is_some() && session.children.is_empty()))
+            {
+                self.close_session(key, session, false);
+                closed.insert(key.clone());
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn rpc(&self, method: &str, input: &Value) -> Result<Value, Value> {
         if method == "terminal.close" {
             let thread = text(&input["threadId"]).ok_or_else(invalid)?;
             let terminal = optional(input, "terminalId", terminal_id).ok_or_else(invalid)?;
-            optional(input, "deleteHistory", Value::as_bool).ok_or_else(invalid)?;
+            let delete_history = optional(input, "deleteHistory", Value::as_bool)
+                .ok_or_else(invalid)?
+                .unwrap_or(false);
             let mut state = self.state.lock().unwrap();
-            state.sessions.retain(|key, session| {
+            let State {
+                sessions, closed, ..
+            } = &mut *state;
+            if let Some(id) = terminal {
+                closed.insert(Key(thread.into(), id.into()));
+            }
+            sessions.retain(|key, session| {
                 if key.0 != thread || terminal.is_some_and(|id| key.1 != id) {
                     return true;
                 }
-                session.buffer.lock().unwrap().add(key.event("closed"));
+                self.close_session(key, session, delete_history);
+                closed.insert(key.clone());
                 false
             });
+            if delete_history {
+                history::delete(&self.dir, thread, terminal);
+            }
             return Ok(Value::Null);
         }
         let key = Key::parse(input).ok_or_else(invalid)?;
@@ -473,6 +531,8 @@ impl Manager {
         if method == "terminal.clear" {
             let mut buffer = session.buffer.lock().unwrap();
             buffer.history.clear();
+            buffer.history_dirty = true;
+            history::flush(&self.dir, &key, &mut buffer);
             buffer.add(key.event("cleared"));
             return Ok(Value::Null);
         }
@@ -529,14 +589,12 @@ impl Manager {
         .ok_or_else(invalid)?;
         let cols = optional(input, "cols", |value| dimension(value, 1000)).ok_or_else(invalid)?;
         let rows = optional(input, "rows", |value| dimension(value, 500)).ok_or_else(invalid)?;
-        let env = optional(input, "env", env)
+        let mut env = optional(input, "env", env)
             .ok_or_else(invalid)?
             .unwrap_or_default();
-        optional(input, "stopOnSettle", Value::as_bool).ok_or_else(invalid)?;
+        let stop_on_settle = optional(input, "stopOnSettle", Value::as_bool).ok_or_else(invalid)?;
         if let Some(instance) = optional(input, "providerInstanceId", text).ok_or_else(invalid)? {
-            return Err(
-                json!({"_tag":"TerminalProviderInstanceNotFoundError","providerInstanceId":instance}),
-            );
+            provider_environment::resolve(&self.dir, instance, &mut env)?;
         }
         let path = Path::new(cwd);
         match path.metadata() {
@@ -555,9 +613,17 @@ impl Manager {
             return Err(invalid());
         }
         if state.sessions.len() >= MAX_SESSIONS && !state.sessions.contains_key(key) {
-            state.sessions.retain(|key, session| {
+            let State {
+                sessions, closed, ..
+            } = state;
+            sessions.retain(|key, session| {
                 session.refresh(key);
-                session.process.is_some()
+                if session.process.is_some() {
+                    return true;
+                }
+                self.close_session(key, session, false);
+                closed.insert(key.clone());
+                false
             });
             if state.sessions.len() >= MAX_SESSIONS {
                 return Err(invalid());
@@ -580,7 +646,11 @@ impl Manager {
                 .and_then(|session| session.worktree.clone())
         });
         let mut sequence = 0;
+        let mut reset_history = false;
+        let mut stop_on_settle = stop_on_settle;
         if let Some(session) = existing {
+            session.stop_on_settle = stop_on_settle.unwrap_or(session.stop_on_settle);
+            stop_on_settle = Some(session.stop_on_settle);
             session.refresh(key);
             if session.process.is_some()
                 && session.cwd == cwd
@@ -590,17 +660,27 @@ impl Manager {
                 return session.resize(key, size);
             }
             session.process.take();
-            sequence = session.buffer.lock().unwrap().sequence + 1;
+            let mut buffer = session.buffer.lock().unwrap();
+            buffer.closed = true;
+            sequence = buffer.sequence + 1;
+            reset_history = true;
         }
 
         let mut session = Session {
             cwd: cwd.to_owned(),
             worktree,
             env,
+            stop_on_settle: stop_on_settle.unwrap_or(false),
             size,
             process: None,
             buffer: Arc::new(Mutex::new(Buffer {
                 sequence,
+                history: if reset_history {
+                    String::new()
+                } else {
+                    history::read(&self.dir, key)?
+                },
+                history_dirty: reset_history,
                 ..Buffer::default()
             })),
             updated: stamp(),
@@ -610,11 +690,13 @@ impl Manager {
             children: Vec::new(),
             child_name: None,
         };
+        history::flush(&self.dir, key, &mut session.buffer.lock().unwrap());
         match spawn(key, &session) {
             Ok(process) => session.process = Some(process),
             Err(error) => session.error = Some(error),
         }
         state.last_scan = None;
+        state.closed.remove(key);
         state.sessions.insert(key.clone(), session);
         Ok(())
     }
@@ -635,14 +717,30 @@ impl Manager {
                 .ok_or_else(invalid)?
                 .unwrap_or(false);
             let cwd = optional(input, "cwd", text).ok_or_else(invalid)?;
+            let stop_on_settle =
+                optional(input, "stopOnSettle", Value::as_bool).ok_or_else(invalid)?;
+            optional(input, "providerInstanceId", text).ok_or_else(invalid)?;
+            optional(input, "env", env).ok_or_else(invalid)?;
             let cols =
                 optional(input, "cols", |value| dimension(value, 1000)).ok_or_else(invalid)?;
             let rows =
                 optional(input, "rows", |value| dimension(value, 500)).ok_or_else(invalid)?;
+            if resume && state.closed.contains(&key) {
+                return Ok(Output {
+                    initial: Some(key.event("closed")),
+                    key,
+                    buffer: Arc::default(),
+                    sequence: 0,
+                    max_history,
+                });
+            }
             let should_open = if let Some(session) = state.sessions.get_mut(&key) {
                 session.refresh(&key);
                 let should_open = !resume && restart && cwd.is_some() && session.process.is_none();
                 if !should_open {
+                    if !resume && let Some(value) = stop_on_settle {
+                        session.stop_on_settle = value;
+                    }
                     session.resize(
                         &key,
                         PtySize {

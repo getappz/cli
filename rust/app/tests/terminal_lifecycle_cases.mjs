@@ -3,7 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 
-export async function terminalLifecycleCases({ rpc, success, workspace }) {
+export async function terminalLifecycleCases({ base, rpc, success, workspace }) {
   await success("server.reportClientActivity", {
     clientId: "terminal-parity",
     clientKind: "desktop-renderer",
@@ -16,6 +16,23 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
     observedAt: new Date().toISOString(),
   });
   const ids = { threadId: "terminal-parity-thread", terminalId: "term-1" };
+  await success("projects.mutate", {
+    type: "project.create",
+    commandId: "terminal-parity-project",
+    projectId: "terminal-parity-project",
+    title: "Terminal parity",
+    workspaceRoot: workspace,
+  });
+  await success("orchestration.launchThread", {
+    commandId: "terminal-parity-launch",
+    projectId: "terminal-parity-project",
+    threadId: ids.threadId,
+    title: "Terminal parity",
+    modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workspaceStrategy: { type: "root" },
+  });
   const script = NodePath.join(workspace, "listener.cjs");
   const ready = NodePath.join(workspace, "listener.json");
   const shell = NodePath.join(workspace, "fixture-shell.cjs");
@@ -36,6 +53,7 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
       input += data.toString();
       if (!input.includes("fixture-start")) return;
       input = "";
+      console.log("fixture-history-marker");
       const env = { ...process.env };
       delete env.NODE_OPTIONS;
       child.spawn(process.execPath, [${JSON.stringify(launcher)}], { stdio: "ignore", env }).unref();
@@ -51,7 +69,8 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
     server.listen(0, "127.0.0.1", () =>
       require("node:fs").writeFileSync(${JSON.stringify(ready)}, JSON.stringify({
         port: server.address().port, pid: process.pid, cwd: process.cwd(),
-        marker: process.env.T3_PARITY_TERMINAL_MARKER
+        marker: process.env.T3_PARITY_TERMINAL_MARKER,
+        codexHome: process.env.CODEX_HOME, grokHome: process.env.GROK_HOME
       }))
     );
     setTimeout(() => server.close(), 60_000).unref();`,
@@ -65,17 +84,28 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
       await NodeTimersPromises.setTimeout(100);
     }
   };
-  const open = () =>
-    success("terminal.open", {
-      ...ids,
-      cwd: workspace,
-      cols: 90,
-      rows: 24,
-      env: {
-        NODE_OPTIONS: `--require "${shell.split(NodePath.sep).join("/")}"`,
-        T3_PARITY_TERMINAL_MARKER: "disposable",
-      },
+  const waitForExit = (pid) =>
+    until(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (error) {
+        if (error.code === "ESRCH") return true;
+        throw error;
+      }
     });
+  const launch = {
+    ...ids,
+    cwd: workspace,
+    providerInstanceId: "fixture-provider",
+    cols: 90,
+    rows: 24,
+    env: {
+      NODE_OPTIONS: `--require "${shell.split(NodePath.sep).join("/")}"`,
+      T3_PARITY_TERMINAL_MARKER: "disposable",
+    },
+  };
+  const open = (changes = {}) => success("terminal.open", { ...launch, ...changes });
   async function watchMetadata(predicate) {
     const ready = Promise.withResolvers();
     const change = rpc("subscribeTerminalMetadata", {}, (event) => {
@@ -144,7 +174,14 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
     });
     NodeAssert.notEqual(listener.pid, first.pid);
     NodeAssert.equal(listener.cwd, workspace);
-    NodeAssert.equal(listener.marker, "disposable");
+    NodeAssert.equal(listener.marker, "from-provider");
+    NodeAssert.equal(listener.codexHome, NodePath.join(base, "codex-shadow"));
+    NodeAssert.equal(listener.grokHome, NodePath.join(base, "fixture-grok"));
+    const unknown = await rpc("terminal.open", {
+      ...launch,
+      providerInstanceId: "missing-instance",
+    });
+    NodeAssert.match(JSON.stringify(unknown), /TerminalProviderInstanceNotFoundError/);
     const url = `http://127.0.0.1:${listener.port}/`;
     const discovered = await rpc("subscribeDiscoveredLocalServers", {}, (snapshot) =>
       snapshot.servers.some(({ pid, terminal }) => pid === listener.pid && terminal),
@@ -158,8 +195,63 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
     NodeAssert.equal(liveResponse.status, 200);
     await liveResponse.body.cancel();
 
+    NodeAssert.equal(
+      (await rpc("terminal.attach", { ...launch, stopOnSettle: true }, true)).snapshot.pid,
+      first.pid,
+    );
+    NodeAssert.equal((await open({ stopOnSettle: false })).pid, first.pid);
+    NodeAssert.equal(
+      (await rpc("terminal.attach", { ...launch, stopOnSettle: true, resume: true }, true)).snapshot
+        .pid,
+      first.pid,
+    );
+    const settle = (commandId) =>
+      success("orchestration.dispatchCommand", {
+        type: "thread.settle",
+        commandId,
+        threadId: ids.threadId,
+      });
+    const managedId = "managed-terminal";
+    const managed = await rpc(
+      "terminal.attach",
+      {
+        ...launch,
+        terminalId: managedId,
+        stopOnSettle: true,
+      },
+      true,
+    );
+    NodeAssert.equal(managed.snapshot.status, "running");
+    const settled = await watchMetadata(
+      (event) => event.type === "remove" && event.terminalId === managedId,
+    );
+    await settle("terminal-parity-settle");
+    await settled.change;
+    const resumedClosed = await rpc(
+      "terminal.attach",
+      {
+        ...launch,
+        terminalId: managedId,
+        stopOnSettle: true,
+        resume: true,
+      },
+      true,
+    );
+    NodeAssert.equal(resumedClosed.type, "closed");
+    NodeAssert.equal((await rpc("terminal.observe", ids, true)).snapshot.pid, first.pid);
+    await success("orchestration.dispatchCommand", {
+      type: "thread.unsettle",
+      commandId: "terminal-parity-unsettle",
+      threadId: ids.threadId,
+      reason: "user",
+    });
+    NodeAssert.equal(
+      (await rpc("terminal.attach", { ...ids, stopOnSettle: true }, true)).snapshot.pid,
+      first.pid,
+    );
+
     const removed = await watchMetadata((event) => event.type === "remove");
-    await success("terminal.close", { ...ids, deleteHistory: true });
+    await settle("terminal-parity-settle-again");
     const { threadId, terminalId } = await removed.change;
     NodeAssert.deepEqual({ threadId, terminalId }, ids);
     const closed = await rpc("subscribeTerminalMetadata", {}, true);
@@ -170,8 +262,25 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
         () => true,
       ),
     );
+    const history = NodePath.join(
+      base,
+      "userdata",
+      "logs",
+      "terminals",
+      `terminal_${Buffer.from(ids.threadId).toString("base64url")}.log`,
+    );
+    NodeAssert.match(await NodeFSP.readFile(history, "utf8"), /fixture-history-marker/);
+    const reopened = await open();
+    NodeAssert.match(reopened.history, /fixture-history-marker/);
+    await success("terminal.close", { ...ids, deleteHistory: true });
+    await waitForExit(reopened.pid);
+    await NodeAssert.rejects(NodeFSP.access(history), { code: "ENOENT" });
+    const afterDelete = await open();
+    NodeAssert.doesNotMatch(afterDelete.history, /fixture-history-marker/);
+    await success("terminal.close", { ...ids, deleteHistory: true });
+    await waitForExit(afterDelete.pid);
   } finally {
-    await rpc("terminal.close", { ...ids, deleteHistory: true });
+    await rpc("terminal.close", { threadId: ids.threadId, deleteHistory: true });
   }
   return [
     "open-reuse",
@@ -182,5 +291,9 @@ export async function terminalLifecycleCases({ rpc, success, workspace }) {
     "observe",
     "descendant-owner",
     "dispose",
+    "provider-environment-selection",
+    "unknown-provider-error",
+    "settle-and-resumed-opt-out",
+    "retained-and-deleted-history",
   ];
 }

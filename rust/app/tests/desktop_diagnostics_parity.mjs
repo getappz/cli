@@ -11,9 +11,9 @@ import * as NodeURL from "node:url";
 
 const [mode, executable] = process.argv.slice(2);
 const native = mode === "rust";
-const original = process.env.T3_DIAGNOSTICS_NODE_ENTRY ?? NodeURL.fileURLToPath(
-  new URL("../../../apps/server/src/bin.ts", import.meta.url),
-);
+const original =
+  process.env.T3_DIAGNOSTICS_NODE_ENTRY ??
+  NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-diagnostics-parity-"));
 const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
 await NodeEvents.once(reservation, "listening");
@@ -152,10 +152,13 @@ try {
   });
   const read = await success("projects.readFile", { cwd: repoDir, relativePath: "README.md" });
   const missing = await success("projects.readFile", {
-    cwd: repoDir, relativePath: "missing", allowMissing: true,
+    cwd: repoDir,
+    relativePath: "missing",
+    allowMissing: true,
   });
   const limits = await success("server.getProviderRuntimeModeLimits", {
-    instanceId: "codex", cwd: repoDir,
+    instanceId: "codex",
+    cwd: repoDir,
   });
   const activity = await rpc("server.reportClientActivity", {
     clientId: "maintenance-test",
@@ -169,9 +172,11 @@ try {
   NodeAssert.default.equal(activity._tag, "Success", JSON.stringify(activity));
 
   const discovery = await success("server.discoverSourceControl", {});
-  NodeAssert.default.ok(discovery.versionControlSystems.some(
-    (system) => system.kind === "git" && system.status === "available",
-  ));
+  NodeAssert.default.ok(
+    discovery.versionControlSystems.some(
+      (system) => system.kind === "git" && system.status === "available",
+    ),
+  );
   await success("projects.mutate", {
     type: "project.create",
     commandId: "diagnostics-project-create",
@@ -181,7 +186,10 @@ try {
   });
   const asset = await success("assets.createUrl", {
     resource: {
-      _tag: "draft-workspace-file", cwd: repoDir, path: "README.md", disposition: "attachment",
+      _tag: "draft-workspace-file",
+      cwd: repoDir,
+      path: "README.md",
+      disposition: "attachment",
     },
   });
   NodeAssert.default.match(asset.relativeUrl, /^\/api\/assets\//);
@@ -200,14 +208,21 @@ try {
   // Versions, signed URLs and account details depend on the host.
   const kinds = (rows) => rows.map((row) => row.kind).sort();
   const result = {
-    metadata, read, missing, limits, activity, contents,
+    metadata,
+    read,
+    missing,
+    limits,
+    activity,
+    contents,
     systems: kinds(discovery.versionControlSystems),
     providers: kinds(discovery.sourceControlProviders),
   };
-  console.log(JSON.stringify(result, (_, value) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
-  }));
+  console.log(
+    JSON.stringify(result, (_, value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
+    }),
+  );
 } finally {
   socket?.close();
   if (child && child.exitCode === null && child.signalCode === null) {

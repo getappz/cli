@@ -1257,6 +1257,52 @@ mod tests {
     }
 
     #[test]
+    fn open_code_password_follows_node_destination_rules() {
+        let original = "https://original.example/gateway";
+        let moved = "https://different.example/gateway";
+        let mask = json!("••••••");
+        let reference = json!({"provider":"work","reference":"op://vault/item/field"});
+        let replacement = json!({"provider":"work","reference":"op://vault/new/field"});
+        let stored = json!("stored-fixture");
+        let mut echoed_reference = reference.clone();
+        echoed_reference["label"] = json!("Work");
+        for (url, saved, incoming, expected) in [
+            ("HTTPS://ORIGINAL.example:443/gateway//", stored.clone(), mask.clone(), mask.clone()),
+            (moved, stored.clone(), mask.clone(), json!("")),
+            ("https://original.example:8443/gateway", stored.clone(), mask.clone(), json!("")),
+            ("https://original.example/other", stored.clone(), mask.clone(), json!("")),
+            (moved, reference.clone(), mask.clone(), json!("")),
+            (moved, reference.clone(), reference.clone(), json!("")),
+            (moved, reference.clone(), echoed_reference, json!("")),
+            (moved, reference.clone(), replacement.clone(), replacement),
+            (moved, stored, json!("new-fixture"), mask),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let save = |url, password| {
+                let payload = json!({"patch":{"providerInstances":{"open-code":{
+                    "driver":"opencode","config":{"serverUrl":url,"serverPassword":password},
+                }}}});
+                save_settings(dir.path(), &payload, || true).unwrap()
+            };
+            save(original, saved);
+            let output = save(url, incoming);
+            let config = &output["providerInstances"]["open-code"]["config"];
+            assert_eq!(config["serverPassword"], expected, "{url}");
+            if expected == "" {
+                let saved = effective_saved_settings(dir.path());
+                let config = saved["providerInstances"]["open-code"]["config"].clone();
+                let launched =
+                    provider_configuration::launch_config(dir.path(), "open-code", "opencode", config)
+                        .unwrap();
+                assert_eq!(launched["serverPassword"], "");
+                assert!(
+                    !dir.path().join("secrets").read_dir().is_ok_and(|mut files| files.next().is_some())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn provider_metadata_update_preserves_private_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");

@@ -230,11 +230,14 @@ fn public_option(driver: &str, key: &str, value: &Value) -> bool {
     }
 }
 
-fn open_code_destination(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .and_then(crate::provider_run::open_code_url)
-        .map(|url| url.as_str().trim_end_matches('/').to_owned())
+fn open_code_destination(value: Option<&Value>) -> Option<Value> {
+    let value = value?;
+    let Some(mut url) = value.as_str().and_then(|url| url::Url::parse(url).ok()) else {
+        return Some(value.clone());
+    };
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    Some(url.as_str().into())
 }
 
 fn private_option(driver: &str, key: &str) -> bool {
@@ -257,9 +260,10 @@ pub(super) fn write_config(
         next[key] = if driver == "opencode"
             && key == SERVER_PASSWORD
             && previous.is_some_and(|old| {
-                (value == MASK || (value.is_object() && old[key] == *value))
-                    && open_code_destination(&old["serverUrl"])
-                        != open_code_destination(&input["serverUrl"])
+                let kept = value == MASK
+                    || reference(value).is_some_and(|value| reference(&old[key]) == Some(value));
+                kept && open_code_destination(old.get("serverUrl"))
+                    != open_code_destination(input.get("serverUrl"))
             }) {
             stage(secrets, dir, &key_slot(id, driver, key), None);
             "".into()

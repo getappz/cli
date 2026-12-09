@@ -1,5 +1,5 @@
 use super::{
-    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
+    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, failure, json, missing_thread, read_denied, reply_frame,
     rpc_config, scheduled_tasks, shell, thread_detail, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
@@ -30,6 +30,8 @@ enum Kind {
 struct Subscription {
     kind: Kind,
     thread: Option<thread_detail::Selection>,
+    thread_encoding: thread_detail::Encoding,
+    thread_bodies: Option<thread_detail::BodyDeduper>,
     waiting_for_ack: bool,
     previous: Option<Arc<Value>>,
     dirty: bool,
@@ -109,6 +111,7 @@ impl Subscriptions {
                 thread = Some(thread_detail::Selection {
                     id: id.to_owned(),
                     bounded: input["payload"]["acceptBoundedSnapshot"] == true,
+                    deferred: input["payload"]["acceptDeferredWork"] == true,
                 });
                 Kind::Thread {
                     completion: input["payload"]["requestCompletionMarker"] == true,
@@ -118,11 +121,19 @@ impl Subscriptions {
             Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeVcsStatus" | "subscribeWorktreeSetup") => Kind::Idle,
             _ => Kind::Runs { changes },
         };
+        let thread_encoding = thread_detail::Encoding {
+            compact_turn_items: input["payload"]["acceptCompactTurnItems"] == true,
+            dedupe_bodies: input["payload"]["acceptDedupedBodies"] == true,
+            compact_ids: input["payload"]["acceptCompactIds"] == true,
+        };
         self.active.insert(
             id.clone(),
             Subscription {
                 kind,
                 dirty: thread.is_some(),
+                thread_bodies: (thread.is_some() && thread_encoding.dedupe_bodies)
+                    .then(thread_detail::BodyDeduper::default),
+                thread_encoding,
                 thread,
                 waiting_for_ack: false,
                 previous: None,
@@ -289,7 +300,7 @@ impl Subscriptions {
                 Kind::Shell { .. } => snapshot.is_err(),
                 Kind::ScheduledTasks => tasks.is_err(),
                 Kind::Thread { .. } => match &details {
-                    Ok(details) => details.get(*id).is_some_and(Option::is_none),
+                    Ok(details) => details.get(*id).is_some_and(|update| !matches!(update, Ok(Some(_)))),
                     Err(()) => true,
                 },
                 Kind::Config | Kind::Lifecycle | Kind::Idle => false,
@@ -299,6 +310,10 @@ impl Subscriptions {
             .collect();
         for id in failed {
             let reply = match self.active.remove(&id).and_then(|stream| stream.thread) {
+                Some(thread) if details.as_ref().ok().and_then(|details| details.get(&id)).is_some_and(Result::is_err) => {
+                    failure(&id, json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread.id,
+                        "message":format!("Failed while replaying orchestration V2 thread {}", thread.id)}))
+                }
                 Some(thread) => missing_thread(&id, &thread.id),
                 None => exit(&id, None),
             };
@@ -323,7 +338,7 @@ impl Subscriptions {
                 continue;
             }
             let (thread_snapshot, replay) =
-                details.remove(id).flatten().map_or((None, None), |update| {
+                details.remove(id).and_then(Result::ok).flatten().map_or((None, None), |update| {
                     (Some(update.snapshot), update.replay)
                 });
             let value = match stream.kind {
@@ -362,11 +377,12 @@ impl Subscriptions {
             let caught_up = initial
                 && matches!(stream.kind, Kind::Thread { after_sequence: Some(sequence), .. }
                     if value["snapshotSequence"].as_u64() == Some(sequence));
+            let replayed = replay.is_some();
             let mut items = match stream.kind {
                 Kind::Lifecycle => value.as_array().cloned().unwrap_or_default(),
                 _ => replay.unwrap_or_default(),
             };
-            if !caught_up && items.is_empty() && (!unchanged || probed || commands_changed) {
+            if !caught_up && !replayed && items.is_empty() && (!unchanged || probed || commands_changed) {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
                     (_, Kind::Config) => {
@@ -384,6 +400,16 @@ impl Subscriptions {
                     (_, Kind::Shell { .. }) => json!({"kind":"snapshot","snapshot":value.as_ref()}),
                     _ => value.as_ref().clone(),
                 });
+            }
+            if stream.thread.is_some() {
+                for item in &mut items {
+                    if let Some(bodies) = &mut stream.thread_bodies {
+                        bodies.apply(item);
+                    }
+                    if item["kind"] == "snapshot" {
+                        stream.thread_encoding.snapshot(item);
+                    }
+                }
             }
             if initial
                 && matches!(

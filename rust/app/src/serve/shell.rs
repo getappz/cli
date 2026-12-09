@@ -61,7 +61,8 @@ fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
         |row| row.get(0),
     )?;
     let projects = crate::project_cli::shell_projects(db)?;
-    let mut query = db.prepare_cached(
+    let visibility = crate::thread_history::LOCAL_VISIBILITY;
+    let mut query = db.prepare_cached(&format!(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
                 latest.requested_at AS run_requested_at, latest.completed_at AS run_completed_at,
                 json_extract(latest.payload_json, '$.startedAt') AS run_started_at,
@@ -74,7 +75,7 @@ fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
                  WHERE m.thread_id=t.thread_id AND m.role='user') AS latest_user_at,
                 (SELECT count(*) FROM orchestration_v2_projection_turn_items i
                  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
-                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back') AS item_count,
+                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back' AND {visibility}) AS item_count,
                 EXISTS(SELECT 1 FROM orchestration_v2_projection_plans p
                   WHERE p.thread_id=t.thread_id AND p.kind='proposed_plan' AND p.status='active') AS proposed_plan,
                 (SELECT json_object('id', q.runtime_request_id, 'kind', q.kind,
@@ -94,11 +95,16 @@ fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
          )
          WHERE (t.archived_at IS NOT NULL) = ?1 AND t.deleted_at IS NULL
          ORDER BY t.updated_at DESC, t.thread_id ASC",
-    )?;
-    let mut rows = query.query([archived])?;
+    ))?;
+    let mut rows = query.query(rusqlite::params![archived, Option::<&str>::None])?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
-        threads.push(thread(row)?);
+        let mut item = thread(row)?;
+        if item["forkedFrom"]["type"] == "run" {
+            let id: String = row.get("thread_id")?;
+            item["visibleItemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
+        }
+        threads.push(item);
     }
     let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":sequence,"projects":projects,
         "threads":threads});

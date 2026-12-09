@@ -1,26 +1,20 @@
 use super::{Arc, Connection, Path, StatusCode, Value, json, shell};
+use crate::thread_history as history;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod compact;
 mod replay;
+pub(super) use compact::{BodyDeduper, Encoding};
 mod wire;
 use wire::items as wire_items;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const PAGE_ITEMS: usize = 75;
-const LOCAL_ITEMS: &str = "FROM orchestration_v2_projection_turn_items i
-    WHERE i.thread_id=?1 AND i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','reasoning','checkpoint',
-      'command_execution','file_change','dynamic_tool','web_search','todo_list','file_search')";
-const VISIBLE_RUN: &str = "AND NOT EXISTS (
-    SELECT 1 FROM orchestration_v2_projection_runs r
-    WHERE r.run_id=i.run_id AND r.thread_id=i.thread_id
-      AND (r.status IN ('rolled_back','queued') OR (r.status='cancelled'
-        AND json_extract(r.payload_json,'$.startedAt') IS NULL
-        AND json_type(r.payload_json,'$.restartContinuationOfRunId') IS NULL))
-)";
+const PAGE_BYTES: usize = 1_048_576;
 const ITEM_PAYLOAD: &str = "json_set(i.payload_json,'$.id',i.turn_item_id,'$.ordinal',i.ordinal)";
 const MESSAGES: &str =
     "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=?1";
@@ -58,9 +52,20 @@ pub(super) fn http_snapshot(
     if matches!(view, View::History) {
         return history_page(dir, id, query);
     }
-    let mut snapshot = snapshot(dir, id, matches!(view, View::Bounded))
+    let query: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let enabled = |key| query.get(key).is_some_and(|value| value == "1");
+    let bounded = matches!(view, View::Bounded);
+    let mut snapshot = snapshot_with_options(dir, id, bounded, enabled("deferWork"))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if bounded {
+        Encoding {
+            compact_turn_items: enabled("compactTurnItems"),
+            dedupe_bodies: enabled("dedupeBodies"),
+            compact_ids: enabled("compactIds"),
+        }
+        .snapshot(&mut snapshot);
+    }
     snapshot.as_object_mut().unwrap().remove("kind");
     Ok(snapshot)
 }
@@ -89,7 +94,7 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
         .decode(encoded.as_bytes())
         .map_err(|_| invalid)?;
     let cursor: Cursor = serde_json::from_slice(&decoded).map_err(|_| invalid)?;
-    if cursor.v != 1 || cursor.st != id || cursor.si.trim().is_empty() {
+    if cursor.v != 1 || cursor.st.trim().is_empty() || cursor.si.trim().is_empty() {
         return Err(invalid);
     }
 
@@ -111,98 +116,469 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
     if cursor.seq > sequence {
         return Err(invalid);
     }
-    let ordinal: Option<i64> = tx
-        .query_row(
-            &format!("SELECT i.ordinal {LOCAL_ITEMS} AND i.turn_item_id=?2 {VISIBLE_RUN}"),
-            [id, &cursor.si],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| internal)?;
-    let ordinal = ordinal
-        .or_else(|| cursor.o.and_then(|ordinal| i64::try_from(ordinal).ok()))
-        .ok_or(invalid)?;
-    let conversation = query.get("view").is_some_and(|view| view == "conversation");
-    let items = records(
-        &tx,
-        rusqlite::params![
-            id,
-            cursor.si,
-            ordinal,
-            cursor.inclusive,
-            conversation,
-            PAGE_ITEMS as i64 + 1
-        ],
-        &format!(
-            "SELECT {ITEM_PAYLOAD} {LOCAL_ITEMS}
-         AND (i.ordinal, i.turn_item_id) <= (?3, ?2)
-         AND (?4 OR i.turn_item_id <> ?2)
-         AND (NOT ?5 OR i.type IN ('user_message','assistant_message','system_notice','error','proposed_plan','checkpoint')) {VISIBLE_RUN}
-         ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT ?6"
-        ),
-    )
-    .map_err(|_| internal)?;
-    tx.commit().map_err(|_| internal)?;
-    let items = wire_items(items);
-    let rows: Vec<_> = items
+    let mut entries = history::visible(&tx, id).map_err(|_| internal)?;
+    let end = entries
         .iter()
-        .rev()
+        .position(|row| row.source == cursor.st && row.id == cursor.si)
+        .map(|index| index + usize::from(cursor.inclusive))
+        .or_else(|| {
+            if cursor.st == id
+                && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
+            {
+                return Some(
+                    entries
+                        .iter()
+                        .position(|row| {
+                            row.visibility == "local"
+                                && (row.ordinal, row.id.as_str()) >= (ordinal, cursor.si.as_str())
+                        })
+                        .unwrap_or(entries.len()),
+                );
+            }
+            entries
+                .iter()
+                .any(|entry| entry.source == cursor.st)
+                .then(|| {
+                    if cursor.inclusive {
+                        entries
+                            .iter()
+                            .position(|entry| {
+                                entry.source == cursor.st
+                                    && u64::try_from(entry.ordinal)
+                                        .is_ok_and(|ordinal| ordinal > cursor.p as u64)
+                            })
+                            .unwrap_or(entries.len())
+                    } else {
+                        cursor.p.min(entries.len())
+                    }
+                })
+        })
+        .ok_or(invalid)?;
+    let mut target = query.get("throughEntryId").map(|value| value.as_ref());
+    let detached = query.get("detach").is_some_and(|value| value == "1");
+    let deferred = detached || query.get("deferWork").is_some_and(|value| value == "1");
+    let work = query.get("view").is_some_and(|view| view == "work");
+    let boundaries = if detached && !work {
+        if let Some(target) = target {
+            detached_boundaries(&tx, id, &cursor, &entries, target).map_err(|_| internal)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if work {
+        entries.truncate(end);
+        let start = entries
+            .iter()
+            .position(|entry| target == Some(entry.id.as_str()) && entry.kind != "fork")
+            .ok_or(invalid)?;
+        entries = history::work_page(&tx, entries, start).map_err(|_| internal)?;
+        target = None;
+    } else if deferred {
+        let limit = if target.is_some() && !detached {
+            1
+        } else {
+            150
+        };
+        entries = fold_history(&tx, entries, end, limit, target).map_err(|_| internal)?;
+    } else {
+        entries.truncate(end);
+    }
+    let conversation = query.get("view").is_some_and(|view| view == "conversation");
+    let mut selected = None;
+    for boundary in boundaries {
+        let end = entries
+            .iter()
+            .position(|entry| entry.ordinal >= boundary)
+            .unwrap_or(entries.len());
+        let (items, cursor) =
+            page(&tx, &entries[..end], sequence, None, None, true).map_err(|_| internal)?;
+        if items.iter().any(|row| {
+            (!conversation || conversation_item(&row["item"]))
+                && target
+                    .is_some_and(|id| row["item"]["id"] == id || row["item"]["messageId"] == id)
+        }) {
+            selected = Some((items, cursor, end));
+            break;
+        }
+    }
+    let is_detached = selected.is_some();
+    let (items, cursor, end) = if let Some(selection) = selected {
+        selection
+    } else {
+        let (items, cursor) =
+            page(&tx, &entries, sequence, None, target, false).map_err(|_| internal)?;
+        (items, cursor, entries.len())
+    };
+    let mut page_items = if work {
+        Vec::new()
+    } else {
+        required_interrupts(&tx, &entries[..end], &items).map_err(|_| internal)?
+    };
+    page_items.extend(items);
+    let items: Vec<_> = page_items
+        .into_iter()
         .enumerate()
-        .map(|(position, item)| projected_item(id, position, item))
+        .filter_map(|(position, mut row)| {
+            row["position"] = json!(position);
+            (!conversation || conversation_item(&row["item"])).then_some(row)
+        })
         .collect();
-    let (items, cursor) = recent_page(&rows, id, sequence);
-    Ok(json!({
+    let subagents = subagent_records(&tx, id, &items, false).map_err(|_| internal)?;
+    tx.commit().map_err(|_| internal)?;
+    let mut response = json!({
         "snapshotSequence": sequence,
         "items": items,
         "nextCursor": cursor,
         "hasMoreHistory": cursor.is_some(),
-    }))
+    });
+    if !subagents.is_empty() {
+        response["subagents"] = json!(subagents);
+    }
+    if is_detached {
+        response["detached"] = true.into();
+    }
+    if query.get("compactIds").is_some_and(|value| value == "1") {
+        compact::id_table(&mut response, None);
+    }
+    Ok(response)
 }
 
-fn recent_page(rows: &[Value], id: &str, sequence: u64) -> (Vec<Value>, Option<String>) {
-    let mut size = 0;
-    let mut start = rows.len();
-    for row in rows.iter().rev().take(PAGE_ITEMS) {
-        size += row.to_string().len();
-        if size > 1_048_576 && start < rows.len() {
+fn conversation_item(item: &Value) -> bool {
+    !matches!(
+        item["type"].as_str(),
+        Some("command_execution" | "reasoning" | "file_change" | "dynamic_tool")
+    )
+}
+
+fn detached_boundaries(
+    db: &Connection,
+    id: &str,
+    cursor: &Cursor,
+    entries: &[history::Entry],
+    target: &str,
+) -> Result<Vec<i64>> {
+    if cursor.st != id
+        || db.query_row(
+            "SELECT json_extract(payload_json,'$.forkedFrom.type') IS 'run'
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Vec::new());
+    }
+    let from = db
+        .query_row(
+            "SELECT ordinal FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND turn_item_id=?2",
+            rusqlite::params![id, cursor.si],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .or_else(|| cursor.o.and_then(|value| i64::try_from(value).ok()));
+    let target = entries
+        .iter()
+        .find(|entry| entry.message_id.as_deref() == Some(target))
+        .or_else(|| entries.iter().find(|entry| entry.id == target));
+    let (Some(from), Some(target)) = (from, target) else {
+        return Ok(Vec::new());
+    };
+    // Node measures the distance in persisted rows, including rows hidden from the response.
+    let mut query = db.prepare_cached(
+        "SELECT ordinal, type='user_message' AND CASE WHEN json_valid(payload_json) THEN
+             json_extract(payload_json,'$.createdBy') IS 'user'
+             AND coalesce(json_extract(payload_json,'$.inputIntent') IN ('turn_start','queued_turn'), 0)
+             ELSE 0 END
+         FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND ordinal>?2 AND ordinal<?3 ORDER BY ordinal LIMIT 1001",
+    )?;
+    let between = query
+        .query_map(rusqlite::params![id, target.ordinal, from], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if between.len() <= 1000 {
+        return Ok(Vec::new());
+    }
+    let lead = between[350].0;
+    let near = between[30].0;
+    let turns: Vec<_> = between[..=350]
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, user_turn))| *user_turn)
+        .take(17)
+        .collect();
+    let primary = turns
+        .last()
+        .filter(|(index, _)| turns.len() == 17 || index * 2 >= 350)
+        .map_or(lead, |(_, (ordinal, _))| *ordinal);
+    let mut boundaries = vec![primary];
+    if near != primary {
+        boundaries.push(near);
+    }
+    Ok(boundaries)
+}
+
+fn fold_history(
+    db: &Connection,
+    mut entries: Vec<history::Entry>,
+    end: usize,
+    inline_limit: usize,
+    target: Option<&str>,
+) -> Result<Vec<history::Entry>> {
+    let mut omitted = BTreeSet::new();
+    for group in history::foldable_groups(db, &entries, inline_limit)? {
+        let first = group[0];
+        let Some(&last) = group.last() else { continue };
+        let anchor = &entries[last];
+        let position = usize::try_from(anchor.ordinal)?;
+        let cursor = Cursor {
+            v: 1,
+            seq: 0,
+            st: anchor.source.clone(),
+            si: anchor.id.clone(),
+            p: position,
+            o: None,
+            inclusive: true,
+        };
+        let deferred = json!({
+            "cursor":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor)?),
+            "itemCount":group.len(),"lastOrdinal":position,
+        });
+        for index in group.into_iter().skip(1) {
+            if target != Some(entries[index].id.as_str()) {
+                omitted.insert(index);
+            }
+        }
+        entries[first].deferred = Some(deferred);
+    }
+    entries.truncate(end);
+    Ok(entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| (!omitted.contains(&index)).then_some(entry))
+        .collect())
+}
+
+fn required_interrupts(
+    db: &Connection,
+    entries: &[history::Entry],
+    items: &[Value],
+) -> Result<Vec<Value>> {
+    let mut pending: BTreeSet<_> = items
+        .iter()
+        .filter(|row| row["item"]["type"] == "run_interrupt_result")
+        .filter_map(|row| {
+            Some((
+                row["sourceThreadId"].as_str()?,
+                row["item"]["runId"].as_str()?,
+            ))
+        })
+        .collect();
+    for row in items
+        .iter()
+        .filter(|row| row["item"]["type"] == "run_interrupt_request")
+    {
+        if let (Some(source), Some(run)) = (
+            row["sourceThreadId"].as_str(),
+            row["item"]["runId"].as_str(),
+        ) {
+            pending.remove(&(source, run));
+        }
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == "run_interrupt_request"
+                && entry
+                    .run_id
+                    .as_deref()
+                    .is_some_and(|run| pending.contains(&(entry.source.as_str(), run)))
+        })
+        .map(|entry| {
+            Ok(
+                json!({"position":0,"visibility":entry.visibility,"sourceThreadId":entry.source,
+            "sourceItemId":entry.id,"item":wire::item(entry.item(db)?)}),
+            )
+        })
+        .collect()
+}
+
+fn page(
+    db: &Connection,
+    entries: &[history::Entry],
+    sequence: u64,
+    snapshot_budget: Option<usize>,
+    target: Option<&str>,
+    detached: bool,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let turn_aware = entries.iter().any(|entry| entry.starts_turn);
+    let target_index = target.and_then(|target| {
+        entries
+            .iter()
+            .position(|entry| entry.message_id.as_deref().unwrap_or(&entry.id) == target)
+    });
+    let jump = target_index.is_some();
+    let max_turns = if let Some(index) = target_index {
+        entries[index..]
+            .iter()
+            .filter(|entry| entry.starts_turn)
+            .count()
+            + usize::from(!entries[index].starts_turn)
+    } else if snapshot_budget.is_some() {
+        10
+    } else {
+        20
+    };
+    let limit = if jump {
+        4_000
+    } else if detached || turn_aware {
+        500
+    } else {
+        PAGE_ITEMS
+    };
+    let budget = snapshot_budget.unwrap_or(if jump { 8 * PAGE_BYTES } else { PAGE_BYTES });
+    let (mut size, mut turns, mut raw_turns) = (0, 0, 0);
+    let mut rows = Vec::new();
+    for entry in entries.iter().rev().take(limit) {
+        if (turn_aware && turns == max_turns) || (!jump && turn_aware && raw_turns == 150) {
             break;
         }
-        start -= 1;
+        let item = wire::item(entry.item(db)?);
+        let mut row = json!({"position":0,"visibility":entry.visibility,"sourceThreadId":entry.source,
+            "sourceItemId":entry.id,"item":item});
+        if snapshot_budget.is_some() && entry.visibility == "local" {
+            size += row["item"].to_string().len();
+        }
+        size += row.to_string().len();
+        if size > budget && !rows.is_empty() {
+            break;
+        }
+        turns += usize::from(entry.starts_turn);
+        raw_turns += usize::from(entry.raw_turn);
+        row["position"] = json!(entries.len() - rows.len() - 1);
+        rows.push(row);
     }
+    if !jump && !detached && turns == 0 {
+        rows.truncate(PAGE_ITEMS);
+    }
+    let start = entries.len() - rows.len();
     let cursor = (start > 0).then(|| {
-        let anchor = &rows[start];
+        let anchor = &entries[start];
         let cursor = Cursor {
             v: 1,
             seq: sequence,
-            st: id.to_owned(),
-            si: anchor["sourceItemId"].as_str().unwrap().to_owned(),
-            p: anchor["position"].as_u64().unwrap() as usize,
-            o: anchor["item"]["ordinal"].as_u64(),
+            st: anchor.source.clone(),
+            si: anchor.id.clone(),
+            p: if anchor.visibility == "local" {
+                usize::try_from(anchor.ordinal).unwrap_or(start)
+            } else {
+                start
+            },
+            o: (anchor.visibility == "local")
+                .then(|| u64::try_from(anchor.ordinal).ok())
+                .flatten(),
             inclusive: false,
         };
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap())
     });
-    let items = rows[start..]
-        .iter()
-        .enumerate()
-        .map(|(position, row)| {
-            let mut row = row.clone();
-            row["position"] = json!(position);
-            row
-        })
-        .collect();
-    (items, cursor)
+    rows.reverse();
+    for (position, row) in rows.iter_mut().enumerate() {
+        row["position"] = json!(position);
+    }
+    Ok((rows, cursor))
 }
 
 /// `orchestration.getTurnItem`.
 pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
-    wire::get(&shell::open(dir)?, thread, item)
+    let db = shell::open(dir)?;
+    let tx = db.unchecked_transaction()?;
+    tx.query_row("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+        [thread], |_| Ok(()))?;
+    let raw: Option<String> = tx
+        .query_row(
+            &format!(
+                "SELECT {ITEM_PAYLOAD} FROM orchestration_v2_projection_turn_items i
+          WHERE i.thread_id=?1 AND i.turn_item_id=?2"
+            ),
+            [thread, item],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut item: Option<Value> = raw.map(|raw| serde_json::from_str(&raw)).transpose()?;
+    if let Some(item) = &mut item {
+        restore_command_notice(&tx, thread, item)?;
+    }
+    let item = item.map(wire::detail);
+    tx.commit()?;
+    Ok(json!({"item":item}))
+}
+
+fn restore_command_notice(db: &Connection, thread: &str, item: &mut Value) -> Result<()> {
+    static SUMMARY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"^Command "(.+)â€¦" (?:finished|failed|was stopped|updated)(?: \(exit -?[0-9]+\))?$"#,
+        )
+        .unwrap()
+    });
+    const SPACE: &str = "\t\n\u{000b}\u{000c}\r \u{00a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+    if item["type"] != "notification"
+        || item["source"]["kind"] != "command"
+        || item["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.trim_matches(|ch| SPACE.contains(ch)).is_empty())
+    {
+        return Ok(());
+    }
+    let Some(prefix) = item["summary"]
+        .as_str()
+        .and_then(|summary| SUMMARY.captures(summary))
+    else {
+        return Ok(());
+    };
+    let (Some(run), Some(ordinal)) = (item["runId"].as_str(), item["ordinal"].as_i64()) else {
+        return Ok(());
+    };
+    let mut query = db.prepare_cached(
+        "SELECT DISTINCT trim(json_extract(payload_json,'$.input'),?5)
+         FROM orchestration_v2_projection_turn_items
+         WHERE thread_id=?1 AND run_id=?2 AND ordinal<?3 AND type='command_execution'
+           AND provider_thread_id IS ?4 AND json_valid(payload_json)
+           AND substr(ltrim(json_extract(payload_json,'$.input'),?5),1,length(?6))=?6
+         LIMIT 2",
+    )?;
+    let mut rows = query.query(rusqlite::params![
+        thread,
+        run,
+        ordinal,
+        item["providerThreadId"].as_str(),
+        SPACE,
+        &prefix[1],
+    ])?;
+    if let Some(row) = rows.next()? {
+        let command: String = row.get(0)?;
+        if rows.next()?.is_none() {
+            item["detail"] = command.into();
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn snapshot(dir: &Path, id: &str, bounded: bool) -> Result<Option<Value>> {
+    snapshot_with_options(dir, id, bounded, false)
+}
+
+fn snapshot_with_options(
+    dir: &Path,
+    id: &str,
+    bounded: bool,
+    deferred: bool,
+) -> Result<Option<Value>> {
     let db = shell::open(dir)?;
     let tx = db.unchecked_transaction()?;
-    let result = read(&tx, id, bounded)?;
+    let result = read(&tx, id, bounded, deferred)?;
     tx.commit()?;
     Ok(result)
 }
@@ -213,6 +589,7 @@ type Cached = (i64, Option<Arc<Value>>);
 pub(super) struct Selection {
     pub id: String,
     pub bounded: bool,
+    pub deferred: bool,
 }
 
 pub(super) struct Update {
@@ -232,7 +609,7 @@ impl Feed {
         dir: &Path,
         active: &BTreeSet<Selection>,
         requested: &BTreeMap<K, (Selection, Option<u64>)>,
-    ) -> Result<BTreeMap<K, Option<Update>>> {
+    ) -> Result<BTreeMap<K, Result<Option<Update>>>> {
         self.snapshots.retain(|id, _| active.contains(id));
         if requested.is_empty() {
             return Ok(BTreeMap::new());
@@ -250,27 +627,37 @@ impl Feed {
                 .or_insert((-1, None));
             if entry.0 != version {
                 // A bad projection for one thread should not end other thread subscriptions.
-                let next = read(&tx, &selection.id, selection.bounded).ok().flatten();
+                let next = match read(&tx, &selection.id, selection.bounded, selection.deferred) {
+                    Ok(Some(snapshot)) => Some(snapshot),
+                    Ok(None) => deleted_head(&tx, &selection.id).ok().flatten(),
+                    Err(_) => None,
+                };
                 if entry.1.as_deref() != next.as_ref() {
                     entry.1 = next.map(Arc::new);
                 }
                 entry.0 = version;
             }
-            let update = entry.1.as_ref().map(|snapshot| {
-                let replay = after.and_then(|after| {
-                    let through = snapshot["snapshotSequence"].as_u64()?;
-                    if after >= through {
-                        return None;
-                    }
-                    replay::read(&tx, &selection.id, after, through)
-                        .ok()
-                        .flatten()
-                });
-                Update {
+            let update = (|| {
+                let Some(snapshot) = &entry.1 else {
+                    return Ok(None);
+                };
+                let Some(through) = snapshot["snapshotSequence"].as_u64() else {
+                    return Ok(None);
+                };
+                let deleted = snapshot.get("kind").is_none();
+                let replay = after
+                    .filter(|&after| after < through)
+                    .map(|after| replay::read(&tx, &selection.id, after, through, deleted))
+                    .transpose()?
+                    .flatten();
+                if deleted && replay.is_none() && *after != Some(through) {
+                    return Ok(None);
+                }
+                Ok(Some(Update {
                     snapshot: snapshot.clone(),
                     replay,
-                }
-            });
+                }))
+            })();
             result.insert(request_id.clone(), update);
         }
         tx.commit()?;
@@ -278,7 +665,21 @@ impl Feed {
     }
 }
 
-fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
+// A deleted thread can resume its event stream but has no snapshot to send.
+fn deleted_head(db: &Connection, id: &str) -> Result<Option<Value>> {
+    let deleted: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads
+         WHERE thread_id=?1 AND deleted_at IS NOT NULL)",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !deleted {
+        return Ok(None);
+    }
+    Ok(Some(json!({"snapshotSequence":sequence(db, id)?})))
+}
+
+fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Option<Value>> {
     let raw = db.query_row(
         "SELECT json_set(payload_json, '$.id', thread_id, '$.projectId', project_id,
                   '$.title', title, '$.providerInstanceId', coalesce(provider_instance_id, default_provider),
@@ -309,36 +710,9 @@ fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
           '$.rootNodeId', json_extract(payload_json,'$.rootNodeId'), '$.activeAttemptId', json_extract(payload_json,'$.activeAttemptId'),
           '$.checkpointId', json_extract(payload_json,'$.checkpointId'), '$.contextHandoffId', json_extract(payload_json,'$.contextHandoffId'))
          FROM orchestration_v2_projection_runs WHERE thread_id=?1 ORDER BY ordinal")?;
-    let (window, cursor) = if bounded {
-        let newest = records(
-            db,
-            rusqlite::params![id, PAGE_ITEMS as i64 + 1],
-            &format!(
-                "SELECT {ITEM_PAYLOAD} {LOCAL_ITEMS} {VISIBLE_RUN}
-                      ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT ?2"
-            ),
-        )?;
-        let newest = wire_items(newest);
-        let rows: Vec<_> = newest
-            .iter()
-            .rev()
-            .enumerate()
-            .map(|(position, item)| projected_item(id, position, item))
-            .collect();
-        recent_page(&rows, id, u64::try_from(sequence)?)
-    } else {
-        (Vec::new(), None)
-    };
-    let (items, visible_items, messages) = if cursor.is_some() {
-        let items: Vec<_> = window.iter().map(|row| row["item"].clone()).collect();
-        let messages = window_messages(db, id, &items, &runs)?;
-        (items, window, messages)
-    } else {
-        full_timeline(db, id, &runs)?
-    };
     let mut projection = json!({
-        "updatedAt":thread["updatedAt"],"thread":thread,"runs":runs,"messages":messages,
-        "turnItems":items,"visibleTurnItems":visible_items,
+        "updatedAt":thread["updatedAt"],"thread":thread,"runs":runs,"messages":[],
+        "turnItems":[],"visibleTurnItems":[],
         "subagents":[],"checkpointScopes":[],"checkpoints":[],"contextHandoffs":[],"contextTransfers":[],
     });
     for (field, table, order) in [
@@ -365,23 +739,151 @@ fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
             "created_at, runtime_request_id",
         ),
         ("plans", "plans", "rowid"),
-        ("contextHandoffs", "context_handoffs", "updated_at, context_handoff_id"),
-        ("checkpointScopes", "checkpoint_scopes", "created_at, scope_id"),
+        (
+            "contextHandoffs",
+            "context_handoffs",
+            "updated_at, context_handoff_id",
+        ),
+        (
+            "checkpointScopes",
+            "checkpoint_scopes",
+            "created_at, scope_id",
+        ),
         ("checkpoints", "checkpoints", "captured_at, checkpoint_id"),
     ] {
         let sql = format!(
             "SELECT payload_json FROM orchestration_v2_projection_{table} WHERE thread_id=?1 ORDER BY {order}"
         );
-        projection[field] = records(db, [id], &sql)?.into();
+        let mut rows = records(db, [id], &sql)?;
+        match field {
+            "checkpoints" => rows.iter_mut().for_each(wire::cap_checkpoint),
+            "contextHandoffs" => rows.iter_mut().for_each(wire::cap_handoff),
+            "providerSessions" => rows.iter_mut().for_each(wire::provider_session_defaults),
+            "providerThreads" => rows.iter_mut().for_each(wire::provider_thread_defaults),
+            _ => {}
+        }
+        projection[field] = rows.into();
     }
-    projection["contextTransfers"] = records(db, [id],
+    projection["contextTransfers"] = records(
+        db,
+        [id],
         "SELECT payload_json FROM orchestration_v2_projection_context_transfers
-         WHERE target_thread_id=?1 OR source_thread_id=?1 ORDER BY updated_at,context_transfer_id")?.into();
+         WHERE target_thread_id=?1 OR source_thread_id=?1 ORDER BY updated_at,context_transfer_id",
+    )?
+    .into();
+    let mut entries = history::visible(db, id)?;
+    if bounded && deferred && entries.iter().any(|entry| entry.starts_turn) {
+        let end = entries.len();
+        entries = fold_history(db, entries, end, 150, None)?;
+    }
+    let (items, visible_items, messages, cursor) = if bounded {
+        let pending: BTreeSet<_> = projection["runtimeRequests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|request| request["status"] == "pending")
+            .filter_map(|request| request["id"].as_str())
+            .collect();
+        let mut retained = Vec::new();
+        for entry in entries.iter().filter(|entry| {
+            entry.visibility == "local"
+                && matches!(
+                    entry.kind.as_str(),
+                    "run_interrupt_request" | "user_input_request" | "approval_request"
+                )
+        }) {
+            let item = entry.item(db)?;
+            if entry.kind == "run_interrupt_request"
+                || item["requestId"]
+                    .as_str()
+                    .is_some_and(|request| pending.contains(request))
+            {
+                retained.push(wire::item(item));
+            }
+        }
+        projection["subagents"] = json!(subagent_records(db, id, &[], true)?);
+        let bytes = bounded_control_bytes(&projection)?;
+        let reserved = retained.iter().map(|item| item.to_string().len()).sum();
+        let budget = snapshot_window_budget(bytes, reserved);
+        let (window, cursor) = page(
+            db,
+            &entries,
+            u64::try_from(sequence)?,
+            Some(budget),
+            None,
+            false,
+        )?;
+        let mut items: Vec<_> = window
+            .iter()
+            .filter(|row| row["visibility"] == "local")
+            .map(|row| row["item"].clone())
+            .collect();
+        let present: BTreeSet<_> = items
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        items.extend(
+            retained
+                .into_iter()
+                .filter(|item| item["id"].as_str().is_none_or(|id| !present.contains(id))),
+        );
+        let messages = window_messages(db, id, &items, &runs)?;
+        (items, window, messages, cursor)
+    } else {
+        let items = wire_items(records(
+            db,
+            [id],
+            &format!(
+                "SELECT {ITEM_PAYLOAD} FROM orchestration_v2_projection_turn_items i
+                     WHERE i.thread_id=?1 ORDER BY i.ordinal,i.turn_item_id"
+            ),
+        )?);
+        let local: BTreeMap<_, _> = items
+            .iter()
+            .filter_map(|item| Some((item["id"].as_str()?, item)))
+            .collect();
+        let mut visible = Vec::new();
+        for (position, entry) in entries.iter().enumerate() {
+            let item = if let Some(item) = local
+                .get(entry.id.as_str())
+                .filter(|_| entry.visibility == "local")
+            {
+                (*item).clone()
+            } else {
+                wire::item(entry.item(db)?)
+            };
+            visible.push(json!({"position":position,"visibility":entry.visibility,"sourceThreadId":entry.source,
+                "sourceItemId":entry.id,"item":item}));
+        }
+        let messages = records(
+            db,
+            [id],
+            &format!("{MESSAGES} ORDER BY created_at,message_id"),
+        )?;
+        (items, visible, messages, None)
+    };
+    let subagents = if bounded {
+        subagent_records(db, id, &visible_items, true)?
+    } else {
+        records(
+            db,
+            [id],
+            "SELECT payload_json FROM orchestration_v2_projection_subagents
+            WHERE thread_id=?1 ORDER BY coalesce(started_at,''),subagent_id",
+        )?
+    };
+    projection["messages"] = messages.into();
+    projection["turnItems"] = items.into();
+    projection["visibleTurnItems"] = visible_items.into();
+    projection["subagents"] = subagents.into();
+    if bounded {
+        retain_history_controls(&mut projection);
+    }
     let mut snapshot =
         json!({"kind":"snapshot","snapshotSequence":sequence,"projection":projection});
     if bounded {
         let latest: Option<i64> = db.query_row(
-            &format!("SELECT i.ordinal {LOCAL_ITEMS} ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT 1"),
+            "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 ORDER BY ordinal DESC LIMIT 1",
             [id], |row| row.get(0),
         ).optional()?;
         snapshot["latestLocalTurnOrdinal"] = json!(latest);
@@ -391,43 +893,200 @@ fn read(db: &Connection, id: &str, bounded: bool) -> Result<Option<Value>> {
     Ok(Some(snapshot))
 }
 
-// shortcut: include local conversation items until tool-body projection and inherited history are ported.
-fn full_timeline(
+fn latest_todo_list(projection: &Value) -> Option<&str> {
+    let fields = projection.as_object().unwrap();
+    let runs: BTreeMap<_, _> = fields["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|run| Some((run["id"].as_str()?, run["ordinal"].as_u64()?)))
+        .collect();
+    fields["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|plan| plan["kind"] == "todo_list" && plan["status"] != "superseded")
+        .filter_map(|plan| Some((runs.get(plan["runId"].as_str()?)?, plan["id"].as_str()?)))
+        .max_by_key(|(ordinal, _)| **ordinal)
+        .map(|(_, id)| id)
+}
+
+fn snapshot_window_budget(control: usize, dependencies: usize) -> usize {
+    (PAGE_BYTES / 2).saturating_sub(dependencies).max(
+        PAGE_BYTES
+            .saturating_sub(dependencies)
+            .saturating_sub(control)
+            .saturating_sub(1024),
+    )
+}
+
+fn bounded_control_bytes(projection: &Value) -> Result<usize> {
+    // Only active control records compete with the history window for space.
+    let mut bytes = projection.to_string().len();
+    let latest_todo = latest_todo_list(projection);
+    for plan in projection["plans"].as_array().unwrap() {
+        if plan["status"] != "active" && plan["id"].as_str() != latest_todo {
+            bytes -= serde_json::to_vec(plan)?.len();
+        }
+    }
+    for handoff in projection["contextHandoffs"].as_array().unwrap() {
+        if !matches!(handoff["status"].as_str(), Some("pending" | "ready")) {
+            bytes -= serde_json::to_vec(handoff)?.len();
+        }
+    }
+    Ok(bytes)
+}
+
+fn retain_history_controls(projection: &mut Value) {
+    let latest_todo = latest_todo_list(projection).map(str::to_owned);
+    let fields = projection.as_object_mut().unwrap();
+    let plan_ids: BTreeSet<_> = fields["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["planId"].as_str().map(str::to_owned))
+        .collect();
+    let handoff_ids: BTreeSet<_> = fields["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["contextHandoffId"].as_str().map(str::to_owned))
+        .collect();
+    fields
+        .get_mut("plans")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .retain_mut(|plan| {
+            if plan["status"] == "active"
+                || (latest_todo.is_some() && plan["id"].as_str() == latest_todo.as_deref())
+            {
+                return true;
+            }
+            if !plan["id"].as_str().is_some_and(|id| plan_ids.contains(id)) {
+                return false;
+            }
+            if plan["kind"] == "proposed_plan" {
+                plan["markdown"] = "".into();
+            } else if let Some(fields) = plan.as_object_mut() {
+                fields.remove("explanation");
+            }
+            plan["detailInTurnItem"] = true.into();
+            true
+        });
+    fields
+        .get_mut("contextHandoffs")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .retain_mut(|handoff| {
+            if matches!(handoff["status"].as_str(), Some("pending" | "ready")) {
+                return true;
+            }
+            if !handoff["id"]
+                .as_str()
+                .is_some_and(|id| handoff_ids.contains(id))
+            {
+                return false;
+            }
+            handoff["summaryText"] = "".into();
+            handoff["detailInTurnItem"] = true.into();
+            true
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_a_legacy_command_notice_only_from_a_unique_same_run_match() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_turn_items
+                (thread_id,run_id,ordinal,type,provider_thread_id,payload_json);
+             INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('t','r',1,'command_execution',NULL,json_object('input','  app first  ')),
+                ('t','other-run',2,'command_execution',NULL,json_object('input','app unrelated'));",
+        )
+        .unwrap();
+        let notice = json!({"type":"notification","source":{"kind":"command"},"runId":"r","ordinal":3,
+            "summary":"Command \"appâ€¦\" finished"});
+        let mut restored = notice.clone();
+        restore_command_notice(&db, "t", &mut restored).unwrap();
+        assert_eq!(restored["detail"], "app first");
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('t','r',2,'command_execution',NULL,json_object('input','app second'));",
+        )
+        .unwrap();
+        let mut ambiguous = notice;
+        restore_command_notice(&db, "t", &mut ambiguous).unwrap();
+        assert!(ambiguous.get("detail").is_none());
+    }
+
+    #[test]
+    fn reserves_bytes_for_controls_without_starving_the_history_window() {
+        assert_eq!(snapshot_window_budget(100_000, 200), PAGE_BYTES - 101_224);
+        assert_eq!(snapshot_window_budget(800_000, 200), PAGE_BYTES / 2 - 200);
+    }
+
+    #[test]
+    fn bounded_controls_include_active_and_visible_plan_and_handoff_records() {
+        let mut projection = json!({
+            "runs":[{"id":"run","ordinal":3}],
+            "turnItems":[{"planId":"visible"},{"contextHandoffId":"handoff"}],
+            "plans":[
+                {"id":"old","status":"completed"},
+                {"id":"todo","runId":"run","kind":"todo_list","status":"completed"},
+                {"id":"visible","kind":"proposed_plan","status":"completed","markdown":"body"},
+                {"id":"active","kind":"proposed_plan","status":"active","markdown":"active body"},
+            ],
+            "contextHandoffs":[
+                {"id":"old-handoff","status":"used"},
+                {"id":"handoff","status":"used","summaryText":"body"},
+                {"id":"pending","status":"pending","summaryText":""},
+            ],
+        });
+        retain_history_controls(&mut projection);
+        assert_eq!(projection["plans"].as_array().unwrap().len(), 3);
+        assert_eq!(projection["plans"][0]["id"], "todo");
+        assert_eq!(projection["plans"][1]["markdown"], "");
+        assert_eq!(projection["plans"][1]["detailInTurnItem"], true);
+        assert_eq!(projection["plans"][2]["markdown"], "active body");
+        assert_eq!(projection["contextHandoffs"].as_array().unwrap().len(), 2);
+        assert_eq!(projection["contextHandoffs"][0]["detailInTurnItem"], true);
+    }
+}
+
+fn subagent_records(
     db: &Connection,
     id: &str,
-    runs: &[Value],
-) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
-    let items = records(
-        db,
-        [id],
-        &format!("SELECT {ITEM_PAYLOAD} {LOCAL_ITEMS} ORDER BY i.ordinal, i.turn_item_id"),
-    )?;
-    let items = wire_items(items);
-    let hidden_runs: BTreeSet<_> = runs
+    items: &[Value],
+    active: bool,
+) -> Result<Vec<Value>> {
+    let ids: BTreeSet<_> = items
         .iter()
-        .filter(|r| {
-            matches!(r["status"].as_str(), Some("rolled_back" | "queued"))
-                || (r["status"] == "cancelled" && r["startedAt"].is_null()
-                    && r.get("restartContinuationOfRunId").is_none())
-        })
-        .filter_map(|r| r["id"].as_str())
+        .filter(|row| row["sourceThreadId"] == id && row["item"]["type"] == "subagent")
+        .filter_map(|row| row["item"]["subagentId"].as_str())
         .collect();
-    let visible_items: Vec<_> = items
-        .iter()
-        .filter(|item| {
-            item["runId"]
-                .as_str()
-                .is_none_or(|run| !hidden_runs.contains(run))
-        })
-        .enumerate()
-        .map(|(position, item)| projected_item(id, position, item))
-        .collect();
-    let messages = records(
-        db,
-        [id],
-        &format!("{MESSAGES} ORDER BY created_at, message_id"),
-    )?;
-    Ok((items, visible_items, messages))
+    if ids.is_empty() && !active {
+        return Ok(Vec::new());
+    }
+    records(db, rusqlite::params![id, serde_json::to_string(&ids)?, active],
+        "SELECT payload_json FROM orchestration_v2_projection_subagents
+         WHERE thread_id=?1 AND (
+            subagent_id IN (SELECT value FROM json_each(?2))
+            OR (?3 AND status IN ('pending','starting','running','waiting') AND (
+                origin='provider_native' OR run_id IN (
+                    SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND status IN ('queued','preparing','starting','running','waiting'))
+                OR subagent_id IN (
+                    SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.subagentId') END
+                    FROM orchestration_v2_projection_turn_items
+                    WHERE thread_id=?1 AND type='subagent' AND status IN ('pending','running','waiting'))
+            ))
+         ) ORDER BY coalesce(started_at,''),subagent_id")
 }
 
 fn window_messages(
@@ -440,22 +1099,30 @@ fn window_messages(
         .iter()
         .filter_map(|item| item["messageId"].as_str())
         .collect();
+    let mut retained_runs = BTreeSet::new();
     for (index, run) in runs.iter().enumerate() {
-        if index + 1 == runs.len()
-            || matches!(
-                run["status"].as_str(),
-                Some("preparing" | "starting" | "running" | "waiting" | "queued")
-            )
-        {
+        let live = matches!(
+            run["status"].as_str(),
+            Some("preparing" | "starting" | "running" | "waiting" | "queued")
+        );
+        if index + 1 == runs.len() || live {
             ids.extend(run["userMessageId"].as_str());
+        }
+        if live {
+            retained_runs.extend(run["id"].as_str());
         }
     }
     records(
         db,
-        rusqlite::params![id, serde_json::to_string(&ids)?],
+        rusqlite::params![
+            id,
+            serde_json::to_string(&ids)?,
+            serde_json::to_string(&retained_runs)?
+        ],
         &format!(
             "{MESSAGES} AND (
             message_id IN (SELECT value FROM json_each(?2))
+            OR run_id IN (SELECT value FROM json_each(?3))
             OR CASE WHEN json_valid(payload_json) THEN
                 json_type(payload_json,'$.workflowScript')='true'
                 OR json_type(payload_json,'$.delegatedCompletion') IS NOT NULL
@@ -463,11 +1130,6 @@ fn window_messages(
         ) ORDER BY created_at, message_id"
         ),
     )
-}
-
-fn projected_item(id: &str, position: usize, item: &Value) -> Value {
-    json!({"position":position,"visibility":"local", "sourceThreadId":id,
-        "sourceItemId":item["id"],"item":item})
 }
 
 fn sequence(db: &Connection, id: &str) -> rusqlite::Result<i64> {

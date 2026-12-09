@@ -33,88 +33,435 @@ pub(super) fn read(dir: &Path, tool: &str, args: &Value) -> Result<Value> {
         .ok_or("Missing thread id.")?;
     let mut thread =
         summary(&tx, env, id, true)?.ok_or_else(|| format!("Thread {id} was not found."))?;
-    let mut query=tx.prepare("SELECT run_id,ordinal,status,provider_instance_id,requested_at,completed_at,payload_json FROM orchestration_v2_projection_runs WHERE thread_id=?1 ORDER BY ordinal DESC LIMIT ?2")?;
-    let runs=query.query_map(params![id,n(args,"runLimit",5,1,100)?],|r|{
+    let mut query = tx.prepare(
+        "SELECT r.run_id,r.ordinal,r.status,r.provider_instance_id,r.requested_at,r.completed_at,r.payload_json,
+          (SELECT json_extract(t.payload_json,'$.model') FROM orchestration_v2_projection_provider_turns t
+           WHERE t.thread_id=r.thread_id AND t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+           ORDER BY t.ordinal DESC,t.provider_thread_id LIMIT 1)
+         FROM orchestration_v2_projection_runs r WHERE r.thread_id=?1 ORDER BY r.ordinal DESC LIMIT ?2",
+    )?;
+    let runs=query.query_map(params![id,n(args,"runLimit",10,1,50)?],|r|{
         let payload:String=r.get(6)?;let v:Value=serde_json::from_str(&payload).map_err(|_|rusqlite::Error::InvalidQuery)?;
-        Ok(json!({"runId":r.get::<_,String>(0)?,"ordinal":r.get::<_,i64>(1)?,"status":r.get::<_,String>(2)?,"providerInstanceId":r.get::<_,String>(3)?,"model":v["modelSelection"]["model"],"executedModel":null,"requestedAt":r.get::<_,String>(4)?,"startedAt":v["startedAt"],"completedAt":r.get::<_,Option<String>>(5)?}))
+        Ok(json!({"runId":r.get::<_,String>(0)?,"ordinal":r.get::<_,i64>(1)?,"status":r.get::<_,String>(2)?,"providerInstanceId":r.get::<_,String>(3)?,"model":v["modelSelection"]["model"],"executedModel":r.get::<_,Option<String>>(7)?,"requestedAt":r.get::<_,String>(4)?,"startedAt":v["startedAt"],"completedAt":r.get::<_,Option<String>>(5)?}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let limit = n(args, "limit", 20, 1, 100)? as usize;
+    let limit = n(args, "limit", 10, 1, 100)? as usize;
     let after = n(args, "afterPosition", -1, -1, i64::MAX)?;
     let before = n(args, "beforePosition", i64::MAX, 0, i64::MAX)?;
     let offset = n(args, "textOffset", 0, 0, i64::MAX)? as usize;
-    let chars = n(args, "maxCharsPerItem", 2000, 1, 20000)? as usize;
-    let mut q=tx.prepare("SELECT i.turn_item_id,i.run_id,i.type,i.status,i.updated_at,i.payload_json,m.payload_json FROM orchestration_v2_projection_turn_items i LEFT JOIN orchestration_v2_projection_runs r ON i.run_id=r.run_id LEFT JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(i.payload_json,'$.messageId')
-        WHERE i.thread_id=?1 AND (i.run_id IS NULL OR (r.status NOT IN ('rolled_back','queued')
-          AND NOT (r.status='cancelled' AND json_extract(r.payload_json,'$.startedAt') IS NULL
-            AND json_type(r.payload_json,'$.restartContinuationOfRunId') IS NULL))) ORDER BY i.ordinal,i.turn_item_id")?;
-    let mut rows = q.query([id])?;
-    let mut position = 0;
+    let max_chars = n(args, "maxCharsPerItem", 500, 1, 20000)? as usize;
+    let item_id = args["itemId"].as_str();
+    let offset = if item_id.is_some() { offset } else { 0 };
+    let newest = args.get("afterPosition").is_none() || args.get("beforePosition").is_some();
+    let timeline = crate::thread_history::visible(&tx, id)?;
+    let in_view: Vec<_> = timeline
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            item_id.map_or_else(
+                || {
+                    args["view"] == "activity"
+                        || matches!(
+                            entry.kind.as_str(),
+                            "user_message" | "assistant_message" | "proposed_plan"
+                        )
+                },
+                |id| id == entry.id,
+            )
+        })
+        .collect();
+    let mut selected: Vec<_> = in_view
+        .iter()
+        .copied()
+        .filter(|(position, _)| {
+            item_id.is_some() || (*position as i64 > after && (*position as i64) < before)
+        })
+        .collect();
+    let has_more = if newest {
+        in_view
+            .last()
+            .is_some_and(|(position, _)| *position as i64 >= before)
+    } else {
+        selected.len() > limit
+    };
+    if newest && selected.len() > limit {
+        selected.drain(..selected.len() - limit);
+    } else {
+        selected.truncate(limit);
+    }
+    let page_start = selected
+        .first()
+        .map_or(after.saturating_add(1), |(position, _)| *position as i64);
+    let has_earlier = in_view
+        .first()
+        .is_some_and(|(position, _)| (*position as i64) < page_start);
+
+    let mut messages = tx.prepare_cached(
+        "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND message_id=?2"
+    )?;
+    thread["itemCount"] = timeline.len().into();
+    let mut envelope = json!({
+        "thread":thread,"recentRuns":runs,"nextPosition":null,"hasMore":false,
+        "earlierPosition":null,"items":[],"note":TRUNCATED_NOTE,
+    });
+    let budget = 30_000usize
+        .saturating_sub(envelope.to_string().len())
+        .max(15_000);
+    let mut bytes = 0;
+    let page_size = selected.len();
+    if newest {
+        selected.reverse();
+    }
     let mut items = Vec::new();
-    while let Some(r) = rows.next()? {
-        let kind: String = r.get(2)?;
-        let item_id: String = r.get(0)?;
-        let pos = position;
-        position += 1;
-        if args["itemId"].as_str().is_some_and(|v| v != item_id) || pos <= after || pos >= before {
-            continue;
-        }
-        if args["view"] != "activity"
-            && args.get("itemId").is_none()
-            && !matches!(kind.as_str(), "user_message" | "assistant_message")
-        {
-            continue;
-        }
-        let payload: Value = serde_json::from_str(&r.get::<_, String>(5)?)?;
-        let message: Value = r
-            .get::<_, Option<String>>(6)?
-            .map(|s| serde_json::from_str(&s))
+    for (position, entry) in selected {
+        let kind = entry.kind.as_str();
+        let payload = entry.item(&tx)?;
+        let message: Value = messages
+            .query_row(
+                params![entry.source, payload["messageId"].as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| serde_json::from_str(&raw))
             .transpose()?
             .unwrap_or(Value::Null);
-        let raw = match kind.as_str() {
-            "error" => payload["failure"]["message"].as_str(),
-            "proposed_plan" => payload["markdown"].as_str(),
-            "system_notice" | "run_interrupt_request" | "run_interrupt_result" => {
-                payload["message"].as_str()
-            }
-            _ => payload["text"].as_str(),
+        let body = activity_text(kind, &payload)?;
+        let safe = body
+            .as_deref()
+            .map(|text| WEBHOOK.replace_all(text, "${1}[withheld]"));
+        let created_by = if message["role"] == "user"
+            && message["attachments"].as_array().is_none_or(Vec::is_empty)
+            && message["text"]
+                .as_str()
+                .is_some_and(|text| text.trim().eq_ignore_ascii_case("/compact"))
+            && (message.get("idleCompaction").is_some()
+                || (message["createdBy"] == "agent" && message["creationSource"] == "server"))
+        {
+            json!("system")
+        } else {
+            message["createdBy"].clone()
         };
-        let mut next = None;
-        let text = raw.map(|s| {
-            let safe = WEBHOOK.replace_all(s, "${1}[withheld]");
-            let mut count = 0;
-            let mut value = String::new();
-            for c in safe.chars() {
-                let end = count + c.len_utf16();
-                if end > offset {
-                    if !value.is_empty() && end > offset.saturating_add(chars) {
-                        next = Some(count);
-                        break;
-                    }
-                    value.push(c)
-                }
-                count = end
-            }
-            value
-        });
-        let mut item = json!({"position":pos,"visibility":"local","sourceThreadId":id,"itemId":item_id,"runId":r.get::<_,Option<String>>(1)?,"messageId":payload["messageId"],"createdBy":message["createdBy"],"creationSource":message["creationSource"],"type":kind,"status":r.get::<_,String>(3)?,"title":payload["title"],"text":text,"textTruncated":next.is_some(),"updatedAt":r.get::<_,String>(4)?});
-        if let Some(offset) = next {
-            item["nextTextOffset"] = offset.into()
+        let mut item = json!({"position":position,"visibility":entry.visibility,"sourceThreadId":entry.source,
+            "itemId":entry.id,"runId":payload["runId"],"messageId":payload["messageId"],
+            "createdBy":created_by,"creationSource":message["creationSource"],"type":kind,
+            "status":payload["status"],"title":payload["title"],"updatedAt":payload["updatedAt"]});
+        if let Some(sender) = message.get("senderThreadId") {
+            item["senderThreadId"] = sender.clone();
         }
+        if kind == "subagent"
+            && let Some(subagent) = payload.get("subagentId")
+        {
+            item["subagentId"] = subagent.clone();
+        }
+        set_text_page(&mut item, safe.as_deref(), offset, max_chars);
+        let size = item.to_string().len() + usize::from(!items.is_empty());
+        if bytes + size > budget {
+            if items.is_empty() {
+                fit_text_page(&mut item, safe.as_deref(), offset, max_chars, budget);
+                items.push(item);
+            }
+            break;
+        }
+        bytes += size;
         items.push(item);
     }
-    thread["itemCount"] = position.into();
-    let newest = args.get("afterPosition").is_none() || args.get("beforePosition").is_some();
-    let has_more = !newest && items.len() > limit;
-    let has_earlier = newest && items.len() > limit;
-    if has_earlier {
-        items.drain(..items.len() - limit);
-    } else {
-        items.truncate(limit)
+    let reduced = items.len() < page_size;
+    if newest {
+        items.reverse();
     }
-    Ok(
-        json!({"thread":thread,"recentRuns":runs,"nextPosition":items.last().map(|i|&i["position"]),"hasMore":has_more,"earlierPosition":if has_earlier{items.first().map(|i|&i["position"])}else{None},"items":items}),
-    )
+    envelope["nextPosition"] = json!(items.last().map(|item| &item["position"]));
+    envelope["hasMore"] = json!(has_more || (!newest && reduced));
+    if has_earlier || (newest && reduced) {
+        envelope["earlierPosition"] = json!(items.first().map(|item| &item["position"]));
+    }
+    if !items.iter().any(|item| item["textTruncated"] == true) {
+        envelope.as_object_mut().unwrap().remove("note");
+    }
+    envelope["items"] = json!(items);
+    Ok(envelope)
 }
+
+const TRUNCATED_NOTE: &str = "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`.";
+
+fn text_boundary(text: &str, offset: usize, forward: bool) -> (usize, usize) {
+    let mut units = 0;
+    for (index, character) in text.char_indices() {
+        let next = units + character.len_utf16();
+        if offset < next {
+            return if forward && offset > units {
+                (index + character.len_utf8(), next)
+            } else {
+                (index, units)
+            };
+        }
+        units = next;
+    }
+    (text.len(), units)
+}
+
+fn set_text_page(item: &mut Value, text: Option<&str>, offset: usize, max_chars: usize) {
+    let (text, next) = text.map_or((None, None), |text| {
+        let (start, offset) = text_boundary(text, offset, false);
+        let limit = offset.saturating_add(max_chars);
+        let (end, next) = text_boundary(text, limit, false);
+        let (end, next) = if end == start && start < text.len() {
+            text_boundary(text, limit, true)
+        } else {
+            (end, next)
+        };
+        (Some(&text[start..end]), (end < text.len()).then_some(next))
+    });
+    item["text"] = json!(text);
+    item["textTruncated"] = json!(next.is_some());
+    item["nextTextOffset"] = json!(next);
+}
+
+fn fit_text_page(item: &mut Value, text: Option<&str>, offset: usize, chars: usize, budget: usize) {
+    fn fitting(mut high: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+        let mut low = 0;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+    let fit_text = |item: &mut Value| {
+        let limit = fitting(chars.saturating_sub(1), |limit| {
+            set_text_page(item, text, offset, limit.max(1));
+            item.to_string().len() <= budget
+        });
+        set_text_page(item, text, offset, limit.max(1));
+    };
+    fit_text(item);
+    if item.to_string().len() > budget
+        && let Some(title) = item["title"].as_str().map(str::to_owned)
+    {
+        let preview = |units| &title[..text_boundary(&title, units, true).0];
+        let units = fitting(title.encode_utf16().count().saturating_sub(1), |units| {
+            item["title"] = json!(preview(units));
+            item.to_string().len() <= budget / 2
+        });
+        item["title"] = json!(preview(units));
+        fit_text(item);
+    }
+}
+
+fn activity_text(kind: &str, payload: &Value) -> Result<Option<String>> {
+    fn text(value: &Value) -> &str {
+        value.as_str().unwrap_or_default()
+    }
+    fn lines<const N: usize>(lines: [Option<&str>; N]) -> String {
+        lines.into_iter().flatten().collect::<Vec<_>>().join("\n")
+    }
+    let body = match kind {
+        "dynamic_tool" => {
+            let mut input = payload["input"].clone();
+            if input["schedule"]["signature"]["secret"].is_string() {
+                input["schedule"]["signature"]["secret"] = "[withheld]".into();
+            }
+            let mut body = json!({"toolName":payload["toolName"],"input":input});
+            if let Some(output) = payload.get("output") {
+                body["output"] = output.clone();
+            }
+            Some(serde_json::to_string_pretty(&body)?)
+        }
+        "command_execution" => Some(lines([
+            Some(&format!("$ {}", text(&payload["input"]))),
+            payload["output"].as_str(),
+        ])),
+        "file_change" => {
+            let additions = payload["additions"].as_u64();
+            let deletions = payload["deletions"].as_u64();
+            let counts = (additions.is_some() || deletions.is_some())
+                .then(|| format!("+{} -{}", additions.unwrap_or(0), deletions.unwrap_or(0)));
+            Some(lines([
+                payload["fileName"].as_str(),
+                counts.as_deref(),
+                payload["diffStr"]
+                    .as_str()
+                    .or_else(|| payload["newStr"].as_str()),
+            ]))
+        }
+        "web_search" | "file_search" => {
+            let mut output = serde_json::Map::new();
+            for key in ["pattern", "patterns", "results"] {
+                if let Some(value) = payload.get(key) {
+                    output.insert(key.to_owned(), value.clone());
+                }
+            }
+            Some(serde_json::to_string_pretty(&output)?)
+        }
+        "checkpoint" => payload
+            .get("files")
+            .map(serde_json::to_string_pretty)
+            .transpose()?,
+        "notification" => Some(lines([
+            payload["summary"].as_str(),
+            payload["detail"].as_str(),
+        ])),
+        "subagent" => ["result", "progress", "prompt"]
+            .iter()
+            .find_map(|key| payload[*key].as_str().map(str::to_owned)),
+        "compaction" => payload["summary"].as_str().map(str::to_owned),
+        "fork" => Some(format!(
+            "Forked to thread {}.",
+            text(&payload["targetThreadId"])
+        )),
+        "error" => payload["failure"]["message"].as_str().map(str::to_owned),
+        "proposed_plan" => payload["markdown"].as_str().map(str::to_owned),
+        "todo_list" => {
+            let mut rows: Vec<_> = payload["explanation"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+            for step in payload["steps"].as_array().into_iter().flatten() {
+                rows.push(format!(
+                    "[{}] {}",
+                    text(&step["status"]),
+                    text(&step["text"])
+                ));
+            }
+            Some(rows.join("\n"))
+        }
+        "user_input_request" => {
+            let answer = &payload["questionAnswer"];
+            let body =
+                if answer.is_null() {
+                    payload["questions"].clone()
+                } else {
+                    let mut body = json!({"answers":answer["answers"]});
+                    let mut attachments = serde_json::Map::new();
+                    for (question, values) in answer["attachmentsByQuestionId"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(values) = values.as_array().filter(|values| !values.is_empty())
+                        {
+                            let summaries: Vec<_> = values.iter().map(|value| {
+                            json!({
+                                "type":value["type"], "id":value["id"], "name":value["name"],
+                                "mimeType":value["mimeType"], "sizeBytes":value["sizeBytes"],
+                            })
+                        }).collect();
+                            attachments.insert(question.clone(), json!(summaries));
+                        }
+                    }
+                    if !attachments.is_empty() {
+                        body["attachmentsByQuestionId"] = json!(attachments);
+                    }
+                    body["questions"] = payload["questions"].clone();
+                    body
+                };
+            Some(serde_json::to_string_pretty(&body)?)
+        }
+        "approval_request" => Some(lines([
+            payload["prompt"]
+                .as_str()
+                .or_else(|| payload["requestKind"].as_str()),
+            payload["reason"].as_str(),
+        ])),
+        "handoff" => Some(
+            payload["summary"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} handoff to {}",
+                        text(&payload["strategy"]),
+                        text(&payload["toProviderInstanceId"])
+                    )
+                }),
+        ),
+        "thread_created" => Some(format!(
+            "Created thread {} with {} ({}).",
+            text(&payload["targetThreadId"]),
+            text(&payload["targetProviderInstanceId"]),
+            text(&payload["targetModel"])
+        )),
+        "secret_request" => Some(format!(
+            "Asked the user for {}: {}.",
+            text(&payload["label"]),
+            text(&payload["secretStatus"])
+        )),
+        "feedback_request" => Some(format!(
+            "Asked the user to approve a {} report about {} for the T3 team: {}.",
+            text(&payload["preview"]["kind"]),
+            text(&payload["preview"]["subject"]),
+            text(&payload["feedbackStatus"])
+        )),
+        "handoff_request" => {
+            let to = payload["label"]
+                .as_str()
+                .map(|label| format!(" to {label}"))
+                .unwrap_or_default();
+            Some(format!(
+                "Asked the user to move this thread{to}: {}.",
+                text(&payload["handoffStatus"])
+            ))
+        }
+        "link_request" => Some(if payload["linkStatus"] == "linked" {
+            format!(
+                "Linked {} ({}).",
+                payload["linkedLabel"]
+                    .as_str()
+                    .or_else(|| payload["url"].as_str())
+                    .unwrap_or("an environment"),
+                text(&payload["linkedAccess"])
+            )
+        } else {
+            format!(
+                "Asked the user to link {}: {}.",
+                payload["url"].as_str().unwrap_or("an environment"),
+                text(&payload["linkStatus"])
+            )
+        }),
+        "system_notice" | "run_interrupt_request" | "run_interrupt_result" => {
+            payload["message"].as_str().map(str::to_owned)
+        }
+        _ => payload["text"].as_str().map(str::to_owned),
+    };
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_surrogate_pairs_and_offsets_under_the_byte_limit() {
+        let mut item = json!({"title":null});
+        set_text_page(&mut item, Some("a\u{1f980}b"), 2, 2);
+        assert_eq!(item["text"], "\u{1f980}");
+        assert_eq!(item["nextTextOffset"], 3);
+        let text = "\u{7a93}".repeat(20_000);
+        fit_text_page(&mut item, Some(&text), 0, 20_000, 30_000);
+        assert!(item.to_string().len() <= 30_000);
+        assert!(item["nextTextOffset"].as_u64().unwrap() > 9_000);
+    }
+
+    #[test]
+    fn renders_activity_bodies_from_todo_and_approval_items() {
+        let todo =
+            json!({"explanation":"Migration","steps":[{"status":"completed","text":"Build"}]});
+        let approval = json!({"requestKind":"command_execution","reason":"Needs confirmation"});
+        assert_eq!(
+            activity_text("todo_list", &todo).unwrap().as_deref(),
+            Some("Migration\n[completed] Build")
+        );
+        assert_eq!(
+            activity_text("approval_request", &approval)
+                .unwrap()
+                .as_deref(),
+            Some("command_execution\nNeeds confirmation")
+        );
+    }
+}
+
 pub(super) fn wait(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value> {
     let id = args["threadId"]
         .as_str()
@@ -188,7 +535,7 @@ fn list(db: &Connection, env: &str, args: &Value) -> Result<Value> {
     let mut total = 0;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let Some(v) = summary(db, env, &id, false)? else {
+        let Some(mut v) = summary(db, env, &id, false)? else {
             continue;
         };
         if args["includeSubagents"] == false && v["relationshipToParent"] == "subagent"
@@ -209,6 +556,7 @@ fn list(db: &Connection, env: &str, args: &Value) -> Result<Value> {
             continue;
         }
         if total >= cursor && selected.len() < limit {
+            v["itemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
             selected.push(v)
         }
         total += 1;
@@ -232,8 +580,13 @@ fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<
                 > chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
                     .timestamp_millis()
         });
-    const SEGMENT:&percent_encoding::AsciiSet=&percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_');
-    let link=format!("https://app.t3.codes/threads/{}/{}",percent_encoding::utf8_percent_encode(env,SEGMENT),percent_encoding::utf8_percent_encode(id,SEGMENT));
+    const SEGMENT: &percent_encoding::AsciiSet =
+        &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+    let link = format!(
+        "https://app.t3.codes/threads/{}/{}",
+        percent_encoding::utf8_percent_encode(env, SEGMENT),
+        percent_encoding::utf8_percent_encode(id, SEGMENT)
+    );
     let mut v = json!({"threadId":id,"projectId":t["projectId"],"title":t["title"],"link":link.as_str(),"createdBy":t["createdBy"],"creationSource":t["creationSource"],"status":active.as_ref().or(run.as_ref()).map_or("idle",|r|r.1.as_str()),"latestRunId":run.as_ref().map(|r|&r.0),"providerInstanceId":t["modelSelection"]["instanceId"],"model":t["modelSelection"]["model"],"runtimeMode":t["runtimeMode"],"interactionMode":t["interactionMode"],"linkedPullRequest":t["linkedPullRequest"],"pullRequests":[],"pullRequestCount":0,"openPullRequestCount":0,"settled":settled,"settledAt":if settled{&t["settledAt"]}else{&Value::Null},"snoozed":snoozed,"snoozedUntil":if snoozed{&t["snoozedUntil"]}else{&Value::Null},"pinned":!t["pinnedAt"].is_null(),"blockedOnThreadWait":false,"pendingBackgroundTasks":[],"parentThreadId":t["lineage"]["parentThreadId"],"relationshipToParent":t["lineage"]["relationshipToParent"],"itemCount":count,"createdAt":t["createdAt"],"updatedAt":t["updatedAt"]});
     if !t["delegatedFrom"].is_null() {
         v["delegatedFrom"] = t["delegatedFrom"].clone()

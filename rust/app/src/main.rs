@@ -50,6 +50,7 @@ mod sqlite_worker;
 mod ssh_port;
 mod theme_cli;
 mod thread_cli;
+mod thread_history;
 mod trace_cli;
 mod triage_cli;
 mod workflow_cli;

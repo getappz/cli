@@ -7,6 +7,8 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub(super) mod connect_exchange;
+
 pub(crate) const SCOPES: &[&str] = &[
     "orchestration:read",
     "orchestration:operate",

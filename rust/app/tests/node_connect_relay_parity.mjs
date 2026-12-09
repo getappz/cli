@@ -6,6 +6,7 @@ import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeEvents from "node:events";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
@@ -15,9 +16,15 @@ const exerciseManaged = process.argv.includes("--managed");
 const node = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-relay-parity-"));
 const ca = NodePath.join(scratch.path, "ca.pem");
+const opensslConfig = NodePath.join(scratch.path, "openssl.cnf");
+NodeFS.writeFileSync(
+  opensslConfig,
+  "[req]\ndistinguished_name=dn\n[dn]\n[ca_ext]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+);
 function openssl(...args) {
   NodeChildProcess.execFileSync("openssl", args, {
     cwd: scratch.path,
+    env: { ...process.env, OPENSSL_CONF: opensslConfig },
     stdio: "pipe",
     windowsHide: true,
   });
@@ -32,6 +39,8 @@ openssl(
   "1",
   "-subj",
   "/CN=T3 local fixture CA",
+  "-extensions",
+  "ca_ext",
   "-keyout",
   "ca.key",
   "-out",
@@ -239,7 +248,7 @@ relay.listen(0, "127.0.0.1");
 await NodeEvents.once(relay, "listening");
 const relayUrl = `https://127.0.0.1:${relay.address().port}`;
 
-async function run(program, prefix, name, useManaged = false, recover = false) {
+async function run(program, prefix, name, useManaged = false, recover = false, approval = false) {
   managed = useManaged;
   requests.length = 0;
   recoverStoredTunnel = recover;
@@ -253,6 +262,12 @@ async function run(program, prefix, name, useManaged = false, recover = false) {
   const home = NodePath.join(scratch.path, name);
   const secrets = NodePath.join(home, "userdata", "secrets");
   NodeFS.mkdirSync(secrets, { recursive: true });
+  if (approval) {
+    NodeFS.writeFileSync(
+      NodePath.join(home, "userdata", "settings.json"),
+      JSON.stringify({ requireConnectDeviceApproval: true }),
+    );
+  }
   NodeFS.writeFileSync(
     NodePath.join(secrets, "cloud-cli-desired-link.bin"),
     managed ? "managed" : "publish_only",
@@ -394,7 +409,10 @@ async function run(program, prefix, name, useManaged = false, recover = false) {
       "health",
       proof("t3-cloud-health+jwt", "environment:status", { sub: "wrong-user" }),
     );
-    const key = "fixture-client-proof-key";
+    const { publicKey, privateKey } = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const { crv, kty, x, y } = publicKey.export({ format: "jwk" });
+    const jwk = { crv, kty, x, y };
+    const key = NodeCrypto.createHash("sha256").update(JSON.stringify(jwk)).digest("base64url");
     const mint = proof("t3-cloud-mint+jwt", "environment:connect", {
       clientProofKeyThumbprint: key,
       cnf: { jkt: key },
@@ -418,6 +436,30 @@ async function run(program, prefix, name, useManaged = false, recover = false) {
       }),
     );
     const replayMint = await call("mint-credential", mint);
+    const redemption = await redeemMinted({
+      program,
+      prefix,
+      env,
+      name,
+      approval,
+      home,
+      port,
+      jwk,
+      privateKey,
+      key,
+      credential: minted.credential,
+      mint: async () => {
+        const response = await call(
+          "mint-credential",
+          proof("t3-cloud-mint+jwt", "environment:connect", {
+            clientProofKeyThumbprint: key,
+            cnf: { jkt: key },
+          }),
+        );
+        NodeAssert.default.equal(response.status, 200);
+        return (await response.json()).credential;
+      },
+    });
     if (launcher) {
       storedLink = provisioned;
       launcher.stdin.end();
@@ -439,6 +481,7 @@ async function run(program, prefix, name, useManaged = false, recover = false) {
       mint: mintRes.status,
       wrongKey: wrongKey.status,
       replayMint: replayMint.status,
+      redemption,
     };
   } finally {
     if (launcher && launcher.exitCode === null && launcher.signalCode === null) launcher.kill();
@@ -447,6 +490,174 @@ async function run(program, prefix, name, useManaged = false, recover = false) {
     await exited;
     NodeFS.rmSync(marker, { force: true });
   }
+}
+
+async function redeemMinted({
+  program,
+  prefix,
+  env,
+  name,
+  approval,
+  home,
+  port,
+  jwk,
+  privateKey,
+  key,
+  credential,
+  mint,
+}) {
+  const endpoint = `http://127.0.0.1:${port}/oauth/token`;
+  const publicEndpoint = endpoint.replace("http:", "https:");
+  const accessTokenType = "urn:ietf:params:oauth:token-type:access_token";
+  function sign(htu = publicEndpoint, extra = {}) {
+    const input = `${encode({ alg: "ES256", typ: "dpop+jwt", jwk })}.${encode({
+      htm: "POST",
+      htu,
+      iat: Math.floor(Date.now() / 1_000),
+      jti: NodeCrypto.randomUUID(),
+      ...extra,
+    })}`;
+    const signature = NodeCrypto.sign("sha256", Buffer.from(input), {
+      key: privateKey,
+      dsaEncoding: "ieee-p1363",
+    });
+    return `${input}.${signature.toString("base64url")}`;
+  }
+  async function redeem(token, dpop) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "x-forwarded-proto": "https", ...(dpop ? { dpop } : {}) },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
+        requested_token_type: accessTokenType,
+        subject_token: token,
+        scope: "orchestration:read relay:configure",
+        client_label: "Fixture phone",
+        client_device_type: "mobile",
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    NodeAssert.default.match(
+      response.headers.get("content-type") ?? "",
+      /^application\/json\b/,
+      `${name}: token endpoint returned ${response.status}`,
+    );
+    return { status: response.status, headers: response.headers, body: await response.json() };
+  }
+  const deviceProof = sign();
+  const wrongKeys = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const input = `${encode({ alg: "ES256", typ: "dpop+jwt", jwk: wrongKeys.publicKey.export({ format: "jwk" }) })}.${deviceProof.split(".")[1]}`;
+  const wrongSignature = NodeCrypto.sign("sha256", Buffer.from(input), {
+    key: wrongKeys.privateKey,
+    dsaEncoding: "ieee-p1363",
+  });
+  const unsigned = await redeem(credential);
+  const wrongDevice = await redeem(credential, `${input}.${wrongSignature.toString("base64url")}`);
+  const badSignature = await redeem(
+    credential,
+    `${deviceProof.split(".").slice(0, 2).join(".")}.${wrongSignature.toString("base64url")}`,
+  );
+  const staleProof = await redeem(credential, sign(publicEndpoint, { iat: 1 }));
+  const wrongUrl = await redeem(credential, sign(endpoint));
+  for (const denied of [unsigned, wrongDevice, badSignature, staleProof, wrongUrl]) {
+    NodeAssert.default.equal(denied.status, 401, JSON.stringify(denied.body));
+    NodeAssert.default.equal(denied.body.code, "auth_invalid");
+  }
+  NodeAssert.default.equal(staleProof.headers.get("www-authenticate"), "DPoP");
+  NodeAssert.default.equal(badSignature.body.dpopFailureReason, "invalid_proof");
+  NodeAssert.default.equal(staleProof.body.dpopFailureReason, "time_window");
+  NodeAssert.default.equal(wrongUrl.body.dpopFailureReason, "request_mismatch");
+
+  let pending;
+  if (approval) {
+    pending = await redeem(credential, deviceProof);
+    NodeAssert.default.equal(pending.status, 403, `${name}: minted grant must require approval`);
+    NodeAssert.default.equal(pending.body.code, "connect_approval_pending");
+    NodeAssert.default.equal((await redeem(credential, deviceProof)).status, 403);
+    const source = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const target = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const code = Array.from(key.slice(0, 8), (char) => target[source.indexOf(char) % 32]).join("");
+    const approved = await new Promise((resolve, reject) => {
+      NodeChildProcess.execFile(
+        program,
+        [
+          ...prefix,
+          "auth",
+          "connect-device",
+          "approve",
+          "--base-dir",
+          home,
+          `${code.slice(0, 4)}-${code.slice(4)}`,
+        ],
+        { cwd: process.cwd(), env, windowsHide: true, timeout: 30_000 },
+        (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      );
+    });
+    NodeAssert.default.match(approved, /Approved .*device connects/);
+  }
+  const attempts = await Promise.all([
+    redeem(credential, deviceProof),
+    redeem(credential, deviceProof),
+  ]);
+  const [success, concurrentReplay] = attempts.sort((left, right) => left.status - right.status);
+  NodeAssert.default.equal(success.status, 200, success.body.code);
+  NodeAssert.default.equal(success.body.issued_token_type, accessTokenType);
+  NodeAssert.default.equal(success.body.token_type, "DPoP");
+  NodeAssert.default.equal(success.body.scope, "orchestration:read");
+  const sessionClaims = JSON.parse(
+    Buffer.from(success.body.access_token.split(".")[0], "base64url").toString("utf8"),
+  );
+  NodeAssert.default.equal(sessionClaims.jkt, key);
+  NodeAssert.default.deepEqual(sessionClaims.scopes, ["orchestration:read"]);
+  NodeAssert.default.ok(success.body.expires_in >= 3590 && success.body.expires_in <= 3600);
+  NodeAssert.default.equal(success.headers.get("cache-control"), "no-store");
+  NodeAssert.default.equal(concurrentReplay.status, 401);
+  const replay = await redeem(credential, deviceProof);
+  const freshProofReplay = await redeem(credential, sign());
+  NodeAssert.default.equal(replay.status, 401);
+  NodeAssert.default.equal(freshProofReplay.status, 401);
+  const bearer = await fetch(`http://127.0.0.1:${port}/api/auth/session`, {
+    headers: { authorization: `Bearer ${success.body.access_token}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+  NodeAssert.default.equal((await bearer.json()).authenticated === true, false);
+
+  const expiredCredential = await mint();
+  {
+    using db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"));
+    NodeAssert.default.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS count FROM auth_sessions WHERE proof_key_thumbprint=? AND method='dpop-access-token' AND subject='cloud-connect'",
+        )
+        .get(key).count,
+      1,
+    );
+    NodeAssert.default.equal(
+      db
+        .prepare(
+          "UPDATE auth_pairing_links SET expires_at='2000-01-01T00:00:00.000Z' WHERE credential=?",
+        )
+        .run(expiredCredential).changes,
+      1,
+    );
+  }
+  const expired = await redeem(expiredCredential, sign());
+  NodeAssert.default.equal(expired.status, 401);
+  return {
+    unsigned: unsigned.status,
+    wrongDevice: wrongDevice.status,
+    badSignature: badSignature.status,
+    staleProof: staleProof.status,
+    wrongUrl: wrongUrl.status,
+    pending: pending?.status,
+    success: success.status,
+    concurrentReplay: concurrentReplay.status,
+    replay: replay.status,
+    freshProofReplay: freshProofReplay.status,
+    expired: expired.status,
+  };
 }
 
 function readFileIfReady(file) {
@@ -461,9 +672,14 @@ function readFileIfReady(file) {
 try {
   const expected = await run(process.execPath, [node], "node");
   console.log("Node", expected);
+  const pending = await run(process.execPath, [node], "node-approval", false, false, true);
+  console.log("Node approval", pending.redemption);
   const actual = await run(native, [], "rust");
   NodeAssert.default.deepEqual(actual, expected);
   console.log("Rust", actual);
+  const actualPending = await run(native, [], "rust-approval", false, false, true);
+  NodeAssert.default.deepEqual(actualPending, pending);
+  console.log("Rust approval", actualPending.redemption);
   if (exerciseManaged) {
     const result = await run(native, [], "rust-managed", true);
     NodeAssert.default.deepEqual(result.requests, [...expected.requests, "release"]);

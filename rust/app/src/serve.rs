@@ -353,6 +353,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         return Json(&ready.descriptor).into_response();
     }
     if let Some(authority) = &ready.authority {
+        if request.method() == Method::POST && path == "/oauth/token" {
+            return auth::connect_exchange::handle(authority.clone(), request).await;
+        }
         // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {

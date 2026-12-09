@@ -351,6 +351,39 @@ fn snapshot(db: &Connection, id: &str) -> Result<Value> {
         &db.query_row(&sql, [id], |r| r.get::<_, String>(0))?,
     )?)
 }
+
+pub(crate) fn workspace_folders(db: &Connection, id: &str) -> Result<Value> {
+    if !exists(db, id)? {
+        return Err("Project was not found.".into());
+    }
+    let project = snapshot(db, id)?;
+    let root = Path::new(project["workspaceRoot"].as_str().ok_or("Invalid project folder.")?);
+    let named = project["trackedFolders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|folder| folder["discovered"] != true)
+        .cloned()
+        .collect();
+    let mut folders = folders::merge(root, named);
+    for folder in &mut folders {
+        let Some(path) = folder["path"].as_str().map(Path::new) else {
+            continue;
+        };
+        let state = if !path.is_dir() {
+            "missing"
+        } else if path.join(".git").exists() {
+            if let Ok((1, _, _)) = crate::serve::git_vcs::git_cmd(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+                folder["hasCommits"] = false.into();
+            }
+            "git"
+        } else {
+            "plain"
+        };
+        folder["state"] = state.into();
+    }
+    Ok(json!({"folders":folders}))
+}
 fn validate_folders(root: &Path, raw: &Value, kept: &[Value]) -> Result<Vec<Value>> {
     let entries = raw.as_array().ok_or("Expected a tracked folder list.")?;
     folders::limit(entries.len())?;

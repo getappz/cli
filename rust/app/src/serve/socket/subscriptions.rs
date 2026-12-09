@@ -5,6 +5,8 @@ use super::{
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod desktop;
+
 #[derive(Clone, Copy)]
 enum Kind {
     Runs {
@@ -44,6 +46,7 @@ pub(super) struct Subscriptions {
     shell: shell::Feed,
     threads: thread_detail::Feed,
     active: BTreeMap<RpcId, Subscription>,
+    desktop: BTreeMap<RpcId, desktop::Subscription>,
     lifecycle: Arc<Value>,
     http_sources: bool,
 }
@@ -55,13 +58,22 @@ impl Subscriptions {
             shell: shell::Feed::default(),
             threads: thread_detail::Feed::default(),
             active: BTreeMap::new(),
+            desktop: BTreeMap::new(),
             lifecycle,
             http_sources,
         }
     }
 
     pub(super) fn contains(&self, id: &RpcId) -> bool {
-        self.active.contains_key(id)
+        self.active.contains_key(id) || self.desktop.contains_key(id)
+    }
+
+    pub(super) fn start_desktop(&mut self, id: &RpcId, input: &Value) -> bool {
+        let Some(stream) = desktop::Subscription::new(input) else {
+            return false;
+        };
+        self.desktop.insert(id.clone(), stream);
+        true
     }
 
     pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
@@ -128,6 +140,9 @@ impl Subscriptions {
         if let Some(stream) = self.active.get_mut(id) {
             stream.waiting_for_ack = false;
         }
+        if let Some(stream) = self.desktop.get_mut(id) {
+            stream.ack();
+        }
     }
 
     pub(super) fn has_threads(&self) -> bool {
@@ -147,7 +162,9 @@ impl Subscriptions {
     }
 
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
-        self.active.remove(id)?;
+        if self.active.remove(id).is_none() && self.desktop.remove(id).is_none() {
+            return None;
+        }
         Some(
             json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}}),
         )
@@ -161,6 +178,9 @@ impl Subscriptions {
         socket: &mut WebSocket,
         dirty_only: bool,
     ) -> bool {
+        if !dirty_only && !desktop::update(&mut self.desktop, authority, sid, socket).await {
+            return false;
+        }
         if self.active.is_empty() {
             self.threads = thread_detail::Feed::default();
             return true;

@@ -276,6 +276,7 @@ fn local_session(
 
 pub(crate) struct Authority {
     pub(super) activity: super::activity::Activity,
+    pub(super) terminal_manager_id: String,
     path: PathBuf,
     key: [u8; 32],
     pub cookie: String,
@@ -336,6 +337,7 @@ impl Authority {
             origin,
             sockets: Mutex::default(),
             activity: Default::default(),
+            terminal_manager_id: Uuid::new_v4().to_string(),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {
@@ -363,6 +365,20 @@ impl Authority {
             session["permissions"] = json!(granted);
         }
         Ok(sessions.into())
+    }
+    pub(super) fn access_snapshot(&self, current: &str) -> Result<Value> {
+        let db = db(&self.path)?;
+        let mut links = crate::auth_cli::pairing_links(&db).map_err(|e| e.to_string())?;
+        for link in &mut links {
+            let granted: Vec<String> = serde_json::from_value(link["scopes"].take())?;
+            link["scopes"] = json!(legacy(&granted));
+            link["permissions"] = json!(granted);
+        }
+        Ok(json!({
+            "pairingLinks": links,
+            "clientSessions": self.clients(current)?,
+            "connectDevices": crate::auth_cli::trusted(&db).map_err(|e| e.to_string())?,
+        }))
     }
     pub(crate) fn peer_registration(&self, name: &str) -> String {
         self.sign(&json!({"kind":"peer-client","name":name,"origin":self.origin}))

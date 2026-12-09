@@ -4,6 +4,29 @@ The source baseline is T3 Code `22f4ae05` with server version `0.1.13`. See [MAP
 
 ## Reproduce on Windows
 
+### Desktop startup RPC replay
+
+Run from the checkout with the Node server dependencies installed. Set
+`T3_DIAGNOSTICS_NODE_ENTRY` to a matching Node entry point if it lives in a separate checkout.
+The driver starts each server against disposable state and checks that Rust reports no Node
+fallback. It compares initial snapshots and cancellation. Device tool capabilities, listener
+ownership and live terminal and preview events are outside this recording.
+
+```powershell
+$driver = (Resolve-Path rust/app/tests/desktop_diagnostics_parity.mjs).Path.Replace('\','/')
+$corpus = Join-Path $env:TEMP ('t3-startup-parity-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $corpus
+$inputs = Join-Path $corpus 'inputs.jsonl'
+'{"name":"desktop-rpcs","args":["node"]}' | Set-Content $inputs
+rust-anything app record $corpus --name desktop-diagnostics --inputs $inputs --no-traps --timeout 150 -- node $driver
+rust-anything app replay $corpus
+cargo build --locked --release --manifest-path rust/app/Cargo.toml --bin t3
+$binary = (Resolve-Path rust/app/target/release/t3.exe).Path.Replace('\','/')
+rust-anything app replay $corpus --build "node '$driver' rust '$binary'"
+```
+
+### CLI and HTTP cases
+
 From the T3 Code checkout, with the upstream Node dependencies installed from its lockfile:
 
 ```powershell

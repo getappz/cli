@@ -102,6 +102,7 @@ fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
         "settings:write" | "providers:manage" => OPERATE_SCOPE,
+        "terminal:read" => "terminal:operate",
         _ => scope,
     };
     failure(id, json!({
@@ -420,8 +421,8 @@ async fn process(
                             None => exit(id, None),
                         }
                     }
-                } else if let Some(method @ ("filesystem.getMetadata" | "projects.readFile" | "server.getProviderRuntimeModeLimits" | "server.discoverSourceControl")) = input["tag"].as_str() {
-                    let scope = if matches!(method, "filesystem.getMetadata" | "projects.readFile") { "filesystem:read" } else { READ_SCOPE };
+                } else if let Some(method @ ("filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders" | "server.getProviderRuntimeModeLimits" | "server.discoverSourceControl")) = input["tag"].as_str() {
+                    let scope = if matches!(method, "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders") { "filesystem:read" } else { READ_SCOPE };
                     let a = authority.clone();
                     let session = sid.clone();
                     let payload = input["payload"].clone();
@@ -432,6 +433,12 @@ async fn process(
                         let result = match method.as_str() {
                             "filesystem.getMetadata" => workspace_files::get_metadata(a.dir(), &payload),
                             "projects.readFile" => workspace_files::read_file(a.dir(), &payload),
+                            "workspace.listFolders" => match payload["projectId"].as_str() {
+                                Some(project_id) if !project_id.trim().is_empty() => shell::open(a.dir())
+                                    .and_then(|db| crate::project_cli::workspace_folders(&db, project_id))
+                                    .map_err(|_| json!({"_tag":"WorkspaceFoldersError","operation":"list","detail":"Failed to read project folders."})),
+                                _ => Err(Value::Null),
+                            },
                             "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),
                             _ => Ok(desktop_providers::discover_source_control(a.dir())),
                         };
@@ -870,6 +877,9 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if streams.start_desktop(id, &input) {
+                    rpc.finish(Exit::Success);
+                    continue;
                 } else {
                     exit(id, None)
                 }

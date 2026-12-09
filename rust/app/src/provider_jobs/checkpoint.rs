@@ -197,6 +197,9 @@ type FolderLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
 fn folder_lock(root: &Path) -> Arc<Mutex<()>> {
     static LOCKS: LazyLock<FolderLocks> = LazyLock::new(Default::default);
     let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if locks.len() > 128 {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
     locks.entry(root.to_owned()).or_default().clone()
 }
 

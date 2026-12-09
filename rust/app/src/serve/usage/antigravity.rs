@@ -757,6 +757,12 @@ fn read_file(path: &Path, cache: &mut HashMap<PathBuf, Cached>) -> Decode<Option
         return Ok(cached.data.clone());
     }
     let data = read_database(path, database.milliseconds())?.map(Arc::new);
+    if cache.len() > 64 {
+        cache.retain(|cached_path, _| cached_path.is_file());
+        if cache.len() > 64 {
+            cache.clear();
+        }
+    }
     cache.insert(
         path.to_owned(),
         Cached {

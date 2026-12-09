@@ -1,9 +1,10 @@
 use super::*;
-use std::{env, io, process::Stdio};
-use tokio::{
-    process::{Child, Command},
-    sync::Semaphore,
+use crate::provider_run::Tree;
+use std::{
+    env, io,
+    process::{Command, ExitStatus, Stdio},
 };
+use tokio::sync::Semaphore;
 
 static SLOT: Semaphore = Semaphore::const_new(1);
 const SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -16,22 +17,31 @@ pub(super) fn enqueue(dir: PathBuf, thread_id: String, worktree: String, sequenc
     });
 }
 
+async fn wait_tree(tree: &mut Tree) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = tree.child_mut().try_wait()? {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn run(dir: PathBuf, thread_id: &str, worktree: String, sequence: i64) -> Result<()> {
     let slot = SLOT.acquire().await?;
     let id = thread_id.to_owned();
-    let Some(mut child) =
+    let Some(mut tree) =
         tokio::task::spawn_blocking(move || start(&dir, &id, &worktree, sequence)).await??
     else {
         return Ok(());
     };
-    let exit = match tokio::time::timeout(SLOT_TIMEOUT, child.wait()).await {
+    let exit = match tokio::time::timeout(SLOT_TIMEOUT, wait_tree(&mut tree)).await {
         Ok(exit) => exit?,
         Err(_) => {
             eprintln!(
                 "Settle script for thread {thread_id} is still running. Starting the next queued script."
             );
             drop(slot);
-            child.wait().await?
+            wait_tree(&mut tree).await?
         }
     };
     if !exit.success() {
@@ -40,7 +50,7 @@ async fn run(dir: PathBuf, thread_id: &str, worktree: String, sequence: i64) -> 
     Ok(())
 }
 
-fn start(dir: &Path, thread_id: &str, worktree: &str, sequence: i64) -> Result<Option<Child>> {
+fn start(dir: &Path, thread_id: &str, worktree: &str, sequence: i64) -> Result<Option<Tree>> {
     let db = open(dir)?;
     // Read after acquiring the slot. A queued thread may have reopened, moved, or been deleted.
     let read_thread = || {
@@ -129,10 +139,9 @@ fn start(dir: &Path, thread_id: &str, worktree: &str, sequence: i64) -> Result<O
             .env("FORCE_COLOR", "0")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log.try_clone()?)
-            .kill_on_drop(true);
-        match shell.spawn() {
-            Ok(child) => return Ok(Some(child)),
+            .stderr(log.try_clone()?);
+        match Tree::new(&mut shell) {
+            Ok(tree) => return Ok(Some(tree)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => last_error = Some(error),
             Err(error) => return Err(error.into()),
         }
@@ -161,7 +170,12 @@ fn shells(script: &str) -> impl Iterator<Item = Command> {
     .into_iter()
     .map(move |exe| {
         let mut command = Command::new(exe);
-        command.creation_flags(0x08000000).args([
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        command.args([
             "-NoLogo",
             "-NonInteractive",
             "-EncodedCommand",

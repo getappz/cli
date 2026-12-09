@@ -310,6 +310,11 @@ fn refresh(
                     }
                     let previous_provider = previous.and_then(|entry| entry.provider.clone());
                     let attempted = Instant::now();
+                    if readings.len() > 128 {
+                        readings.retain(|_, entry| {
+                            entry.refreshing || entry.attempted.elapsed() < Duration::from_secs(3600)
+                        });
+                    }
                     readings.insert(
                         key.clone(),
                         Reading {

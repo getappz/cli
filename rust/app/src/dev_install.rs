@@ -120,10 +120,15 @@ fn verify(binary: &Path) -> Result<(), String> {
             Ok(Some(status)) => return Err(format!("--version exited with {status}")),
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err("--version timed out".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("waiting on --version: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("waiting on --version: {e}"));
+            }
         }
     }
 }

@@ -1120,8 +1120,17 @@ fn open_browser(origin: &str) {
     let result = std::process::Command::new("open").arg(origin).spawn();
     #[cfg(not(any(windows, target_os = "macos")))]
     let result = std::process::Command::new("xdg-open").arg(origin).spawn();
-    if let Err(error) = result {
-        eprintln!("Could not open the browser: {error}");
+    match result {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("browser-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(error) => {
+            eprintln!("Could not open the browser: {error}");
+        }
     }
 }
 

@@ -600,7 +600,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(on_disk["branchNamePrefix"], "topic");
     assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["branchNamePrefix"], "project");
     assert_eq!(on_disk["projectSettingsOverrides"]["project-shell"]["defaultModelSelection"], default_model);
-    assert_eq!(on_disk["workflowsEnabled"], false);
+    assert!(on_disk.get("workflowsEnabled").is_none());
     assert_eq!(on_disk["usageHistoryRetentionDays"], 30);
     assert_eq!(on_disk["usageModelAliases"], serde_json::json!({"keep":"other","new":"model"}));
     assert_eq!(on_disk["usagePriceOverrides"]["model"]["outputCostPerMillionTokens"], 2);
@@ -657,9 +657,9 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let reset_on_disk: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
     assert!(reset_on_disk.get("ghqCloneLayout").is_none());
     assert_eq!(reset["exit"]["value"].get("defaultModelSelection"), Some(&Value::Null));
-    assert_eq!(reset_on_disk.get("defaultModelSelection"), Some(&Value::Null));
+    assert!(reset_on_disk.get("defaultModelSelection").is_none());
     assert_eq!(reset_on_disk["projectSettingsOverrides"]["project-shell"], serde_json::json!({
-        "defaultAutoPull":true, "defaultProjectScripts":[]
+        "defaultProjectScripts":[]
     }));
     fs::write(settings_path, r#"{"workflowsEnabled":true}"#).unwrap();
     let shell_db = rusqlite::Connection::open(base.join("userdata/statev2.sqlite")).unwrap();

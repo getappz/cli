@@ -6,6 +6,38 @@ const DEFAULTS: &str = "defaultProjectScripts";
 const OVERRIDES: &str = "projectSettingsOverrides";
 const LEGACY: &str = "projectScriptOverrides";
 const FOLDED: &str = "projectSettingsFolded";
+pub(crate) const LEGACY_OVERRIDES: [(&str, &str); 3] = [
+    (LEGACY, DEFAULTS),
+    ("projectAutoPullOverrides", "defaultAutoPull"),
+    (
+        "projectAgentBrowserAccessOverrides",
+        "enableAgentBrowserAccess",
+    ),
+];
+const EXTRA_OVERRIDES: &[&str] = &[
+    "worktreeCleanup",
+    "defaultRuntimeMode",
+    "defaultThreadEnvMode",
+    "defaultAutoPull",
+    "enableAgentBrowserAccess",
+    "enableAgentDeviceAccess",
+    "textGenerationModelSelection",
+    "threadTitleInstructions",
+    "sourceControlWriterModelSelection",
+    "reviewGuideModelSelection",
+    "reviewGuideInstructions",
+    "sourceControlWritingStyle",
+    "removeAgentCreditsOnMerge",
+    "pullRequestMergeMethod",
+    "sidebarAutoSettleOnMerge",
+    "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleKeepPullRequests",
+    "continueThreadsAfterServerUpdate",
+    "responseStreamingMode",
+    "speechProjectCustomWords",
+    "providerInstances",
+    "disabledSkills",
+];
 pub(crate) const WORKTREE_SETTINGS: [&str; 5] = [
     "newWorktreesStartFromOrigin",
     "worktreeSubmodules",
@@ -36,9 +68,24 @@ pub(crate) fn normalize_worktree_setting(key: &str, value: &Value) -> Option<Val
 fn override_field(key: &str, value: &Value) -> Option<Value> {
     match key {
         DEFAULTS => scripts(value),
-        DEFAULT_MODEL_SELECTION => normalize_default(value),
+        DEFAULT_MODEL_SELECTION
+        | "sourceControlWriterModelSelection"
+        | "reviewGuideModelSelection" => normalize_default(value),
+        "textGenerationModelSelection" => crate::model_selection::normalize(value),
+        "threadTitleInstructions" | "reviewGuideInstructions" => {
+            value.as_str().map(|text| text.trim().into())
+        }
+        key if EXTRA_OVERRIDES.contains(&key) => {
+            crate::policy_cli::validate_project_override(key, value)
+        }
         _ => normalize_worktree_setting(key, value).filter(|value| !value.is_null()),
     }
+}
+
+fn known_override(key: &str) -> bool {
+    matches!(key, DEFAULTS | DEFAULT_MODEL_SELECTION)
+        || WORKTREE_SETTINGS.contains(&key)
+        || EXTRA_OVERRIDES.contains(&key)
 }
 
 fn resolve<'a>(settings: &'a Value, project: &str, stored: &'a Value) -> &'a Value {
@@ -77,18 +124,17 @@ pub(crate) fn expose(saved: &Value, client: &mut Value) {
             })
             .collect(),
     );
-    client[LEGACY] = Value::Object(
-        entries(&saved[LEGACY])
-            .filter_map(|(id, list)| {
-                let list = if list.is_null() {
-                    Value::Null
-                } else {
-                    scripts(list)?
-                };
-                Some((id.clone(), list))
-            })
-            .collect(),
-    );
+    for (legacy, field) in LEGACY_OVERRIDES {
+        let mut derived: Map<String, Value> = entries(&saved[legacy])
+            .filter_map(|(id, value)| Some((id.clone(), override_field(field, value)?)))
+            .collect();
+        for (id, entry) in entries(&client[OVERRIDES]) {
+            if let Some(value) = entry.get(field) {
+                derived.insert(id.clone(), value.clone());
+            }
+        }
+        client[legacy] = derived.into();
+    }
 }
 
 pub(crate) fn patch(saved: &mut Value, key: &str, value: &Value) -> Option<()> {
@@ -96,40 +142,50 @@ pub(crate) fn patch(saved: &mut Value, key: &str, value: &Value) -> Option<()> {
         saved[DEFAULTS] = scripts(value)?;
         return Some(());
     }
-    for (id, entry) in value.as_object()? {
+    let legacy_field = LEGACY_OVERRIDES.iter().find(|(legacy, _)| *legacy == key);
+    for (id, patch) in value.as_object()? {
         nonempty(id)?;
-        let mut next = Map::new();
-        match (key, entry) {
-            (_, Value::Null) => {}
-            (LEGACY, list) => {
-                next.insert(DEFAULTS.into(), scripts(list)?);
+        let overrides = object(saved, OVERRIDES)?;
+        let mut next = overrides
+            .get(id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some((_, field)) = legacy_field {
+            if patch.is_null() {
+                next.shift_remove(*field);
+            } else {
+                next.insert((*field).into(), override_field(field, patch)?);
             }
-            (OVERRIDES, Value::Object(fields)) => {
-                for (field, value) in fields {
+        } else if patch.is_null() {
+            next.clear();
+        } else {
+            let fields = patch.as_object()?;
+            next.retain(|field, _| {
+                !known_override(field)
+                    || field == "providerInstances" && !fields.contains_key(field)
+            });
+            for (field, value) in fields {
+                if known_override(field) {
                     next.insert(field.clone(), override_field(field, value)?);
                 }
             }
-            _ => return None,
         }
         let inherits_scripts = !next.contains_key(DEFAULTS);
-        let overrides = object(saved, OVERRIDES)?;
-        if !next.is_empty() || overrides.contains_key(id) {
-            let entry = overrides
-                .entry(id.clone())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()?;
-            entry.remove(DEFAULTS);
-            if key == OVERRIDES {
-                entry.remove(DEFAULT_MODEL_SELECTION);
-                entry.retain(|field, _| !WORKTREE_SETTINGS.contains(&field.as_str()));
-            }
-            entry.extend(next);
-            if entry.is_empty() {
-                overrides.remove(id);
+        if next.is_empty() {
+            overrides.shift_remove(id);
+        } else {
+            overrides.insert(id.clone(), next.into());
+        }
+        for (legacy, _) in LEGACY_OVERRIDES {
+            if (key == OVERRIDES || key == legacy)
+                && let Some(map) = saved.get_mut(legacy).and_then(Value::as_object_mut)
+            {
+                map.shift_remove(id);
             }
         }
         // Until legacy rows are folded, null means inherit instead of restoring old scripts.
-        if inherits_scripts && saved[FOLDED] != true {
+        if matches!(key, OVERRIDES | LEGACY) && inherits_scripts && saved[FOLDED] != true {
             object(saved, LEGACY)?.insert(id.clone(), Value::Null);
         }
     }

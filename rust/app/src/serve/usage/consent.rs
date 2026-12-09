@@ -1,7 +1,7 @@
 use super::{PROVIDERS, Path, Value, enabled, instances, json};
 use crate::serve::rpc_config;
 
-pub(in crate::serve) fn client_instances(saved: &Value) -> Value {
+fn client_instances(saved: &Value) -> Value {
     let mut projected = json!({});
     for (driver, _) in PROVIDERS {
         for (id, instance) in instances(saved, driver) {
@@ -20,11 +20,7 @@ pub(in crate::serve) fn client_instances(saved: &Value) -> Value {
     projected
 }
 
-pub(in crate::serve) fn client_providers(
-    dir: &Path,
-    saved: &Value,
-    diagnostics: bool,
-) -> Value {
+pub(in crate::serve) fn client_providers(dir: &Path, saved: &Value, diagnostics: bool) -> Value {
     let providers: Vec<_> = client_instances(saved)
         .as_object()
         .into_iter()

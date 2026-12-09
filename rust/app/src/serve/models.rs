@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use std::io::Read;
 
@@ -37,6 +38,99 @@ struct Page {
     #[serde(default)]
     has_more: bool,
     last_id: Option<String>,
+}
+
+const REDACTED: &str = "••••••";
+
+fn generator_secret(dir: &Path, id: &str) -> std::path::PathBuf {
+    dir.join("secrets").join(format!(
+        "text-generator-{}-{}.bin",
+        URL_SAFE_NO_PAD.encode(id),
+        URL_SAFE_NO_PAD.encode("apiKey"),
+    ))
+}
+
+fn normalize_generator(value: &Value) -> Option<Value> {
+    let config: Config = serde_json::from_value(value.clone()).ok()?;
+    let base_url = config.base_url.trim();
+    model_url(base_url, "").ok()?;
+    let mut normalized = json!({
+        "kind": value["kind"],
+        "baseUrl": base_url,
+        "apiKey": value.get("apiKey").cloned().unwrap_or_else(|| "".into()),
+        "enabled": value.get("enabled").map_or(Some(true), Value::as_bool)?,
+    });
+    if let Some(label) = value.get("label") {
+        normalized["label"] = crate::model_selection::trimmed(label)?.into();
+    }
+    Some(normalized)
+}
+
+pub(super) fn client_generators(saved: &Value) -> Value {
+    Value::Object(
+        saved["textGenerators"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, value)| {
+                let mut config = normalize_generator(value)?;
+                if config["apiKey"].as_str() != Some("") {
+                    config["apiKey"] = REDACTED.into();
+                }
+                Some((id.clone(), config))
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn patch_generators(
+    dir: &Path,
+    settings: &mut Value,
+    patch: &Value,
+    secrets: &mut limit_sources::SecretChanges,
+) -> Option<()> {
+    let generators = settings
+        .as_object_mut()?
+        .entry("textGenerators")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()?;
+    for (id, entry) in patch.as_object()? {
+        let id = super::rpc_config::provider_instance_id(&json!(id))?;
+        let path = generator_secret(dir, &id);
+        if entry.is_null() {
+            generators.shift_remove(&id);
+            secrets.stage(path, None);
+            continue;
+        }
+        let previous = generators.get(&id).cloned().unwrap_or_default();
+        let mut next = normalize_generator(entry)?;
+        let old_key = previous["apiKey"].as_str().unwrap_or_default();
+        let old_url = previous["baseUrl"]
+            .as_str()
+            .and_then(|url| model_url(url, "").ok());
+        let new_url = model_url(next["baseUrl"].as_str()?, "").ok()?;
+        let key = next["apiKey"].as_str()?.trim();
+        let keep = key == REDACTED && old_url.as_ref() == Some(&new_url);
+        let key = if keep {
+            old_key
+        } else if key == REDACTED {
+            ""
+        } else {
+            key
+        };
+        if key.chars().any(char::is_control) {
+            return None;
+        }
+        if key != REDACTED {
+            if !old_key.is_empty() && !key.is_empty() && old_url.as_ref() != Some(&new_url) {
+                return None;
+            }
+            secrets.stage(path, (!key.is_empty()).then(|| key.to_owned()));
+        }
+        next["apiKey"] = if key.is_empty() { "" } else { REDACTED }.into();
+        generators.insert(id, next);
+    }
+    Some(())
 }
 
 fn model_url(base: &str, suffix: &str) -> Result<url::Url> {
@@ -117,6 +211,7 @@ pub(super) fn list(
     if input.id.trim().is_empty() {
         return Err("Missing generator id".into());
     }
+    let settings_guard = limit_sources::lock_settings();
     let settings = match fs::read(dir.join("settings.json")) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
@@ -130,12 +225,17 @@ pub(super) fn list(
         .config
         .or_else(|| saved.clone())
         .ok_or("Text generator no longer exists")?;
-    if config.api_key == "••••••" {
+    if config.api_key == REDACTED {
+        let destination = model_url(&config.base_url, "")?;
         config.api_key = saved
-            .filter(|s| s.base_url == config.base_url)
+            .filter(|s| model_url(&s.base_url, "").is_ok_and(|url| url == destination))
             .map(|s| s.api_key)
             .unwrap_or(Value::Null);
+        if config.api_key == REDACTED {
+            config.api_key = fs::read_to_string(generator_secret(dir, &input.id))?.into();
+        }
     }
+    drop(settings_guard);
     let key = match &config.api_key {
         Value::String(key) => key.as_str(),
         Value::Null => "",

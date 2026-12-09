@@ -2,6 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -21,9 +22,17 @@ NodeAssert.ok(
     "idle-compaction",
     "update-response",
     "provider-mutation",
+    "provider-map",
     "access-denied",
     "script-denied",
     "reset-file",
+    "labs",
+    "settings-panels",
+    "background-activity",
+    "project-preferences",
+    "model-preferences",
+    "text-generators",
+    "offered-source-control-providers",
   ].includes(scenario),
 );
 const repo = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
@@ -32,6 +41,8 @@ const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-settings-p
 const settingsPath = NodePath.join(base, "userdata", "settings.json");
 let server;
 let socket;
+let modelServer;
+let modelOrigin;
 try {
   const portReservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(portReservation, "listening");
@@ -97,7 +108,9 @@ try {
     "--scope",
     "settings:write",
   ];
-  if (scenario === "provider-mutation") pair.push("--scope", "providers:manage");
+  if (["provider-mutation", "provider-map", "text-generators"].includes(scenario)) {
+    pair.push("--scope", "providers:manage");
+  }
   const pairing = NodeChildProcess.execFileSync(
     binary ?? process.execPath,
     binary ? pair : [original, ...pair],
@@ -220,6 +233,17 @@ try {
     NodeAssert.deepEqual(removed, { providerInstances: {}, ghqCloneLayout: true });
     NodeAssert.deepEqual(await read(keys), removed);
     result = { created, updated, removed };
+  } else if (scenario === "provider-map") {
+    const keys = ["providerInstances"];
+    const first = { codex: { driver: "codex", displayName: "Local" } };
+    const second = { fixture: { driver: "future-driver", enabled: false } };
+    const save = async (instances) => {
+      const saved = await update({ providerInstances: instances });
+      NodeAssert.deepEqual(saved.providerInstances, instances);
+      NodeAssert.deepEqual(await read(keys), saved);
+      return saved;
+    };
+    result = { first: await save(first), replaced: await save(second), cleared: await save({}) };
   } else if (scenario === "access-denied") {
     result = await update({ requireConnectDeviceApproval: true });
   } else if (scenario === "script-denied") {
@@ -228,10 +252,182 @@ try {
     await update({ ghqCloneLayout: true });
     await update({ ghqCloneLayout: false });
     result = JSON.parse(await NodeFSP.readFile(settingsPath, "utf8"));
+  } else if (scenario === "project-preferences") {
+    const keys = [
+      "enableAgentBrowserAccess",
+      "enableAgentDeviceAccess",
+      "projectSettingsOverrides",
+      "projectAutoPullOverrides",
+      "projectAgentBrowserAccessOverrides",
+    ];
+    const saved = await update(
+      {
+        enableAgentBrowserAccess: false,
+        enableAgentDeviceAccess: true,
+        projectSettingsOverrides: {
+          fixture: {
+            defaultAutoPull: false,
+            defaultRuntimeMode: "approval-required",
+            defaultThreadEnvMode: "worktree",
+            enableAgentBrowserAccess: true,
+            enableAgentDeviceAccess: true,
+            branchNameInstructions: "custom instructions",
+            reviewGuideInstructions: "project review",
+            disabledSkills: { example: true },
+          },
+        },
+      },
+      keys,
+    );
+    NodeAssert.equal(saved.projectSettingsOverrides?.fixture?.defaultThreadEnvMode, "worktree");
+    NodeAssert.deepEqual(await read(keys), saved);
+    const legacy = await update({ projectAutoPullOverrides: { fixture: true } }, keys);
+    NodeAssert.equal(legacy.projectSettingsOverrides?.fixture?.defaultAutoPull, true);
+    NodeAssert.equal(legacy.projectSettingsOverrides?.fixture?.defaultThreadEnvMode, "worktree");
+    const cleared = await update({ projectSettingsOverrides: { fixture: null } }, keys);
+    NodeAssert.deepEqual(cleared.projectSettingsOverrides, {});
+    result = { saved, legacy, cleared };
+  } else if (scenario === "model-preferences") {
+    const keys = ["favorites", "providerModelPreferences", "textGenerationModelSelection"];
+    const saved = await update(
+      {
+        setModelFavorites: [{ provider: "codex", model: "example", favorite: true }],
+        setModelsHidden: [{ provider: "codex", model: "test", hidden: true }],
+        setProviderModelOrder: { provider: "codex", modelOrder: ["example", "test"] },
+        textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna" },
+      },
+      keys,
+    );
+    NodeAssert.deepEqual(saved.favorites, [{ provider: "codex", model: "example" }]);
+    NodeAssert.equal(saved.textGenerationModelSelection?.model, "gpt-6-luna");
+    NodeAssert.equal(saved.textGenerationModelSelection?.options, undefined);
+    NodeAssert.deepEqual(await read(keys), saved);
+    const cleared = await update(
+      {
+        setModelFavorites: [{ provider: "codex", model: "example", favorite: false }],
+        setModelsHidden: [{ provider: "codex", model: "test", hidden: false }],
+        textGenerationModelSelection: { options: [{ id: "reasoningEffort", value: "medium" }] },
+      },
+      keys,
+    );
+    NodeAssert.deepEqual(cleared.favorites, []);
+    NodeAssert.deepEqual(cleared.textGenerationModelSelection?.options, [
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    result = { saved, cleared };
+  } else if (scenario === "text-generators") {
+    const key = "fixture-api-key";
+    const requests = [];
+    modelServer = NodeHttp.createServer((request, response) => {
+      requests.push([request.url, request.headers.authorization ?? null]);
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ data: [{ id: "fixture-model" }] }));
+    }).listen(0, "127.0.0.1");
+    await NodeEvents.once(modelServer, "listening");
+    modelOrigin = `http://127.0.0.1:${modelServer.address().port}`;
+    const generator = {
+      kind: "openaiCompatible",
+      label: "Fixture",
+      baseUrl: `${modelOrigin}/v1`,
+      apiKey: key,
+    };
+    const saved = await update({ textGenerators: { fixture: generator } });
+    const apiKey = saved.textGenerators?.fixture?.apiKey;
+    NodeAssert.equal(apiKey, "••••••");
+    NodeAssert.ok(!(await NodeFSP.readFile(settingsPath, "utf8")).includes(key));
+    NodeAssert.deepEqual(await read(["textGenerators"]), saved);
+    const echoed = await update({ textGenerators: { fixture: { ...generator, apiKey } } });
+    NodeAssert.deepEqual(echoed, saved);
+    const models = await rpc("server.listTextGeneratorModels", { id: "fixture" }, ["models"]);
+    NodeAssert.deepEqual(models.models, [{ id: "fixture-model", name: "fixture-model" }]);
+    NodeAssert.deepEqual(requests, [["/v1/models", `Bearer ${key}`]]);
+    const changed = await update({
+      textGenerators: { fixture: { ...generator, apiKey, baseUrl: `${modelOrigin}/other` } },
+    });
+    NodeAssert.equal(changed.textGenerators?.fixture?.apiKey, "");
+    const changedModels = await rpc("server.listTextGeneratorModels", { id: "fixture" }, [
+      "models",
+    ]);
+    NodeAssert.deepEqual(changedModels, models);
+    NodeAssert.deepEqual(requests.at(-1), ["/other/models", null]);
+    const cleared = await update({ textGenerators: { fixture: null } });
+    NodeAssert.deepEqual(cleared.textGenerators, {});
+    result = { saved, changed, cleared };
+  } else if (scenario === "offered-source-control-providers") {
+    const key = "offeredSourceControlProviders";
+    const first = await update({ [key]: { github: false } });
+    NodeAssert.deepEqual(first, { [key]: { github: false } });
+    const second = await update({ [key]: { bitbucket: true } });
+    NodeAssert.deepEqual(second, { [key]: { github: false, bitbucket: true } });
+    const saved = await read([key]);
+    NodeAssert.deepEqual(saved, second);
+    result = { first, saved };
+  } else if (scenario === "background-activity") {
+    const keys = [
+      "backgroundActivity",
+      "backgroundActivityProfile",
+      "automaticGitFetchInterval",
+      "providerHealthRefreshInterval",
+    ];
+    const preset = await update({ backgroundActivity: { profile: "battery-saver" } }, keys);
+    const custom = await update({ automaticGitFetchInterval: 12_000 }, keys);
+    const reset = await update({ backgroundActivity: { profile: "balanced" } }, keys);
+    NodeAssert.equal(preset.providerHealthRefreshInterval, 900_000);
+    NodeAssert.equal(custom.automaticGitFetchInterval, 12_000);
+    NodeAssert.equal(reset.backgroundActivity.profile, "balanced");
+    result = { preset, custom, reset, read: await read(keys) };
+  } else if (scenario === "labs" || scenario === "settings-panels") {
+    const patch =
+      scenario === "labs"
+        ? {
+            idleCompaction: "off",
+            promptSuggestionsEnabled: true,
+            guestSharingEnabled: true,
+            snoozeLimitedThreads: true,
+          }
+        : {
+            defaultRuntimeMode: "approval-required",
+            defaultAutoPull: true,
+            defaultThreadEnvMode: "worktree",
+            speechAcceleration: "cpu",
+            storageCleanup: { logsAfterDays: 30 },
+            sourceControlWritingStyle: { followChangeRequestTemplates: false },
+            reviewGuidesEnabled: true,
+            worktreesDirectory: "~/worktrees",
+          };
+    const keys = Object.keys(patch);
+    if (scenario === "labs") keys.push("compactIdleThreads");
+    if (scenario === "settings-panels") keys.push("previousWorktreesDirectories");
+    const saved = await update(patch, keys);
+    for (const [key, value] of Object.entries(patch)) {
+      if (value && typeof value === "object") {
+        for (const [field, expected] of Object.entries(value)) {
+          NodeAssert.deepEqual(saved[key]?.[field], expected, `${key}.${field}`);
+        }
+      } else {
+        NodeAssert.deepEqual(saved[key], value, key);
+      }
+    }
+    result = { saved, read: await read(keys) };
+    if (scenario === "settings-panels") {
+      const cleanup = await update({
+        worktreeCleanup: { mode: "custom", rules: { worktreeAfterDays: 14 } },
+      });
+      NodeAssert.equal(cleanup.worktreeCleanup.rules.worktreeAfterDays, 14);
+      const storage = await update({ storageCleanup: { browserArtifactsAfterDays: 15 } });
+      NodeAssert.equal(storage.storageCleanup.logsAfterDays, 30);
+      NodeAssert.equal(storage.storageCleanup.browserArtifactsAfterDays, 15);
+    }
   }
-  console.log(JSON.stringify(result).replaceAll(JSON.stringify(base).slice(1, -1), "<BASE>"));
+  let output = JSON.stringify(result).replaceAll(JSON.stringify(base).slice(1, -1), "<BASE>");
+  if (modelOrigin) output = output.replaceAll(modelOrigin, "<MODEL_ORIGIN>");
+  await new Promise((resolve, reject) => {
+    process.stdout.write(`${output}\n`, (error) => (error ? reject(error) : resolve()));
+  });
 } finally {
   socket?.close();
+  modelServer?.closeAllConnections();
+  modelServer?.close();
   if (server?.exitCode === null && server.signalCode === null) {
     const stopped = NodeEvents.once(server, "exit");
     server.kill();
@@ -239,3 +435,5 @@ try {
   }
   await NodeFSP.rm(base, { recursive: true, force: true, maxRetries: 4 });
 }
+// Undici can retain WebSocket handles after the Windows child has exited.
+process.exit(0);

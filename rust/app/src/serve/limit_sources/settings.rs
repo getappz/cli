@@ -19,6 +19,10 @@ pub(super) fn secret_path(dir: &Path, id: &str) -> PathBuf {
 pub(in crate::serve) struct SecretChanges(Vec<(PathBuf, Option<String>)>);
 
 impl SecretChanges {
+    pub(in crate::serve) fn stage(&mut self, path: PathBuf, value: Option<String>) {
+        self.0.push((path, value));
+    }
+
     pub(in crate::serve) fn patch(
         &mut self,
         dir: &Path,

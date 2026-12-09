@@ -1,10 +1,26 @@
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 type Result<T> = std::result::Result<T, String>;
 
 fn schema(asset: &str) -> Value {
     serde_json::from_str::<Value>(asset).expect("embedded schema")["schema"].clone()
+}
+
+fn settings_schema() -> &'static Value {
+    static DEFINITIONS: OnceLock<Value> = OnceLock::new();
+    DEFINITIONS.get_or_init(|| schema(include_str!("settings-schema.json")))
+}
+
+pub(crate) fn validate_setting(key: &str, value: &Value) -> Option<Value> {
+    checked(value, settings_schema()["properties"].get(key)?, key).ok()
+}
+
+pub(crate) fn validate_project_override(key: &str, value: &Value) -> Option<Value> {
+    let spec = settings_schema()["properties"]["projectSettingsOverrides"]["anyOf"][0]
+        ["additionalProperties"]["properties"].get(key)?;
+    checked(value, spec, key).ok()
 }
 
 // Validate while restoring schema field order for the installed-policy fingerprint.

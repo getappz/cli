@@ -72,6 +72,7 @@ export async function refreshUsage({
   presentations,
   environmentIds,
   input,
+  refreshRates = true,
 }: {
   registry: AtomRegistry.AtomRegistry;
   server: Pick<
@@ -81,6 +82,7 @@ export async function refreshUsage({
   presentations: Pick<ReturnType<typeof createEnvironmentPresentationAtoms>, "presentationAtom">;
   environmentIds: readonly EnvironmentId[];
   input: UsageSummaryInput;
+  refreshRates?: boolean;
 }): Promise<void> {
   await Promise.all(
     environmentIds.map(async (environmentId) => {
@@ -96,15 +98,18 @@ export async function refreshUsage({
       const unsubscribe = registry.subscribe(presentation, abortWhenDisconnected);
       abortWhenDisconnected();
       try {
-        const ratesResult = await runAtomCommand(
-          registry,
-          server.refreshUsageRates,
-          { environmentId, input: {} },
-          { reportFailure: false },
-        );
-        const sessionUnavailable =
-          ratesResult._tag === "Failure" &&
-          isEnvironmentRpcUnavailable(squashAtomCommandFailure(ratesResult));
+        let sessionUnavailable = false;
+        if (refreshRates) {
+          const ratesResult = await runAtomCommand(
+            registry,
+            server.refreshUsageRates,
+            { environmentId, input: {} },
+            { reportFailure: false },
+          );
+          sessionUnavailable =
+            ratesResult._tag === "Failure" &&
+            isEnvironmentRpcUnavailable(squashAtomCommandFailure(ratesResult));
+        }
         registry.refresh(query);
         if (sessionUnavailable || controller.signal.aborted) return;
         await executeAtomQuery(registry, query, {

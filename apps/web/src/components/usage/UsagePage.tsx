@@ -40,7 +40,11 @@ import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/ser
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
-import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
+import {
+  USAGE_BACKGROUND_REFRESH_MS,
+  useUsage,
+  type EnvironmentUsageStatus,
+} from "../../state/usage";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   enumerateDays,
@@ -218,7 +222,9 @@ export function UsagePage() {
     shown,
     isPartial,
     refresh,
-  } = useUsage(window, selectedEnvironmentIds, hiddenProviders);
+  } = useUsage(window, selectedEnvironmentIds, hiddenProviders, {
+    backgroundRefresh: !showingLimits,
+  });
   const merged = shown?.merged ?? answeredUsage;
   const shownWindow = shown?.window ?? window;
   const shownHourly = shownWindow.resolution === "hour";
@@ -352,12 +358,18 @@ export function UsagePage() {
       )
       .map(([environmentId]) => environmentId),
   );
-  const autoRefreshLimits = useEffectEvent(() => {
-    void refreshLimits(true);
+  const autoRefreshLimits = useEffectEvent((automatic = true) => {
+    if (globalThis.document?.visibilityState === "hidden") return;
+    void refreshLimits(automatic);
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes provider limits from the server when the connected environment set changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes provider limits on open and every 5s while the limits view is active and visible
   useEffect(() => {
-    if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
+    if (!showingLimits || !connectedLimitsEnvironments) return;
+    autoRefreshLimits(true);
+    const interval = globalThis.setInterval(() => {
+      autoRefreshLimits(false);
+    }, USAGE_BACKGROUND_REFRESH_MS);
+    return () => globalThis.clearInterval(interval);
   }, [showingLimits, connectedLimitsEnvironments]);
 
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);

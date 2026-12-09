@@ -1,4 +1,5 @@
 mod oauth;
+pub(crate) mod relay;
 
 use serde_json::{Value, json};
 use std::{
@@ -220,6 +221,12 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         eprintln!("\nERROR\n  {error}");
         return Some(ExitCode::FAILURE);
     }
+    if flags.command.is_none() {
+        return Some(crate::service_cli::connect_setup(
+            flags.base,
+            flags.headless,
+        ));
+    }
     let result = (|| {
         let dir = crate::serve::skills_state_dir(flags.base.clone())?;
         let secrets = Secrets::open(&dir)?;
@@ -237,10 +244,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             Some(command @ ("unlink" | "logout")) => {
                 disconnect(&config, &secrets, &dir, command == "logout")
             }
-            _ => Err(
-                "T3 Connect setup requires the managed tunnel runtime, which is unavailable."
-                    .into(),
-            ),
+            _ => unreachable!("validated Connect subcommand"),
         }
     })();
     Some(match result {
@@ -627,30 +631,7 @@ fn link(config: &Config, secrets: &Secrets, dir: &Path, flags: &Flags) -> Result
         println!("✓ Relay client ready · cloudflared {version}");
     }
     let token = oauth::authorize(config, secrets, flags.headless)?;
-    secrets.set(
-        DESIRED,
-        if flags.publish_only {
-            b"publish_only"
-        } else {
-            b"managed"
-        },
-    )?;
-    if secrets.get(REVOKED)?.is_some() {
-        for name in [
-            LINKED,
-            RELAY_CREDENTIAL,
-            "cloud-mint-ed25519-public-key",
-            TUNNEL,
-            "cloud-endpoint-confirmed-origin",
-            REVOKED,
-        ] {
-            secrets.remove(name)?;
-        }
-        println!("Replacing the link T3 Connect revoked.");
-    }
-    if flags.publish_only {
-        secrets.set(PUBLISH, b"true")?;
-    }
+    record_link(secrets, flags.publish_only)?;
     let purpose = if flags.publish_only {
         "publish agent activity (no managed tunnel)"
     } else {
@@ -671,6 +652,82 @@ fn link(config: &Config, secrets: &Secrets, dir: &Path, flags: &Flags) -> Result
     };
     println!("✓ Authorized{}\n\nNext\n  {next}", identity_suffix(&token));
     Ok(())
+}
+
+fn record_link(secrets: &Secrets, publish_only: bool) -> Result<()> {
+    let _guard = relay::lock(secrets)?;
+    secrets.set(
+        DESIRED,
+        if publish_only {
+            b"publish_only"
+        } else {
+            b"managed"
+        },
+    )?;
+    if secrets.get(REVOKED)?.is_some() {
+        for name in [
+            LINKED,
+            RELAY_CREDENTIAL,
+            "cloud-mint-ed25519-public-key",
+            TUNNEL,
+            "cloud-endpoint-confirmed-origin",
+            REVOKED,
+        ] {
+            secrets.remove(name)?;
+        }
+        println!("Replacing the link T3 Connect revoked.");
+    }
+    if publish_only {
+        secrets.set(PUBLISH, b"true")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_service_setup(
+    dir: &Path,
+    headless: bool,
+) -> std::result::Result<bool, String> {
+    let prepare = || -> Result<bool> {
+        let config = Config::load().ok_or("T3 Connect is unavailable in this build.")?;
+        require_allowed()?;
+        let secrets = Secrets::open(dir)?;
+        let client = relay_client(dir);
+        let version = client["version"]
+            .as_str()
+            .filter(|_| client["status"] == "available")
+            .ok_or("Install a compatible cloudflared relay client before enabling T3 Connect.")?;
+        println!("✓ Relay client ready · cloudflared {version}");
+        let token = oauth::authorize(&config, &secrets, headless)?;
+        let prior_publish_only = secrets.get(DESIRED)?.as_deref() == Some("publish_only");
+        record_link(&secrets, false)?;
+        println!("✓ Signed in to T3 Connect{}", identity_suffix(&token));
+        Ok(prior_publish_only)
+    };
+    prepare().map_err(|error| error.to_string())
+}
+
+pub(crate) fn roll_back_service_connect(
+    dir: &Path,
+    prior_publish_only: bool,
+) -> std::result::Result<(), String> {
+    if !prior_publish_only {
+        return disable_service_connect(dir);
+    }
+    let restore = || -> Result<()> {
+        let secrets = Secrets::open(dir)?;
+        let _guard = relay::lock(&secrets)?;
+        secrets.set(DESIRED, b"publish_only")?;
+        Ok(())
+    };
+    restore().map_err(|error| error.to_string())
+}
+
+pub(crate) fn disable_service_connect(dir: &Path) -> std::result::Result<(), String> {
+    let disable = || -> Result<()> {
+        let config = Config::load().ok_or("T3 Connect is unavailable in this build.")?;
+        disconnect(&config, &Secrets::open(dir)?, dir, false)
+    };
+    disable().map_err(|error| error.to_string())
 }
 
 fn publish(secrets: &Secrets, flags: &Flags) -> Result<()> {
@@ -709,7 +766,10 @@ fn publish(secrets: &Secrets, flags: &Flags) -> Result<()> {
 }
 
 fn disconnect(config: &Config, secrets: &Secrets, dir: &Path, logout: bool) -> Result<()> {
-    secrets.remove(DESIRED)?;
+    {
+        let _guard = relay::lock(secrets)?;
+        secrets.remove(DESIRED)?;
+    }
     let live = runtime_pid(dir).map(|pid| {
         crate::policy_cli::alive(pid)
             .then(|| live_connect_request(dir, "unlink", "relay:write").is_ok())
@@ -733,6 +793,7 @@ fn disconnect(config: &Config, secrets: &Secrets, dir: &Path, logout: bool) -> R
         let body = oauth::read_json(response)?;
         Ok(Some(body["ok"].as_bool().ok_or("Invalid relay response.")?))
     })();
+    let _guard = relay::lock(secrets)?;
     for name in [
         LINKED,
         RELAY_URL,

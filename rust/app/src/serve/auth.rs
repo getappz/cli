@@ -156,6 +156,42 @@ pub(crate) fn issue_code(
     db(&dir.join("statev2.sqlite"))?.execute("INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,label,requires_connect_approval,created_at,expires_at) VALUES (?1,?2,'one-time-token',?3,?7,?4,0,?5,?6)",params![Uuid::new_v4().to_string(),code,serde_json::to_string(&scopes)?,label,iso(now)?,exp,subject])?;
     Ok((code, exp))
 }
+pub(crate) fn issue_connect_code(
+    tx: &rusqlite::Transaction<'_>,
+    thumbprint: &str,
+    require_approval: bool,
+) -> Result<(String, String)> {
+    let now = millis();
+    let timestamp = iso(now)?;
+    let approved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auth_connect_devices WHERE proof_key_thumbprint=?1)",
+        [thumbprint],
+        |row| row.get(0),
+    )?;
+    let pending = require_approval && !approved;
+    if pending && let Some(existing) = tx.query_row(
+        "SELECT credential,expires_at FROM auth_pairing_links
+         WHERE proof_key_thumbprint=?1 AND subject='cloud-connect' AND requires_connect_approval=1
+         AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>?2
+         ORDER BY created_at DESC LIMIT 1",
+        params![thumbprint, timestamp],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()? {
+        return Ok(existing);
+    }
+    let mut random = [0; 12];
+    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+    let code: String = random.iter().map(|byte| char::from(CODE[(byte & 31) as usize])).collect();
+    let expires = iso(now + if pending { 600_000 } else { 120_000 })?;
+    tx.execute(
+        "INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,label,requires_connect_approval,
+         created_at,expires_at,proof_key_thumbprint)
+         VALUES (?1,?2,'one-time-token',?3,'cloud-connect','T3 Connect',?4,?5,?6,?7)",
+        params![Uuid::new_v4().to_string(),code,serde_json::to_string(SCOPES)?,pending,timestamp,expires,thumbprint],
+    )?;
+    Ok((code, expires))
+}
+
 pub(super) fn startup_url(dir: &Path, origin: &str) -> Result<String> {
     let scopes = SCOPES
         .iter()

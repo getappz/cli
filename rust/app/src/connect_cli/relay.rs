@@ -1,0 +1,748 @@
+use super::*;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64},
+};
+use ring::signature::{self, Ed25519KeyPair, KeyPair};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{net::SocketAddr, sync::Arc};
+
+const SIGNING_KEY: &str = "cloud-link-ed25519-key-pair";
+const MINT_KEY: &str = "cloud-mint-ed25519-public-key";
+const ISSUER: &str = "cloud-relay-issuer";
+const ORIGIN: &str = "cloud-endpoint-confirmed-origin";
+const PRIVATE_KEY_PREFIX: &[u8] = &[
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+const PUBLIC_KEY_PREFIX: &[u8] = &[
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredKey {
+    private_key: String,
+    public_key: String,
+}
+
+struct SigningKey {
+    key: Ed25519KeyPair,
+    public_key: String,
+}
+
+fn pem(kind: &str, der: &[u8]) -> String {
+    format!(
+        "-----BEGIN {kind}-----\n{}\n-----END {kind}-----",
+        STANDARD.encode(der)
+    )
+}
+
+fn read_pem(pem: &str, kind: &str) -> Option<Vec<u8>> {
+    let pem = pem.replace("\\n", "\n");
+    let body = pem
+        .trim()
+        .strip_prefix(&format!("-----BEGIN {kind}-----"))?
+        .strip_suffix(&format!("-----END {kind}-----"))?;
+    STANDARD
+        .decode(body.split_whitespace().collect::<String>())
+        .ok()
+}
+
+fn public_key(pem: &str) -> Option<[u8; 32]> {
+    read_pem(pem, "PUBLIC KEY")?
+        .strip_prefix(PUBLIC_KEY_PREFIX)?
+        .try_into()
+        .ok()
+}
+
+impl SigningKey {
+    fn load(secrets: &Secrets, create: bool) -> Result<Self> {
+        let stored = if let Some(pair) = secrets.get(SIGNING_KEY)? {
+            serde_json::from_str(&pair)?
+        } else if let (Some(private_key), Some(public_key)) = (
+            secrets.get("cloud-link-ed25519-private-key")?,
+            secrets.get("cloud-link-ed25519-public-key")?,
+        ) {
+            StoredKey {
+                private_key,
+                public_key,
+            }
+        } else if create {
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).map_err(|error| error.to_string())?;
+            let der = [PRIVATE_KEY_PREFIX, &seed].concat();
+            let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+                .map_err(|_| "Invalid Connect signing key.")?;
+            let public_key = pem(
+                "PUBLIC KEY",
+                &[PUBLIC_KEY_PREFIX, key.public_key().as_ref()].concat(),
+            );
+            secrets.set(
+                SIGNING_KEY,
+                &serde_json::to_vec(&json!({
+                    "publicKey": public_key, "privateKey": pem("PRIVATE KEY", der.as_ref())
+                }))?,
+            )?;
+            return Ok(Self { key, public_key });
+        } else {
+            return Err("Missing Connect signing key.".into());
+        };
+        let der = read_pem(&stored.private_key, "PRIVATE KEY")
+            .ok_or("Invalid Connect private key PEM.")?;
+        let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+            .map_err(|_| "Invalid Connect private key.")?;
+        let public = public_key(&stored.public_key).ok_or("Invalid Connect public key.")?;
+        if public != key.public_key().as_ref() {
+            return Err("Connect signing keys do not match.".into());
+        }
+        Ok(Self {
+            key,
+            public_key: pem("PUBLIC KEY", &[PUBLIC_KEY_PREFIX, &public].concat()),
+        })
+    }
+
+    fn sign(&self, typ: &str, claims: &Value) -> Result<String> {
+        let header = B64.encode(serde_json::to_vec(&json!({"alg":"EdDSA","typ":typ}))?);
+        let payload = B64.encode(serde_json::to_vec(claims)?);
+        let message = format!("{header}.{payload}");
+        Ok(format!(
+            "{message}.{}",
+            B64.encode(self.key.sign(message.as_bytes()))
+        ))
+    }
+}
+
+fn relay_http(timeout: Duration) -> Result<ureq::Agent> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut builder = ureq::AgentBuilder::new().redirects(0).timeout(timeout);
+    if let Some(path) = env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
+        let mut roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let certificates =
+            CertificateDer::pem_file_iter(path)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        if roots.add_parsable_certificates(certificates).0 == 0 {
+            return Err("SSL_CERT_FILE contains no usable trust anchors.".into());
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        builder = builder.tls_config(Arc::new(config));
+    }
+    Ok(builder.build())
+}
+
+#[derive(Debug)]
+struct RelayStatus(u16);
+
+impl std::fmt::Display for RelayStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Connect relay returned HTTP {}.", self.0)
+    }
+}
+
+impl std::error::Error for RelayStatus {}
+
+fn relay_post(
+    relay: &Url,
+    path: &str,
+    token: &str,
+    payload: &Value,
+    timeout: u64,
+) -> Result<Value> {
+    let response = relay_http(Duration::from_secs(timeout))?
+        .post(relay.join(path)?.as_str())
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_string(&serde_json::to_string(payload)?)
+        .map_err(|error| -> Box<dyn std::error::Error> {
+            match error {
+                ureq::Error::Status(status, _) => RelayStatus(status).into(),
+                ureq::Error::Transport(_) => "Could not reach the Connect relay.".into(),
+            }
+        })?;
+    if !(200..300).contains(&response.status()) {
+        return Err("Connect relay returned an unexpected response status.".into());
+    }
+    oauth::read_json(response)
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+    value[name]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Missing Connect field {name}.").into())
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn claims(issuer: &str, audience: &str, subject: &str, issued: i64, expires: i64) -> Value {
+    json!({"iss":issuer,"aud":audience,"sub":subject,"iat":issued,"exp":expires,"jti":uuid::Uuid::new_v4().to_string()})
+}
+
+pub(super) fn lock(secrets: &Secrets) -> io::Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(secrets.0.join("cloud-native-link.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub(crate) fn start(
+    dir: &Path,
+    address: SocketAddr,
+    descriptor: &Value,
+) -> Result<Option<Connector>> {
+    let Some(config) = Config::load() else {
+        return Ok(None);
+    };
+    let secrets = Secrets(dir.join("secrets"));
+    let Some(mode) = secrets.get(DESIRED)? else {
+        return Ok(None);
+    };
+    if secrets.get(REVOKED)?.is_some() {
+        return Ok(None);
+    }
+    require_allowed()?;
+    if !address.ip().is_loopback() {
+        return Err("T3 Connect requires a local loopback origin.".into());
+    }
+    let managed = mode != "publish_only";
+    let executable = if managed {
+        Some(available_executable(dir)?)
+    } else {
+        None
+    };
+    let key = {
+        let _guard = lock(&secrets)?;
+        SigningKey::load(&secrets, true)?
+    };
+    let id = field(descriptor, "environmentId")?;
+    let issuer = config.relay.origin().ascii_serialization();
+    let origin = json!({
+        "localHttpHost": match address { SocketAddr::V4(_) => "127.0.0.1", SocketAddr::V6(_) => "[::1]" },
+        "localHttpPort": address.port()
+    });
+    if let Some(executable) = &executable
+        && let Some(tunnel) = secrets.get(TUNNEL)?
+    {
+        return resume(
+            &config,
+            &secrets,
+            &key,
+            id,
+            &origin,
+            executable.clone(),
+            &tunnel,
+        );
+    }
+    let token = oauth::existing(&config, &secrets)?
+        .ok_or("Run t3 connect login to authorize this environment.")?;
+    let options = json!({"notificationsEnabled":true,"liveActivitiesEnabled":true,"managedTunnelsEnabled":managed});
+    let challenge = relay_post(
+        &config.relay,
+        "/v1/client/environment-link-challenges",
+        &token.access_token,
+        &options,
+        10,
+    )?;
+    let challenge = field(&challenge, "challenge")?;
+    let issued = challenge
+        .split('.')
+        .nth(1)
+        .and_then(|payload| B64.decode(payload).ok())
+        .and_then(|payload| serde_json::from_slice::<Value>(&payload).ok())
+        .and_then(|payload| payload["iat"].as_i64())
+        .filter(|iat| (1..=9_007_199_254_740_991).contains(iat))
+        .unwrap_or_else(now);
+    let mut proof = claims(&format!("t3-env:{id}"), &issuer, id, issued, issued + 300);
+    proof["challenge"] = json!(challenge);
+    proof["descriptor"] = descriptor.clone();
+    proof["environmentId"] = json!(id);
+    proof["environmentPublicKey"] = json!(key.public_key);
+    proof["endpoint"] = json!({
+        "httpBaseUrl": format!("http://{address}"), "wsBaseUrl": format!("ws://{address}"),
+        "providerKind": if managed { "cloudflare_tunnel" } else { "manual" }
+    });
+    proof["origin"] = origin.clone();
+    proof["scopes"] = if managed {
+        json!(["agent_activity_notifications", "managed_tunnels"])
+    } else {
+        json!(["agent_activity_notifications"])
+    };
+    let mut request = options;
+    request["proof"] = json!(key.sign("t3-env-link+jwt", &proof)?);
+    let link = relay_post(
+        &config.relay,
+        "/v1/client/environment-links",
+        &token.access_token,
+        &request,
+        120,
+    )?;
+    let cloud_user = field(&link, "cloudUserId")?;
+    let relay_issuer = field(&link, "relayIssuer")?;
+    let credential = field(&link, "environmentCredential")?;
+    let mint_key = field(&link, "cloudMintPublicKey")?;
+    if link["ok"] != true
+        || link["environmentId"] != id
+        || secure_origin(relay_issuer).is_none()
+        || public_key(mint_key).is_none()
+    {
+        return Err("Invalid Connect provisioning response.".into());
+    }
+    let connector = match executable {
+        Some(executable) => Some(Connector::new(executable, link["endpointRuntime"].clone())?),
+        None if link.get("endpointRuntime").is_some_and(Value::is_null) => None,
+        None => return Err("Invalid publish-only Connect provisioning response.".into()),
+    };
+    let _guard = lock(&secrets)?;
+    if secrets.get(DESIRED)?.as_deref() != Some(&mode) || secrets.get(REVOKED)?.is_some() {
+        return Ok(None);
+    }
+    if secrets
+        .get(LINKED)?
+        .is_some_and(|previous| previous != cloud_user)
+    {
+        return Err("This environment is linked to a different T3 Connect account.".into());
+    }
+    secrets.remove(TUNNEL)?;
+    secrets.remove(ORIGIN)?;
+    secrets.set(RELAY_URL, issuer.as_bytes())?;
+    secrets.set(ISSUER, relay_issuer.as_bytes())?;
+    secrets.set(RELAY_CREDENTIAL, credential.as_bytes())?;
+    secrets.set(MINT_KEY, mint_key.as_bytes())?;
+    secrets.set(LINKED, cloud_user.as_bytes())?;
+    if let Some(connector) = &connector {
+        connector.save(&secrets, &origin)?;
+    }
+    Ok(connector)
+}
+
+fn available_executable(dir: &Path) -> Result<PathBuf> {
+    relay_client(dir)["executablePath"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Install a compatible cloudflared relay client before linking this environment.".into()
+        })
+}
+
+pub(crate) struct Connector {
+    executable: PathBuf,
+    config: Value,
+}
+
+impl Connector {
+    fn new(executable: PathBuf, config: Value) -> Result<Self> {
+        if config["providerKind"] != "cloudflare_tunnel" {
+            return Err("Unsupported Connect tunnel provider.".into());
+        }
+        field(&config, "connectorToken")?;
+        Ok(Self { executable, config })
+    }
+
+    fn save(&self, secrets: &Secrets, origin: &Value) -> Result<()> {
+        secrets.set(
+            ORIGIN,
+            &serde_json::to_vec(&json!({"config":self.config,"origin":origin}))?,
+        )?;
+        secrets.set(TUNNEL, &serde_json::to_vec(&self.config)?)?;
+        Ok(())
+    }
+
+    fn unchanged(&self, secrets: &Secrets) -> Result<bool> {
+        Ok(secrets
+            .get(DESIRED)?
+            .is_some_and(|mode| mode != "publish_only")
+            && secrets.get(REVOKED)?.is_none()
+            && secrets
+                .get(TUNNEL)?
+                .and_then(|config| serde_json::from_str::<Value>(&config).ok())
+                .as_ref()
+                == Some(&self.config))
+    }
+
+    pub(crate) async fn run(&self, dir: &Path) -> Result<()> {
+        let secrets = Secrets(dir.join("secrets"));
+        let mut command = tokio::process::Command::new(&self.executable);
+        command
+            .args([
+                "tunnel",
+                "--no-autoupdate",
+                "--loglevel",
+                "info",
+                "--output",
+                "default",
+                "--metrics",
+                "127.0.0.1:0",
+                "run",
+            ])
+            .env("TUNNEL_TOKEN", field(&self.config, "connectorToken")?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if configured_value("TUNNEL_POST_QUANTUM", None).is_none() {
+            command.env("TUNNEL_POST_QUANTUM", "true");
+        }
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        // The link may be superseded while the relay request is in flight.
+        let mut child = {
+            let _guard = lock(&secrets)?;
+            if !self.unchanged(&secrets)? {
+                return Ok(());
+            }
+            command.spawn()?
+        };
+        let mut check = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                result = child.wait() => return Err(format!("cloudflared exited with {}.", result?).into()),
+                _ = check.tick() => if !self.unchanged(&secrets)? {
+                    child.kill().await?;
+                    return Ok(());
+                },
+            }
+        }
+    }
+
+    pub(crate) fn release(&self, dir: &Path) -> Result<()> {
+        let Some(base) = dir.parent() else {
+            return Ok(());
+        };
+        let runtime = base.join("runtime");
+        let updating = crate::service_state::read_selection(base)?
+            .is_some_and(|state| state.pending.is_some())
+            && !runtime.join(".service-stopping").exists();
+        let desktop_updating = fs::metadata(runtime.join("desktop-update-restart"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < Duration::from_secs(60));
+        if updating || desktop_updating {
+            return Ok(());
+        }
+        let Some(config) = Config::load() else {
+            return Ok(());
+        };
+        let secrets = Secrets(dir.join("secrets"));
+        let _guard = lock(&secrets)?;
+        if !self.unchanged(&secrets)?
+            || secrets.get(RELAY_URL)?.as_deref().and_then(secure_origin)
+                != Some(config.relay.clone())
+        {
+            return Ok(());
+        }
+        let Some(token) = oauth::existing(&config, &secrets)? else {
+            return Ok(());
+        };
+        let id = crate::environment_id::load(&dir.join("environment-id"))?;
+        let mut endpoint = config.relay;
+        endpoint
+            .path_segments_mut()
+            .expect("HTTPS origin")
+            .pop_if_empty()
+            .extend(["v1", "client", "environment-links", &id, "tunnel"]);
+        let result = relay_http(Duration::from_secs(10))?
+            .delete(endpoint.as_str())
+            .set("Authorization", &format!("Bearer {}", token.access_token))
+            .call()
+            .map_err(|_| "Connect relay could not release the tunnel.")?;
+        if (200..300).contains(&result.status()) && oauth::read_json(result)?["ok"] == true {
+            secrets.remove(TUNNEL)?;
+            secrets.remove(ORIGIN)?;
+        }
+        Ok(())
+    }
+}
+
+fn resume(
+    config: &Config,
+    secrets: &Secrets,
+    signer: &SigningKey,
+    id: &str,
+    origin: &Value,
+    executable: PathBuf,
+    stored: &str,
+) -> Result<Option<Connector>> {
+    let relay = secrets
+        .get(RELAY_URL)?
+        .as_deref()
+        .and_then(secure_origin)
+        .filter(|url| url == &config.relay)
+        .ok_or("Stored Connect link belongs to a different relay.")?;
+    let user = secrets
+        .get(LINKED)?
+        .ok_or("Missing linked Connect account.")?;
+    let credential = secrets
+        .get(RELAY_CREDENTIAL)?
+        .ok_or("Missing Connect environment credential.")?;
+    let issuer = secrets
+        .get(ISSUER)?
+        .unwrap_or_else(|| relay.origin().ascii_serialization());
+    let connector = Connector::new(executable.clone(), serde_json::from_str(stored)?)?;
+    let request = |action: &str, tunnel_id: Option<&str>| -> Result<Value> {
+        let now = now();
+        let mut payload = json!({"cloudUserId":user,"origin":origin});
+        let mut proof = claims(
+            &format!("t3-env:{id}"),
+            issuer.trim().trim_end_matches('/'),
+            id,
+            now,
+            now + 60,
+        );
+        proof["action"] = json!(action);
+        proof["environmentId"] = json!(id);
+        proof["cloudUserId"] = json!(user);
+        proof["origin"] = origin.clone();
+        if let Some(tunnel_id) = tunnel_id {
+            payload["tunnelId"] = json!(tunnel_id);
+            proof["tunnelId"] = json!(tunnel_id);
+        }
+        payload["proof"] = json!(signer.sign("t3-env-managed-tunnel-recovery+jwt", &proof)?);
+        let id = url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
+        let (suffix, timeout) = if action == "register" {
+            ("/recovery", 10)
+        } else {
+            ("", 120)
+        };
+        relay_post(
+            &relay,
+            &format!("/v1/environments/{id}/tunnel{suffix}"),
+            &credential,
+            &payload,
+            timeout,
+        )
+    };
+    let outcome = (|| {
+        if let Ok(tunnel_id) = field(&connector.config, "tunnelId") {
+            match request("register", Some(tunnel_id))?["status"].as_str() {
+                Some("ready") => return Ok(connector),
+                Some("recovery_required") => {}
+                _ => return Err("Invalid Connect tunnel registration response.".into()),
+            }
+        }
+        let response = request("recover", None)?;
+        Connector::new(executable, response["endpointRuntime"].clone())
+    })();
+    let _guard = lock(secrets)?;
+    if secrets
+        .get(DESIRED)?
+        .is_none_or(|mode| mode == "publish_only")
+        || secrets.get(TUNNEL)?.as_deref() != Some(stored)
+        || secrets.get(RELAY_CREDENTIAL)?.as_deref() != Some(&credential)
+    {
+        return Ok(None);
+    }
+    match outcome {
+        Err(error)
+            if error
+                .downcast_ref::<RelayStatus>()
+                .is_some_and(|status| status.0 == 401) =>
+        {
+            secrets.set(REVOKED, b"true")?;
+            Ok(None)
+        }
+        Ok(connector) => {
+            connector.save(secrets, origin)?;
+            Ok(Some(connector))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_proof(
+    token: &str,
+    typ: &str,
+    scope: &str,
+    key: &[u8],
+    issuer: &str,
+    user: &str,
+    id: &str,
+) -> Option<Value> {
+    let (signed, sig) = token.rsplit_once('.')?;
+    let (header, payload) = signed.split_once('.')?;
+    let header: Value = serde_json::from_slice(&B64.decode(header).ok()?).ok()?;
+    if header["alg"] != "EdDSA"
+        || header["typ"] != typ
+        || header.get("crit").is_some()
+        || header.get("b64").is_some()
+    {
+        return None;
+    }
+    signature::UnparsedPublicKey::new(&signature::ED25519, key)
+        .verify(signed.as_bytes(), &B64.decode(sig).ok()?)
+        .ok()?;
+    let value: Value = serde_json::from_slice(&B64.decode(payload).ok()?).ok()?;
+    let current = now();
+    let iat = value["iat"].as_i64()?;
+    let exp = value["exp"].as_i64()?;
+    let audience = format!("t3-env:{id}");
+    if field(&value, "jti").is_err()
+        || field(&value, "nonce").is_err()
+        || value["iss"] != issuer
+        || value["aud"] != audience
+        || value["sub"] != user
+        || value["environmentId"] != id
+        || value["scope"] != json!([scope])
+        || !(current - 360..=current + 60).contains(&iat)
+        || exp <= current - 60
+        || !(1..=300).contains(&exp.saturating_sub(iat))
+        || value
+            .get("nbf")
+            .is_some_and(|value| value.as_i64().is_none_or(|nbf| nbf > current + 60))
+    {
+        return None;
+    }
+    Some(value)
+}
+
+const REPLAY_PREFIXES: [&str; 4] = [
+    "cloud-health-jti-",
+    "cloud-health-nonce-",
+    "cloud-mint-jti-",
+    "cloud-mint-nonce-",
+];
+
+fn replay(secrets: &Secrets, purpose: &str, proof: &Value) -> Result<bool> {
+    use std::io::Write;
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut fresh = true;
+    for kind in ["jti", "nonce"] {
+        let digest = Sha256::digest(field(proof, kind)?.as_bytes());
+        let name = format!("cloud-{purpose}-{kind}-{digest:x}");
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(secrets.path(&name)) {
+            Ok(mut file) => file.write_all(timestamp.as_bytes())?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => fresh = false,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(fresh)
+}
+
+pub(crate) fn prune_replay_markers(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir.join("secrets")) else {
+        return;
+    };
+    for file in entries.flatten() {
+        let name = file.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".bin")) else {
+            continue;
+        };
+        if REPLAY_PREFIXES.iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        }) && file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(86_400))
+        {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
+pub(crate) enum Reply {
+    Ok(Value),
+    Rejected,
+    Replayed,
+    Unlinked,
+}
+
+pub(crate) fn signed_request(
+    dir: &Path,
+    descriptor: &Value,
+    token: &str,
+    mint: bool,
+    require_approval: bool,
+) -> Result<Reply> {
+    require_allowed()?;
+    let secrets = Secrets(dir.join("secrets"));
+    if !secrets.0.is_dir() {
+        return Ok(Reply::Unlinked);
+    }
+    let _guard = lock(&secrets)?;
+    let (Some(user), Some(issuer), Some(key)) = (
+        secrets.get(LINKED)?,
+        secrets.get(ISSUER)?.or(secrets.get(RELAY_URL)?),
+        secrets.get(MINT_KEY)?,
+    ) else {
+        return Ok(Reply::Unlinked);
+    };
+    if secrets.get(REVOKED)?.is_some() {
+        return Ok(Reply::Unlinked);
+    }
+    let key = public_key(&key).ok_or("Invalid Connect relay signing key.")?;
+    let issuer = issuer.trim().trim_end_matches('/');
+    let id = field(descriptor, "environmentId")?;
+    let (purpose, request_typ, scope) = if mint {
+        ("mint", "t3-cloud-mint+jwt", "environment:connect")
+    } else {
+        ("health", "t3-cloud-health+jwt", "environment:status")
+    };
+    let Some(proof) = verify_proof(token, request_typ, scope, &key, issuer, &user, id) else {
+        return Ok(Reply::Rejected);
+    };
+    let thumbprint = if mint {
+        let Ok(key) = field(&proof, "clientProofKeyThumbprint") else {
+            return Ok(Reply::Rejected);
+        };
+        if proof["cnf"]["jkt"] != key {
+            return Ok(Reply::Rejected);
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let signer = SigningKey::load(&secrets, false)?;
+    if !replay(&secrets, purpose, &proof)? {
+        return Ok(Reply::Replayed);
+    }
+    let issued = now();
+    let mut response = claims(&format!("t3-env:{id}"), issuer, id, issued, issued + 300);
+    response["environmentId"] = json!(id);
+    response["requestNonce"] = json!(field(&proof, "nonce")?);
+    let result = if let Some(thumbprint) = thumbprint {
+        use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+        let mut db = Connection::open_with_flags(
+            dir.join("statev2.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (credential, expires_at) =
+            crate::serve::auth::issue_connect_code(&tx, thumbprint, require_approval)?;
+        response["exp"] = json!(chrono::DateTime::parse_from_rfc3339(&expires_at)?.timestamp());
+        response["clientProofKeyThumbprint"] = json!(thumbprint);
+        response["credential"] = json!(credential);
+        let proof = signer.sign("t3-env-mint+jwt", &response)?;
+        tx.commit()?;
+        json!({"credential":credential,"expiresAt":expires_at,"proof":proof})
+    } else {
+        let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        response["descriptor"] = descriptor.clone();
+        response["status"] = json!("online");
+        response["checkedAt"] = json!(checked_at);
+        json!({"environmentId":id,"status":"online","descriptor":descriptor,"checkedAt":checked_at,"proof":signer.sign("t3-env-health+jwt",&response)?})
+    };
+    Ok(Reply::Ok(result))
+}

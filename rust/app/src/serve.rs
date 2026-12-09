@@ -199,6 +199,7 @@ fn parse_port(text: &str) -> Result<u16> {
 }
 
 struct Ready {
+    connect_dir: PathBuf,
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
@@ -341,6 +342,12 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             .into_response();
     };
     let path = request.uri().path();
+    if request.method() == Method::POST
+        && matches!(path, "/api/t3-connect/health" | "/api/t3-connect/mint-credential")
+    {
+        let mint = path.ends_with("/mint-credential");
+        return connect_request(&ready.connect_dir, &ready.descriptor, request, mint).await;
+    }
     let read = request.method() == Method::GET || request.method() == Method::HEAD;
     if read && path == "/.well-known/t3/environment" {
         return Json(&ready.descriptor).into_response();
@@ -801,6 +808,38 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
     }
 }
 
+async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint: bool) -> Response {
+    use crate::connect_cli::relay::{self, Reply};
+    let Ok(body) = axum::body::to_bytes(request.into_body(), 32 * 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(proof) = payload["proof"].as_str().map(str::trim).filter(|proof| !proof.is_empty()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let dir = dir.to_path_buf();
+    let descriptor = descriptor.clone();
+    let proof = proof.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let require_approval = rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
+        relay::signed_request(&dir, &descriptor, &proof, mint, require_approval).map_err(|_| ())
+    }).await;
+    let operation = if mint { "mint" } else { "health" };
+    let (status, tag, message) = match outcome {
+        Ok(Ok(Reply::Ok(body))) => return (
+            [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+            Json(body),
+        ).into_response(),
+        Ok(Ok(Reply::Rejected)) => (StatusCode::UNAUTHORIZED, "EnvironmentHttpUnauthorizedError", format!("Invalid cloud {operation} request.")),
+        Ok(Ok(Reply::Replayed)) => (StatusCode::CONFLICT, "EnvironmentHttpConflictError", format!("Cloud {operation} request was already consumed.")),
+        Ok(Ok(Reply::Unlinked)) => (StatusCode::INTERNAL_SERVER_ERROR, "EnvironmentHttpInternalServerError", "T3 Connect is not linked.".into()),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "EnvironmentHttpInternalServerError", "Could not process the T3 Connect request.".into()),
+    };
+    (status, Json(json!({"_tag":tag,"message":message}))).into_response()
+}
+
 fn assets() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     [
@@ -1062,6 +1101,7 @@ async fn run(config: Config) -> Result<()> {
         {"version": 1, "sequence": 2, "type": "ready", "payload": ready_payload},
     ]));
     let ready = Ready {
+        connect_dir: dir.clone(),
         descriptor,
         session,
         rpc_config,
@@ -1095,6 +1135,14 @@ async fn run(config: Config) -> Result<()> {
         // The catalog lists each Codex instance as pending until its probe has answered.
         crate::provider_status::start(dir.clone());
     }
+    let connect_startup = local_address.ip().is_loopback().then(|| {
+        let dir = dir.clone();
+        let descriptor = shared.get().expect("server ready").descriptor.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::connect_cli::relay::start(&dir, local_address, &descriptor)
+                .map_err(|error| error.to_string())
+        })
+    });
     println!("T3 Code listening at {origin}");
     if config.browser {
         let target = if local_pairing {
@@ -1104,12 +1152,39 @@ async fn run(config: Config) -> Result<()> {
         };
         open_browser(&target);
     }
-    tokio::select! {
-        result = server => result??,
-        () = crate::project_coordination::schedule::run(&dir), if local_pairing => {}
-        () = scheduled_tasks::run(&dir), if local_pairing => {}
-        () = limit_sources::poll(&dir, authority.as_ref()) => {}
-        () = gc::run(dir.clone()), if local_pairing => {}
+    let mut connector = None;
+    let server_result = tokio::select! {
+        result = server => Some(result),
+        () = crate::project_coordination::schedule::run(&dir), if local_pairing => None,
+        () = scheduled_tasks::run(&dir), if local_pairing => None,
+        () = limit_sources::poll(&dir, authority.as_ref()) => None,
+        () = gc::run(dir.clone()), if local_pairing => None,
+        () = async {
+            if let Some(startup) = connect_startup {
+                match startup.await {
+                    Ok(Ok(started)) => {
+                        connector = started;
+                        if let Some(child) = &connector
+                            && let Err(error) = child.run(&dir).await
+                        {
+                            eprintln!("T3 Connect connector failed: {error}");
+                        }
+                    }
+                    Ok(Err(error)) => eprintln!("T3 Connect startup failed: {error}"),
+                    Err(error) => eprintln!("T3 Connect startup task failed: {error}"),
+                }
+            }
+            std::future::pending::<()>().await;
+        } => None,
+    };
+    if let Some(connector) = connector {
+        let release = tokio::task::spawn_blocking(move || connector.release(&dir).map_err(|error| error.to_string())).await;
+        if let Ok(Err(error)) = release {
+            eprintln!("T3 Connect shutdown failed: {error}");
+        }
+    }
+    if let Some(result) = server_result {
+        result??;
     }
     Ok(())
 }

@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     process::ExitCode,
 };
 
@@ -215,6 +215,12 @@ impl Drop for Client {
 }
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
+    if args.first()? == "__agent-mcp" {
+        return Some(match agent_stdio(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => { eprintln!("Agent MCP: {error}"); ExitCode::FAILURE }
+        });
+    }
     if args.first()? != "acp-mcp-call" {
         return None;
     }
@@ -225,6 +231,47 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             ExitCode::from(code)
         }
     })
+}
+fn agent_stdio(args: &[OsString]) -> Result<(), String> {
+    let [directory, run] = args else { return Err("Expected state directory and run id".into()); };
+    let directory = std::path::Path::new(directory);
+    if !directory.is_absolute() { return Err("Expected absolute state directory".into()); }
+    let lease = crate::serve::auth::agent_mcp_session(directory, &run.to_string_lossy())
+        .map_err(|error| error.to_string())?;
+    let mut client = Client::connect(format!("{}/mcp", lease.origin),
+        format!("Bearer {}", lease.token), "t3-agent")?;
+    client.lease = Some(lease);
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    loop {
+        let mut bytes = Vec::new();
+        if (&mut input).take(4 * 1024 * 1024 + 1).read_until(b'\n', &mut bytes)
+            .map_err(|error| error.to_string())? == 0 { return Ok(()); }
+        if bytes.len() > 4 * 1024 * 1024 { return Err("MCP request is too large".into()); }
+        let reply = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(message) if message["jsonrpc"] != "2.0" || !message["method"].is_string()
+                || message.get("id").is_some_and(|id| !id.is_string() && !id.is_number()) =>
+                Some(json!({"jsonrpc":"2.0","id":null,
+                    "error":{"code":-32600,"message":"Invalid Request"}})),
+            Ok(message) => {
+                let id = message.get("id").and_then(Value::as_str).map(str::to_owned);
+                // Providers also use numeric ids; send matches string ids internally.
+                let original_id = message.get("id").cloned();
+                let mut message = message;
+                let forwarded_id = original_id.as_ref().map(|_| id.unwrap_or_else(|| "agent-request".into()));
+                if let Some(id) = &forwarded_id { message["id"] = id.clone().into(); }
+                let mut reply = client.send(message, forwarded_id.as_deref(), 0)?;
+                if let (Some(reply), Some(id)) = (&mut reply, original_id) { reply["id"] = id; }
+                reply
+            }
+            Err(_) => Some(json!({"jsonrpc":"2.0","id":null,
+                "error":{"code":-32700,"message":"Parse error"}})),
+        };
+        if let Some(reply) = reply {
+            writeln!(output, "{reply}").map_err(|error| error.to_string())?;
+            output.flush().map_err(|error| error.to_string())?;
+        }
+    }
 }
 fn acp_call(args: &[OsString]) -> Result<(), (u8, String)> {
     let (Ok(endpoint), Ok(authorization)) = (

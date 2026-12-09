@@ -26,7 +26,7 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    fn installed() -> Self {
+    pub(super) fn installed() -> Self {
         let document = crate::policy_cli::installed_policy()
             .ok()
             .flatten()
@@ -187,8 +187,15 @@ fn require_destination_thread(
 }
 
 /// Node's `upsert`.
-fn upsert(
-    db: &mut Connection,
+fn upsert(db: &mut Connection, input: &Upsert, now: DateTime<Utc>, zone: Tz, policy: &Policy) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = upsert_tx(&tx, input, now, zone, policy)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(super) fn upsert_tx(
+    db: &Connection,
     input: &Upsert,
     now: DateTime<Utc>,
     zone: Tz,
@@ -215,8 +222,7 @@ fn upsert(
                 .unwrap_or_else(|| Uuid::new_v4().to_string())
         )
     });
-    // Node's `resolveWorkspaceStrategy`, checked before the write lock is taken: a worktree on a
-    // folder that is not a Git repository is saved, and shown, as running in the folder.
+    // A worktree on a plain folder is saved as running in that folder, as Node does.
     let workspace_strategy = if is_worktree_without_repositories(&input.workspace_strategy) {
         let root: Option<String> = db
             .query_row(
@@ -232,9 +238,8 @@ fn upsert(
     } else {
         input.workspace_strategy.clone()
     };
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Looked up by the resolved id, so a replayed create keeps its run history.
-    let existing = Stored::read(&tx, &id)?;
+    let existing = Stored::read(db, &id)?;
     let existing_schedule = existing
         .as_ref()
         .map(|stored| stored.parsed(&id))
@@ -251,15 +256,6 @@ fn upsert(
         }
         .to_owned()
     });
-    // A run in a fresh provider session needs the provider runtime to restart its context, which
-    // this server cannot do yet: say so when saving, not on every run.
-    if thread_mode == "fresh_session" && input.enabled {
-        return Err(TaskError::new(
-            "Automations that start each run in a fresh session are not supported by this server yet.",
-            &id,
-        )
-        .into());
-    }
     let kept_thread = input.thread_id.clone().or_else(|| {
         if input.unbind_thread {
             None
@@ -286,7 +282,7 @@ fn upsert(
         .as_ref()
         .filter(|thread| Some(*thread) != stored_thread)
     {
-        require_destination_thread(&tx, thread, &input.project_id, &id)?;
+        require_destination_thread(db, thread, &input.project_id, &id)?;
     }
     // Refused on save rather than at run time; a task bound to a thread runs in that thread's mode.
     if input.enabled
@@ -364,7 +360,7 @@ fn upsert(
         .as_ref()
         .filter(|_| thread_id.is_none() && input.unbind_thread)
         .and_then(|stored| stored.thread_id.clone());
-    let saved = tx
+    let saved = db
         .query_row(
             "INSERT INTO scheduled_tasks (task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
                 workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,
@@ -428,7 +424,6 @@ fn upsert(
     if saved.is_none() {
         return Err(TaskError::new("Schedule task not found.", &id).into());
     }
-    tx.commit()?;
     task(db, &id, policy)
 }
 
@@ -834,31 +829,16 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_session_task_is_refused_when_saved_enabled_not_on_every_run() {
+    fn a_fresh_session_task_can_be_saved_enabled_and_resumed() {
         let mut db = db();
-        let message = "Automations that start each run in a fresh session are not supported by this server yet.";
-        let fresh = json!({"id": "scheduled-task:fresh", "threadMode": "fresh_session"});
-        assert_eq!(
-            refused(save(&mut db, fresh.clone(), at(Duration::zero()))),
-            message
-        );
-        let count: i64 = db
-            .query_row("SELECT count(*) FROM scheduled_tasks", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
-        // Paused, it can still be kept (a Node-saved one can be edited or turned off) but not resumed.
-        let paused =
-            json!({"id": "scheduled-task:fresh", "threadMode": "fresh_session", "enabled": false});
-        let kept = saved(&mut db, paused, at(Duration::zero()));
+        let fresh = json!({"id":"scheduled-task:fresh","threadMode":"fresh_session"});
+        let kept = saved(&mut db, fresh.clone(), at(Duration::zero()));
         assert_eq!(kept["threadMode"], "fresh_session");
-        assert_eq!(
-            refused(save(
-                &mut db,
-                json!({"id": "scheduled-task:fresh"}),
-                at(Duration::zero())
-            )),
-            message
-        );
+        assert_eq!(kept["enabled"], true);
+        let paused = saved(&mut db, json!({"id":"scheduled-task:fresh","threadMode":"fresh_session","enabled":false}), at(Duration::zero()));
+        assert_eq!(paused["enabled"], false);
+        let resumed = saved(&mut db, fresh, at(Duration::zero()));
+        assert_eq!(resumed["enabled"], true);
     }
 
     #[test]

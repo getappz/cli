@@ -40,7 +40,7 @@ pub(crate) mod preview;
 mod pull_requests;
 mod source_control;
 mod rpc_config;
-mod scheduled_tasks;
+pub(crate) mod scheduled_tasks;
 mod shell;
 mod socket;
 mod thread_detail;
@@ -988,6 +988,7 @@ async fn run(config: Config) -> Result<()> {
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
     if local_pairing {
+        descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});

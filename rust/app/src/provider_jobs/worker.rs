@@ -82,6 +82,7 @@ const SCHEMA:&str="
  CREATE INDEX IF NOT EXISTS native_provider_pending ON native_provider_jobs(state,thread_id);
  CREATE INDEX IF NOT EXISTS native_provider_project_state ON native_provider_jobs(project_id,state);
  CREATE UNIQUE INDEX IF NOT EXISTS native_provider_running ON native_provider_jobs(thread_id) WHERE state='running';
+ CREATE TABLE IF NOT EXISTS native_provider_fresh_sessions(run_id TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS native_provider_design(run_id TEXT PRIMARY KEY,selection TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_rebase_waits(run_id TEXT PRIMARY KEY, details TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_receipts(request_key TEXT PRIMARY KEY,args TEXT NOT NULL,result TEXT NOT NULL);";
@@ -367,7 +368,7 @@ fn execute(
         (String, String, String, String, Option<String>, bool, Option<String>, Option<String>) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
-                n.native_session,
+                CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
                 json_extract(t.payload_json,'$.branch'), d.selection

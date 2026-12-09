@@ -1,0 +1,12 @@
+{
+  "schema": "rust-anything-cases/1",
+  "original": {
+    "runtime": "node v26.10.0"
+  },
+  "cases": {
+    "scheduled-task-lifecycle": {
+      "digest": "93683e54c53cec8b5064d2e46c4fdee9ff2ece86d79e071a6f1f73ff45ade186",
+      "wild": []
+    }
+  }
+}

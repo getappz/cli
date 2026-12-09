@@ -4,6 +4,7 @@
 //! come from Node's migrations.
 
 mod edit;
+pub(crate) mod mcp;
 mod input;
 mod runner;
 mod schedule;

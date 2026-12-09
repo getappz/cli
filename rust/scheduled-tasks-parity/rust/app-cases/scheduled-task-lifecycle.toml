@@ -1,0 +1,4 @@
+bin.name = "t3-scheduled-parity"
+args = []
+status.code = 0
+fs.sandbox = true

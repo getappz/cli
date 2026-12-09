@@ -165,6 +165,7 @@
     <header>
       <h1>T3 Code Diagnostics</h1>
       <span id="stamp">Loading…</span>
+      <button id="refresh" type="button">Refresh</button>
     </header>
     <div id="error"></div>
     <main>
@@ -266,21 +267,26 @@
         if (atBottom) log.scrollTop = log.scrollHeight;
       }
 
-      async function tick() {
+      const refreshButton = $("refresh");
+
+      async function refreshDiagnostics() {
+        refreshButton.disabled = true;
         try {
           const res = await fetch("/api/state", { cache: "no-store" });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           render(await res.json());
           $("error").style.display = "none";
-          $("stamp").textContent =
-            `Updated ${new Date().toLocaleTimeString()} · refreshes every 2s`;
+          $("stamp").textContent = `Updated ${new Date().toLocaleTimeString()}`;
         } catch (err) {
           $("error").style.display = "block";
           $("error").textContent = `Could not read diagnostics: ${err.message}`;
+          if ($("stamp").textContent === "Loading…") $("stamp").textContent = "";
+        } finally {
+          refreshButton.disabled = false;
         }
       }
-      tick();
-      setInterval(tick, 2000);
+      refreshButton.addEventListener("click", refreshDiagnostics);
+      refreshDiagnostics();
     </script>
   </body>
 </html>

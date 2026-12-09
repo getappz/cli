@@ -20318,6 +20318,7 @@
   "45d2bd7dfbb9f73a": "Zresetuj katalog bazowy dodawania projektów do domyślnego",
   "54eb3ed5fa2972b7": "Klony trafiają do github.com/owner/repo pod powyższym folderem, jak w ghq.",
   "87925bc70e6eb4fb": "Zresetuj klonowanie do folderów hosta do domyślnego",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Wpisz po jednej bezwzględnej ścieżce obszaru roboczego w każdym wierszu. Nowe wątki w tych obszarach używają programu lean-ctx na serwerze do pobierania kontekstu repozytorium. Ścieżki włączone w środowisku serwera również pozostają aktywne.",
   "487cb8e319034ca3": "Uśpij",
   "537b13fd9a0e132a": "Automatycznie wznawiaj wątki po zresetowaniu ich limitów użycia. Automatyczne wznawianie możesz anulować w każdym wątku.",

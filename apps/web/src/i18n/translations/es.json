@@ -18886,6 +18886,7 @@
   "45d2bd7dfbb9f73a": "Restablecer el directorio base para añadir proyectos al valor predeterminado",
   "54eb3ed5fa2972b7": "Los clones van a github.com/owner/repo dentro de la carpeta de arriba, como en ghq.",
   "87925bc70e6eb4fb": "Restablecer clonar en carpetas del host al valor predeterminado",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Introduce una ruta absoluta de espacio de trabajo por línea. Los hilos nuevos de estos espacios usan el ejecutable lean-ctx del servidor para obtener contexto del repositorio. Las rutas habilitadas en el entorno del servidor también siguen activas.",
   "487cb8e319034ca3": "Posponer",
   "537b13fd9a0e132a": "Reanuda automáticamente los hilos cuando se restablecen sus límites de uso. Puedes cancelar la reanudación automática en cada hilo.",

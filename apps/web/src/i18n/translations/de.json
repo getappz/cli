@@ -18945,6 +18945,7 @@
   "45d2bd7dfbb9f73a": "Basisverzeichnis für neue Projekte auf Standard zurücksetzen",
   "54eb3ed5fa2972b7": "Klone landen unter github.com/owner/repo im Ordner oben, wie bei ghq.",
   "87925bc70e6eb4fb": "In Host-Ordner klonen auf Standard zurücksetzen",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Geben Sie pro Zeile einen absoluten Arbeitsbereichspfad ein. Neue Threads in diesen Arbeitsbereichen verwenden das Programm lean-ctx auf dem Server, um Repository-Kontext abzurufen. Über die Serverumgebung aktivierte Pfade bleiben ebenfalls aktiv.",
   "487cb8e319034ca3": "Zurückstellen",
   "537b13fd9a0e132a": "Threads automatisch fortsetzen, wenn ihre Nutzungslimits zurückgesetzt werden. Du kannst das automatische Fortsetzen in jedem Thread abbrechen.",

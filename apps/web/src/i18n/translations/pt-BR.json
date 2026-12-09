@@ -18922,6 +18922,7 @@
   "45d2bd7dfbb9f73a": "Redefinir o diretório base para adicionar projetos para o padrão",
   "54eb3ed5fa2972b7": "Os clones vão para github.com/owner/repo dentro da pasta acima, como no ghq.",
   "87925bc70e6eb4fb": "Redefinir a clonagem em pastas por host para o padrão",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Insira um caminho absoluto de espaço de trabalho por linha. As novas conversas nesses espaços usam o executável lean-ctx do servidor para obter o contexto do repositório. Os caminhos habilitados no ambiente do servidor também continuam ativos.",
   "487cb8e319034ca3": "Adiar",
   "537b13fd9a0e132a": "Retoma as threads automaticamente quando os limites de uso delas forem redefinidos. Você pode cancelar a retomada automática em cada thread.",

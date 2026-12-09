@@ -18990,6 +18990,7 @@
   "45d2bd7dfbb9f73a": "Réinitialiser le répertoire de base pour l’ajout de projets à la valeur par défaut",
   "54eb3ed5fa2972b7": "Les clones vont dans github.com/owner/repo sous le dossier ci-dessus, comme ghq.",
   "87925bc70e6eb4fb": "Réinitialiser le clonage dans les dossiers de l’hôte à la valeur par défaut",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Saisissez un chemin absolu d’espace de travail par ligne. Les nouveaux fils de ces espaces utilisent l’exécutable lean-ctx du serveur pour récupérer le contexte du dépôt. Les chemins activés dans l’environnement du serveur restent également actifs.",
   "487cb8e319034ca3": "Report",
   "537b13fd9a0e132a": "Reprend automatiquement les fils quand leurs limites d’utilisation sont réinitialisées. Vous pouvez annuler la reprise automatique dans chaque fil.",

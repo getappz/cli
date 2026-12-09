@@ -18662,6 +18662,7 @@
   "45d2bd7dfbb9f73a": "Reset add project base directory to default",
   "54eb3ed5fa2972b7": "Clones go to github.com/owner/repo under the folder above, like ghq.",
   "87925bc70e6eb4fb": "Reset clone into host folders to default",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Enter one absolute workspace path per line. New threads in these workspaces use the server’s lean-ctx executable to retrieve repository context. Paths enabled by the server environment also stay active.",
   "487cb8e319034ca3": "Snooze",
   "537b13fd9a0e132a": "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",

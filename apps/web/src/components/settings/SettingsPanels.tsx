@@ -2074,7 +2074,7 @@ export function ThreadsSettingsPanel() {
       </SettingsSection>
 
       {supportsLeanCtx && !isProjectScope ? (
-        <SettingsSection id="lean-ctx" title="Lean-CTX">
+        <SettingsSection id="lean-ctx" title={gt`Lean-CTX`}>
           <SettingsRow
             serverScoped
             settingKeys={["leanCtxWorkspaces"]}

@@ -18796,6 +18796,7 @@
   "45d2bd7dfbb9f73a": "Återställ baskatalog för nya projekt till standard",
   "54eb3ed5fa2972b7": "Kloner hamnar i github.com/owner/repo under mappen ovan, som ghq.",
   "87925bc70e6eb4fb": "Återställ kloning till värdmappar till standard",
+  "42457e5bf4699bce": "Lean-CTX",
   "5e15f5174a6f13e0": "Ange en absolut sökväg till en arbetsyta per rad. Nya trådar i dessa arbetsytor använder serverns lean-ctx för att hämta kontext från kodförrådet. Sökvägar som aktiverats via servermiljön förblir också aktiva.",
   "487cb8e319034ca3": "Snooza",
   "537b13fd9a0e132a": "Återuppta trådar automatiskt när deras användningsgränser återställs. Du kan avbryta automatisk återupptagning i varje tråd.",

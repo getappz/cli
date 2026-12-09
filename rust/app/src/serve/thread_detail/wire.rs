@@ -8,7 +8,7 @@ mod tool_metadata;
 const MAX_DETAIL_STRING_BYTES: usize = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
-const TRUNCATION_MARKER: &str = "\nÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ output truncated for transport";
+const TRUNCATION_MARKER: &str = "\n\u{2026} output truncated for transport";
 
 fn truncate(value: &str, max: usize) -> String {
     if value.len() <= max {
@@ -154,32 +154,37 @@ pub(super) fn item(mut item: Value) -> Value {
                     .map(str::to_owned)
                     .unwrap_or_else(|| input.to_string());
                 let mut summary = String::new();
-                let mut truncated = false;
-                for word in text
+                let mut pending_space = false;
+                let mut length = 0;
+                let mut ellipsis_boundary = 0;
+                for ch in text
                     .trim_start()
-                    .lines()
+                    .split('\n')
                     .next()
                     .unwrap_or_default()
-                    .split_whitespace()
+                    .chars()
                 {
-                    if !summary.is_empty() {
+                    if ch.is_whitespace() {
+                        pending_space = true;
+                        continue;
+                    }
+                    if pending_space {
                         summary.push(' ');
+                        length += 1;
+                        pending_space = false;
                     }
-                    for ch in word.chars() {
-                        if summary.encode_utf16().count() + ch.len_utf16() > 159 {
-                            truncated = true;
-                            break;
-                        }
-                        summary.push(ch);
-                    }
-                    if truncated {
+                    summary.push(ch);
+                    length += ch.len_utf16();
+                    if length <= 159 {
+                        ellipsis_boundary = summary.len();
+                    } else if length > 160 {
                         break;
                     }
                 }
                 if summary.is_empty() {
                     summary = "Large tool output".into();
-                } else if truncated {
-                    summary = format!("{}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", summary.trim_end());
+                } else if length > 160 {
+                    summary = format!("{}\u{2026}", summary[..ellipsis_boundary].trim_end());
                 }
                 *input = serde_json::json!({"summary":summary,"truncated":true});
             }
@@ -371,6 +376,35 @@ mod tests {
             projected["output"]["content"],
             json!([{"type":"image","mimeType":"image/png"}])
         );
+    }
+
+    #[test]
+    fn bounded_tool_text_uses_the_node_truncation_markers() {
+        let clipped = truncate(&"\u{e9}".repeat(32), 47);
+        assert_eq!(
+            clipped,
+            format!(
+                "{}\n\u{2026} output truncated for transport",
+                "\u{e9}".repeat(6)
+            )
+        );
+
+        for (first_line, expected) in [
+            ("x".repeat(160), "x".repeat(160)),
+            ("x".repeat(161), format!("{}\u{2026}", "x".repeat(159))),
+            (
+                format!("{}\u{1f9ea}!", "x".repeat(158)),
+                format!("{}\u{2026}", "x".repeat(158)),
+            ),
+        ] {
+            let output = item(json!({
+                "type":"dynamic_tool", "input":format!("{first_line}\n{}", "x".repeat(16_384)),
+            }));
+            assert_eq!(
+                output["input"],
+                json!({"summary":expected,"truncated":true})
+            );
+        }
     }
 
     #[test]

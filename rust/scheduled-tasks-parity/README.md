@@ -7,8 +7,8 @@ the developer's installed server and database are not used.
 From the repository root:
 
 ```powershell
-cargo build --locked --manifest-path rust/app/Cargo.toml --bin t3
-$native = (Resolve-Path rust/app/target/debug/t3.exe).Path
+cargo build --locked --manifest-path rust/app/Cargo.toml --bin appz-code
+$native = (Resolve-Path rust/app/target/debug/appz-code.exe).Path
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native
 rust-anything app replay rust/scheduled-tasks-parity --build "node $((Resolve-Path rust/app/tests/scheduled_tasks_parity.mjs).Path) --native $native" --json
 ```
@@ -30,9 +30,9 @@ provider execution, continued sessions, and fresh sessions on the same thread.
 The agent tools reuse the socket scheduler's validation and transaction logic.
 These checks establish parity for the recorded timer behavior, not every Node
 server capability. Remote environment routing and plan-mode provider execution
-remain outside this repair. Unbound MCP tasks use the project folder because
-native provider dispatch does not support worktree creation. Existing webhook
-behavior is unchanged.
+remain outside this repair. Unbound MCP tasks provision a Git worktree for
+a Git project and use the project folder for a plain directory. The recorded
+timer cases do not exercise worktree provisioning.
 
 To refresh the Node oracle deliberately:
 

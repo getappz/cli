@@ -40,7 +40,9 @@ pub(crate) use catalog::{
     instances,
     valid_instance_id, with_custom_models,
 };
+mod launch_worktree;
 mod worktree_freshness;
+pub(crate) use launch_worktree::scheduled_workspace_strategy;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Nothing was created, so the client may retry with a new thread id.
@@ -173,8 +175,11 @@ pub(crate) fn submit(
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
-        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed)?;
-        tx.commit()?;worker::notify();claimed.keep();
+        let mut workspace = None;
+        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), &|| true)?;
+        tx.commit()?;
+        if let Some(workspace) = workspace { workspace.keep(); }
+        worker::notify();claimed.keep();
         if let Some(thread) = result["threadId"].as_str() {
             publish_projection(thread);
         }
@@ -279,10 +284,9 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
     let message = launch.initial_message.as_ref();
     let source = launch.creation_source.as_deref().unwrap_or("web");
     if launch.reuse_existing_thread == Some(true)
-        || launch.workspace_strategy != json!({"type":"root"})
         || !matches!(source, "web" | "mobile")
     {
-        return Err("Only a new root-workspace thread is supported".into());
+        return Err("Only a new web or mobile thread is supported".into());
     }
     let thread_id = launch.thread_id.unwrap_or_else(id);
     let browser = BrowserIds {
@@ -307,7 +311,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
     }
     let args = json!({"projectId":launch.project_id,"title":launch.title,
         "modelSelection":launch.model_selection,"runtimeMode":launch.runtime_mode,
-        "interactionMode":launch.interaction_mode,"design":launch.design,"message":message.map(|message| &message.text)});
+        "interactionMode":launch.interaction_mode,"workspaceStrategy":launch.workspace_strategy,"design":launch.design,"message":message.map(|message| &message.text)});
     submit_browser(dir, "t3_thread_launch", &args, &browser, authorized)
 }
 
@@ -441,7 +445,7 @@ pub(crate) fn project_submission(
         create_project_worktree(Path::new(&root), path, branch, base)?;
     }
     submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
-        &mut ClaimedAttachments::default())
+        &mut ClaimedAttachments::default(), None, &|| true)
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
@@ -468,7 +472,12 @@ pub(crate) fn is_worktree_without_repositories(strategy: &Value) -> bool {
 /// repository (a scratch folder included) runs in the folder, so it becomes `root`.
 pub(crate) fn resolve_workspace_strategy(strategy: &Value, workspace_root: &str) -> Value {
     if is_worktree_without_repositories(strategy)
-        && git_project_value(Path::new(workspace_root), &["rev-parse", "--git-dir"]).is_err()
+        && checkpoint::git(Path::new(workspace_root))
+            .env("LC_ALL", "C")
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .is_ok_and(|output| !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains("not a git repository"))
     {
         return json!({"type":"root"});
     }
@@ -699,10 +708,13 @@ fn submit_browser(
     if !authorized() {
         return Err("Missing orchestration permission".into());
     }
+    let mut workspace = None;
     let result = submit_tx(
         &tx, dir, tool, args, &scopes, "full-access", Some(browser), &mut claimed,
+        Some(&mut workspace), &authorized,
     )?;
     tx.commit()?;
+    if let Some(workspace) = workspace { workspace.keep(); }
     worker::notify();
     claimed.keep();
     if let Some(thread) = result["threadId"].as_str() {
@@ -776,14 +788,9 @@ fn prepare_submission(
     }) {
         return Err("Remote provider submission unavailable".into());
     }
-    if args
-        .get("workspaceStrategy")
-        .is_some_and(|v| !v.is_null() && v["type"] != "root")
-        || args["interactionMode"]
-            .as_str()
-            .is_some_and(|s| s != "default")
-    {
-        return Err("Only a root workspace and default interaction mode are available".into());
+    launch_worktree::validate(&args["workspaceStrategy"])?;
+    if args["interactionMode"].as_str().is_some_and(|s| s != "default") {
+        return Err("Only the default interaction mode is available".into());
     }
     let attachments = browser.map_or(&[][..], |browser| browser.attachments);
     let prompt = match args.get("message").filter(|v| !v.is_null()) {
@@ -1021,6 +1028,7 @@ fn records(context: Option<&Value>) -> &[Value] {
 fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
     browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
+    mut workspace: Option<&mut Option<launch_worktree::Checkout>>, authorized: &dyn Fn() -> bool,
 ) -> Result<Value> {
     let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser, false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
@@ -1029,9 +1037,25 @@ fn submit_tx(
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     if let Some(title) = &title {
+        let existing = browser.and_then(|b| b.worktree);
+        if existing.is_none() && args["workspaceStrategy"]["type"] == "worktree" {
+            let root: String = tx.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+                [&project], |row| row.get(0),
+            )?;
+            let checkout = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
+            *checkout = Some(launch_worktree::Checkout::create(
+                dir, Path::new(&root), &args["workspaceStrategy"],
+                browser.is_some_and(|b| b.scheduled.is_some()), authorized,
+            )?);
+        }
+        if !authorized() {
+            return Err("Missing orchestration permission".into());
+        }
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.scheduled).map(|task| task.created_by),
-            browser.and_then(|b| b.worktree), &at)?;
+            existing.or_else(|| workspace.as_deref().and_then(Option::as_ref)
+                .map(launch_worktree::Checkout::location)), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);

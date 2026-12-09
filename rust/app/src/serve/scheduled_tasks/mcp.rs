@@ -177,9 +177,19 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
         "new_thread"
     }
     .into();
-    if existing.is_none() || input["bindToCurrentThread"].is_boolean() {
-        // shortcut: unbound tasks use the project folder until native worktree dispatch is supported.
-        task["workspaceStrategy"] = json!({"type":"root"});
+    if existing
+        .as_ref()
+        .is_none_or(|previous| previous["threadId"].is_null() != task["threadId"].is_null())
+    {
+        task["workspaceStrategy"] = if task["threadId"].is_null() {
+            let root: String = tx.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL AND archived_at IS NULL",
+                [task["projectId"].as_str()], |row| row.get(0),
+            ).optional().map_err(|error| error.to_string())?.ok_or("The project was not found.")?;
+            crate::provider_jobs::scheduled_workspace_strategy(Path::new(&root))
+        } else {
+            json!({"type":"root"})
+        };
     }
     if let Some(key) = input["clientRequestId"].as_str() {
         use sha2::{Digest, Sha256};
@@ -249,6 +259,136 @@ mod tests {
             runtime_mode_ceiling: mode.into(),
         }
     }
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    #[test]
+    fn unbound_git_task_persists_isolated_workspace() {
+        let dir = fixture();
+        let repo = dir.path().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("tracked.txt"), "committed").unwrap();
+        git(&repo, &["add", "tracked.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "Base",
+            ],
+        );
+        std::fs::write(repo.join("tracked.txt"), "dirty checkout").unwrap();
+        std::fs::write(dir.path().join("environment-id"), "local").unwrap();
+        let db = open(dir.path()).unwrap();
+        db.execute(
+            "UPDATE projection_projects SET workspace_root=?1 WHERE project_id='project'",
+            [repo.to_str().unwrap()],
+        )
+        .unwrap();
+        let _workers = crate::provider_jobs::prepare(dir.path(), None).unwrap();
+        let user = principal("full-access");
+        let task = call(
+            dir.path(),
+            &user,
+            "schedule_task",
+            &json!({"projectId":"project","prompt":"Check status",
+                "schedule":{"type":"interval","everyMs":3600000}}),
+        )
+        .unwrap();
+        let id = task["scheduledTaskId"].as_str().unwrap();
+        let saved = load(&db, id).unwrap();
+        assert_eq!(
+            saved["workspaceStrategy"],
+            json!({"type":"worktree","baseRef":"main","startFromOrigin":true})
+        );
+
+        super::super::runner::run_now(dir.path(), id).unwrap();
+        let worktree: String = db.query_row(
+            "SELECT json_extract(t.payload_json,'$.worktreePath')
+             FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t USING(thread_id)",
+            [], |row| row.get(0),
+        ).unwrap();
+        let worktree = Path::new(&worktree);
+        assert_ne!(
+            worktree.canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
+        );
+        assert_eq!(
+            git(worktree, &["rev-parse", "HEAD"]),
+            git(&repo, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "committed"
+        );
+        std::fs::write(worktree.join("tracked.txt"), "task changes").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "dirty checkout"
+        );
+
+        let launch = json!({"projectId":"project","title":"Explicit checkout",
+            "clientRequestId":"manual", "workspaceStrategy":{"type":"worktree",
+                "baseRef":"main","branch":"explicit-checkout"}});
+        let first =
+            crate::provider_jobs::submit(dir.path(), "t3_thread_launch", &launch, &user).unwrap();
+        let replay =
+            crate::provider_jobs::submit(dir.path(), "t3_thread_launch", &launch, &user).unwrap();
+        assert_eq!(first, replay);
+        std::fs::rename(
+            dir.path().join("environment-id"),
+            dir.path().join("environment-id-held"),
+        )
+        .unwrap();
+        let mut rollback = launch.clone();
+        rollback["clientRequestId"] = "rollback".into();
+        rollback["workspaceStrategy"]["branch"] = "aborted-checkout".into();
+        assert!(
+            crate::provider_jobs::submit(dir.path(), "t3_thread_launch", &rollback, &user).is_err()
+        );
+        assert!(!git(&repo, &["branch", "--list"]).contains("aborted-checkout"));
+        std::fs::rename(
+            dir.path().join("environment-id-held"),
+            dir.path().join("environment-id"),
+        )
+        .unwrap();
+
+        let mut invalid = launch;
+        invalid["clientRequestId"] = "invalid".into();
+        invalid["workspaceStrategy"]["baseRef"] = "missing-ref".into();
+        invalid["workspaceStrategy"]["branch"] = "invalid-checkout".into();
+        assert!(
+            crate::provider_jobs::submit(dir.path(), "t3_thread_launch", &invalid, &user)
+                .unwrap_err()
+                .contains("missing-ref")
+        );
+        assert_eq!(
+            git(&repo, &["worktree", "list", "--porcelain"])
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            3
+        );
+    }
+
     #[test]
     fn schedule_tools_enforce_permissions_and_preserve_idempotency() {
         let dir = fixture();

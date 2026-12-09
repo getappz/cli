@@ -1,6 +1,8 @@
 use super::super::{
     Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, failure, json, reply_frame, scope_denied,
 };
+mod listeners;
+
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -65,9 +67,9 @@ impl Subscription {
                     Some(urls) => urls
                         .as_array()?
                         .iter()
+                        .take(32)
                         .filter_map(Value::as_str)
                         .filter_map(configured_url)
-                        .take(16)
                         .collect(),
                     None => Vec::new(),
                 };
@@ -92,6 +94,9 @@ impl Subscription {
 }
 
 fn configured_url(raw: &str) -> Option<url::Url> {
+    if raw.len() > 2048 {
+        return None;
+    }
     let mut url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -108,11 +113,11 @@ fn configured_url(raw: &str) -> Option<url::Url> {
         url::Host::Ipv6(ip) if ip.is_loopback() => {}
         _ => return None,
     }
-    Some(url)
+    (url.as_str().len() <= 2048).then_some(url)
 }
 
 fn discover(urls: &[url::Url]) -> Vec<Value> {
-    // shortcut: probes configured loopback URLs only, add listener discovery when Rust tracks server ownership.
+    let listeners = listeners::configured(urls);
     let client = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_millis(150))
@@ -121,7 +126,7 @@ fn discover(urls: &[url::Url]) -> Vec<Value> {
     for url in urls {
         let port = url.port_or_known_default().unwrap_or_default();
         let host = url.host_str().unwrap_or_default();
-        if servers.contains_key(&(port, host)) {
+        if servers.contains_key(&port) {
             continue;
         }
         let response = match client.get(url.as_str()).call() {
@@ -141,10 +146,15 @@ fn discover(urls: &[url::Url]) -> Vec<Value> {
                     || media_type.eq_ignore_ascii_case("application/xhtml+xml")
             });
         if navigation_redirect || html {
+            let listener = listeners.get(&port);
             servers.insert(
-                (port, host),
-                json!({"host":host,"port":port,"url":url.as_str(),
-                "processName":null,"pid":null,"terminal":null}),
+                port,
+                json!({
+                    "host": if listener.is_some() { "localhost" } else { host },
+                    "port":port, "url":url.as_str(), "terminal":null,
+                    "pid": listener.and_then(|listener| listener.pid),
+                    "processName": listener.and_then(|listener| listener.name.as_deref()),
+                }),
             );
         }
     }
@@ -239,4 +249,39 @@ pub(super) async fn update(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn configured_loopback_aliases_share_listener_metadata() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let urls = [
+            format!("http://127.0.0.1:{port}/preview"),
+            format!("http://localhost:{port}/preview"),
+        ]
+        .map(|raw| configured_url(&raw).unwrap());
+        let visible = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 1024];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            discover(&urls)
+        });
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["url"], urls[0].as_str());
+        #[cfg(any(windows, target_os = "linux"))]
+        if std::env::var("T3CODE_PORT_DISCOVERY").as_deref() != Ok("0") {
+            assert_eq!(visible[0]["pid"], std::process::id());
+            assert!(visible[0]["processName"].is_string());
+        }
+    }
 }

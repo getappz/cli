@@ -1121,12 +1121,12 @@ mod tests {
         fire_at(
             &mut db,
             START,
-            Err("Only a root workspace and default interaction mode are available".into()),
+            Err("Worktree checkout failed".into()),
         );
         assert_eq!(
             row(&db, "due-failed"),
             json!({"next":"2026-12-05T10:01:00.000Z","last":START,"status":"failed",
-                "error":"Only a root workspace and default interaction mode are available","runs":1,
+                "error":"Worktree checkout failed","runs":1,
                 "thread":null,"pendingThread":null,"pendingMessage":null,"updated":START})
         );
     }

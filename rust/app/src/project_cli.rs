@@ -352,35 +352,68 @@ fn snapshot(db: &Connection, id: &str) -> Result<Value> {
     )?)
 }
 
-pub(crate) fn workspace_folders(db: &Connection, id: &str) -> Result<Value> {
-    if !exists(db, id)? {
-        return Err("Project was not found.".into());
-    }
-    let project = snapshot(db, id)?;
-    let root = Path::new(project["workspaceRoot"].as_str().ok_or("Invalid project folder.")?);
-    let named = project["trackedFolders"]
+pub(crate) use folders::WorkspaceHeads;
+
+pub(crate) fn workspace_folder_projection(db: &Connection, id: &str) -> rusqlite::Result<(String, String)> {
+    db.prepare_cached(
+        "SELECT workspace_root,tracked_folders_json FROM projection_projects WHERE project_id=? AND deleted_at IS NULL"
+    )?.query_row(
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+pub(crate) fn workspace_folders(
+    (root, tracked): (String, String),
+    heads: &WorkspaceHeads,
+) -> Result<Value> {
+    let tracked: Value = serde_json::from_str(&tracked)?;
+    let named = tracked
         .as_array()
         .into_iter()
         .flatten()
         .filter(|folder| folder["discovered"] != true)
         .cloned()
         .collect();
-    let mut folders = folders::merge(root, named);
+    let mut folders = folders::merge(Path::new(&root), named);
+    let mut repositories = Vec::new();
     for folder in &mut folders {
-        let Some(path) = folder["path"].as_str().map(Path::new) else {
+        let Some(path) = folder["path"].as_str().map(PathBuf::from) else {
             continue;
         };
-        let state = if !path.is_dir() {
-            "missing"
-        } else if path.join(".git").exists() {
-            if let Ok((1, _, _)) = crate::serve::git_vcs::git_cmd(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
-                folder["hasCommits"] = false.into();
-            }
+        let state = if path.join(".git").exists() {
             "git"
-        } else {
+        } else if path.is_dir() {
             "plain"
+        } else {
+            "missing"
         };
         folder["state"] = state.into();
+        if state == "git" {
+            match heads.cached(&path) {
+                Some(true) => folder["hasCommits"] = false.into(),
+                Some(false) => {}
+                None => repositories.push((path, folder)),
+            }
+        }
+    }
+    let check_head = |(path, folder): (PathBuf, &mut Value)| {
+        if heads.has_no_commits(&path) {
+            folder["hasCommits"] = false.into();
+        }
+    };
+    let mut repositories = repositories.into_iter();
+    while let Some(first) = repositories.next() {
+        if repositories.len() == 0 {
+            check_head(first);
+            break;
+        }
+        std::thread::scope(|scope| {
+            for repo in repositories.by_ref().take(7) {
+                scope.spawn(move || check_head(repo));
+            }
+            check_head(first);
+        });
     }
     Ok(json!({"folders":folders}))
 }

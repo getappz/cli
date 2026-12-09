@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -13,6 +13,7 @@ const SOURCE: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const ALTERNATE: &str = "https://api.github.com/repos/BerriAI/litellm/contents/model_prices_and_context_window.json?ref=main";
 static FETCH: Mutex<BTreeMap<std::path::PathBuf, RateState>> = Mutex::new(BTreeMap::new());
+static SAVED: Mutex<Option<(Vec<u8>, Rates)>> = Mutex::new(None);
 
 #[derive(Default)]
 struct RateState {
@@ -211,9 +212,9 @@ impl ModelRate {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Rates {
-    models: BTreeMap<String, ModelRate>,
+    models: Arc<BTreeMap<String, ModelRate>>,
     fetched_at: Option<i64>,
     fresh: bool,
 }
@@ -262,7 +263,7 @@ impl Rates {
         models.extend(additions);
         Self {
             fetched_at: (!models.is_empty()).then_some(fetched_at),
-            models,
+            models: Arc::new(models),
             fresh: false,
         }
     }
@@ -302,11 +303,17 @@ fn priceable(key: &str) -> bool {
 }
 
 pub(super) fn saved(dir: &Path) -> Rates {
-    // Parse from memory: `from_reader` on an unbuffered file or socket reads a byte per call.
-    let snapshot: Option<Value> = fs::read(dir.join("usage-model-rates.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    snapshot
+    let Ok(bytes) = fs::read(dir.join("usage-model-rates.json")) else {
+        return Rates::default();
+    };
+    let mut cached = SAVED.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((previous, rates)) = &*cached
+        && *previous == bytes
+    {
+        return rates.clone();
+    }
+    let snapshot: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let rates = snapshot
         .as_ref()
         .and_then(|value| {
             Some(Rates::parse(
@@ -314,7 +321,9 @@ pub(super) fn saved(dir: &Path) -> Rates {
                 value["fetchedAtMs"].as_i64()?,
             ))
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    *cached = Some((bytes, rates.clone()));
+    rates
 }
 
 pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
@@ -378,4 +387,40 @@ pub(super) fn read(dir: &Path, max_age: Duration) -> Rates {
     state.fresh_at = None;
     state.last_failure = Some(Instant::now());
     previous
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_rates_are_reused_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-model-rates.json");
+        let write = |input: u32| {
+            fs::write(
+                &path,
+                json!({"fetchedAtMs": 1, "document": {
+                    "test-model": {"input_cost_per_token": input, "output_cost_per_token": 1}
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write(1);
+        assert!(saved(dir.path()).rate("test-model").is_some());
+        assert!(saved(dir.path()).rate("test-model").is_some());
+        write(2);
+        assert_eq!(
+            saved(dir.path())
+                .rate("test-model")
+                .unwrap()
+                .base
+                .standard
+                .input,
+            2.0,
+        );
+        fs::remove_file(path).unwrap();
+        assert!(saved(dir.path()).rate("test-model").is_none());
+    }
 }

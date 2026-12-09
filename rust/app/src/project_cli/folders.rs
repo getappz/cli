@@ -1,10 +1,63 @@
 use super::{Result, normalized};
+use crate::serve::git_vcs::loose_head_stamp;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
 };
+
+#[derive(Default)]
+pub(crate) struct WorkspaceHeads(Mutex<HashMap<PathBuf, HeadCheck>>);
+
+struct HeadCheck {
+    checked: Instant,
+    stamp: (String, Option<String>),
+    has_no_commits: bool,
+}
+
+impl WorkspaceHeads {
+    pub(super) fn cached(&self, path: &Path) -> Option<bool> {
+        let stamp = loose_head_stamp(&path.join(".git"))?;
+        let entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = entries.get(path)?;
+        (previous.checked.elapsed() < Duration::from_secs(5) && previous.stamp == stamp)
+            .then_some(previous.has_no_commits)
+    }
+
+    pub(super) fn has_no_commits(&self, path: &Path) -> bool {
+        let stamp = loose_head_stamp(&path.join(".git"));
+        let code = crate::serve::git_vcs::git_cmd(
+            path,
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        )
+        .ok()
+        .map(|(code, _, _)| code);
+        let has_no_commits = code == Some(1);
+        if let Some(stamp) = stamp
+            && matches!(code, Some(0 | 1))
+            && loose_head_stamp(&path.join(".git")).as_ref() == Some(&stamp)
+        {
+            let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            if entries.len() >= 128 {
+                entries.retain(|_, entry| entry.checked.elapsed() < Duration::from_secs(5));
+            }
+            if entries.len() < 128 {
+                entries.insert(
+                    path.to_owned(),
+                    HeadCheck {
+                        checked: Instant::now(),
+                        stamp,
+                        has_no_commits,
+                    },
+                );
+            }
+        }
+        has_no_commits
+    }
+}
 
 pub(super) fn limit(n: usize) -> Result<()> {
     if n > 128 {
@@ -92,28 +145,28 @@ pub(super) fn merge(root: &Path, mut named: Vec<Value>) -> Vec<Value> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .and_then(|p| normalized(&root.join(p)).ok())
+                .filter(|p| p.join(".git").is_dir())
             {
                 candidates.push((p, f["name"].as_str().map(String::from)))
             }
         }
     }
     for p in paths.into_iter().filter(|p| visible(p)) {
-        if p.join(".git").is_dir() {
-            candidates.push((p, None))
-        } else if !p.join(".git").exists() && p.is_dir() {
-            candidates.extend(
+        match p.join(".git").metadata() {
+            Ok(git) if git.is_dir() => candidates.push((p, None)),
+            Err(_) => candidates.extend(
                 children(&p)
                     .into_iter()
                     .filter(|p| visible(p) && p.join(".git").is_dir())
                     .map(|p| (p, None)),
-            )
+            ),
+            Ok(_) => {}
         }
     }
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for (p, name) in candidates {
-        if !p.join(".git").is_dir()
-            || !p.starts_with(root)
+        if !p.starts_with(root)
             || ignored.iter().any(|i| p.starts_with(i))
             || submodules.contains(&p)
         {

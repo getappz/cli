@@ -73,16 +73,7 @@ pub(in crate::serve) fn save_consent(
     authorized: impl Fn() -> bool,
 ) -> Result<Value, Value> {
     let error = || rpc_config::settings_error(dir, "write-file");
-    let id = mutation["instanceId"]
-        .as_str()
-        .filter(|id| {
-            id.len() <= 64
-                && id.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
-        .ok_or_else(error)?;
+    let id = rpc_config::provider_slug(&mutation["instanceId"]).ok_or_else(error)?;
     let driver = mutation["instance"]["driver"]
         .as_str()
         .filter(|driver| PROVIDERS.iter().any(|(known, _)| known == driver))

@@ -1445,10 +1445,12 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let url = format!("{origin}{}", edit_upload["value"]["relativeUrl"].as_str().unwrap());
         assert_eq!(agent.post(&url).send_bytes(edited_file).unwrap().status(), 204);
         let edit = json!({"type":"queued-run.edit","commandId":"browser-edit-queued",
-            "threadId":"browser-thread","runId":third_run,"text":"fixture edit draft",
+            "threadId":"browser-thread","runId":third_run,"text":"fixture edit draft [edit.txt](t3-context://v1/file/edit-file)",
             "attachments":[{"type":"file","id":pending,"name":"edit.txt","mimeType":"text/plain","sizeBytes":edited_file.len()}],
             "modelSelection":{"instanceId":"codex","model":"fixture-edited-model","options":[]},
-            "context":{"version":1,"records":[]}});
+            "context":{"version":1,"records":[{"version":1,"kind":"file","contextId":"edit-file",
+                "label":"edit.txt","name":"edit.txt","mimeType":"text/plain","sizeBytes":edited_file.len(),
+                "attachmentId":pending}]}});
         let mut invalid = edit.clone();
         invalid["runId"] = held_run.clone().into();
         assert_eq!(rpc("edit-started", "orchestration.dispatchCommand", &invalid)["_tag"], "Failure");
@@ -1460,6 +1462,22 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         ).unwrap();
         let mut attachments: Value = serde_json::from_str(&attachments).unwrap();
         assert_ne!(attachments[0]["id"], pending);
+        let (message_context, item_context, prompt): (String, String, String) = db.query_row(
+            "SELECT json_extract(message.payload_json,'$.context'),json_extract(item.payload_json,'$.context'),job.prompt
+             FROM orchestration_v2_projection_messages message
+             JOIN orchestration_v2_projection_turn_items item USING(run_id)
+             JOIN native_provider_jobs job USING(run_id)
+             WHERE message.message_id='browser-third-message' AND item.type='user_message'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(message_context, item_context);
+        let bound: Value = serde_json::from_str(&message_context).unwrap();
+        assert_eq!(bound["records"][0]["attachmentId"], attachments[0]["id"]);
+        let stored_id = attachments[0]["id"].as_str().unwrap();
+        assert!(prompt.starts_with("fixture edit draft [File: edit.txt; ref=edit-file]
+
+<t3_context version=\"1\">"), "{prompt}");
+        assert!(prompt.contains(&format!("attachmentId: {stored_id}")), "{prompt}");
         let mut inline_bytes = image.to_vec();
         inline_bytes.resize(800 * 1024, 0);
         let inline = json!({"threadId":"browser-thread","messageId":"browser-third-message",

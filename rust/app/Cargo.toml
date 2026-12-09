@@ -41,6 +41,7 @@ chrono-tz = "0.10.4"
 designflare-format = { path = "../vendor/designflare/crates/format" }
 designflare-tokens = { path = "../vendor/designflare/crates/tokens" }
 percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 rusqlite = { version = "0.42", features = ["bundled", "backup", "serde_json"] }
 iana-time-zone = "0.1"

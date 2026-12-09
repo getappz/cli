@@ -36,6 +36,9 @@ NodeFS.writeFileSync(
         let exe = std::env::current_exe().unwrap();
         println!("{}", match exe.file_stem().unwrap().to_str().unwrap() {
             "agy" => "1.5.9",
+            "opencode" => "1.18.32",
+            "opencode2" => "2.2.5",
+            "muse" => "muse 1.2.3",
             "pi" => "0.75.0",
             "claude" => "2.1.153 (Claude Code)",
             _ => "codex-cli 0.159.0",
@@ -65,7 +68,20 @@ NodeFS.writeFileSync(
         return;
     }
     let mode = args.first().map(String::as_str);
-    let peer_mode = if mode == Some("--mode") {
+    let peer_mode = if mode == Some("serve") {
+        let exe = std::env::current_exe().unwrap();
+        match exe.file_stem().unwrap().to_str().unwrap() {
+            "muse" => {
+                assert!(args.iter().any(|arg| arg == "--disable-shell"));
+                assert!(args.iter().any(|arg| arg == "--disable-write"));
+                assert!(!args.iter().any(|arg| arg == "--trust-workspace"));
+                "muse-title"
+            }
+            "opencode" => "opencode-title",
+            "opencode2" => "opencode2-title",
+            _ => panic!("Unexpected serve fixture"),
+        }
+    } else if mode == Some("--mode") {
         if ["--no-session", "--no-extensions", "--no-tools", "--offline"].iter()
             .all(|flag| args.iter().any(|arg| arg == flag)) { "pi-title" } else { "pi-probe" }
     } else if matches!(mode, Some("app-server" | "acp")) {
@@ -76,7 +92,7 @@ NodeFS.writeFileSync(
     };
     let status = std::process::Command::new(std::env::var_os("T3_CODEX_TURN_NODE").unwrap())
         .arg(std::env::var_os("T3_CODEX_TURN_PEER").unwrap())
-        .arg(peer_mode).status().unwrap();
+        .arg(peer_mode).args(args.iter().skip(1)).status().unwrap();
     std::process::exit(status.code().unwrap_or(1));
 }`,
 );
@@ -87,6 +103,12 @@ const pi = NodePath.join(scratch, "pi" + NodePath.extname(process.execPath));
 NodeFS.copyFileSync(provider, pi);
 const agy = NodePath.join(scratch, "agy" + NodePath.extname(process.execPath));
 NodeFS.copyFileSync(provider, agy);
+const opencode = NodePath.join(scratch, "opencode" + NodePath.extname(process.execPath));
+NodeFS.copyFileSync(provider, opencode);
+const opencode2 = NodePath.join(scratch, "opencode2" + NodePath.extname(process.execPath));
+NodeFS.copyFileSync(provider, opencode2);
+const muse = NodePath.join(scratch, "muse" + NodePath.extname(process.execPath));
+NodeFS.copyFileSync(provider, muse);
 const env = {
   ...process.env,
   // Node imports global Antigravity config into provider profiles, so give the spawned server a fixture home.
@@ -1035,6 +1057,21 @@ try {
       config: { binaryPath: agy },
     };
     settings.providerInstances.pi = { driver: "pi", enabled: true, config: { binaryPath: pi } };
+    settings.providerInstances.opencode = {
+      driver: "opencode",
+      enabled: true,
+      config: { binaryPath: opencode },
+    };
+    settings.providerInstances.fixture_opencode2 = {
+      driver: "opencode",
+      enabled: true,
+      config: { binaryPath: opencode2 },
+    };
+    settings.providerInstances.muse = {
+      driver: "muse",
+      enabled: true,
+      config: { binaryPath: muse },
+    };
     settings.providerInstances.disabled_title_codex = {
       driver: "codex",
       enabled: false,
@@ -1044,6 +1081,9 @@ try {
       ["claudeAgent", "haiku", "Claude fixture title"],
       ["antigravity", "antigravity-default", "Antigravity fixture title"],
       ["pi", "default", "Pi fixture title"],
+      ["opencode", "fixture/title", "OpenCode fixture title"],
+      ["fixture_opencode2", "fixture/title", "OpenCode 2 fixture title"],
+      ["muse", "muse-fixture", "Muse fixture title"],
       ["disabled_title_codex", "gpt-5.6-luna", "Generated fixture title"],
     ]) {
       settings.textGenerationModelSelection = { instanceId, model };
@@ -1105,6 +1145,17 @@ try {
         }),
       );
     }
+    for (const method of [
+      "fixture-opencode-delete",
+      "fixture-opencode2-delete",
+      "fixture-opencode2-deny",
+    ]) {
+      NodeAssert.default.ok(
+        requests().some((request) => request.method === method),
+        method,
+      );
+    }
+    console.log("Dedicated title transports and cleanup checks passed");
   } finally {
     control.close();
   }

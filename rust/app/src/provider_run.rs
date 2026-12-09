@@ -17,6 +17,8 @@ pub(crate) mod antigravity;
 pub(crate) mod claude_input;
 mod codex_fork;
 mod codex_turn;
+pub(crate) mod muse_title;
+pub(crate) mod opencode_title;
 pub(crate) mod pi_title;
 mod fx;
 mod kiro;
@@ -1155,4 +1157,27 @@ mod tests {
         thread::sleep(Duration::from_millis(2300));
         assert!(!dir.path().join("orphan").exists());
     }
+}
+
+// Metadata jobs do not have a provider turn's MCP or preview grants.
+pub(crate) fn title_command(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
+    for key in crate::serve::preview::RELAY_ENV.into_iter().chain([
+        crate::serve::preview::TOKEN_ENV,
+        "T3_MCP_URL",
+        "T3_MCP_BEARER_TOKEN",
+        "T3_PI_MCP_EXTENSION_PATH",
+    ]) {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn title_json(text: &str) -> Result<Value, String> {
+    let start = text.find('{').ok_or("The provider returned no JSON title")?;
+    serde_json::Deserializer::from_str(&text[start..])
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+        .ok_or_else(|| "The provider returned an invalid JSON title".into())
 }

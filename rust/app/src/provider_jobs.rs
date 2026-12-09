@@ -563,7 +563,7 @@ fn model_options(selection: &Value) -> Result<Option<Value>> {
 }
 
 /// The string value of option `id`; stored selections may predate validation, so check again.
-fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
+pub(crate) fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
     selection["options"].as_array()?.iter()
         .find(|item| item["id"] == id)?["value"].as_str()
         .filter(|value| option_ident(value) && !value.starts_with('-'))

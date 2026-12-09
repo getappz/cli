@@ -130,9 +130,26 @@ Title instructions: {instructions}
 User request:
 {text}"
     );
-    let temp = tempfile::tempdir()?;
-    let schema = temp.path().join("schema.json");
-    const SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+    if driver == "opencode" {
+        return parse_title(&provider_run::opencode_title::generate(
+            &executable,
+            cwd,
+            &config["providerInstances"][instance]["config"],
+            selection,
+            &structured_prompt(&prompt),
+            &images,
+            stop,
+        )?);
+    }
+    if driver == "muse" {
+        return parse_title(&provider_run::muse_title::generate(
+            &executable,
+            model,
+            effort,
+            &structured_prompt(&prompt),
+            stop,
+        )?);
+    }
     if driver == "pi" {
         let json = provider_run::pi_title::generate(
             &executable,
@@ -150,6 +167,8 @@ User request:
         )?;
         return parse_title(&json);
     }
+    let temp = tempfile::tempdir()?;
+    let schema = temp.path().join("schema.json");
     let input = temp.path().join("prompt");
     let output = temp.path().join("title.json");
     let listed = temp.path().join("mcp.json");
@@ -163,16 +182,12 @@ User request:
         fs::write(&input, &prompt)?;
     }
     let command = || {
-        let mut command = Command::new(&executable);
+        let mut command = provider_run::title_command(&executable);
         command
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for key in crate::serve::preview::RELAY_ENV {
-            command.env_remove(key);
-        }
-        command.env_remove(crate::serve::preview::TOKEN_ENV);
         command
     };
     if driver == "claudeAgent" {
@@ -303,6 +318,7 @@ fn select_provider(
         ("claudeAgent", "claude-haiku-5-5"),
         ("pi", "default"),
         ("antigravity", "antigravity-default"),
+        ("muse", "default"),
     ];
     let instances = &config["providerInstances"];
     let resolve = |selection: &Value| -> Result<(&'static str, PathBuf)> {
@@ -322,6 +338,39 @@ fn select_provider(
         if item.get("environment").is_some() {
             return Err("Title provider requires private environment resolution".into());
         }
+        if kind == "opencode" {
+            let cfg = &item["config"];
+            if item["enabled"]
+                .as_bool()
+                .or_else(|| cfg["enabled"].as_bool())
+                != Some(true)
+            {
+                return Err("OpenCode title provider is disabled".into());
+            }
+            provider_run::opencode_title::model(&selection["model"])?;
+            let (endpoint, _) = provider_run::opencode_title::connection_settings(cfg)?;
+            let path = configured_executable(cfg, "opencode");
+            let executable = if endpoint.is_some() {
+                path.to_owned()
+            } else {
+                provider_run::binary(path)?
+            };
+            return Ok(("opencode", executable));
+        }
+        if kind == "muse" {
+            let cfg = &item["config"];
+            if item["enabled"]
+                .as_bool()
+                .or_else(|| cfg["enabled"].as_bool())
+                != Some(true)
+            {
+                return Err("Muse title provider is disabled".into());
+            }
+            return Ok((
+                "muse",
+                provider_run::binary(configured_executable(cfg, "muse"))?,
+            ));
+        }
         if kind == "pi" {
             let cfg = &item["config"];
             if item["enabled"] == false || cfg["enabled"] == false {
@@ -334,11 +383,10 @@ fn select_provider(
             {
                 return Err("Pi title provider requires launch argument normalization".into());
             }
-            let path = cfg["binaryPath"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("pi");
-            return Ok(("pi", provider_run::binary(Path::new(path))?));
+            return Ok((
+                "pi",
+                provider_run::binary(configured_executable(cfg, "pi"))?,
+            ));
         }
         let (provider, executable) = super::driver(config, instance)?;
         match provider {
@@ -397,6 +445,24 @@ fn select_provider(
         }
     }
     Err(rejection)
+}
+
+fn configured_executable<'a>(config: &'a Value, default: &'a str) -> &'a Path {
+    Path::new(
+        config["binaryPath"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default),
+    )
+}
+
+const SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+
+fn structured_prompt(prompt: &str) -> String {
+    format!(
+        "{prompt}\n\nReturn only a JSON object matching this schema, with no markdown fences. Do not use tools or ask questions.\n{SCHEMA}"
+    )
 }
 
 fn parse_title(payload: &Value) -> Result<String> {

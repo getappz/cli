@@ -2,6 +2,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeEvents from "node:events";
+import * as NodeHttp from "node:http";
+import * as NodeAssert from "node:assert/strict";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 
@@ -14,13 +16,182 @@ const { responses, rootThreadId } = JSON.parse(
   ),
 );
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
-if (["pi-title", "pi-probe"].includes(process.argv.at(-1))) {
+const openCode2 = process.argv[2] === "opencode2-title";
+if (process.argv[2] === "opencode-title" || openCode2) {
+  const sessionId = "ses_fixture";
+  const streams = new Set();
+  const trace = (method) =>
+    NodeFS.appendFileSync(process.env.T3_CODEX_TURN_TRACE, JSON.stringify({ method }) + "\n");
+  let sequence = 0;
+  const publish = (type, fields, durable = false) => {
+    const event = {
+      id: "evt_fixture_" + sequence,
+      created: Date.now(),
+      type,
+      ...(durable ? { durable: { aggregateID: sessionId, seq: sequence, version: 1 } } : {}),
+      data: { sessionID: sessionId, ...fields },
+    };
+    sequence++;
+    for (const stream of streams) stream.write("data: " + JSON.stringify(event) + "\n\n");
+  };
+  const port = Number(process.argv.find((arg) => arg.startsWith("--port="))?.slice(7));
+  const auth =
+    "Basic " +
+    Buffer.from(
+      "opencode:" +
+        (openCode2 ? process.env.OPENCODE_PASSWORD : process.env.OPENCODE_SERVER_PASSWORD),
+    ).toString("base64");
+  const server = NodeHttp.createServer(async (request, response) => {
+    const route = new URL(request.url, "http://localhost").pathname;
+    const reply = (data) =>
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (request.headers.authorization !== auth) return response.writeHead(401).end();
+    if (openCode2 && route === "/api/info")
+      return reply({ version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: process.cwd() } });
+    if (openCode2 && route === "/api/event") {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.flushHeaders();
+      streams.add(response);
+      response.on("close", () => streams.delete(response));
+      return;
+    }
+    if (openCode2 && route === "/api/session/" + sessionId && request.method === "DELETE") {
+      trace("fixture-opencode2-delete");
+      return response.writeHead(204).end();
+    }
+    if (route === "/global/health") return reply({ healthy: true, version: "1.18.32" });
+    if (route === "/provider") return reply({ all: [], default: {}, connected: [] });
+    if (route === "/agent" || route === "/skill" || route === "/command") return reply([]);
+    if (route === "/session/fixture-session" && request.method === "DELETE") {
+      trace("fixture-opencode-delete");
+      return reply(true);
+    }
+    const body = [];
+    for await (const chunk of request) body.push(chunk);
+    const input = JSON.parse(Buffer.concat(body).toString() || "null");
+    if (openCode2 && route === "/api/session" && request.method === "POST") {
+      NodeAssert.default.equal(input.title, "T3 Code generateThreadTitle");
+      NodeAssert.default.deepEqual(input.model, { providerID: "fixture", id: "title" });
+      NodeAssert.default.deepEqual(input.permissions, [
+        { action: "*", resource: "*", effect: "ask" },
+      ]);
+      NodeAssert.default.ok(streams.size > 0);
+      return reply({
+        data: {
+          id: sessionId,
+          projectID: "global",
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 1, updated: 1 },
+          location: input.location,
+        },
+      });
+    }
+    if (openCode2 && route === "/api/session/" + sessionId + "/prompt") {
+      NodeAssert.default.match(input.text, /parity title/);
+      publish("permission.asked", { id: "per_fixture", action: "shell", resources: ["*"] });
+      return reply({
+        data: {
+          id: "msg_fixture_user",
+          sessionID: sessionId,
+          time: { created: 1 },
+          type: "user",
+          payload: { text: input.text },
+          delivery: "queue",
+        },
+      });
+    }
+    if (openCode2 && route === "/api/session/" + sessionId + "/permission/per_fixture/reply") {
+      NodeAssert.default.equal(input.decision, "reject");
+      trace("fixture-opencode2-deny");
+      publish(
+        "session.text.ended",
+        {
+          assistantMessageID: "msg_fixture_agent",
+          ordinal: 0,
+          text: '{"title":"OpenCode 2 fixture title"}',
+        },
+        true,
+      );
+      publish("session.execution.succeeded", {}, true);
+      return response.writeHead(204).end();
+    }
+    if (route === "/session" && request.method === "POST") {
+      NodeAssert.default.equal(input.title, "T3 Code generateThreadTitle");
+      NodeAssert.default.deepEqual(input.permission, [
+        { permission: "*", pattern: "*", action: "deny" },
+        { permission: "read", pattern: "*", action: "allow" },
+      ]);
+      return reply({ id: "fixture-session" });
+    }
+    if (route === "/session/fixture-session/message") {
+      NodeAssert.default.deepEqual(input.model, { providerID: "fixture", modelID: "title" });
+      NodeAssert.default.match(input.parts[0].text, /parity title/);
+      return reply({
+        info: {},
+        parts: [{ type: "text", text: '{"title":"OpenCode fixture title"}' }],
+      });
+    }
+    return response.writeHead(404).end();
+  });
+  server.listen(port, "127.0.0.1", () => {
+    console.log("opencode server listening on http://127.0.0.1:" + server.address().port);
+  });
+} else if (process.argv[2] === "muse-title") {
+  for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    let result = {};
+    if (method === "initialize") {
+      NodeAssert.default.deepEqual(params.capabilities.requestedCapabilities, []);
+      result = { schema: { version: 1, fingerprint: "fixture" }, grantedCapabilities: [] };
+    } else if (method === "model/list") {
+      result = {
+        providerId: "meta",
+        models: [
+          { modelId: "muse-fixture", displayLabel: "Fixture", providerId: "meta", isDefault: true },
+        ],
+      };
+    } else if (method === "session/start") {
+      NodeAssert.default.equal(params.approvalMode, "denyUnmatched");
+      NodeAssert.default.equal(params.modelId, "muse-fixture");
+      NodeAssert.default.match(process.cwd(), /t3code-muse-text-/);
+      result = { session: { sessionId: "fixture-muse-session" } };
+    } else if (method === "turn/start") {
+      const { sessionId, commandId: turnId } = params;
+      NodeAssert.default.equal(sessionId, "fixture-muse-session");
+      NodeAssert.default.match(params.input[0].text, /parity title/);
+      for (const [revision, text] of [
+        [2, '{"title":"Muse fixture title"}'],
+        [1, "Stale answer"],
+      ]) {
+        write({
+          jsonrpc: "2.0",
+          method: "item/updated",
+          params: {
+            sessionId,
+            item: { itemId: "answer", turnId, kind: "agentMessage", revision, text },
+          },
+        });
+      }
+      write({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { sessionId, turnId, terminal: "completed" },
+      });
+      result = { commandId: turnId };
+    }
+    if (id !== undefined) write({ jsonrpc: "2.0", id, result });
+  }
+  process.exit(0);
+}
+if (process.argv[2] === "opencode-title" || openCode2) await new Promise(() => {});
+if (["pi-title", "pi-probe"].includes(process.argv[2])) {
   const model = { provider: "fixture", id: "title", name: "Fixture" };
   for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
     const { id, type, message } = JSON.parse(line);
     if (
       type === "prompt" &&
-      (process.argv.at(-1) !== "pi-title" || !message.includes("parity title"))
+      (process.argv[2] !== "pi-title" || !message.includes("parity title"))
     ) {
       throw Error("Pi title prompt requires a tool-disabled ephemeral launch");
     }
@@ -36,7 +207,7 @@ if (["pi-title", "pi-probe"].includes(process.argv.at(-1))) {
   }
   process.exit(0);
 }
-if (process.argv.at(-1) === "acp") {
+if (process.argv[2] === "acp") {
   const sessionId = NodeCrypto.randomUUID();
   process.on("uncaughtExceptionMonitor", (error) => {
     NodeFS.appendFileSync(

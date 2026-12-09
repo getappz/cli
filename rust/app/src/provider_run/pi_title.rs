@@ -2,7 +2,6 @@ use super::codex_fork::AppServer;
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    process::Command,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -16,7 +15,7 @@ pub(crate) fn generate(
     prompt: &str,
     stop: &AtomicBool,
 ) -> Result<Value, String> {
-    let mut command = Command::new(binary);
+    let mut command = super::title_command(binary);
     command.current_dir(cwd).args([
         "--mode",
         "rpc",
@@ -25,17 +24,6 @@ pub(crate) fn generate(
         "--no-extensions",
         "--no-tools",
     ]);
-    for key in crate::serve::preview::RELAY_ENV {
-        command.env_remove(key);
-    }
-    for key in [
-        crate::serve::preview::TOKEN_ENV,
-        "T3_MCP_URL",
-        "T3_MCP_BEARER_TOKEN",
-        "T3_PI_MCP_EXTENSION_PATH",
-    ] {
-        command.env_remove(key);
-    }
     let mut rpc = AppServer::spawn(command)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut ended = false;

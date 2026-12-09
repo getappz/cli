@@ -232,3 +232,15 @@ The Windows dispatch fixture exercised an interrupted enqueue after worktree cre
 Run the Tauri migration app with `T3CODE_TAURI_RUST_SERVER` set to the absolute path of the Rust `t3` executable. Choose **Projects → Open Projects**. The view uses Tauri's asynchronous protocol with Rust-rendered forms. The desktop keeps the sidecar bearer in Rust and opens worker approvals in the existing thread window. A sidecar without project coordination displays an unavailable message.
 
 The Windows desktop smoke used the native menu and the real Rust sidecar with fixture providers. It covered the coordinator conversation, a saved decision, task approval and worktree dispatch, a linked pull request in the task view, switching to Codex, native worker-thread navigation, and reading the same project after restarting the desktop and sidecar. The Tauri test suite passed eight tests. Rust Anything replay passed 9 CLI cases without fallback and 24 HTTP relay cases with the existing six fallbacks.
+
+### Turn controls and title generation
+
+Run the shared fixture from the repository root with the Node CLI and then with a freshly built Rust CLI. Both runs use disposable state, local MCP credentials, and fake providers.
+
+```powershell
+node rust/app/tests/codex_turn_parity.mjs
+cargo build --locked --manifest-path rust/app/Cargo.toml
+node rust/app/tests/codex_turn_parity.mjs rust/app/target/debug/appz-code.exe
+```
+
+The provider configuration branch supplies `provider_configuration::environment(dir, instance_id, instance)` for explicit provider invocations and `provider_configuration::launch_config(dir, instance_id, driver, config)` for private Antigravity and OpenCode settings. Connect those helpers at integration. Passive probes use `antigravity_config` and `open_code_config`, which keep external secret sources locked. Pi title sessions with configured launch arguments also need `provider_run::pi_launch_args(input, supervised)`; the standalone Pi title path currently accepts default launch arguments. OpenCode and Muse need dedicated title transports before they can be selected. ACP Registry has no generic title capability.

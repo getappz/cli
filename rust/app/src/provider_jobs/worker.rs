@@ -366,6 +366,19 @@ fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
     )?;
     let at = now();
     projection::apply_job_model(&tx, &rid, &at)?;
+    let fresh: bool = tx.query_row(
+        "SELECT json_extract(payload_json,'$.freshContext') IS 1
+         FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [&rid], |row| row.get(0),
+    )?;
+    if fresh {
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [&tid])?;
+        if let Some(mut transfer) = fork::pending(&tx, &tid)? {
+            transfer["status"] = "superseded".into();
+            transfer["error"] = "Superseded by a fresh session.".into();
+            merge_back::save(&tx, &mut transfer, &at, "context-transfer.updated")?;
+        }
+    }
     projection::status(&tx, &rid, "running", &at)?;
     tx.commit()?;
     publish_projection(&tid);
@@ -393,14 +406,14 @@ fn execute(
     codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, first_run):
-        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, first_run, run_payload):
+        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool, String) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
-                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal=1
+                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal=1, r.payload_json
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -409,9 +422,11 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
+    let run_payload: Value = serde_json::from_str(&run_payload)?;
+    let fresh = run_payload["freshContext"] == true;
     if crate::policy_cli::installed_policy()?.is_some() {
         return Err("Managed provider execution is unavailable".into());
     }
@@ -427,7 +442,7 @@ fn execute(
             WHERE thread_id=?1 AND state='completed' ORDER BY rowid DESC LIMIT 1),
           provider_instance_id) FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [tid], |row| row.get(0))?;
-    let switching = owner != instance;
+    let switching = !fresh && owner != instance;
     let raw_attachments: Option<String> = db.query_row(
         "SELECT json_extract(message.payload_json,'$.attachments')
          FROM orchestration_v2_projection_runs AS run
@@ -440,11 +455,11 @@ fn execute(
         .transpose()?.unwrap_or_default();
     let design = design.filter(|_| !prompt.trim_start().starts_with('/'));
     let compact = attachments.is_empty() && prompt.trim().eq_ignore_ascii_case("/compact");
-    let merge = merge_back::pending(&db, tid)?.map(|transfer| {
+    let merge = (!fresh).then(|| merge_back::pending(&db, tid)).transpose()?.flatten().map(|transfer| {
         let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
     }).transpose()?;
-    let fork = fork::pending(&db, tid)?;
+    let fork = if fresh { None } else { fork::pending(&db, tid)? };
     if (merge.is_some() || fork.is_some()) && prompt.trim_start().starts_with('/') {
         return Err("Send an ordinary message to apply the pending handoff.".into());
     }
@@ -494,6 +509,10 @@ fn execute(
         db.busy_timeout(DB_BUSY_TIMEOUT)?;
         inputs?
     };
+    let mut prompt = prompt;
+    if let Some(schema) = run_payload.get("outputSchema") {
+        run_output::append_instructions(&mut prompt, schema);
+    }
     let mut turn = Turn {
         provider,
         executable,
@@ -610,7 +629,7 @@ fn execute(
         if !context.is_empty() {
             turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
         }
-    } else if !compact && resume.is_none() && !turn.prompt.trim_start().starts_with('/') {
+    } else if !compact && !fresh && resume.is_none() && !turn.prompt.trim_start().starts_with('/') {
         if let Some(context) = handoff::bootstrap_context(&db, tid, rid)? {
             let context = context["summaryText"].as_str().ok_or("Missing handoff context")?;
             turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);

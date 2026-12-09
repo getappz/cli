@@ -18,6 +18,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
+    ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("t3_workflow", "Read and change durable workflows."),
     ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
@@ -76,8 +77,12 @@ fn tool_schema(name: &str) -> Value {
                 props["title"]=string.clone();props["modelSelection"]=json!({"type":"object"});props["workspaceStrategy"]=json!({"type":"object"});props["generateTitle"]=json!({"type":"boolean"});
                 props["routingTier"] = json!({"type":"string","enum":["fast","balanced","deep"]});
             }
-            else{props["mode"]=string.clone();}
+            else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
+        }
+        "t3_submit_output" => {
+            props["json"] = string;
+            required.push("json");
         }
         "t3_thread_wait" => {
             props["threadId"] = string.clone();
@@ -139,7 +144,7 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().filter(|(name,_)|crate::environment_cli::allowed_tool(&principal,name,&json!({}))).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
+            json!({"tools":TOOLS.iter().filter(|(name,_)| (*name != "t3_submit_output" || principal.agent_thread.is_some()) && crate::environment_cli::allowed_tool(&principal,name,&json!({}))).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
@@ -171,6 +176,9 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                 if matches!(tool.as_str(),"t3_thread_launch"|"t3_thread_send"){
                     if !principal.scopes.iter().any(|s|s=="orchestration:operate"){return Err("Access denied.".into())}
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
+                }
+                if tool == "t3_submit_output" {
+                    return crate::provider_jobs::submit_output(&dir, &principal, &args).map_err(|e| e.to_string());
                 }
                 if tool == "t3_thread_wait" {
                     return threads::wait(&dir, &principal, &args).map_err(|e| e.to_string());

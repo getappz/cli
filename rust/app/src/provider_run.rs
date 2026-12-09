@@ -17,6 +17,7 @@ pub(crate) mod antigravity;
 pub(crate) mod claude_input;
 mod codex_fork;
 mod codex_turn;
+pub(crate) mod pi_title;
 mod fx;
 mod kiro;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};

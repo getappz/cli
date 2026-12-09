@@ -29,6 +29,8 @@ mod handoff;
 mod lean_ctx;
 mod merge_back;
 mod projection;
+mod run_output;
+pub(crate) use run_output::submit_output;
 mod provider_turn;
 mod settlement;
 mod title;
@@ -760,7 +762,7 @@ fn prepare_submission(
         if v.is_null() {
             continue;
         }
-        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId")
+        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId" | "outputSchema")
             || (launch
                 && matches!(
                     k.as_str(),
@@ -772,7 +774,7 @@ fn prepare_submission(
                         | "interactionMode"
                         | "workspaceStrategy"
                 ))
-            || (!launch && matches!(k.as_str(), "threadId" | "mode"));
+            || (!launch && matches!(k.as_str(), "threadId" | "mode" | "freshContext"));
         if !supported {
             return Err(format!("Standalone provider execution does not support {k}").into());
         }
@@ -811,6 +813,13 @@ fn prepare_submission(
         && !matches!(args["mode"].as_str(), Some("auto" | "queue" | "steer" | "restart"))
     {
         return Err("Send mode must be auto, queue, steer, or restart".into());
+    }
+    if args.get("freshContext").is_some_and(|value| !value.is_boolean()) {
+        return Err("freshContext must be a boolean".into());
+    }
+    if let Some(schema) = args.get("outputSchema") {
+        let message = prompt.ok_or("An output schema needs a message")?;
+        run_output::validate_request(schema, message, attachments.is_empty())?;
     }
     let settings = settings(dir)?;
 
@@ -1061,7 +1070,10 @@ fn submit_tx(
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
         let source = browser.map_or("mcp", |b| b.source);
-        let send_mode = args["mode"].as_str().unwrap_or("auto");
+        let fresh = args["freshContext"] == true;
+        let output_schema = args.get("outputSchema");
+        let requested = args["mode"].as_str().unwrap_or("auto");
+        let send_mode = if fresh || output_schema.is_some() { "queue" } else { requested };
         let restart = send_mode == "restart";
         let steer = send_mode == "steer" || (browser.is_none() && send_mode == "auto");
         let target = if active && args["design"] != true && (restart || steer) {
@@ -1104,7 +1116,7 @@ fn submit_tx(
             out["messageId"] = mid.into();
             out["delivery"] = if restart { "restarted" } else { "steered" }.into();
         } else {
-            projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
+            projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, fresh, output_schema, &at)?;
             projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
             if title.is_some() && browser.is_some_and(|browser| browser.input["generateTitle"] == true) {
                 title::begin(tx, &tid, &rid, &at)?;

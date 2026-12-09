@@ -104,23 +104,12 @@ fn generate(
     let config = settings(dir)?;
     let overrides = &config["projectSettingsOverrides"][project];
     let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
-    let selection = overrides
-        .get("textGenerationModelSelection")
-        .filter(|value| !value.is_null())
-        .or_else(|| {
-            config
-                .get("textGenerationModelSelection")
-                .filter(|value| !value.is_null())
-        })
-        .unwrap_or(&defaults["textGenerationModelSelection"]);
+    let (selection, driver, executable) = select_provider(dir, &config, overrides, &defaults)?;
+    let selection = &selection;
     let instance = selection["instanceId"]
         .as_str()
         .ok_or("Missing title provider")?;
-    let (provider, executable) = driver(&config, instance)?;
-    let model = selection["model"]
-        .as_str()
-        .filter(|model| provider_run::valid_model(model))
-        .ok_or("Invalid title model")?;
+    let model = selection["model"].as_str().ok_or("Missing title model")?;
     let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
     let instructions = overrides["threadTitleInstructions"]
         .as_str()
@@ -144,20 +133,28 @@ User request:
     let temp = tempfile::tempdir()?;
     let schema = temp.path().join("schema.json");
     const SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
-    if provider == Provider::Antigravity {
+    if driver == "pi" {
+        let json = provider_run::pi_title::generate(
+            &executable,
+            cwd,
+            model,
+            model_option(selection, "thinking"),
+            &prompt,
+            stop,
+        )?;
+        return parse_title(&json);
+    }
+    if driver == "antigravity" {
         let json = provider_run::antigravity::generate_title(
             dir, instance, &config, selection, model, &prompt, stop,
         )?;
         return parse_title(&json);
     }
-    if !matches!(provider, Provider::Codex | Provider::Claude) {
-        return Err("The configured provider does not support title generation".into());
-    }
     let input = temp.path().join("prompt");
     let output = temp.path().join("title.json");
     let listed = temp.path().join("mcp.json");
     fs::write(&schema, SCHEMA)?;
-    if provider == Provider::Claude && !images.is_empty() {
+    if driver == "claudeAgent" && !images.is_empty() {
         fs::write(
             &input,
             provider_run::claude_input::encode(&prompt, &images)?,
@@ -165,9 +162,8 @@ User request:
     } else {
         fs::write(&input, &prompt)?;
     }
-    let binary = provider_run::binary(&executable)?;
     let command = || {
-        let mut command = Command::new(&binary);
+        let mut command = Command::new(&executable);
         command
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -179,7 +175,7 @@ User request:
         command.env_remove(crate::serve::preview::TOKEN_ENV);
         command
     };
-    if provider == Provider::Claude {
+    if driver == "claudeAgent" {
         let mut exec = command();
         exec.args([
             "--print",
@@ -294,6 +290,113 @@ User request:
         Duration::from_secs(60),
     )?;
     parse_title(&serde_json::from_str(&read(&output)?)?)
+}
+
+fn select_provider(
+    dir: &Path,
+    config: &Value,
+    project: &Value,
+    defaults: &Value,
+) -> Result<(Value, &'static str, PathBuf)> {
+    const DRIVERS: &[(&str, &str)] = &[
+        ("codex", "gpt-6-luna"),
+        ("claudeAgent", "claude-haiku-5-5"),
+        ("pi", "default"),
+        ("antigravity", "antigravity-default"),
+    ];
+    let instances = &config["providerInstances"];
+    let resolve = |selection: &Value| -> Result<(&'static str, PathBuf)> {
+        let instance = selection["instanceId"]
+            .as_str()
+            .ok_or("Missing title provider")?;
+        selection["model"]
+            .as_str()
+            .filter(|model| provider_run::valid_model(model))
+            .ok_or("Invalid title model")?;
+        if project["providerInstances"][instance]["enabled"] == false {
+            return Err("Title provider is disabled for this project".into());
+        }
+        let item = &instances[instance];
+        let kind = item["driver"].as_str().unwrap_or(instance);
+        // Provider branch supplies private environment and launch configuration at integration.
+        if item.get("environment").is_some() {
+            return Err("Title provider requires private environment resolution".into());
+        }
+        if kind == "pi" {
+            let cfg = &item["config"];
+            if item["enabled"] == false || cfg["enabled"] == false {
+                return Err("Pi title provider is disabled".into());
+            }
+            // shortcut: configured Pi arguments require provider_run::pi_launch_args at integration.
+            if cfg
+                .get("launchArgs")
+                .is_some_and(|v| !v.is_null() && v != "" && v != &json!([]))
+            {
+                return Err("Pi title provider requires launch argument normalization".into());
+            }
+            let path = cfg["binaryPath"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("pi");
+            return Ok(("pi", provider_run::binary(Path::new(path))?));
+        }
+        let (provider, executable) = super::driver(config, instance)?;
+        match provider {
+            Provider::Codex | Provider::Claude => {
+                Ok((provider.driver(), provider_run::binary(&executable)?))
+            }
+            Provider::Antigravity => {
+                let configured = item["config"]["binaryPath"].as_str().unwrap_or("");
+                crate::provider_status::antigravity_executable(
+                    dir.parent().unwrap_or(dir),
+                    configured,
+                )?;
+                Ok((provider.driver(), executable))
+            }
+            _ => Err("The configured provider has no dedicated title adapter".into()),
+        }
+    };
+    let project_selection = &project["textGenerationModelSelection"];
+    let environment = config
+        .get("textGenerationModelSelection")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&defaults["textGenerationModelSelection"]);
+    if !project_selection.is_null()
+        && let Ok((driver, path)) = resolve(project_selection)
+    {
+        return Ok((project_selection.clone(), driver, path));
+    }
+    let rejection = match resolve(environment) {
+        Ok((driver, path)) => return Ok((environment.clone(), driver, path)),
+        Err(error) => error,
+    };
+    let rejected = if project_selection.is_null() {
+        environment
+    } else {
+        project_selection
+    };
+    let configured = instances
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(instance, item)| {
+            let kind = item["driver"].as_str()?;
+            let (_, model) = DRIVERS.iter().find(|(driver, _)| *driver == kind)?;
+            Some((instance.as_str(), *model))
+        });
+    let candidates = DRIVERS.iter().copied().chain(configured);
+    for same_instance in [false, true] {
+        for (instance, model) in candidates.clone() {
+            if (rejected["instanceId"] == instance) != same_instance {
+                continue;
+            }
+            let selection = json!({"instanceId": instance, "model": model});
+            if let Ok((driver, path)) = resolve(&selection) {
+                return Ok((selection, driver, path));
+            }
+        }
+    }
+    Err(rejection)
 }
 
 fn parse_title(payload: &Value) -> Result<String> {

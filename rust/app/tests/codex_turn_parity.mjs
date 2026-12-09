@@ -23,6 +23,8 @@ NodeFS.mkdirSync(NodePath.join(home, "userdata"), { recursive: true });
 const trace = NodePath.join(scratch, "trace.jsonl");
 const gate = NodePath.join(scratch, "release");
 const startTool = NodePath.join(scratch, "start-tool");
+const outputThread = NodePath.join(scratch, "output-thread");
+const stopGate = NodePath.join(scratch, "stop-gate");
 const steerGate = NodePath.join(scratch, "steer-gate");
 const provider = NodePath.join(scratch, "codex" + NodePath.extname(process.execPath));
 const launcher = NodePath.join(scratch, "launcher.rs");
@@ -31,21 +33,26 @@ NodeFS.writeFileSync(
   `fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--version") {
-        let is_agy = std::env::current_exe().unwrap().file_stem().unwrap() == "agy";
-        println!("{}", if is_agy { "1.5.9" } else { "codex-cli 0.159.0" });
+        let exe = std::env::current_exe().unwrap();
+        println!("{}", match exe.file_stem().unwrap().to_str().unwrap() {
+            "agy" => "1.5.9",
+            "pi" => "0.75.0",
+            "claude" => "2.1.153 (Claude Code)",
+            _ => "codex-cli 0.159.0",
+        });
         return;
     }
     if args.windows(3).any(|args| args == ["mcp", "list", "--json"]) {
         println!("[]");
         return;
     }
-    if args.first().map(String::as_str) == Some("--print") {
+    if matches!(args.first().map(String::as_str), Some("--print" | "-p")) {
         assert!(args.windows(2).any(|args| args == ["--tools", ""]));
         assert!(args.windows(2).any(|args| args == ["--permission-mode", "dontAsk"]));
         assert!(args.iter().any(|arg| arg == "--no-session-persistence"));
         let prompt = std::io::read_to_string(std::io::stdin()).unwrap();
         assert!(prompt.contains("parity title"));
-        println!("{}", r#"{"structured_output":{"title":"Claude fixture title"}}"#);
+        println!("{}", r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"title":"Claude fixture title"}}"#);
         return;
     }
     if args.first().map(String::as_str) == Some("exec") {
@@ -57,21 +64,34 @@ NodeFS.writeFileSync(
         std::fs::write(&args[output + 1], r#"{"title":"Generated fixture title"}"#).unwrap();
         return;
     }
-    if !matches!(args.first().map(String::as_str), Some("app-server" | "acp")) {
-        eprintln!("fixture requires codex app-server");
+    let mode = args.first().map(String::as_str);
+    let peer_mode = if mode == Some("--mode") {
+        if ["--no-session", "--no-extensions", "--no-tools", "--offline"].iter()
+            .all(|flag| args.iter().any(|arg| arg == flag)) { "pi-title" } else { "pi-probe" }
+    } else if matches!(mode, Some("app-server" | "acp")) {
+        &args[0]
+    } else {
+        eprintln!("Unsupported fixture CLI arguments");
         std::process::exit(42);
-    }
+    };
     let status = std::process::Command::new(std::env::var_os("T3_CODEX_TURN_NODE").unwrap())
         .arg(std::env::var_os("T3_CODEX_TURN_PEER").unwrap())
-        .arg(&args[0]).status().unwrap();
+        .arg(peer_mode).status().unwrap();
     std::process::exit(status.code().unwrap_or(1));
 }`,
 );
 NodeChildProcess.execFileSync("rustc", [launcher, "-o", provider]);
+const claude = NodePath.join(scratch, "claude" + NodePath.extname(process.execPath));
+NodeFS.copyFileSync(provider, claude);
+const pi = NodePath.join(scratch, "pi" + NodePath.extname(process.execPath));
+NodeFS.copyFileSync(provider, pi);
 const agy = NodePath.join(scratch, "agy" + NodePath.extname(process.execPath));
 NodeFS.copyFileSync(provider, agy);
 const env = {
   ...process.env,
+  // Node imports global Antigravity config into provider profiles, so give the spawned server a fixture home.
+  HOME: home,
+  USERPROFILE: home,
   T3CODE_HOME: home,
   CODEX_HOME: NodePath.join(home, "codex"),
   PATH: scratch + NodePath.delimiter + process.env.PATH,
@@ -84,9 +104,11 @@ const env = {
   T3_CODEX_TURN_GATE: gate,
   T3_CODEX_START_TOOL: startTool,
   T3_CODEX_STEER_GATE: steerGate,
+  T3_CODEX_STOP_GATE: stopGate,
+  T3_CODEX_TURN_OUTPUT_THREAD: outputThread,
 };
 for (const name of Object.keys(env)) {
-  if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(name)) delete env[name];
+  if (/^(?:T3CODE_RUST_|RUST_ANYTHING_|T3CODE_LAUNCHER_PID$)/i.test(name)) delete env[name];
 }
 const fallback = NodePath.join(scratch, "fallback.log");
 if (build) {
@@ -114,6 +136,22 @@ const cli = (...args) =>
       windowsHide: true,
     }),
   );
+function rpcSocket(url) {
+  const socket = new WebSocket(url);
+  socket.addEventListener("message", ({ data }) => {
+    if (JSON.parse(data)._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+  });
+  return socket;
+}
+async function rpc(socket, request) {
+  const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(10_000) });
+  socket.send(JSON.stringify({ _tag: "Request", headers: [], ...request }));
+  for await (const [{ data }] of messages) {
+    const frame = JSON.parse(data);
+    if (frame._tag === "Exit" && frame.requestId === request.id) return frame.exit;
+  }
+  throw Error(`Missing RPC reply for ${request.id}`);
+}
 const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
 await NodeEvents.once(reservation, "listening");
 const { port } = reservation.address();
@@ -169,6 +207,9 @@ try {
     readOnly: true,
   });
   db.exec("PRAGMA busy_timeout=5000");
+  const liveTurn = db.prepare(`SELECT 1 FROM orchestration_v2_projection_provider_turns t
+    JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id
+    WHERE a.run_id=? AND t.status='running'`);
   const status = (runId) =>
     db.prepare("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?").get(runId)
       ?.status;
@@ -257,28 +298,22 @@ try {
   });
   NodeAssert.default.equal(ticket.status, 200);
   const { ticket: wsTicket } = await ticket.json();
-  const socket = new WebSocket(
+  const socket = rpcSocket(
     `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(wsTicket)}`,
   );
   try {
     await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
-    const answer = NodeEvents.once(socket, "message", { signal: AbortSignal.timeout(10_000) });
-    socket.send(
-      JSON.stringify({
-        _tag: "Request",
-        id: "cancel",
-        tag: "orchestration.dispatchCommand",
-        headers: [],
-        payload: {
-          type: "run.interrupt",
-          commandId: "fixture-interrupt",
-          threadId: fresh.threadId,
-          runId: cancelled.runId,
-        },
-      }),
-    );
-    const [event] = await answer;
-    NodeAssert.default.equal(JSON.parse(event.data).exit._tag, "Success", event.data);
+    const answer = await rpc(socket, {
+      id: "cancel",
+      tag: "orchestration.dispatchCommand",
+      payload: {
+        type: "run.interrupt",
+        commandId: "fixture-interrupt",
+        threadId: fresh.threadId,
+        runId: cancelled.runId,
+      },
+    });
+    NodeAssert.default.equal(answer._tag, "Success", JSON.stringify(answer));
   } finally {
     socket.close();
   }
@@ -348,7 +383,7 @@ try {
     method: "POST",
     headers: { cookie },
   }).then((response) => response.json());
-  const control = new WebSocket(
+  const control = rpcSocket(
     `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(controlTicket.ticket)}`,
   );
   try {
@@ -358,18 +393,12 @@ try {
       tag = "orchestration.dispatchCommand",
       expected = "Success",
     ) => {
-      const reply = NodeEvents.once(control, "message", { signal: AbortSignal.timeout(10_000) });
-      control.send(
-        JSON.stringify({
-          _tag: "Request",
-          id: payload.commandId,
-          tag,
-          headers: [],
-          payload: { threadId: fresh.threadId, ...payload },
-        }),
-      );
-      const [event] = await reply;
-      NodeAssert.default.equal(JSON.parse(event.data).exit._tag, expected, event.data);
+      const exit = await rpc(control, {
+        id: payload.commandId,
+        tag,
+        payload: { threadId: fresh.threadId, ...payload },
+      });
+      NodeAssert.default.equal(exit._tag, expected, JSON.stringify(exit));
     };
     const pending = (run, kind) =>
       db
@@ -703,13 +732,7 @@ try {
       );
     }
     const rejected = cli("thread", "send", fresh.threadId, "parity steer rejected");
-    await waitFor(() =>
-      db
-        .prepare(
-          "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-        )
-        .get(rejected.runId),
-    );
+    await waitFor(() => liveTurn.get(rejected.runId), "Rejected steer target was not ready");
     const queue = async (position) =>
       dispatch({
         type: "message.dispatch",
@@ -756,15 +779,7 @@ try {
       ["parity steer queue before", "parity steer followup", "parity steer queue after"],
     );
     const steered = cli("thread", "send", fresh.threadId, "parity steer target");
-    await waitFor(
-      () =>
-        db
-          .prepare(
-            "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-          )
-          .get(steered.runId),
-      "Steer target was not projected",
-    );
+    await waitFor(() => liveTurn.get(steered.runId), "Steer target was not ready");
     await dispatch({
       type: "message.dispatch",
       commandId: "fixture-steer",
@@ -829,13 +844,7 @@ try {
       );
     }
     const unread = cli("thread", "send", fresh.threadId, "parity steer stop");
-    await waitFor(() =>
-      db
-        .prepare(
-          "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-        )
-        .get(unread.runId),
-    );
+    await waitFor(() => liveTurn.get(unread.runId), "Unread steer target was not ready");
     await dispatch({
       type: "message.dispatch",
       commandId: "fixture-steer-unread",
@@ -856,16 +865,17 @@ try {
       commandId: "fixture-steer-stop",
       runId: unread.runId,
     });
-    await waitFor(
-      () =>
-        db
-          .prepare(
-            `SELECT status FROM orchestration_v2_projection_turn_items
-       WHERE thread_id=? AND json_extract(payload_json,'$.messageId')=?`,
-          )
-          .get(fresh.threadId, "fixture-steer-unread-message")?.status === "cancelled",
-      "Stop did not cancel the unread steering item",
-    );
+    NodeFS.writeFileSync(stopGate, "");
+    await waitFor(() => {
+      const item = db
+        .prepare(
+          `SELECT status FROM orchestration_v2_projection_turn_items
+           WHERE thread_id=? AND json_extract(payload_json,'$.messageId')=?`,
+        )
+        .get(fresh.threadId, "fixture-steer-unread-message");
+      observation = { run: status(unread.runId), item, controls: requests().slice(-5) };
+      return item?.status === "cancelled";
+    }, "Stop did not cancel the unread steering item");
     NodeAssert.default.ok(
       db
         .prepare(
@@ -905,6 +915,7 @@ try {
           .get(stopped.runId),
       "Active attempt was not projected",
     );
+    const interrupts = requests().filter(({ method }) => method === "turn/interrupt").length;
     await dispatch({
       type: "message.dispatch",
       commandId: "fixture-restart",
@@ -917,7 +928,8 @@ try {
       dispatchMode: { type: "start_immediately" },
     });
     await waitFor(
-      () => requests().filter(({ method }) => method === "turn/interrupt").length === 2,
+      () =>
+        requests().filter(({ method }) => method === "turn/interrupt").length === interrupts + 1,
       "Restart did not interrupt the active turn",
     );
     await waitFor(
@@ -989,9 +1001,17 @@ try {
     );
     const titled = await waitFor(() => {
       observation = titleState.get(titleThread);
-      return observation?.outcome && observation;
+      return observation &&
+        (observation.outcome ||
+          (observation.pending === null && observation.title !== "Title seed"))
+        ? observation
+        : undefined;
     }, "Automatic title generation did not settle");
     NodeAssert.default.equal(titled.title, "Generated fixture title", titled.outcome);
+    NodeAssert.default.equal(titled.pending, null);
+    // Launch naming is not a regeneration in Node's projection.
+    if (build) NodeAssert.default.equal(JSON.parse(titled.outcome).status, "renamed");
+    else NodeAssert.default.equal(titled.outcome, null);
 
     NodeAssert.default.ok(!["completed", "failed", "interrupted"].includes(titled.status));
     await dispatch({
@@ -1007,19 +1027,48 @@ try {
     settings.providerInstances ??= {};
     settings.providerInstances.claudeAgent = {
       driver: "claudeAgent",
-      config: { binaryPath: provider },
+      config: { binaryPath: claude },
     };
     settings.providerInstances.antigravity = {
       driver: "antigravity",
       enabled: true,
       config: { binaryPath: agy },
     };
+    settings.providerInstances.pi = { driver: "pi", enabled: true, config: { binaryPath: pi } };
+    settings.providerInstances.disabled_title_codex = {
+      driver: "codex",
+      enabled: false,
+      config: { binaryPath: provider },
+    };
     for (const [instanceId, model, expected] of [
       ["claudeAgent", "haiku", "Claude fixture title"],
       ["antigravity", "antigravity-default", "Antigravity fixture title"],
+      ["pi", "default", "Pi fixture title"],
+      ["disabled_title_codex", "gpt-5.6-luna", "Generated fixture title"],
     ]) {
       settings.textGenerationModelSelection = { instanceId, model };
       NodeFS.writeFileSync(settingsPath, JSON.stringify(settings));
+      const appliedBy = Date.now() + 20_000;
+      for (let attempt = 0; ; attempt++) {
+        const exit = await rpc(control, {
+          id: `settings-${instanceId}-${attempt}`,
+          tag: "server.getSettings",
+          payload: {},
+        });
+        NodeAssert.default.equal(exit._tag, "Success", JSON.stringify(exit));
+        const applied = exit.value.textGenerationModelSelection;
+        // Node resolves a disabled selection on settings reload; Rust selects at title launch.
+        if (!build && instanceId === "disabled_title_codex") {
+          if (applied?.instanceId === "codex") break;
+        } else if (applied?.instanceId === instanceId && applied?.model === model) {
+          break;
+        }
+        NodeAssert.default.ok(
+          Date.now() < appliedBy,
+          `Title settings did not reload for ${instanceId}`,
+        );
+        await NodeTimersPromises.setTimeout(100);
+      }
       const threadId = `fixture-${instanceId}-title-thread`;
       await dispatch(
         {
@@ -1038,8 +1087,15 @@ try {
       );
       const title = await waitFor(() => {
         observation = titleState.get(threadId);
-        return observation?.outcome && observation;
+        return observation &&
+          (observation.outcome ||
+            (observation.pending === null && observation.title !== "Title seed"))
+          ? observation
+          : undefined;
       }, `${instanceId} title generation did not settle`);
+      NodeAssert.default.equal(title.pending, null);
+      if (build) NodeAssert.default.equal(JSON.parse(title.outcome).status, "renamed");
+      else NodeAssert.default.equal(title.outcome, null);
       NodeAssert.default.equal(
         title.title,
         expected,
@@ -1053,9 +1109,6 @@ try {
     control.close();
   }
   if (build) {
-    const liveTurn = db.prepare(`SELECT 1 FROM orchestration_v2_projection_provider_turns t
-      JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id
-      WHERE a.run_id=? AND t.status='running'`);
     const mcpSend = (runId, args) => {
       const output = NodeChildProcess.execFileSync(
         executable,
@@ -1140,11 +1193,70 @@ try {
     }
     console.log("Native CLI and MCP active delivery checks passed");
   }
+  const previous = requests().length;
+  const caller = cli(
+    "thread",
+    "start",
+    cwd,
+    "parity output caller",
+    "--provider",
+    "codex",
+    "--model",
+    "gpt-5.6-luna",
+  );
+  await waitFor(
+    () =>
+      db
+        .prepare(
+          "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+        )
+        .get(caller.runId),
+    "MCP caller did not become active",
+  );
+  NodeFS.writeFileSync(outputThread, caller.threadId);
+  const sent = (
+    await waitFor(
+      () => requests().find(({ method }) => method === "output-send"),
+      "Fresh structured send did not answer",
+    )
+  ).sent;
+  NodeAssert.default.ok(!sent.isError, JSON.stringify(sent));
+  const outputRun = sent.structuredContent.runId;
+  NodeAssert.default.notEqual(outputRun, caller.runId);
+  NodeAssert.default.equal(sent.structuredContent.delivery, "queued");
+  const submission = await waitFor(() => {
+    const trace = requests().slice(previous);
+    observation = { status: status(outputRun), trace };
+    return trace.find(({ method }) => method === "output-submit");
+  }, "Structured output was not submitted");
+  await waitFor(() => status(outputRun) === "completed", "Structured run did not finish");
+  NodeAssert.default.equal(submission.rejected.isError, true);
+  NodeAssert.default.deepEqual(submission.accepted.structuredContent, { runId: outputRun });
+  NodeAssert.default.deepEqual(submission.waited.structuredContent.output, { count: 2 });
+  const projected = db
+    .prepare("SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?")
+    .get(outputRun);
+  const payload = JSON.parse(projected.payload_json);
+  NodeAssert.default.equal(payload.freshContext, true);
+  NodeAssert.default.deepEqual(payload.output.value, { count: 2 });
+  const outputTrace = requests().slice(previous);
+  const started = outputTrace.findIndex(({ prompt }) =>
+    prompt?.startsWith("parity structured output"),
+  );
+  NodeAssert.default.ok(started >= 0);
+  NodeAssert.default.equal(
+    outputTrace
+      .slice(0, started)
+      .findLast(({ method }) => method === "thread/start" || method === "thread/resume").method,
+    "thread/start",
+  );
+  console.log("MCP fresh context and structured output checks passed");
   console.log(JSON.stringify(outcome, null, 2));
 } finally {
   NodeFS.writeFileSync(startTool, "");
   NodeFS.writeFileSync(gate, "");
   NodeFS.writeFileSync(steerGate, "");
+  NodeFS.writeFileSync(stopGate, "");
   child.kill();
   await closed;
   await NodeFS.promises

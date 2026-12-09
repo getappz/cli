@@ -291,7 +291,7 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let position = queued.iter().rposition(|(_, before)| *before).map_or(0, |index| index + 1);
         let before = queued.get(position).map(|(run, _)| run.as_str());
-        projection::create_run(tx, tid, &followup, &mid, &model, &driver, "queued", at)?;
+        projection::create_run(tx, tid, &followup, &mid, &model, &driver, "queued", false, None, at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
                     VALUES (?1,?2,?3,?4,?5,?6,'queued')",
             params![followup, tid, project, selection, mode, prompt])?;

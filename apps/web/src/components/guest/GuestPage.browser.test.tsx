@@ -17,7 +17,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { cdp, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -355,6 +355,16 @@ describe("GuestPage", () => {
   });
 
   it("follows the end as replies stream, and shows the guest's own message even after they scrolled up", async () => {
+    // Assert the follow position independently of Chromium's smooth-scroll animation.
+    const session = cdp();
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    await using _media = {
+      async [Symbol.asyncDispose]() {
+        await session.send("Emulation.setEmulatedMedia", { features: [] });
+      },
+    };
     using _page = visit(`/guest?share=${SHARE_ID}`);
     using _session = vi
       .spyOn(window, "fetch")
@@ -374,7 +384,9 @@ describe("GuestPage", () => {
         fakeEventSource(opening([run("run-1", 1, "running")], longItems), sources) as never,
       );
     const send = (event: GuestStreamEvent) =>
-      sources.at(-1)!.dispatchEvent(new MessageEvent("message", { data: encodeEvent(event) }));
+      act(() => {
+        sources.at(-1)!.dispatchEvent(new MessageEvent("message", { data: encodeEvent(event) }));
+      });
     const container = document.createElement("div");
     container.style.cssText = "height: 600px; width: 900px; display: flex; flex-direction: column;";
     await using screen = await render(<GuestPage />, { container });
@@ -389,7 +401,7 @@ describe("GuestPage", () => {
     await expectAtEnd();
 
     // A new reply streams in at the end.
-    send(
+    await send(
       threadEvent(2, {
         type: "turn-item.updated",
         payload: {
@@ -422,16 +434,16 @@ describe("GuestPage", () => {
     };
     await userEvent.type(screen.getByRole("textbox", { name: "Message" }), waiting.text);
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
-    send({ type: "view", view: { ...view, messages: [waiting] } });
+    await send({ type: "view", view: { ...view, messages: [waiting] } });
     await expect.element(screen.getByText(waiting.text)).toBeInTheDocument();
     await expectAtEnd();
 
     // The owner sends it: the run ends, the message becomes a row, and a new run's reply grows.
     const sent = { ...waiting, status: "sent" as const };
-    send(threadEvent(3, { type: "run.updated", payload: run("run-1", 1, "completed") }));
-    send({ type: "view", view: { ...view, messages: [sent] } });
-    send(threadEvent(4, { type: "run.updated", payload: run("run-2", 2, "running") }));
-    send(
+    await send(threadEvent(3, { type: "run.updated", payload: run("run-1", 1, "completed") }));
+    await send({ type: "view", view: { ...view, messages: [sent] } });
+    await send(threadEvent(4, { type: "run.updated", payload: run("run-2", 2, "running") }));
+    await send(
       threadEvent(5, {
         type: "turn-item.updated",
         payload: {
@@ -453,7 +465,7 @@ describe("GuestPage", () => {
     );
     await expectAtEnd();
     for (const [index, words] of [10, 40, 120].entries()) {
-      send(
+      await send(
         threadEvent(6 + index, {
           type: "turn-item.updated",
           payload: {

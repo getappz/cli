@@ -16,7 +16,7 @@ impl Fixture {
         Self { root, base }
     }
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_t3"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_appz-code"));
         c.current_dir(self.root.path())
             .env("T3CODE_HOME", &self.base)
             .env("HOME", self.root.path())

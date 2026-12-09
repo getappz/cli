@@ -5,7 +5,7 @@ use std::{
 };
 use tempfile::tempdir;
 fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_t3"))
+    Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args(args)
         .env("PATH", "")
         .env("HOME", home)

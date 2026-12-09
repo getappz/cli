@@ -11,7 +11,7 @@ use std::{
 };
 
 fn run(home: &Path, args: &[&str], input: Option<Value>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_t3"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_appz-code"));
     cmd.args(args)
         .env("T3CODE_HOME", home)
         .stdin(Stdio::piped())
@@ -49,7 +49,7 @@ impl OwnedServer {
             .unwrap()
             .port();
         let mut server = Self(
-            Command::new(env!("CARGO_BIN_EXE_t3"))
+            Command::new(env!("CARGO_BIN_EXE_appz-code"))
                 .env("T3CODE_HOME", root)
                 .env("T3CODE_TAURI_OWNER_PIPE", "1")
                 .args([
@@ -560,7 +560,7 @@ fn persists_project_context_and_rejects_stale_or_cross_project_links() {
         }
     }
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .env("T3CODE_HOME", root)
             .args([
                 "serve",

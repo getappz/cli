@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::process::Command;
 
 fn helper(action: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_t3"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_appz-code"));
     command.args(["__ssh-helper", action]).env("PATH", "");
     command
 }
@@ -73,7 +73,7 @@ fn home_owned_checks_legacy_pid_identity() {
         (serde_json::json!({"pid": 2147483647}), 1),
     ] {
         std::fs::write(&runtime, record.to_string()).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["__ssh-helper", "home-owned"])
             .arg(home.path())
             .output()
@@ -95,7 +95,7 @@ fn port_selection_runs_inside_t3_without_node() {
     let file = state.join("port");
     std::fs::write(&file, format!("{port}\n")).unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["__ssh-helper", "pick-port"])
             .arg(&file)
             .args(["3773", "1"])

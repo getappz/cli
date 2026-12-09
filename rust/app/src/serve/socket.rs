@@ -584,10 +584,12 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         let permitted = || a.has_scope(&session, READ_SCOPE);
                         if !permitted() { return read_denied(&request_id); }
-                        if instance.is_none() {
-                            limit_sources::refresh(a.dir(), true, permitted);
-                        }
-                        super::usage::refresh_limits(a.dir(), instance.as_deref(), permitted);
+                        std::thread::scope(|scope| {
+                            if instance.is_none() {
+                                scope.spawn(|| limit_sources::refresh(a.dir(), true, permitted));
+                            }
+                            scope.spawn(|| super::usage::refresh_limits(a.dir(), instance.as_deref(), permitted));
+                        });
                         if !permitted() { return read_denied(&request_id); }
                         exit(&request_id, Some(json!({"providers":[]})))
                     }).await.unwrap_or_else(|_| exit(id, None))
@@ -602,10 +604,12 @@ async fn process(
                     let usage_commands = input["payload"]["usageLimitsCommand"] == true;
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
-                        if instance.is_none() {
-                            limit_sources::refresh(a.dir(), true, || a.has_scope(&session, READ_SCOPE));
-                        }
-                        crate::provider_status::refresh(a.dir(), instance.as_deref());
+                        std::thread::scope(|scope| {
+                            if instance.is_none() {
+                                scope.spawn(|| limit_sources::refresh(a.dir(), true, || a.has_scope(&session, READ_SCOPE)));
+                            }
+                            scope.spawn(|| crate::provider_status::refresh(a.dir(), instance.as_deref()));
+                        });
                         let diagnostics = a.has_scope(&session, "diagnostics:read");
                         let mut snapshot = rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), diagnostics));
                         if usage_commands {

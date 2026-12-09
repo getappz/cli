@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn invoke(base: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_t3"))
+    Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("trace")
         .args(args)
         .env("PATH", "")

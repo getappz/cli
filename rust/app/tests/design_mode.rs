@@ -6,7 +6,7 @@ use std::{
 };
 
 fn run(base: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_t3"))
+    Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args(args)
         .current_dir(cwd)
         .env("T3CODE_HOME", base)

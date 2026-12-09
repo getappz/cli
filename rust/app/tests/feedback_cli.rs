@@ -6,7 +6,7 @@ fn reads_local_reports_only_when_feedback_is_enabled() {
     let dir = home.path().join("userdata");
     fs::create_dir(&dir).unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["feedback", "list", "--json"])
             .env("PATH", "")
             .env("T3CODE_HOME", home.path())

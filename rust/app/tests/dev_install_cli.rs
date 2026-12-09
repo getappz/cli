@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn dev_install(cwd: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .current_dir(cwd)
         .arg("dev-install")
         .args(args)
@@ -29,7 +29,7 @@ fn dev_install_rejects_unknown_options() {
 #[test]
 fn dev_install_help_names_its_options() {
     let outside = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .current_dir(outside.path())
         .args(["dev-install", "--help"])
         .output()

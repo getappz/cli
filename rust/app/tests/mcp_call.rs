@@ -61,7 +61,7 @@ async fn acp_call_negotiates_a_session_handles_ping_and_releases_it() {
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["acp-mcp-call", "example", r#"{"a":1}"#])
             .env("PATH", "")
             .env("T3_ACP_MCP_ENDPOINT", endpoint)

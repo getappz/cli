@@ -6,7 +6,7 @@ publish = false
 description = "Standalone Rust implementation of the T3 Code command-line interface"
 
 [[bin]]
-name = "t3"
+name = "appz-code"
 path = "src/main.rs"
 
 [dependencies]

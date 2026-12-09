@@ -9,7 +9,7 @@ fn version_runs_without_node_on_path() {
         &["serve", "--version"],
         &["serve", "-v"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(args)
             .env("PATH", "")
             .output()

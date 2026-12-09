@@ -70,7 +70,7 @@ impl Host {
     }
 }
 fn cli(base: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_t3"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_appz-code"));
     c.env("HOME", base)
         .env("USERPROFILE", base)
         .env("T3CODE_HOME", base)

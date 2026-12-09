@@ -63,6 +63,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "appz-studio"
+version = "0.1.13"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hmac",
+ "keyring",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "t3-migration-baseline",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-shell",
+ "tauri-plugin-single-instance",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "webview2-com",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3714,32 +3740,6 @@ dependencies = [
  "pkg-config",
  "toml 0.8.2",
  "version-compare",
-]
-
-[[package]]
-name = "t3-desktop-tauri"
-version = "0.1.13"
-dependencies = [
- "base64 0.22.1",
- "futures-util",
- "getrandom 0.3.4",
- "hmac",
- "keyring",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "t3-migration-baseline",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-shell",
- "tauri-plugin-single-instance",
- "time",
- "tokio",
- "tokio-tungstenite",
- "webview2-com",
- "windows-core 0.61.2",
 ]
 
 [[package]]

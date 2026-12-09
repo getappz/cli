@@ -2,7 +2,7 @@ use std::{fs, process::Command};
 #[test]
 fn creates_a_manual_triage_session_when_no_agent_is_installed() {
     let home = tempfile::tempdir().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("triage")
         .env("PATH", "")
         .env("T3CODE_HOME", home.path())

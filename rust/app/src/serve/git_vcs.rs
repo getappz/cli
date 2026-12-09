@@ -5,8 +5,31 @@ use std::{
     fs,
     path::Path,
     process::Command,
-    time::SystemTime,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
+
+const LIST_REFS_CACHE_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct ListRefsCacheKey {
+    cwd: String,
+    ref_kind: String,
+    include_remote: bool,
+    query: String,
+    cursor: usize,
+    limit: usize,
+}
+
+static LIST_REFS_CACHE: LazyLock<Mutex<HashMap<ListRefsCacheKey, (Instant, Value)>>> =
+    LazyLock::new(Mutex::default);
+
+fn invalidate_list_refs_cache(cwd: &str) {
+    let mut cache = LIST_REFS_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.retain(|key, _| key.cwd != cwd);
+}
 
 fn now_iso() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -146,15 +169,39 @@ pub(crate) fn handle(tag: &str, payload: &Value) -> std::result::Result<Value, V
     }
     let cwd = Path::new(cwd_str);
     match tag {
-        "vcs.init" => vcs_init(cwd, cwd_str),
+        "vcs.init" => {
+            let res = vcs_init(cwd, cwd_str);
+            invalidate_list_refs_cache(cwd_str);
+            res
+        }
         "vcs.refreshBranch" => Ok(Value::Null),
         "vcs.refreshStatus" => vcs_refresh_status(cwd, cwd_str),
         "vcs.listRefs" => vcs_list_refs(cwd, cwd_str, payload),
-        "vcs.createRef" => vcs_create_ref(cwd, cwd_str, payload),
-        "vcs.switchRef" => vcs_switch_ref(cwd, cwd_str, payload),
-        "vcs.pull" => vcs_pull(cwd, cwd_str),
-        "vcs.createWorktree" => vcs_create_worktree(cwd, cwd_str, payload),
-        "vcs.removeWorktree" => vcs_remove_worktree(cwd, cwd_str, payload),
+        "vcs.createRef" => {
+            let res = vcs_create_ref(cwd, cwd_str, payload);
+            invalidate_list_refs_cache(cwd_str);
+            res
+        }
+        "vcs.switchRef" => {
+            let res = vcs_switch_ref(cwd, cwd_str, payload);
+            invalidate_list_refs_cache(cwd_str);
+            res
+        }
+        "vcs.pull" => {
+            let res = vcs_pull(cwd, cwd_str);
+            invalidate_list_refs_cache(cwd_str);
+            res
+        }
+        "vcs.createWorktree" => {
+            let res = vcs_create_worktree(cwd, cwd_str, payload);
+            invalidate_list_refs_cache(cwd_str);
+            res
+        }
+        "vcs.removeWorktree" => {
+            let res = vcs_remove_worktree(cwd, cwd_str, payload);
+            invalidate_list_refs_cache(cwd_str);
+            res
+        }
         "review.getBranchCommits" => review_branch_commits(cwd, cwd_str, payload),
         "review.getDiffPreview" => review_diff_preview(cwd, cwd_str, payload),
         "review.getDiffFileContents" => review_diff_file_contents(cwd, cwd_str, payload),
@@ -287,6 +334,29 @@ fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, 
 }
 
 fn vcs_list_refs(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
+    let ref_kind = payload["refKind"].as_str().unwrap_or("all");
+    let include_remote = payload["includeMatchingRemoteRefs"].as_bool().unwrap_or(false)
+        || matches!(ref_kind, "all" | "remote");
+    let query = payload["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let cursor = payload["cursor"].as_u64().unwrap_or(0) as usize;
+    let limit = payload["limit"].as_u64().unwrap_or(200).clamp(1, 200) as usize;
+    let cache_key = ListRefsCacheKey {
+        cwd: cwd_str.to_owned(),
+        ref_kind: ref_kind.to_owned(),
+        include_remote,
+        query: query.clone(),
+        cursor,
+        limit,
+    };
+    if let Some(cached) = LIST_REFS_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&cache_key)
+        .filter(|(at, _)| at.elapsed() < LIST_REFS_CACHE_TTL)
+        .map(|(_, value)| value.clone())
+    {
+        return Ok(cached);
+    }
     if !is_git_repo(cwd) {
         return Ok(json!({
             "isRepo": false,
@@ -312,12 +382,6 @@ fn vcs_list_refs(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Res
     let def = default_branch(cwd);
     let cur = current_branch(cwd);
     let worktrees = worktree_branches(cwd);
-    let ref_kind = payload["refKind"].as_str().unwrap_or("all");
-    let include_remote = payload["includeMatchingRemoteRefs"].as_bool().unwrap_or(false)
-        || matches!(ref_kind, "all" | "remote");
-    let query = payload["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-    let cursor = payload["cursor"].as_u64().unwrap_or(0) as usize;
-    let limit = payload["limit"].as_u64().unwrap_or(200).clamp(1, 200) as usize;
 
     let mut refs = Vec::new();
     if matches!(ref_kind, "all" | "local") {
@@ -394,15 +458,19 @@ fn vcs_list_refs(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Res
     let end = (start + limit).min(total);
     let next_cursor = if end < total { Some(end) } else { None };
     let page = refs[start..end].to_vec();
-    let _ = cwd_str;
-    Ok(json!({
+    let result = json!({
         "isAtRepositoryRoot": is_at_root,
         "refs": page,
         "isRepo": true,
         "hasPrimaryRemote": has_remote,
         "nextCursor": next_cursor,
         "totalCount": total,
-    }))
+    });
+    LIST_REFS_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(cache_key, (Instant::now(), result.clone()));
+    Ok(result)
 }
 
 fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {

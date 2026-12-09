@@ -3,7 +3,7 @@ use std::process::Command;
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn setup_on_a_host_that_needs_no_setup() {
-    let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args(["browser", "setup"])
         .env("PATH", "")
         .output()
@@ -22,7 +22,7 @@ fn reports_missing_fonts_to_an_unprivileged_user() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args(["browser", "setup", "--base-dir"])
         .arg(home.path())
         .env("PATH", "")

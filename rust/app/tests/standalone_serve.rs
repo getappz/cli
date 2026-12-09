@@ -45,7 +45,7 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
     let temp = tempfile::tempdir().unwrap();
     let isolated = temp.path();
     let executable = isolated.join(if cfg!(windows) { "t3.exe" } else { "t3" });
-    fs::copy(env!("CARGO_BIN_EXE_t3"), &executable).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_appz-code"), &executable).unwrap();
     let public = isolated.join("client");
     fs::create_dir_all(public.join("assets")).unwrap();
     fs::write(public.join("index.html"), "<html>standalone</html>").unwrap();
@@ -732,7 +732,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(closed["exit"]["cause"][0]["_tag"], "Interrupt", "{closed}");
     set_scopes(&session["permissions"].to_string());
     let present = |path: &str| {
-        let mut mcp = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let mut mcp = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__deliver-files-mcp").arg(base.join("userdata")).arg("shell-run")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         writeln!(mcp.stdin.take().unwrap(), "{}", serde_json::json!({
@@ -1175,7 +1175,7 @@ fn runs_due_automations_on_their_schedule() {
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["serve", "--port", &port.to_string(), "--base-dir"])
             .arg(&base)
             .args(["--host", "127.0.0.1", "--no-browser"])
@@ -1294,7 +1294,7 @@ fn edits_and_runs_automations_over_the_socket() {
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
     let _server = Server(
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["serve", "--port", &port.to_string(), "--base-dir"])
             .arg(&base)
             .args(["--host", "127.0.0.1", "--no-browser"])
@@ -1318,7 +1318,7 @@ fn edits_and_runs_automations_over_the_socket() {
     let at = "2026-12-01T00:00:00.000Z";
     db.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('project-auto','Automations',?1,'[]',?2,?2)", rusqlite::params![project.to_str().unwrap(), at]).unwrap();
     let socket = |scopes: &[&str]| -> Socket {
-        let mut issue = Command::new(env!("CARGO_BIN_EXE_t3"));
+        let mut issue = Command::new(env!("CARGO_BIN_EXE_appz-code"));
         issue.args(["auth", "session", "issue", "--token-only", "--base-dir"]).arg(&base);
         for scope in scopes {
             issue.args(["--scope", scope]);
@@ -1484,7 +1484,7 @@ fn runs_automations_when_their_hook_url_is_called() {
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
     let _server = Server(
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["serve", "--port", &port.to_string(), "--base-dir"])
             .arg(&base)
             .args(["--host", "127.0.0.1", "--no-browser"])
@@ -1508,7 +1508,7 @@ fn runs_automations_when_their_hook_url_is_called() {
     let at = "2026-12-01T00:00:00.000Z";
     db.execute("INSERT INTO projection_projects (project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('project-auto','Automations',?1,'[]',?2,?2)", rusqlite::params![project.to_str().unwrap(), at]).unwrap();
     let socket = |scopes: &[&str]| -> Socket {
-        let mut issue = Command::new(env!("CARGO_BIN_EXE_t3"));
+        let mut issue = Command::new(env!("CARGO_BIN_EXE_appz-code"));
         issue.args(["auth", "session", "issue", "--token-only", "--base-dir"]).arg(&base);
         for scope in scopes {
             issue.args(["--scope", scope]);

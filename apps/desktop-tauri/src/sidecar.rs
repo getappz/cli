@@ -607,7 +607,7 @@ pub fn start_blocking(app: &AppHandle, home: &PathBuf) -> Option<ServerRuntime> 
                 .path()
                 .resource_dir()
                 .ok()?
-                .join("standalone-rust/t3.exe");
+                .join("standalone-rust/appz-code.exe");
             bundled.is_file().then_some(bundled)
         })
     {

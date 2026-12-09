@@ -14,7 +14,7 @@ struct Client {
 
 impl Client {
     fn start(state: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__skills-mcp")
             .arg(state)
             .stdin(Stdio::piped())

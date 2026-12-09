@@ -8,8 +8,8 @@ use std::{
     process::{Command, Output},
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const BIN: &str = if cfg!(windows) { "t3.exe" } else { "t3" };
-const LINK: &str = if cfg!(windows) { "t3.cmd" } else { "t3" };
+const BIN: &str = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+const LINK: &str = if cfg!(windows) { "appz-code.cmd" } else { "appz-code" };
 struct Fixture {
     root: tempfile::TempDir,
     home: PathBuf,
@@ -23,7 +23,7 @@ impl Fixture {
         Self { root, home, bin }
     }
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_t3"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_appz-code"));
         c.env("T3CODE_HOME", &self.home)
             .env("T3CODE_INSTALL_BIN_DIR", &self.bin)
             .env(

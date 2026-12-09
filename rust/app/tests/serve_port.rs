@@ -5,7 +5,7 @@ fn automatic_selection_excludes_the_windows_snapshot() {
     use std::io::Write;
     use std::process::Stdio;
     let probe = |windows: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["__serve-port", "", "", "", "web", "3773", "127.0.0.1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -36,7 +36,7 @@ fn startup_sources_and_automatic_selection() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let occupied = listener.local_addr().unwrap().port().to_string();
     let select = |args: [&str; 6]| {
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__serve-port")
             .args(args)
             .env("PATH", "")
@@ -117,7 +117,7 @@ fn invalid_serve_flags_exit_before_startup_without_node() {
         ),
     ] {
         for color in [false, true] {
-            let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+            let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
                 .arg("serve")
                 .args(&args)
                 .env("PATH", "")
@@ -154,7 +154,7 @@ fn serve_accepts_node_cli_port_and_path_syntax() {
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reserved.local_addr().unwrap().port();
     drop(reserved);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args(["serve", "--host", "LOCALHOST.", "--port"])
         .arg(format!("{port}.0"))
         .args([
@@ -254,7 +254,7 @@ fn serve_announces_ipv6_loopback_for_an_ipv6_wildcard() {
     let port = reserved.local_addr().unwrap().port();
     drop(reserved);
     let temp = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args([
             "serve",
             "--no-browser",

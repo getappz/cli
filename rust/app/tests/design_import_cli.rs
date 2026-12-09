@@ -14,7 +14,7 @@ fn imports_then_selects_an_export_in_a_registered_project() {
     )
     .unwrap();
     let command = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(args)
             .current_dir(&workspace)
             .env("T3CODE_HOME", home.path())

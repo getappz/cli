@@ -27,7 +27,7 @@ fn live_project_calls_use_revocable_local_bearer() {
         .unwrap()
         .port();
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["serve", "--base-dir"])
             .arg(base)
             .args([
@@ -87,7 +87,7 @@ fn live_project_calls_use_revocable_local_bearer() {
     assert!(matches!(response, Err(ureq::Error::Status(401, _))));
     use std::io::Write;
     let coordinate = |request: serde_json::Value| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(["project", "coordinate", "--base-dir"])
             .arg(base)
             .stdin(Stdio::piped())
@@ -111,7 +111,7 @@ fn live_project_calls_use_revocable_local_bearer() {
         6,
     );
     let cli = |args: &[&str]| {
-        let raw = ok(Command::new(env!("CARGO_BIN_EXE_t3"))
+        let raw = ok(Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(args).current_dir(&workspace).env("T3CODE_HOME", base).output().unwrap());
         serde_json::from_str::<serde_json::Value>(&raw).unwrap()
     };
@@ -172,7 +172,7 @@ fn force_records_thread_cancellations_and_cleanup_before_parent() {
     assert_eq!(db.query_row("SELECT result_sequence FROM orchestration_command_receipts WHERE command_type='thread.delete'",[],|r|r.get::<_,i64>(0)).unwrap(),3)
 }
 fn run(base: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_t3"))
+    Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("project")
         .args(args)
         .env("T3CODE_HOME", base)
@@ -252,7 +252,7 @@ fn project_upgrade_logs_the_reference_migrations() {
     let userdata = home.path().join("userdata");
     fs::create_dir(&userdata).unwrap();
     let database = userdata.join("statev2.sqlite");
-    let migrated = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let migrated = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("__migrate-database")
         .arg(&database)
         .args(["125", "setup"])
@@ -363,7 +363,7 @@ fn a_blank_project_is_refused_instead_of_meaning_the_current_folder() {
         &["list", "--project="],
         &["start", " ", "hello"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("thread")
             .args(args)
             .arg("--base-dir")

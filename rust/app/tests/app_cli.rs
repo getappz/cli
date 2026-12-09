@@ -28,7 +28,7 @@ async fn desktop_activation_runs_with_no_node_and_validates_the_request_id() {
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         tokio::net::UnixListener::bind(private.join(format!("{hash}.sock"))).unwrap()
     };
-    let child = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let child = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .args(["app", "--base-dir"])
         .arg(&base)
         .arg(&workspace)

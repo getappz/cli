@@ -33,7 +33,19 @@ pub(super) fn spawn(cmd:&mut Command)->io::Result<(Child,UnixStream)>{
         }
     });}
     // Keep read_fd live until the child has entered its pre_exec callback.
-    let child=cmd.spawn()?;
+    // On Linux, concurrent fork+exec in another thread can briefly hold a freshly
+    // copied executable's write descriptor open across fork, causing ETXTBSY.
+    let mut attempt = 0;
+    let child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     drop(watch);
-    Ok((child,parent))
+    Ok((child, parent))
 }

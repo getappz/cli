@@ -1,0 +1,3 @@
+
+ERROR
+  Invalid value for flag --mode: "bogus". Expected: "web" | "desktop"

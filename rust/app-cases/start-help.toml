@@ -1,0 +1,4 @@
+bin.name = "t3"
+args = ["start", "--help"]
+status.code = 0
+fs.sandbox = true

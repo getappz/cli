@@ -32,9 +32,8 @@ pub fn copy_fixture(name: &str, destination: &Path) {
         );
         target.join("debug")
     });
-    fs::copy(
-        bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
-        destination,
-    )
-    .expect("copy provider fixture");
+    let source = bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if fs::hard_link(&source, destination).is_err() {
+        fs::copy(&source, destination).expect("copy provider fixture");
+    }
 }

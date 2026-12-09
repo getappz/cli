@@ -282,6 +282,12 @@ fn main() -> ExitCode {
     if let Some(result) = trace_cli::dispatch(&argv[1..]) {
         return result;
     }
+    if argv.get(1).and_then(|a| a.to_str()) == Some("connect") {
+        return cli::emit_usage_error(
+            "connect",
+            "T3 Connect commands are unavailable: this build is missing T3 Connect public configuration.",
+        );
+    }
     if let Some(result) = serve::dispatch(&argv[1..]) {
         return result;
     }
@@ -329,22 +335,26 @@ fn run_skills(args: &[OsString]) -> Result<(), String> {
 }
 
 fn is_version_request(args: &[OsString]) -> bool {
-    let flag = match args {
-        [flag] => flag,
-        [path @ .., flag]
-            if !path.is_empty()
-                && path.iter().all(|a| a.to_str().is_some())
-                && cli::known_command(
-                    &path
-                        .iter()
-                        .map(|a| a.to_str().unwrap())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ) =>
-        {
-            flag
+    let mut remaining = args.iter().peekable();
+    let mut command = Vec::new();
+    let mut version = false;
+    while let Some(arg) = remaining.next() {
+        let Some(arg) = arg.to_str() else {
+            return false;
+        };
+        match arg {
+            "--version" | "-v" | "--version=true" if !version => version = true,
+            "--log-level"
+                if remaining.peek().and_then(|level| level.to_str())
+                    .is_some_and(|level| !level.starts_with('-')) =>
+            {
+                remaining.next();
+            }
+            option if option.starts_with("--log-level=") => (),
+            option if option.starts_with('-') => return false,
+            word if !version => command.push(word),
+            _ => return false,
         }
-        _ => return false,
-    };
-    matches!(flag.to_str(), Some("--version" | "-v" | "--version=true"))
+    }
+    version && (command.is_empty() || cli::known_command(&command.join(" ")))
 }

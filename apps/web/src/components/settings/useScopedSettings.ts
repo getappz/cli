@@ -113,9 +113,11 @@ function useRunScopedPlan() {
         return result;
       },
       persistClientSettingsPatch,
-    ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount }) => {
+    ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount, hasInterrupted }) => {
+      if (failedEnvironments.length > 0 || hasInterrupted) {
+        onFailed?.();
+      }
       if (failedEnvironments.length === 0) return;
-      onFailed?.();
       toastManager.add({
         type: "error",
         title:

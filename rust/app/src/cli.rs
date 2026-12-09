@@ -23,9 +23,7 @@ fn use_color() -> bool {
 
 pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
     let (command, flags) = args.split_first()?;
-    if command != "serve" {
-        return None;
-    }
+    let command = command.to_str().filter(|c| matches!(*c, "serve" | "start"))?;
     let (name, value) = match flags {
         [option] => {
             let option = option.to_str()?;
@@ -49,12 +47,9 @@ pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
         if matches!(value, "web" | "desktop") {
             return None;
         }
-        return Some(emit_usage_error(
-            "serve",
-            &format!(
-                "Invalid value for flag --mode: \"{value}\". Expected: \"web\" | \"desktop\""
-            ),
-        ));
+        return Some(emit_usage_error(command, &format!(
+            "Invalid value for flag --mode: \"{value}\". Expected: \"web\" | \"desktop\""
+        )));
     }
     if name != "--port" {
         return None;
@@ -89,7 +84,7 @@ pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
             format!("Invalid value for flag --port: \"{value}\". {expected}")
         }
     };
-    Some(emit_usage_error("serve", &message))
+    Some(emit_usage_error(command, &message))
 }
 
 pub(crate) fn emit_usage_error(command: &str, message: &str) -> ExitCode {

@@ -8,3 +8,10 @@
 {"name":"serve-help","args":["serve","--help"]}
 {"name":"serve-invalid-port","args":["serve","--port","invalid"]}
 {"name":"theme-list","args":["theme","list"]}
+{"name":"start-help","args":["start","--help"]}
+{"name":"start-version","args":["start","--version"]}
+{"name":"start-invalid-port","args":["start","--port","invalid"]}
+{"name":"start-invalid-mode","args":["start","--mode","bogus"]}
+{"name":"connect-help","args":["connect","--help"]}
+{"name":"connect-version","args":["connect","--version"]}
+{"name":"connect-unavailable","args":["connect"]}

@@ -1,6 +1,6 @@
 {
   "schema": "rust-anything/app-cases@1",
-  "name": "t3-migration-baseline",
+  "name": "t3",
   "run": ["node", "apps/server/src/bin.ts"],
   "timeout_secs": 35,
   "recorded": [
@@ -13,6 +13,13 @@
     "help",
     "serve-help",
     "serve-invalid-port",
-    "theme-list"
+    "theme-list",
+    "start-help",
+    "start-version",
+    "start-invalid-port",
+    "start-invalid-mode",
+    "connect-help",
+    "connect-version",
+    "connect-unavailable"
   ]
 }

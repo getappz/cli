@@ -17,7 +17,7 @@ import {
 } from "@t3tools/client-runtime/state/usage-access";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react";
-import { use, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { use, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { mergeUsage, type EnvironmentUsage, type MergedUsage } from "@t3tools/shared/usageMerge";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -206,18 +206,15 @@ export function useUsage(
   const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const backgroundRefreshingRef = useRef(false);
 
-  const environments = useMemo(
-    () =>
-      isBackgroundRefreshing &&
-      rawEnvironments.some((environment) => environment.summary !== null && environment.isPending)
-        ? rawEnvironments.map((environment) =>
-            environment.summary !== null && environment.isPending
-              ? { ...environment, isPending: false }
-              : environment,
-          )
-        : rawEnvironments,
-    [isBackgroundRefreshing, rawEnvironments],
-  );
+  const environments =
+    isBackgroundRefreshing &&
+    rawEnvironments.some((environment) => environment.summary !== null && environment.isPending)
+      ? rawEnvironments.map((environment) =>
+          environment.summary !== null && environment.isPending
+            ? { ...environment, isPending: false }
+            : environment,
+        )
+      : rawEnvironments;
 
   // Identity-based render sync needs a derivation retained by inputs across renders.
   const [derived, setDerived] = useState(() =>
@@ -270,7 +267,7 @@ export function useUsage(
       runBackgroundRefresh();
     }, USAGE_BACKGROUND_REFRESH_MS);
     return () => globalThis.clearInterval(interval);
-  }, [backgroundRefreshEnabled, windowKey]);
+  }, [backgroundRefreshEnabled]);
 
   const answeredCount = selectedEnvironments.filter(
     (environment) => environment.summary !== null,

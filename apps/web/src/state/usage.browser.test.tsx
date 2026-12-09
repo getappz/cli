@@ -9,7 +9,7 @@ import { Schema } from "effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { render } from "../../test/render";
+import { fakeTimers, render } from "../../test/render";
 import { USAGE_BACKGROUND_REFRESH_MS, useUsage } from "./usage";
 
 const state = vi.hoisted(() => ({
@@ -155,34 +155,30 @@ describe("useUsage Effect-atom optimization", () => {
   });
 
   it("refreshes in the background every 5s only while mounted", async () => {
-    vi.useFakeTimers();
-    try {
-      state.summaries.clear();
-      state.refreshCalls = 0;
-      const weekAtom = Atom.make<AsyncResult.AsyncResult<UsageSummary, Error>>(
-        AsyncResult.success(makeSummary("2026-11-24", 10)),
-      ).pipe(Atom.keepAlive);
-      state.summaries.set("2026-11-24", weekAtom);
+    using _timers = fakeTimers();
+    state.summaries.clear();
+    state.refreshCalls = 0;
+    const weekAtom = Atom.make<AsyncResult.AsyncResult<UsageSummary, Error>>(
+      AsyncResult.success(makeSummary("2026-11-24", 10)),
+    ).pipe(Atom.keepAlive);
+    state.summaries.set("2026-11-24", weekAtom);
 
-      const registry = AtomRegistry.make();
-      await using screen = await render(
-        <RegistryContext.Provider value={registry}>
-          <UsageProbe input={makeWindow("2026-11-24")} backgroundRefresh />
-        </RegistryContext.Provider>,
-      );
+    const registry = AtomRegistry.make();
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <UsageProbe input={makeWindow("2026-11-24")} backgroundRefresh />
+      </RegistryContext.Provider>,
+    );
 
-      await expect.element(screen.getByTestId("cost")).toHaveTextContent("10");
-      expect(state.refreshCalls).toBe(0);
+    await expect.element(screen.getByTestId("cost")).toHaveTextContent("10");
+    expect(state.refreshCalls).toBe(0);
 
-      await vi.advanceTimersByTimeAsync(USAGE_BACKGROUND_REFRESH_MS + 100);
-      expect(state.refreshCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(USAGE_BACKGROUND_REFRESH_MS + 100);
+    expect(state.refreshCalls).toBe(1);
 
-      // Unmount (usage screen closed) -> no more background refreshes
-      await screen.unmount();
-      await vi.advanceTimersByTimeAsync(USAGE_BACKGROUND_REFRESH_MS * 3);
-      expect(state.refreshCalls).toBe(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    // Unmount (usage screen closed) -> no more background refreshes
+    await screen.unmount();
+    await vi.advanceTimersByTimeAsync(USAGE_BACKGROUND_REFRESH_MS * 3);
+    expect(state.refreshCalls).toBe(1);
   });
 });

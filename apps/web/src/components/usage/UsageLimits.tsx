@@ -20,7 +20,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { Fragment, useLayoutEffect, useMemo, useState } from "react";
+import { Fragment, useLayoutEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { observeResize } from "../../lib/observeResize";
@@ -375,6 +375,47 @@ export function ResetCredits({
 }
 
 /** Advance now only on explicit refresh to avoid page repaints from ticking. */
+function selectPresentations(
+  presentations: ReturnType<
+    typeof useAtomValue<typeof environmentPresentations.presentationsWithProvidersAtom>
+  >,
+  selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
+  hiddenProviders: ReadonlySet<UsageProviderKind>,
+) {
+  if (selectedEnvironmentIds === null && hiddenProviders.size === 0) {
+    return presentations;
+  }
+  const hiddenDrivers = new Set<ServerProvider["driver"]>(
+    [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
+  );
+  const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
+  return new Map(
+    [...presentations].flatMap(([id, presentation]) => {
+      if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
+      const config = presentation.serverConfig;
+      if (hiddenDrivers.size === 0 || config === null) return [[id, presentation] as const];
+      return [
+        [
+          id,
+          {
+            ...presentation,
+            serverConfig: {
+              ...config,
+              providers: config.providers.filter((provider) => isVisible(provider.driver)),
+              usageLimitSources: config.usageLimitSources?.flatMap((source) => {
+                const accounts = source.accounts.filter((account) => isVisible(account.driver));
+                return accounts.length === 0 && source.accounts.length > 0
+                  ? []
+                  : [{ ...source, accounts }];
+              }),
+            },
+          },
+        ] as const,
+      ];
+    }),
+  );
+}
+
 export function UsageLimitsSection({
   selectedEnvironmentIds,
   hiddenProviders,
@@ -385,39 +426,6 @@ export function UsageLimitsSection({
   readonly now: number;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
-  const selected = useMemo(() => {
-    if (selectedEnvironmentIds === null && hiddenProviders.size === 0) {
-      return presentations;
-    }
-    const hiddenDrivers = new Set<ServerProvider["driver"]>(
-      [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
-    );
-    const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
-    return new Map(
-      [...presentations].flatMap(([id, presentation]) => {
-        if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
-        const config = presentation.serverConfig;
-        if (hiddenDrivers.size === 0 || config === null) return [[id, presentation] as const];
-        return [
-          [
-            id,
-            {
-              ...presentation,
-              serverConfig: {
-                ...config,
-                providers: config.providers.filter((provider) => isVisible(provider.driver)),
-                usageLimitSources: config.usageLimitSources?.flatMap((source) => {
-                  const accounts = source.accounts.filter((account) => isVisible(account.driver));
-                  return accounts.length === 0 && source.accounts.length > 0
-                    ? []
-                    : [{ ...source, accounts }];
-                }),
-              },
-            },
-          ] as const,
-        ];
-      }),
-    );
-  }, [presentations, selectedEnvironmentIds, hiddenProviders]);
+  const selected = selectPresentations(presentations, selectedEnvironmentIds, hiddenProviders);
   return <UsageLimitsPooled presentations={selected} now={now} />;
 }

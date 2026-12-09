@@ -20,6 +20,7 @@ use std::{
 mod catalog;
 mod control;
 mod checkpoint;
+mod citations;
 mod context;
 mod edit;
 mod fork;

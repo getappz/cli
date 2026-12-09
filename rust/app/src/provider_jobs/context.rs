@@ -1,7 +1,8 @@
 //! Composer context records: binding them to stored attachments, and the provider-facing text
 //! (Node's `remapComposerContextAttachments` and `projectComposerContextForProvider`).
 
-use super::Result;
+use super::{citations, Result};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use regex::Regex;
 use serde_json::Value;
 use std::{collections::HashMap, sync::LazyLock};
@@ -45,13 +46,12 @@ struct Reference<'a> {
 }
 
 /// The prompt a provider receives: each context link becomes a `[Kind: label; ref=id]` marker
-/// and the referenced records follow in a `<t3_context>` envelope.
-// shortcut: assistant citation links stay as written until `expandAssistantCitationsForProvider`
-// is ported.
+/// and the referenced records follow in a `<t3_context>` envelope. Assistant quote links are
+/// expanded as well.
 pub(super) fn provider_text(text: &str, records: &[Value]) -> String {
     let references = references(text);
     if references.is_empty() {
-        return text.to_owned();
+        return citations::expand(text);
     }
     let mut by_id: HashMap<&str, Option<&Value>> = HashMap::new();
     for record in records {
@@ -77,6 +77,7 @@ pub(super) fn provider_text(text: &str, records: &[Value]) -> String {
         cursor = r.end;
     }
     body.push_str(&text[cursor..]);
+    let body = citations::expand(&body);
     let mut seen = std::collections::HashSet::new();
     let entries: Vec<String> = references.iter()
         .filter(|r| !example(r) && seen.insert(r.id))
@@ -289,65 +290,39 @@ fn payload(record: &Value) -> String {
     lines.join("\n")
 }
 
-/// Byte ranges of closed fenced code blocks, and with `inline` also of inline code spans.
-// shortcut: a line scan, not a CommonMark parse: a fence inside a list item does not end with
-// the item, and indented code blocks are not code.
+/// Byte ranges of closed fenced code blocks, and with `inline` also of inline code spans
+/// (Node's `codeRanges`). Parsed rather than matched: a fence ends with its list item or
+/// blockquote, and a four-space indent is not one.
 fn code_ranges(text: &str, inline: bool) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut open: Option<(usize, char, usize)> = None;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let content = line.trim_end_matches(['\n', '\r']);
-        let body = content.trim_start_matches([' ', '\t', '>']);
-        let fence = body.chars().next().filter(|c| matches!(c, '`' | '~'))
-            .map(|c| (c, body.chars().take_while(|&x| x == c).count()))
-            .filter(|&(_, len)| len >= 3);
-        match (open, fence) {
-            (None, Some((c, len))) if !(c == '`' && body[len..].contains('`')) => open = Some((start, c, len)),
-            (Some((from, c, len)), Some((close, close_len)))
-                if close == c && close_len >= len && body[close_len..].trim().is_empty() =>
-            {
-                ranges.push((from, start + content.len()));
-                open = None;
-            }
-            _ => {}
-        }
+    if !text.contains(if inline { "`" } else { "```" }) && !text.contains("~~~") {
+        return Vec::new();
     }
-    if inline {
-        let bytes = text.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            if bytes[at] != b'`' || ranges.iter().any(|&(s, e)| s <= at && at < e) {
-                at += 1;
-                continue;
-            }
-            let run = bytes[at..].iter().take_while(|&&b| b == b'`').count();
-            let mut close = at + run;
-            let mut found = None;
-            while close < bytes.len() {
-                if bytes[close] == b'`' {
-                    let len = bytes[close..].iter().take_while(|&&b| b == b'`').count();
-                    if len == run {
-                        found = Some(close + len);
-                        break;
-                    }
-                    close += len;
-                } else {
-                    close += 1;
-                }
-            }
-            match found {
-                Some(end) => {
-                    ranges.push((at, end));
-                    at = end;
-                }
-                None => at += run,
-            }
+    Parser::new(text).into_offset_iter().filter_map(|(event, range)| match event {
+        Event::Code(_) if inline => Some((range.start, range.end)),
+        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+            let source = text[range.clone()].trim_end_matches(['\n', '\r']);
+            closed_fence(source).then(|| (range.start, range.start + source.len()))
         }
+        _ => None,
+    }).collect()
+}
+
+/// A fenced block's source ends with a closer of its own fence character and at least its length;
+/// an unclosed one runs to the end of its container.
+fn closed_fence(source: &str) -> bool {
+    let fence = |line: &str| {
+        let c = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let len = line.chars().take_while(|&x| x == c).count();
+        (len >= 3).then_some((c, len))
+    };
+    let Some(last) = source.rfind(['\n', '\r']).map(|at| &source[at + 1..]) else { return false };
+    let last = last.trim_start_matches([' ', '\t', '>']);
+    match (fence(source.trim_start_matches([' ', '\t'])), fence(last)) {
+        (Some((c, len)), Some((close, close_len))) => {
+            close == c && close_len >= len && last[close_len..].trim_matches([' ', '\t']).is_empty()
+        }
+        _ => false,
     }
-    ranges
 }
 
 #[cfg(test)]
@@ -391,6 +366,31 @@ mod tests {
         assert_eq!(provider_text(inline, &[]), inline);
         // A bound chip in backticks is still a chip.
         assert!(provider_text("`![s](t3-context://v1/image/img1)`", &[image()]).contains("<t3_context"));
+    }
+
+    #[test]
+    fn code_ranges_follow_markdown_structure() {
+        // A fence in a list item ends with the item, so the later link is outside code.
+        let listed = "- ```\n  code\n\n[a](t3-context://v1/file/f1)\n```";
+        assert!(provider_text(listed, &[]).starts_with("- ```\n  code\n\n[File: a; ref=f1]"));
+        // A fence in a blockquote that closes there is code.
+        let quoted = "> ```\n> [a](t3-context://v1/file/f1)\n> ```";
+        assert_eq!(provider_text(quoted, &[]), quoted);
+        // Four spaces of indent make an indented code block, not a fence.
+        let indented = "    ```\n[a](t3-context://v1/file/f1)\n    ```";
+        assert!(provider_text(indented, &[]).contains("[File: a; ref=f1]"));
+        // An unclosed fence is not code: chips appended after it keep their context.
+        assert!(provider_text("```\n[a](t3-context://v1/file/f1)", &[]).contains("[File: a; ref=f1]"));
+    }
+
+    #[test]
+    fn assistant_quotes_are_expanded_with_or_without_context() {
+        let quote = "[Assistant quote](t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=)";
+        assert!(provider_text(quote, &[]).starts_with("[assistant-quote-1]\n\n<assistant_citations>"));
+        let both = format!("{quote} ![shot.png](t3-context://v1/image/img1)");
+        let out = provider_text(&both, &[image()]);
+        assert!(out.starts_with("[assistant-quote-1] [Image: shot.png; ref=img1]\n\n<assistant_citations>"));
+        assert!(out.ends_with("</assistant_citations>\n\n<t3_context version=\"1\">\n<context kind=\"image\" id=\"img1\">\nname: shot.png\nmimeType: image/png\nsizeBytes: 42\nattachmentId: att-1\n</context>\n</t3_context>"));
     }
 
     #[test]

@@ -16,10 +16,10 @@
   "ece7c59acc26a52f": "Löser deltan",
   "72ff7998c0bc5796": "Checkar ut filer",
   "f999afca00c8768e": "Har stannat",
-  "1c0b60942485e277": [["organization"], " hanterar uppdateringar av Appz Studio."],
-  "3790963245580be2": [
+  "ab4b8fd08e3ca111": [["organization"], " manages Appz Studio updates."],
+  "487b6d072126471e": [
     ["organization"],
-    " hanterar uppdateringar av Appz Studio. Bara stabila versioner kan installeras."
+    " manages Appz Studio updates. Only stable releases can be installed."
   ],
   "78f24f0bffc911e5": [["organization"], " begränsar trådar till Övervakat."],
   "3d01047596ba4f86": [["organization"], " begränsar trådar till Godkänn ändringar automatiskt."],
@@ -3280,8 +3280,8 @@
   "94e485621988ab44": ["Sökväg: ", ["path"]],
   "ff56417bdb195448": ["Miljö: ", ["environment"]],
   "d4c2ae84e841347e": ["Det här tar bort ", ["count"], " grupperade projektposter."],
-  "883dcb0264d65bf1": "De trådarna och eventuella arkiverade trådar tas bort från Appz Studio. Leverantörssessioner behålls.",
-  "f8991a490732b907": "Eventuella arkiverade trådar tas bort från Appz Studio. Leverantörssessioner behålls.",
+  "1f0c106fa6fe4d30": "Those threads and any archived threads are deleted from Appz Studio. Provider sessions are kept.",
+  "2a4009bf0dee18b5": "Any archived threads are deleted from Appz Studio. Provider sessions are kept.",
   "bebcd316dae945d9": "Det här tar bara bort projektposterna, inte filerna på disken.",
   "35dbd4fa0d95b57e": "Andra poster i det här grupperade projektet påverkas inte.",
   "0e54bead1984a4c7": "Den här åtgärden kan inte ångras.",
@@ -15751,14 +15751,14 @@
   "e1fcc4b74faaae02": "Ta bort kortkommando…",
   "efa55bbb1d3aa45e": "Granska ändringar",
   "3e02b74615e20d82": "Manuell konfiguration",
-  "b4050afe771b3ec4": [
-    "Stäng av inspelning i Appz Studio för att stoppa den. Ta bort kortkommandot från ",
+  "71e2459b185ffe7a": [
+    "Turn capture off in Appz Studio to stop it. Remove the shortcut from",
+    " ",
     {
       "i": 1,
       "v": "v"
     },
-    " ",
-    "för att frigöra tangenterna."
+    " to free up the keys."
   ],
   "4bf700ad94c0c486": "Jag har lagt till kortkommandot",
   "cfbbe439fd61d6dd": "ChatGPT-konto att ansluta",

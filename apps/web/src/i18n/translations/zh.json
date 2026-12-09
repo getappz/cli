@@ -16,8 +16,11 @@
   "ece7c59acc26a52f": "正在解析增量",
   "72ff7998c0bc5796": "正在检出文件",
   "f999afca00c8768e": "已停滞",
-  "1c0b60942485e277": [["organization"], " 管理 Appz Studio 更新。"],
-  "3790963245580be2": [["organization"], " 管理 Appz Studio 更新。只能安装稳定版。"],
+  "ab4b8fd08e3ca111": [["organization"], " manages Appz Studio updates."],
+  "487b6d072126471e": [
+    ["organization"],
+    " manages Appz Studio updates. Only stable releases can be installed."
+  ],
   "78f24f0bffc911e5": [["organization"], " 将会话权限限制为需审批。"],
   "3d01047596ba4f86": [["organization"], " 将会话权限限制为自动接受编辑。"],
   "82c17aed007413e9": [["organization"], " 将会话权限限制为自动。"],
@@ -2826,8 +2829,8 @@
   "94e485621988ab44": ["路径：", ["path"]],
   "ff56417bdb195448": ["环境：", ["environment"]],
   "d4c2ae84e841347e": ["将移除 ", ["count"], " 个已分组的项目条目。"],
-  "883dcb0264d65bf1": "这些会话及所有已归档会话将从 Appz Studio 中删除。提供方自身保存的对话记录会保留。",
-  "f8991a490732b907": "所有已归档会话将从 Appz Studio 中删除。提供方自身保存的对话记录会保留。",
+  "1f0c106fa6fe4d30": "Those threads and any archived threads are deleted from Appz Studio. Provider sessions are kept.",
+  "2a4009bf0dee18b5": "Any archived threads are deleted from Appz Studio. Provider sessions are kept.",
   "bebcd316dae945d9": "仅移除项目条目，磁盘上的文件会保留。",
   "35dbd4fa0d95b57e": "此项目组中的其他条目不受影响。",
   "0e54bead1984a4c7": "此操作无法撤销。",
@@ -14702,14 +14705,14 @@
   "e1fcc4b74faaae02": "移除快捷键…",
   "efa55bbb1d3aa45e": "查看更改",
   "3e02b74615e20d82": "手动设置",
-  "b4050afe771b3ec4": [
-    "在 Appz Studio 中关闭截图即可停止。从 ",
+  "71e2459b185ffe7a": [
+    "Turn capture off in Appz Studio to stop it. Remove the shortcut from",
+    " ",
     {
       "i": 1,
       "v": "v"
     },
-    " ",
-    "中移除快捷键以释放按键。"
+    " to free up the keys."
   ],
   "4bf700ad94c0c486": "我已添加快捷键",
   "cfbbe439fd61d6dd": "要连接的 ChatGPT 账户",

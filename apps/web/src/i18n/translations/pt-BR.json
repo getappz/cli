@@ -16,10 +16,10 @@
   "ece7c59acc26a52f": "Resolvendo deltas",
   "72ff7998c0bc5796": "Fazendo checkout dos arquivos",
   "f999afca00c8768e": "Travado",
-  "1c0b60942485e277": [["organization"], " gerencia as atualizações do Appz Studio."],
-  "3790963245580be2": [
+  "ab4b8fd08e3ca111": [["organization"], " manages Appz Studio updates."],
+  "487b6d072126471e": [
     ["organization"],
-    " gerencia as atualizações do Appz Studio. Só é possível instalar versões estáveis."
+    " manages Appz Studio updates. Only stable releases can be installed."
   ],
   "78f24f0bffc911e5": [["organization"], " limita as threads a Supervisionado."],
   "3d01047596ba4f86": [["organization"], " limita as threads a Aceitar edições automaticamente."],
@@ -3311,8 +3311,8 @@
   "94e485621988ab44": ["Caminho: ", ["path"]],
   "ff56417bdb195448": ["Ambiente: ", ["environment"]],
   "d4c2ae84e841347e": ["Isto remove ", ["count"], " entradas de projeto agrupadas."],
-  "883dcb0264d65bf1": "Essas threads e as threads arquivadas são excluídas do Appz Studio. As sessões do provedor são mantidas.",
-  "f8991a490732b907": "As threads arquivadas são excluídas do Appz Studio. As sessões do provedor são mantidas.",
+  "1f0c106fa6fe4d30": "Those threads and any archived threads are deleted from Appz Studio. Provider sessions are kept.",
+  "2a4009bf0dee18b5": "Any archived threads are deleted from Appz Studio. Provider sessions are kept.",
   "bebcd316dae945d9": "Isto remove apenas as entradas do projeto, não os arquivos no disco.",
   "35dbd4fa0d95b57e": "As outras entradas deste projeto agrupado não são afetadas.",
   "0e54bead1984a4c7": "Esta ação não pode ser desfeita.",
@@ -15846,14 +15846,14 @@
   "e1fcc4b74faaae02": "Remover atalho…",
   "efa55bbb1d3aa45e": "Revisar alterações",
   "3e02b74615e20d82": "Configuração manual",
-  "b4050afe771b3ec4": [
-    "Desative a captura no Appz Studio para pará-la. Remova o atalho de ",
+  "71e2459b185ffe7a": [
+    "Turn capture off in Appz Studio to stop it. Remove the shortcut from",
+    " ",
     {
       "i": 1,
       "v": "v"
     },
-    " ",
-    "para liberar as teclas."
+    " to free up the keys."
   ],
   "4bf700ad94c0c486": "Já adicionei o atalho",
   "cfbbe439fd61d6dd": "Conta do ChatGPT a conectar",

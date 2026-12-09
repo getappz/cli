@@ -230,6 +230,30 @@ fn rejection(request: &Request) -> Response {
     response
 }
 
+fn mcp_rejection(oauth_origin: Option<&str>, invalid_token: bool) -> Response {
+    let mut challenge = String::from("Bearer");
+    if let Some(origin) = oauth_origin {
+        challenge.push_str(&format!(
+            " resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\""
+        ));
+    }
+    if invalid_token {
+        if oauth_origin.is_some() {
+            challenge.push(',');
+        }
+        challenge.push_str(" error=\"invalid_token\"");
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::CACHE_CONTROL, "no-store"), (header::WWW_AUTHENTICATE, &challenge)],
+        Json(json!({
+            "error": "invalid_mcp_credential",
+            "message": "A valid T3 Code MCP credential is required.",
+        })),
+    )
+        .into_response()
+}
+
 fn session_cookie(name: &str, token: &str) -> String {
     let max_age = auth::BROWSER_SESSION_MS / 1000;
     format!("{name}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}")
@@ -366,28 +390,16 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
         if local && path == "/mcp" {
-            if !headers.contains_key(header::AUTHORIZATION) {
-                let challenge = format!(
-                    "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
-                    authority.origin
-                );
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::CACHE_CONTROL, "no-store"), (header::WWW_AUTHENTICATE, &challenge)],
-                    Json(json!({
-                        "error": "invalid_mcp_credential",
-                        "message": "A valid T3 Code MCP credential is required.",
-                    })),
-                )
-                    .into_response();
-            }
             let Some(token) = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
+                .and_then(|v| v.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+                .map(|(_, token)| token.trim())
+                .filter(|token| !token.is_empty())
                 .map(str::to_owned)
             else {
-                return rejection(&request);
+                return mcp_rejection(Some(&authority.origin), false);
             };
             if token.starts_with(preview::TOKEN_PREFIX) {
                 if !headers.contains_key(header::ORIGIN) && let Some(preview) = &ready.preview {
@@ -395,11 +407,13 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 }
                 return rejection(&request);
             }
+            // Node omits the OAuth prompt for launched agents, whose tokens have no dot.
+            let oauth_origin = token.contains('.').then_some(authority.origin.as_str());
             let a = authority.clone();
             let Ok(Some(mut principal)) =
                 tokio::task::spawn_blocking(move || a.mcp_principal(&token).ok()).await
             else {
-                return rejection(&request);
+                return mcp_rejection(oauth_origin, true);
             };
             if let Some(header) = headers.get("t3-mode-limit") {
                 let modes = [

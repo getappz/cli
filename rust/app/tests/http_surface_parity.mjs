@@ -95,16 +95,18 @@ async function capture(native, casesToRun) {
     }
 
     const results = [];
-    for (const { method, path, body } of casesToRun) {
+    for (const { method, path, body, headers } of casesToRun) {
       const response = await fetch(origin + path, {
         method,
-        headers:
-          body === undefined
+        headers: {
+          ...headers,
+          ...(body === undefined
             ? {}
             : {
                 "Content-Type": "application/json",
                 Accept: "application/json, text/event-stream",
-              },
+              }),
+        },
         body: JSON.stringify(body),
         redirect: "manual",
         signal: AbortSignal.timeout(5000),

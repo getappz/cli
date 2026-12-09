@@ -40,7 +40,12 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
       declaration,
     );
   }
-  NodeAssert.deepEqual(anonymousHttpComparisons["MCP /mcp"], ["MCP tool list"]);
+  NodeAssert.deepEqual(anonymousHttpComparisons["MCP /mcp"], [
+    "MCP tool list",
+    "MCP unsupported authorization scheme",
+    "MCP invalid client credential",
+    "MCP invalid agent credential",
+  ]);
   NodeAssert.deepEqual(anonymousHttpComparisons["POST /api/auth/websocket-ticket/:use"], [
     "RPC WebSocket ticket",
     "media WebSocket ticket",

@@ -290,8 +290,12 @@ fn local_session(
 
 pub(crate) struct Authority {
     pub(super) activity: super::activity::Activity,
+    pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
+    pub(super) git_refs: super::git_vcs::RefCache,
+    pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
     pub(super) terminal_manager_id: String,
     path: PathBuf,
+    state_reads: Mutex<Option<Connection>>,
     key: [u8; 32],
     pub cookie: String,
     pub origin: String,
@@ -344,6 +348,7 @@ impl Authority {
         }
         Ok(Self {
             path: dir.join("statev2.sqlite"),
+            state_reads: Mutex::default(),
             key: fs::read(key_path)?
                 .try_into()
                 .map_err(|_| "Invalid server signing key")?,
@@ -351,6 +356,9 @@ impl Authority {
             origin,
             sockets: Mutex::default(),
             activity: Default::default(),
+            source_control_discovery: Default::default(),
+            git_refs: Default::default(),
+            workspace_heads: Default::default(),
             terminal_manager_id: Uuid::new_v4().to_string(),
         })
     }
@@ -620,7 +628,10 @@ impl Authority {
         ))
     }
     fn active(&self, sid: &str, subject: Option<&str>) -> Result<Value> {
-        let (scopes,expires):(String,String)=db(&self.path)?.query_row("SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND subject IN ('one-time-token','administrative-bootstrap') AND (?3 IS NULL OR subject=?3) AND method=?2 AND proof_key_thumbprint IS NULL AND revoked_at IS NULL",params![sid,COOKIE,subject],|r| Ok((r.get(0)?,r.get(1)?)))?;
+        let (scopes, expires): (String, String) = self.session_row(
+            "SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND subject IN ('one-time-token','administrative-bootstrap') AND (?3 IS NULL OR subject=?3) AND method=?2 AND proof_key_thumbprint IS NULL AND revoked_at IS NULL",
+            params![sid, COOKIE, subject],
+        )?;
         let scopes: Vec<String> = serde_json::from_str(&scopes)?;
         if DateTime::parse_from_rfc3339(&expires)?.timestamp_millis() <= millis()
             || !scopes.iter().all(|s| valid_scope(s))
@@ -632,7 +643,10 @@ impl Authority {
         )
     }
     fn active_bearer(&self, sid: &str, subject: Option<&str>) -> Result<Value> {
-        let (raw,exp):(String,String)=db(&self.path)?.query_row("SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND method='bearer-access-token' AND proof_key_thumbprint IS NULL AND revoked_at IS NULL AND (?2 IS NULL OR subject=?2) AND expires_at>?3",params![sid,subject,iso(millis())?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (raw, exp): (String, String) = self.session_row(
+            "SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1 AND method='bearer-access-token' AND proof_key_thumbprint IS NULL AND revoked_at IS NULL AND (?2 IS NULL OR subject=?2) AND expires_at>?3",
+            params![sid, subject, iso(millis())?],
+        )?;
         let scopes: Vec<String> = serde_json::from_str(&raw)?;
         if !scopes.iter().all(|s| valid_scope(s)) {
             return Err("Invalid bearer scopes".into());
@@ -640,6 +654,28 @@ impl Authority {
         Ok(
             json!({"authenticated":true,"permissions":scopes,"scopes":legacy(&scopes),"sessionId":sid,"expiresAt":exp,"sessionMethod":"bearer-access-token"}),
         )
+    }
+    fn session_row(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<(String, String)> {
+        // Reuse the connection, but read the current row on every authorization check.
+        self.read_state(|db| {
+            db.prepare_cached(sql)?.query_row(params, |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+    }
+    pub(super) fn read_state<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let mut reader = self.state_reads.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.is_none() {
+            *reader = Some(db(&self.path)?);
+        }
+        Ok(read(reader.as_ref().unwrap())?)
     }
     pub fn bearer(&self, token: &str) -> Result<Value> {
         let v = self.verify(token, "session")?;
@@ -1001,9 +1037,11 @@ mod tests {
     #[test]
     fn an_expired_or_revoked_session_is_not_revived() {
         let (_dir, a, token, sid) = paired();
+        assert!(a.has_scope(&sid, "orchestration:read"));
         let past = millis() - 1000;
         expire_at(&a, &sid, past);
         assert!(a.session(&token).is_err());
+        assert!(!a.has_scope(&sid, "orchestration:read"));
         assert_eq!(expiry(&a, &sid), iso(past).unwrap());
         expire_at(&a, &sid, millis() + 5 * DAY);
         db(&a.path)
@@ -1014,6 +1052,7 @@ mod tests {
             )
             .unwrap();
         assert!(a.session(&token).is_err());
+        assert!(!a.has_scope(&sid, "orchestration:read"));
     }
 
     fn linked() -> (tempfile::TempDir, Authority, String, String) {

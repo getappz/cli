@@ -25,7 +25,7 @@ mod reset_credits;
 mod source_id;
 mod transcripts;
 
-pub(super) use consent::{client_instances, client_providers, is_consent_request, save_consent};
+pub(super) use consent::{client_providers, is_consent_request, save_consent};
 pub(super) use limits::{
     claude_usage, consume_reset_credit, refresh_limits, windows as codex_windows,
 };

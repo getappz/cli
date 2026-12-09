@@ -1,5 +1,5 @@
 mod discovery;
-pub(super) use discovery::discover_source_control;
+pub(super) use discovery::SourceControlDiscovery;
 
 use super::{keybindings::parse_lenient_json, rpc_config::effective_saved_settings, usage};
 use serde_json::{Value, json};

@@ -200,6 +200,63 @@ try {
   ]);
   const missingProject = await rpc("workspace.listFolders", { projectId: "missing" });
   NodeAssert.default.equal(missingProject.cause[0].error._tag, "WorkspaceFoldersError");
+  if (process.env.T3_DIAGNOSTICS_BENCH === "1") {
+    const calls = [
+      ["server.probe", {}, 50],
+      [
+        "server.reportClientActivity",
+        {
+          clientId: "maintenance-test",
+          clientKind: "desktop-renderer",
+          visible: true,
+          focused: true,
+          recentlyInteracted: true,
+          scopes: [{ type: "provider-status" }],
+          observedAt: "2026-12-09T00:00:00Z",
+        },
+        50,
+      ],
+      ["vcs.listRefs", { cwd: nested }, 25],
+      ["workspace.listFolders", { projectId: "diagnostics-project" }, 25],
+      ["server.discoverSourceControl", {}, 10],
+    ];
+    for (const [tag, payload, count] of calls) {
+      await success(tag, payload);
+      const times = [];
+      for (let i = 0; i < count; i++) {
+        const start = performance.now();
+        await success(tag, payload);
+        times.push(performance.now() - start);
+      }
+      times.sort((a, b) => a - b);
+      console.error(
+        JSON.stringify({
+          method: tag,
+          samples: count,
+          p50Ms: Number(times[Math.ceil(count * 0.5) - 1].toFixed(3)),
+          p95Ms: Number(times[Math.ceil(count * 0.95) - 1].toFixed(3)),
+        }),
+      );
+    }
+  }
+  NodeChildProcess.execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=T3 Fixture",
+      "-c",
+      "user.email=fixture@example.com",
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "first commit",
+    ],
+    { cwd: nested, windowsHide: true },
+  );
+  const afterCommit = await success("workspace.listFolders", { projectId: "diagnostics-project" });
+  NodeAssert.default.deepEqual(afterCommit.folders, [
+    { path: nested, name: "nested", discovered: true, state: "git" },
+  ]);
   const missingThread = await rpc("orchestration.subscribeThread", { threadId: "missing-thread" });
   NodeAssert.default.equal(missingThread._tag, "Failure");
   const startup = {};

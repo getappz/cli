@@ -44,6 +44,7 @@ import {
   useResourceTelemetryHistory,
 } from "../../lib/resourceTelemetryState";
 import { cn } from "../../lib/utils";
+import { isElectron } from "../../env";
 import { formatBytes } from "../../lib/formatBytes";
 import { ensureLocalApi } from "../../localApi";
 import { serverEnvironment } from "../../state/server";
@@ -105,13 +106,13 @@ function categoryLabel(
     case "terminal-root":
       return resolve(msg("Terminal"));
     case "electron-main":
-      return resolve(msg("Electron main"));
+      return resolve(isElectron ? msg("Tauri main") : msg("Desktop main"));
     case "electron-renderer":
       return resolve(msg("Renderer"));
     case "electron-gpu":
       return "GPU";
     case "electron-utility":
-      return resolve(msg("Electron utility"));
+      return resolve(isElectron ? msg("Tauri utility") : msg("Desktop utility"));
     case "resource-monitor":
       return resolve(msg("Monitor"));
     case "unknown-t3":
@@ -320,6 +321,12 @@ function HealthSource({ label, health }: { label: string; health: ResourceTeleme
   const expectedInBrowser =
     health.status === "unavailable" &&
     Option.exists(health.lastError, (error) => error.includes("'web' mode"));
+  const expectedInTauri =
+    isElectron &&
+    health.status === "unavailable" &&
+    Option.exists(health.lastError, (error) =>
+      error.includes("Desktop telemetry descriptor is unavailable"),
+    );
   return (
     <div className="flex items-start justify-between gap-4 border-t border-border/50 py-3 first:border-t-0">
       <div className="min-w-0">
@@ -327,10 +334,12 @@ function HealthSource({ label, health }: { label: string; health: ResourceTeleme
         <div className="mt-1 text-2xs leading-relaxed text-muted-foreground/65">
           {expectedInBrowser
             ? gt`Available when this page runs inside the desktop app.`
-            : Option.match(health.lastError, {
-                onNone: () => gt`No reported errors`,
-                onSome: (error) => error,
-              })}
+            : expectedInTauri
+              ? gt`Host power and shell process signals are not reported by the Tauri desktop shell.`
+              : Option.match(health.lastError, {
+                  onNone: () => gt`No reported errors`,
+                  onSome: (error) => error,
+                })}
         </div>
       </div>
       <SourceStatusBadge
@@ -342,7 +351,12 @@ function HealthSource({ label, health }: { label: string; health: ResourceTeleme
                 label: gt`Desktop only`,
                 tone: "neutral",
               }
-            : undefined
+            : expectedInTauri
+              ? {
+                  label: gt`Not connected`,
+                  tone: "neutral",
+                }
+              : undefined
         }
       />
     </div>
@@ -1300,10 +1314,17 @@ function ResourceTelemetryDiagnosticsBody({
                   <T>Desktop host signals not connected</T>
                 </div>
                 <p className="mt-1.5 max-w-sm text-2xs leading-relaxed text-muted-foreground/70">
-                  <T>
-                    Power, idle, lock, and thermal state are supplied by the desktop host. Process
-                    telemetry remains fully active in this browser session.
-                  </T>
+                  {isElectron ? (
+                    <T>
+                      Power, idle, lock, and thermal state are not reported by the Tauri desktop
+                      shell. Process telemetry remains fully active.
+                    </T>
+                  ) : (
+                    <T>
+                      Power, idle, lock, and thermal state are supplied by the desktop host. Process
+                      telemetry remains fully active in this browser session.
+                    </T>
+                  )}
                 </p>
               </div>
             )}
@@ -1318,7 +1339,10 @@ function ResourceTelemetryDiagnosticsBody({
             {snapshot ? (
               <>
                 <HealthSource label={gt`Native process monitor`} health={snapshot.health.native} />
-                <HealthSource label={gt`Electron main process`} health={snapshot.health.desktop} />
+                <HealthSource
+                  label={isElectron ? gt`Tauri main process` : gt`Desktop main process`}
+                  health={snapshot.health.desktop}
+                />
                 <DetailRow
                   label={gt`Collection time`}
                   value={formatDurationMicros(snapshot.health.collectionDurationMicros)}

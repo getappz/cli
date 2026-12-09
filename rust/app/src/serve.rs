@@ -1114,7 +1114,7 @@ async fn run(config: Config) -> Result<()> {
     Ok(())
 }
 
-fn open_browser(origin: &str) {
+pub(crate) fn open_browser(origin: &str) {
     #[cfg(windows)]
     let result = std::process::Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", origin])

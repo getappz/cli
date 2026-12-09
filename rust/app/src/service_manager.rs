@@ -14,6 +14,7 @@ use std::time::Duration;
 pub(super) mod space;
 #[path = "service_selection_lock.rs"]
 mod selection_lock;
+pub(crate) use selection_lock::file_identity;
 #[path = "service_restore.rs"]
 mod restore;
 #[path = "service_node.rs"]

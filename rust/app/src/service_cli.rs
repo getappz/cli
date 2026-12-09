@@ -14,6 +14,7 @@ const UNAVAILABLE: &str = "T3 Code service\n  Status: unavailable on this machin
 type Result<T> = std::result::Result<T, String>;
 #[path = "service_manager.rs"]
 mod manager;
+pub(crate) use manager::file_identity;
 pub(crate) use manager::space::reclaim_space_shortfall;
 pub(crate) use manager::{authorize_node_ownership, begin_trial, validate_trial_snapshot};
 

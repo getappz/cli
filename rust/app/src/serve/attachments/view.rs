@@ -44,7 +44,7 @@ pub(in crate::serve) async fn reference_view(authority: Arc<auth::Authority>, re
     serve_file(file.path, "application/octet-stream", disposition, request).await
 }
 
-fn file_delivery(ext: &str, requested: &str) -> (&'static str, &'static str) {
+pub(super) fn file_delivery(ext: &str, requested: &str) -> (&'static str, &'static str) {
     if requested != "inline" {
         return ("application/octet-stream", "attachment");
     }
@@ -127,10 +127,20 @@ pub(in crate::serve) fn issue_view(
     let exp = now + 60 * 60_000;
     let token = authority.sign(&json!({"v":1,"kind":kind,"sid":session,"iat":now,"exp":exp,
         "file":file,"disposition":disposition,"label":label}));
-    Some(json!({"relativeUrl":format!("{VIEW_PREFIX}{token}/{file}"),"expiresAt":exp}))
+    let mut result = json!({"relativeUrl":format!("{VIEW_PREFIX}{token}/{file}"),"expiresAt":exp});
+    if kind == IMAGE_VIEW && let Ok(path) = dir.join(&file).canonicalize()
+        && path.parent() == dir.canonicalize().ok().as_deref()
+        && let Ok(f) = workspace_files::open(&path)
+        && let Some(dim) = super::assets::image_dimensions::from_file(&f) {
+        result["imageDimensions"] = dim;
+    }
+    Some(result)
 }
 
 pub(in crate::serve) async fn view(authority: Arc<auth::Authority>, request: Request) -> Response {
+    if let Some(response) = super::assets::serve(authority.clone(), request.uri().path().to_owned(), request.method().clone(), request.headers().clone()).await {
+        return response;
+    }
     let Some((path, mime, disposition)) = authorize_view(authority, request.uri().path()).await
     else {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();

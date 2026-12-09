@@ -25,6 +25,9 @@ use tower_http::services::ServeFile;
 use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
+mod activity;
+mod desktop_providers;
+mod workspace_files;
 mod development;
 mod diagnostics;
 pub(crate) mod editors;
@@ -1062,7 +1065,7 @@ async fn run(config: Config) -> Result<()> {
         lifecycle,
         client,
         development,
-        authority,
+        authority: authority.clone(),
         preview,
     };
     tmp.persist(&state)?;
@@ -1102,7 +1105,7 @@ async fn run(config: Config) -> Result<()> {
         result = server => result??,
         () = crate::project_coordination::schedule::run(&dir), if local_pairing => {}
         () = scheduled_tasks::run(&dir), if local_pairing => {}
-        () = limit_sources::poll(&dir) => {}
+        () = limit_sources::poll(&dir, authority.as_ref()) => {}
     }
     Ok(())
 }

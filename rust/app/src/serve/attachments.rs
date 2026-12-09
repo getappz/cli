@@ -17,6 +17,8 @@ pub(super) mod inline;
 mod document_text;
 pub(crate) use document_text::run as extract_document_text;
 mod view;
+mod assets;
+pub(super) use assets::{asset_scope, create_url};
 pub(super) use view::{VIEW_PREFIX, issue_reference_view, issue_view, reference_view, view};
 
 pub(super) const UPLOAD_PREFIX: &str = "/api/attachments/upload/";

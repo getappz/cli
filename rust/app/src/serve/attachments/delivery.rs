@@ -9,6 +9,7 @@ mod store;
 #[cfg(test)]
 pub(super) use store::deliver;
 use store::index;
+pub(in crate::serve) use store::opened_path;
 
 pub(in crate::serve) fn list(
     authority: &crate::serve::auth::Authority,

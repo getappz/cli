@@ -408,6 +408,15 @@ pub(super) fn current(dir: &Path) -> Vec<Value> {
 }
 
 pub(super) fn refresh(dir: &Path, explicit: bool, active: impl Fn() -> bool) {
+    refresh_with_policy(dir, explicit, active, |_, _| true);
+}
+
+fn refresh_with_policy(
+    dir: &Path,
+    explicit: bool,
+    active: impl Fn() -> bool,
+    poll: impl Fn(bool, bool) -> bool,
+) {
     let _refresh = REFRESH.lock().unwrap_or_else(|error| error.into_inner());
     if !active() {
         return;
@@ -428,11 +437,16 @@ pub(super) fn refresh(dir: &Path, explicit: bool, active: impl Fn() -> bool) {
             Some("battery-saver") => 900_000,
             _ => 300_000,
         });
+    let performance = profile == Some("performance");
+    let pause_low_power = background["overrides"]["pauseWhenClientLowPower"]
+        .as_bool()
+        .unwrap_or(!performance);
     let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
     if !explicit
         && cache.get(dir).is_some_and(|entry| {
             entry.fingerprint == digest
                 && (interval == 0
+                    || !poll(performance, pause_low_power)
                     || entry
                         .checked
                         .is_some_and(|checked| checked.elapsed() < Duration::from_millis(interval)))
@@ -461,12 +475,17 @@ pub(super) fn refresh(dir: &Path, explicit: bool, active: impl Fn() -> bool) {
     };
 }
 
-pub(super) async fn poll(dir: &Path) {
+pub(super) async fn poll(dir: &Path, authority: Option<&std::sync::Arc<super::auth::Authority>>) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
         let dir = dir.to_owned();
-        let _ = tokio::task::spawn_blocking(move || refresh(&dir, false, || true)).await;
+        let authority = authority.cloned();
+        let _ = tokio::task::spawn_blocking(move || {
+            refresh_with_policy(&dir, false, || true, |performance, pause| {
+                authority.as_ref().is_some_and(|a| a.activity.poll_providers(performance, pause))
+            })
+        }).await;
     }
 }

@@ -275,6 +275,7 @@ fn local_session(
 }
 
 pub(crate) struct Authority {
+    pub(super) activity: super::activity::Activity,
     path: PathBuf,
     key: [u8; 32],
     pub cookie: String,
@@ -334,6 +335,7 @@ impl Authority {
             cookie,
             origin,
             sockets: Mutex::default(),
+            activity: Default::default(),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {

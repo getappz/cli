@@ -1,24 +1,46 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeTest from "node:test";
 import { inventory } from "./surface_inventory.mjs";
 
-test("discovers each migration surface from current source", () => {
+NodeTest.test("discovers each migration surface from current source", () => {
   const { node, rust, recordedCli } = inventory();
-  assert.ok(node.commands.includes("workflow store delete"));
-  assert.ok(node.commands.includes("connect logout"));
-  assert.ok(node.flags.some(({ value }) => value === "log-ws-events"));
-  assert.ok(node.mcp.some(({ value }) => value === "tool_search"));
-  assert.ok(node.rpc.includes("orchestration.launchThread"));
-  assert.ok(node.http.some(({ value }) => value === "POST /api/hooks/:hookId/:token"));
-  assert.ok(node.http.some(({ value }) => value === "MCP /mcp"));
-  assert.ok(rust.commands.includes("workflow store delete"));
-  assert.ok(rust.flags.some(({ value }) => value === "--no-browser"));
-  assert.ok(rust.mcp.some(({ value }) => value === "t3_thread_launch"));
-  assert.ok(rust.mcp.some(({ value }) => value === "t3_skill_list"));
-  assert.ok(rust.rpc.includes("server.probe"));
-  assert.ok(rust.http.some(({ value }) => value === "/api/auth/browser-session"));
-  assert.ok(
+  NodeAssert.ok(node.commands.includes("workflow store delete"));
+  NodeAssert.ok(node.commands.includes("connect logout"));
+  NodeAssert.ok(node.flags.some(({ value }) => value === "log-ws-events"));
+  NodeAssert.ok(node.mcp.some(({ value }) => value === "tool_search"));
+  NodeAssert.ok(node.rpc.includes("orchestration.launchThread"));
+  NodeAssert.ok(node.http.some(({ value }) => value === "POST /api/hooks/:hookId/:token"));
+  NodeAssert.ok(node.http.some(({ value }) => value === "MCP /mcp"));
+  NodeAssert.ok(rust.commands.includes("workflow store delete"));
+  NodeAssert.ok(rust.flags.some(({ value }) => value === "--no-browser"));
+  NodeAssert.ok(rust.mcp.some(({ value }) => value === "t3_thread_launch"));
+  NodeAssert.ok(rust.mcp.some(({ value }) => value === "t3_skill_list"));
+  NodeAssert.ok(rust.rpc.includes("server.probe"));
+  NodeAssert.ok(rust.http.some(({ value }) => value === "/api/auth/browser-session"));
+  NodeAssert.ok(
     recordedCli.app.some(({ name, listedInManifest }) => name === "help-app" && !listedInManifest),
   );
-  assert.ok(recordedCli["project add"].some(({ name }) => name === "project-add-with-color"));
+  NodeAssert.ok(recordedCli["project add"].some(({ name }) => name === "project-add-with-color"));
+});
+
+NodeTest.test("tracks declarations without a mapped case and names the HTTP comparisons", () => {
+  const { node, withoutMappedCases, anonymousHttpComparisons } = inventory();
+  NodeAssert.ok(withoutMappedCases.commands.includes("workflow store delete"));
+  NodeAssert.ok(!withoutMappedCases.commands.includes("project add"));
+  NodeAssert.deepEqual(withoutMappedCases.flags, node.flags);
+  NodeAssert.deepEqual(withoutMappedCases.mcp, node.mcp);
+  NodeAssert.deepEqual(withoutMappedCases.rpc, node.rpc);
+  NodeAssert.ok(withoutMappedCases.http.some(({ value }) => value === "GET /oauth/mcp/authorize"));
+  NodeAssert.ok(!withoutMappedCases.http.some(({ value }) => value === "MCP /mcp"));
+  for (const declaration of Object.keys(anonymousHttpComparisons)) {
+    NodeAssert.ok(
+      node.http.some(({ value }) => value === declaration),
+      declaration,
+    );
+  }
+  NodeAssert.deepEqual(anonymousHttpComparisons["MCP /mcp"], ["MCP tool list"]);
+  NodeAssert.deepEqual(anonymousHttpComparisons["POST /api/auth/websocket-ticket/:use"], [
+    "RPC WebSocket ticket",
+    "media WebSocket ticket",
+  ]);
 });

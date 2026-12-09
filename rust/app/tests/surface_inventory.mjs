@@ -1,15 +1,16 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { posix } from "node:path";
-import { pathToFileURL } from "node:url";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+import { anonymousHttpCases } from "./http_surface_cases.mjs";
 
 const root = new URL("../../../", import.meta.url);
-const read = (path) => readFileSync(new URL(path, root), "utf8");
+const read = (path) => NodeFS.readFileSync(new URL(path, root), "utf8");
 const sorted = (values) => [...new Set(values)].sort();
 
 function files(dir, suffix) {
-  return readdirSync(new URL(dir, root), { withFileTypes: true })
+  return NodeFS.readdirSync(new URL(dir, root), { withFileTypes: true })
     .flatMap((entry) => {
-      const path = posix.join(dir, entry.name);
+      const path = NodePath.posix.join(dir, entry.name);
       if (entry.isDirectory()) return files(path + "/", suffix);
       return entry.name.endsWith(suffix) && !entry.name.endsWith(".test.ts") ? [path] : [];
     })
@@ -109,7 +110,7 @@ function recordedCommands(commands) {
   const longestFirst = [...commands].sort((a, b) => b.length - a.length);
   for (const dir of ["rust/app-cases", "rust/project-cli-parity/rust/app-cases"]) {
     const { recorded } = JSON.parse(read(dir + "/rust-anything.json"));
-    const caseFiles = readdirSync(new URL(dir + "/", root)).filter((name) =>
+    const caseFiles = NodeFS.readdirSync(new URL(dir + "/", root)).filter((name) =>
       name.endsWith(".toml"),
     );
     for (const filename of caseFiles) {
@@ -228,19 +229,35 @@ export function inventory() {
     ),
   };
   const recordedCli = recordedCommands(sorted([...node.commands, ...rust.commands]));
+  const withoutCliRecording = node.commands.filter((path) => !Object.hasOwn(recordedCli, path));
+  const recordedCliFlags = sorted(
+    Object.values(recordedCli)
+      .flat()
+      .flatMap(({ argv }) =>
+        argv.filter((arg) => /^--?[a-z]/.test(arg)).map((arg) => arg.split("=")[0]),
+      ),
+  );
+  const anonymousHttpComparisons = {};
+  for (const { method, path, declaration = `${method} ${path}`, name } of anonymousHttpCases) {
+    (anonymousHttpComparisons[declaration] ??= []).push(name);
+  }
   return {
     node,
     rust,
     recordedCli,
     helpMissingInRust: node.commands.filter((path) => !rust.commands.includes(path)),
-    withoutCliRecording: node.commands.filter((path) => !Object.hasOwn(recordedCli, path)),
-    recordedCliFlags: sorted(
-      Object.values(recordedCli)
-        .flat()
-        .flatMap(({ argv }) =>
-          argv.filter((arg) => /^--?[a-z]/.test(arg)).map((arg) => arg.split("=")[0]),
-        ),
-    ),
+    withoutCliRecording,
+    recordedCliFlags,
+    anonymousHttpComparisons,
+    // Flag spellings alone do not identify a declaration. HTTP rejection
+    // cases do not exercise individual MCP tools or RPC methods.
+    withoutMappedCases: {
+      commands: withoutCliRecording,
+      flags: node.flags,
+      mcp: node.mcp,
+      rpc: node.rpc,
+      http: node.http.filter(({ value }) => !Object.hasOwn(anonymousHttpComparisons, value)),
+    },
     withoutRustMcpDeclaration: sorted(node.mcp.map(({ value }) => value)).filter(
       (name) => !rust.mcp.some(({ value }) => value === name),
     ),
@@ -248,6 +265,6 @@ export function inventory() {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]).href) {
   console.log(JSON.stringify(inventory(), null, 2));
 }

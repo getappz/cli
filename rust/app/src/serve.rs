@@ -366,6 +366,21 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
         if local && path == "/mcp" {
+            if !headers.contains_key(header::AUTHORIZATION) {
+                let challenge = format!(
+                    "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+                    authority.origin
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::CACHE_CONTROL, "no-store"), (header::WWW_AUTHENTICATE, &challenge)],
+                    Json(json!({
+                        "error": "invalid_mcp_credential",
+                        "message": "A valid T3 Code MCP credential is required.",
+                    })),
+                )
+                    .into_response();
+            }
             let Some(token) = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())

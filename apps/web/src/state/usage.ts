@@ -252,10 +252,7 @@ export function useUsage(
 
   const backgroundRefreshEnabled = options?.backgroundRefresh ?? false;
   const runBackgroundRefresh = useEffectEvent(() => {
-    if (
-      backgroundRefreshingRef.current ||
-      globalThis.document?.visibilityState === "hidden"
-    ) {
+    if (backgroundRefreshingRef.current || globalThis.document?.visibilityState === "hidden") {
       return;
     }
     backgroundRefreshingRef.current = true;

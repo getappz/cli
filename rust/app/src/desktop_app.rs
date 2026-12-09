@@ -223,7 +223,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             .unwrap_or_default();
         let text = base.to_string_lossy();
         let base = if text.trim().is_empty() {
-            PathBuf::from("~/.t3")
+            PathBuf::from("~/.appz")
         } else {
             PathBuf::from(text.trim())
         };

@@ -20,14 +20,14 @@ pub fn show_main(app: &AppHandle) {
 /// Tray icon: left click restores the window, right click opens a menu whose
 /// "Quit" entry is the only way to actually exit (closing the window hides it).
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, MENU_SHOW, "Show T3 Code", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, MENU_SHOW, "Show Appz Studio", true, None::<&str>)?;
     let diagnostics = MenuItem::with_id(app, MENU_DIAGNOSTICS, "Diagnostics…", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit T3 Code", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, "Quit Appz Studio", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &diagnostics, &separator, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("T3 Code")
+        .tooltip("Appz Studio")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {

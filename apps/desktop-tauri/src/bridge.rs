@@ -181,9 +181,9 @@ pub fn set_notification_badge(app: AppHandle, _badge: Value) -> Result<(), Strin
 #[tauri::command]
 pub fn get_app_branding() -> Value {
     json!({
-        "baseName": "T3 Code",
+        "baseName": "Appz Studio",
         "stageLabel": "Dev",
-        "displayName": "T3 Code (Dev)"
+        "displayName": "Appz Studio (Dev)"
     })
 }
 

@@ -132,9 +132,9 @@
       : "linux";
   const wsl = Object.freeze({ available: false, enabled: false, distro: null, wslOnly: false });
   const appBranding = Object.freeze({
-    baseName: "T3 Code",
+    baseName: "Appz Studio",
     stageLabel: "Dev",
-    displayName: "T3 Code (Dev)",
+    displayName: "Appz Studio (Dev)",
   });
   const preferredLanguages = Object.freeze(Array.from(navigator.languages || []));
   const emptyBootstraps = Object.freeze([]);

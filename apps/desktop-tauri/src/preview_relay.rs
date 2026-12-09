@@ -254,7 +254,7 @@ async fn standalone_command(
                         window_label,
                         tauri::WebviewUrl::External("about:blank".parse().unwrap()),
                     )
-                    .title("T3 Code Preview")
+                    .title("Appz Studio Preview")
                     .inner_size(1000.0, 700.0)
                     .incognito(true)
                     .on_navigation(|url| {

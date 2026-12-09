@@ -65,7 +65,7 @@ fn legacy(scopes: &[String]) -> Vec<&String> {
 pub(super) fn pair(args: &[OsString]) -> Result<()> {
     let mut base = env::var_os("T3CODE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| crate::policy_cli::home().join(".t3"));
+        .unwrap_or_else(|| crate::policy_cli::home().join(".appz"));
     let mut scopes = Vec::<String>::new();
     let mut label = String::from("t3 pair");
     let mut ttl = 300_000;

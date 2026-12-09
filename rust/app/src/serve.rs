@@ -157,7 +157,7 @@ fn state_directory(base: Option<OsString>, development: bool) -> Result<PathBuf>
             env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .ok_or("Missing home directory")?,
         )
-        .join(".t3"),
+        .join(".appz"),
     };
     Ok(std::path::absolute(base)?.join(state))
 }

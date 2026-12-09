@@ -122,7 +122,7 @@ pub(super) fn state(base: Option<&str>) -> (PathBuf, Option<Value>) {
     let base = configured
         .as_deref()
         .map(|p| expand(p.trim()))
-        .unwrap_or_else(|| home().join(".t3"));
+        .unwrap_or_else(|| home().join(".appz"));
     let base = std::path::absolute(&base).unwrap_or(base);
     let dirs = if configured.is_some() {
         &["userdata"][..]

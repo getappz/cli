@@ -43,7 +43,7 @@ pub(super) fn document(body: String) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Projects · T3 Code</title><style>{CSS}</style></head><body>{body}</body></html>"
+         <title>Projects · Appz Studio</title><style>{CSS}</style></head><body>{body}</body></html>"
     )
 }
 

@@ -433,22 +433,32 @@
         position: relative;
         z-index: 1;
         display: flex;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
-        width: 96px;
-        height: 96px;
+        gap: 14px;
       }
 
       #boot-shell-logo {
         width: 64px;
         height: 64px;
-        object-fit: contain;
+        color: var(--boot-foreground, currentColor);
+      }
+
+      #boot-shell-wordmark {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: var(--boot-foreground, currentColor);
+        opacity: 0.9;
       }
 
       #boot-shell-progress {
         position: absolute;
-        top: 100%;
+        top: calc(100% + 12px);
         width: min(360px, 80vw);
+        margin: 0;
         text-align: center;
         font: 13px system-ui;
         opacity: 0.7;
@@ -690,13 +700,37 @@
       if (desktopDisplayName) document.title = desktopDisplayName;
     </script>
     <!-- vite.config.ts stamps the web build's channel into this title. -->
-    <title>T3 Code</title>
+    <title>Appz Studio</title>
   </head>
   <body>
     <div id="root">
       <div id="boot-shell">
-        <div id="boot-shell-card" aria-label="T3 Code splash screen">
-          <img id="boot-shell-logo" src="/apple-touch-icon.png" alt="T3 Code" />
+        <div id="boot-shell-card" aria-label="Appz Studio splash screen">
+          <svg
+            id="boot-shell-logo"
+            viewBox="0 0 64 64"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            role="img"
+            aria-label="Appz Studio"
+          >
+            <rect
+              x="4"
+              y="4"
+              width="56"
+              height="56"
+              rx="14"
+              stroke="currentColor"
+              stroke-opacity="0.16"
+              stroke-width="2"
+            />
+            <path
+              d="M32 14L48 48H40.5L36.8 39.5H27.2L23.5 48H16L32 14ZM32 24.4L29.1 33.5H34.9L32 24.4Z"
+              fill="currentColor"
+            />
+            <circle cx="46" cy="18" r="3.5" fill="var(--boot-accent, #3b82f6)" />
+          </svg>
+          <p id="boot-shell-wordmark">Appz Studio</p>
           <p id="boot-shell-progress" role="status" aria-live="polite"></p>
         </div>
       </div>

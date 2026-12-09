@@ -105,7 +105,7 @@ fn run(args: &[OsString]) -> Result<u8, Box<dyn std::error::Error>> {
     let base = std::path::absolute(
         base.filter(|s| !s.trim().is_empty())
             .map(|s| expand(s.trim()))
-            .unwrap_or_else(|| home().join(".t3")),
+            .unwrap_or_else(|| home().join(".appz")),
     )?;
     let state = base.join("userdata");
     let triage = state.join("triage");

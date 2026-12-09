@@ -25,7 +25,6 @@ pub(crate) use opencode_remote::server_url as open_code_url;
 mod muse;
 mod pi;
 pub(crate) use local_acp::Options as LocalAcpOptions;
-pub(crate) use pi::launch_args as pi_launch_args;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 pub(crate) use codex_turn::Pool as CodexPool;
@@ -79,7 +78,7 @@ pub(crate) struct Turn {
     pub provider: Provider,
     pub executable: PathBuf,
     pub environment: Vec<(String, String)>,
-    pub pi_launch_args: Vec<String>,
+    pub launch_args: Vec<String>,
     pub local_acp: Option<local_acp::Options>,
     pub cwd: PathBuf,
     pub model: Option<String>,
@@ -154,15 +153,19 @@ struct CachedBinary {
 
 static BINARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinary>>> = OnceLock::new();
 
+pub(crate) fn instance_path(environment: &[(String, String)]) -> Option<&str> {
+    environment.iter().rev()
+        .find(|(key, _)| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH")))
+        .map(|(_, path)| path.as_str())
+}
+
 /// Select a launch binary from an instance's PATH when it overrides the host PATH.
 pub(crate) fn binary_on_instance_path(
     provider: Provider,
     name: PathBuf,
     environment: &[(String, String)],
 ) -> Result<PathBuf, String> {
-    let Some((_, path)) = environment.iter().rev().find(|(key, _)| {
-        key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH"))
-    }) else {
+    let Some(path) = instance_path(environment) else {
         return Ok(name);
     };
     if name.is_absolute() || name.components().count() != 1 {
@@ -183,29 +186,18 @@ pub(crate) fn binary_on_instance_path(
         .ok_or_else(|| "Provider executable was not found on the instance PATH".into())
 }
 
-pub(crate) fn check_executable(provider: Provider, name: &Path) -> Result<(), String> {
+pub(crate) fn check_executable(
+    provider: Provider,
+    name: PathBuf,
+    environment: &[(String, String)],
+) -> Result<(), String> {
     if provider == Provider::Pi {
-        return pi::command(name).map(drop);
+        return pi::command(&name, environment).map(drop);
     }
-    binary(name).map(drop)
+    binary(&binary_on_instance_path(provider, name, environment)?).map(drop)
 }
 
 pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
-    let cache = BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(name)
-        .and_then(|entry| {
-            let meta = fs::metadata(&entry.path).ok()?;
-            (meta.is_file()
-                && meta.len() == entry.len
-                && meta.modified().ok() == entry.modified)
-                .then(|| entry.path.clone())
-        })
-    {
-        return Ok(cached);
-    }
     let candidate = if name.is_absolute() {
         name.to_owned()
     } else {
@@ -229,6 +221,21 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     };
     let path = fs::canonicalize(&candidate)
         .map_err(|e| format!("Provider executable {}: {e}", candidate.display()))?;
+    let cache = BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&path)
+        .and_then(|entry| {
+            let meta = fs::metadata(&entry.path).ok()?;
+            (meta.is_file()
+                && meta.len() == entry.len
+                && meta.modified().ok() == entry.modified)
+                .then(|| entry.path.clone())
+        })
+    {
+        return Ok(cached);
+    }
     let mut first = [0; 4];
     let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -247,7 +254,7 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
         return Err("Provider executable must be a native binary".into());
     }
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        name.to_owned(),
+        path.clone(),
         CachedBinary {
             path: path.clone(),
             len: meta.len(),
@@ -255,6 +262,89 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
         },
     );
     Ok(path)
+}
+
+pub(crate) fn launch_args(
+    provider: Provider,
+    config: &Value,
+    environment: &[(String, String)],
+    supervised: bool,
+) -> Result<Vec<String>, String> {
+    let configured = config["launchArgs"].as_str().unwrap_or_default();
+    let override_args = || {
+        environment.iter().rev()
+            .find(|(key, _)| key == "T3CODE_CODEX_LAUNCH_ARGS")
+            .map(|(_, value)| value.clone())
+            .or_else(|| env::var("T3CODE_CODEX_LAUNCH_ARGS").ok())
+            .filter(|value| !value.trim().is_empty())
+    };
+    let override_value = (provider == Provider::Codex).then(override_args).flatten();
+    let input = override_value.as_deref().unwrap_or(configured);
+    if input.contains('\0') {
+        return Err("Invalid provider launch arguments".into());
+    }
+    let args = match provider {
+        Provider::Pi => return pi::launch_args(input, supervised),
+        Provider::Codex => {
+            let mut result = Vec::new();
+            if override_value.is_none()
+                && config["shadowHomePath"].as_str().is_some_and(|path| !path.trim().is_empty())
+                && let Some((_, home)) = environment.iter().rev().find(|(name, _)| name == "CODEX_HOME")
+            {
+                let source = Path::new(home).join(".tmp/bundled-marketplaces/openai-bundled");
+                result.extend(["-c".into(), format!(
+                    "marketplaces.openai-bundled.source={}", json!(source)
+                )]);
+            }
+            let mut args = pi::tokenize_args(input).into_iter();
+            while let Some(arg) = args.next() {
+                let inline = arg.split_once('=')
+                    .or_else(|| ["-c", "-p"].into_iter().find_map(|flag| {
+                        arg.strip_prefix(flag).filter(|value| !value.is_empty())
+                            .map(|value| (flag, value))
+                    }));
+                let flag = inline.map_or(arg.as_str(), |(flag, _)| flag);
+                match flag {
+                    "--strict-config" | "--oss" if inline.is_none() => result.push(arg),
+                    "-c" | "--config" | "--enable" | "--disable" | "-p" | "--profile" | "--local-provider" => {
+                        let value = match inline {
+                            Some((_, value)) => value.to_owned(),
+                            None => args.next().filter(|value| !value.starts_with('-'))
+                                .ok_or("Codex launch option requires a value")?,
+                        };
+                        result.extend([flag.to_owned(), value]);
+                    }
+                    _ => return Err("Unsupported Codex launch argument".into()),
+                }
+            }
+            result
+        }
+        Provider::Claude => {
+            let args = pi::tokenize_args(input);
+            let mut has_flag = false;
+            for arg in &args {
+                if arg.starts_with('-') {
+                    let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+                    if !flag.starts_with("--") || matches!(flag,
+                        "--" | "--print" | "--input-format" | "--output-format" | "--verbose"
+                        | "--permission-mode" | "--dangerously-skip-permissions"
+                        | "--allow-dangerously-skip-permissions" | "--permission-prompt-tool"
+                        | "--resume" | "--continue" | "--session-id" | "--fork-session"
+                        | "--resume-session-at" | "--model" | "--effort" | "--mcp-config"
+                        | "--allowedTools" | "--allowed-tools" | "--no-session-persistence"
+                    ) {
+                        return Err("Claude launch arguments cannot change T3's session or permission settings".into());
+                    }
+                    has_flag = true;
+                } else if !has_flag {
+                    return Err("Claude launch arguments must start with an option".into());
+                }
+            }
+            args
+        }
+        _ => Vec::new(),
+    };
+    Ok(args)
 }
 
 pub(crate) fn valid_model(model: &str) -> bool {
@@ -324,7 +414,11 @@ impl Turn {
             return Err("Invalid provider model".into());
         }
         if app_server {
-            cmd.args(["app-server", "-c", "thread_unload_delay_secs=0"]);
+            cmd.arg("app-server");
+            if !self.launch_args.iter().any(|arg| arg == "--strict-config") {
+                cmd.args(["-c", "thread_unload_delay_secs=0"]);
+            }
+            cmd.args(&self.launch_args);
             return Ok((cmd, None));
         }
         let mut mcp_servers = self.mcp_servers()?;
@@ -340,7 +434,8 @@ impl Turn {
                     "full-access" => "danger-full-access",
                     _ => return Err("Unknown runtime mode".into()),
                 };
-                cmd.args(["exec", "--sandbox", sandbox, "-c", "approval_policy=\"never\""]);
+                cmd.arg("exec").args(&self.launch_args)
+                    .args(["--sandbox", sandbox, "-c", "approval_policy=\"never\""]);
                 if let Some(id) = &self.resume {
                     cmd.args(["resume", id]);
                 }
@@ -400,6 +495,7 @@ impl Turn {
                     "--permission-mode",
                     mode,
                 ]);
+                cmd.args(&self.launch_args);
                 if let Some(id) = &self.resume {
                     cmd.args(["--resume", id]);
                     if self.fork_session {
@@ -865,10 +961,46 @@ fn run_turn(
 
 #[cfg(test)]
 #[path = "../tests/fixtures/compiler.rs"]
-mod compiler;
+pub(crate) mod compiler;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn executable_cache_distinguishes_two_instance_paths() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let command_name = format!("fixture{}", std::env::consts::EXE_SUFFIX);
+        for directory in [first.path(), second.path(), first.path()] {
+            let path = directory.join(&command_name);
+            if !path.exists() {
+                compiler::copy_fixture("provider", &path);
+            }
+            let path_override = env::join_paths([directory]).unwrap().into_string().unwrap();
+            let command = binary_on_instance_path(
+                Provider::Codex, command_name.clone().into(), &[("PATH".into(), path_override)],
+            ).unwrap();
+            assert_eq!(binary(&command).unwrap(), path.canonicalize().unwrap());
+        }
+    }
+
+    #[test]
+    fn provider_launch_arguments_keep_quoting_and_protect_the_session() {
+        let codex = launch_args(Provider::Codex, &json!({
+            "launchArgs": r#"-c 'model_provider="local"' --enable fixture"#,
+        }), &[("T3CODE_CODEX_LAUNCH_ARGS".into(), "".into())], true).unwrap();
+        assert_eq!(codex, ["-c", r#"model_provider="local""#, "--enable", "fixture"]);
+        let claude = launch_args(Provider::Claude, &json!({
+            "launchArgs": r#"--add-dir "fixture directory" --chrome"#,
+        }), &[], true).unwrap();
+        assert_eq!(claude, ["--add-dir", "fixture directory", "--chrome"]);
+        for (provider, args) in [
+            (Provider::Codex, "--listen ws://127.0.0.1:1234"),
+            (Provider::Claude, "--permission-mode=bypassPermissions"),
+        ] {
+            assert!(launch_args(provider, &json!({"launchArgs":args}), &[], true).is_err());
+        }
+    }
 
     #[test]
     #[ignore = "requires the provider fixture executable and Node"]
@@ -903,7 +1035,7 @@ mod tests {
                     ("T3_PARITY_PROVIDER".into(), provider.driver().into()),
                     ("T3_PARITY_SCRIPT".into(), fixture.into()),
                 ],
-                pi_launch_args: if provider == Provider::Pi {
+                launch_args: if provider == Provider::Pi {
                     pi::launch_args(r#"--skill="fixture skill" --offline"#, mode != "full-access").unwrap()
                 } else { Vec::new() },
                 local_acp: Some(options),
@@ -993,7 +1125,7 @@ mod tests {
         compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
             environment: Vec::new(),
-            pi_launch_args: Vec::new(),
+            launch_args: Vec::new(),
             local_acp: None,
             provider: Provider::Kiro,
             executable: exe,
@@ -1084,7 +1216,7 @@ mod tests {
         compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
             environment: Vec::new(),
-            pi_launch_args: Vec::new(),
+            launch_args: Vec::new(),
             local_acp: None,
             provider: Provider::Fx,
             executable: exe,
@@ -1203,7 +1335,7 @@ mod tests {
         fs::write(dir.path().join("workspace"), "test").unwrap();
         let mut turn = Turn {
             environment: Vec::new(),
-            pi_launch_args: Vec::new(),
+            launch_args: Vec::new(),
             local_acp: None,
             provider: Provider::Codex,
             executable: exe,
@@ -1228,6 +1360,15 @@ mod tests {
         ] {
             turn.provider = provider;
             turn.resume = None;
+            let option = match provider {
+                Provider::Codex => "--enable fixture",
+                Provider::Claude => "--add-dir 'fixture directory'",
+                _ => unreachable!(),
+            };
+            turn.launch_args = launch_args(provider, &json!({"launchArgs":option}),
+                &[("T3CODE_CODEX_LAUNCH_ARGS".into(), "".into())], true).unwrap();
+            let command = turn.command(false).unwrap().0;
+            assert!(command.get_args().any(|arg| arg == turn.launch_args[0].as_str()));
             let mut prompts = vec!["fixture first", "fixture continuation"];
             if provider == Provider::Codex {
                 prompts.push("fixture large Codex output");
@@ -1254,6 +1395,7 @@ mod tests {
             }
         }
         turn.provider = Provider::Codex;
+        turn.launch_args.clear();
         turn.resume = None;
         for (prompt, error) in [
             ("fixture unfinished", "before completing"),
@@ -1288,12 +1430,12 @@ mod tests {
         let session = "12345678-1234-4abc-8123-123456789abc";
         fs::write(&fixture_mode, "large").unwrap();
         assert_eq!(
-            fork_codex(&turn.executable, &turn.cwd, &turn.environment, session, None, || true).unwrap(),
+            fork_codex(&turn.executable, &turn.cwd, &turn.environment, &turn.launch_args, session, None, || true).unwrap(),
             "12345678-1234-4abc-8123-123456789abd"
         );
         fs::write(&fixture_mode, "malformed").unwrap();
         assert_eq!(
-            fork_codex(&turn.executable, &turn.cwd, &turn.environment, session, None, || true).unwrap_err(),
+            fork_codex(&turn.executable, &turn.cwd, &turn.environment, &turn.launch_args, session, None, || true).unwrap_err(),
             "Codex App Server protocol operation 'decode-wire-message' failed."
         );
         fs::remove_file(fixture_mode).unwrap();

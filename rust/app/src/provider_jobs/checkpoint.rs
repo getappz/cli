@@ -457,8 +457,11 @@ fn rewind_conversation(
                 let environment = crate::serve::provider_configuration::environment(
                     dir, &instance, &config["providerInstances"][&instance],
                 )?;
+                let launch_args = provider_run::launch_args(
+                    provider, &config["providerInstances"][&instance]["config"], &environment, true,
+                )?;
                 drop(settings_lock);
-                provider_run::rewind_codex(&executable, workspace, &environment, &session, &cursor)?;
+                provider_run::rewind_codex(&executable, workspace, &environment, &launch_args, &session, &cursor)?;
                 return Ok(true);
             }
             // Node replaces an ACP session on rollback (`startReplacementAcpRuntime`): the next

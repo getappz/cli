@@ -125,7 +125,8 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
     }
     let supported = |key: &str, value: &Value| match key {
         "enabled" | "binaryPath" | "customModels" => true,
-        "launchArgs" => provider == Provider::Pi && value.is_string(),
+        "launchArgs" | "shadowHomePath" | "setupMode" | "autoCompactWindow" | "idleCompaction" =>
+            crate::serve::provider_configuration::public_option(kind, key, value),
         "authMethod" | "gcpProject" | "gcpLocation" => provider == Provider::Antigravity,
         "apiKey" => provider == Provider::Antigravity && (value.is_string() || value.is_object()),
         "source" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("local" | "registry")),
@@ -458,12 +459,15 @@ pub(crate) fn project_submission(
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
-    let (provider, executable) = driver(&settings(dir)?, instance)?;
+    let settings = settings(dir)?;
+    let (provider, executable) = driver(&settings, instance)?;
     if matches!(provider, Provider::LocalAcp | Provider::OpenCode) && executable.as_os_str().is_empty() {
         // Registry and external OpenCode connections are resolved outside the project transaction.
         return Ok(());
     }
-    provider_run::check_executable(provider, &executable)?;
+    crate::serve::provider_configuration::check_executable(
+        dir, instance, &settings["providerInstances"][instance], provider, executable,
+    )?;
     Ok(())
 }
 
@@ -997,10 +1001,12 @@ fn quota_fallback(
     }
     let fallback_provider = driver(settings, fallback_id)
         .ok()
-        .filter(|(_, executable)| {
+        .filter(|(provider, executable)| {
             valid_launch_model(fallback)
                 && model_options(fallback).is_ok()
-                && provider_run::binary(executable).is_ok()
+                && crate::serve::provider_configuration::check_executable(
+                    dir, fallback_id, &settings["providerInstances"][fallback_id], *provider, executable.clone(),
+                ).is_ok()
         })
         .map(|(provider, _)| provider)
         .ok_or_else(|| format!("{error}. Configured fallback {fallback_id} is unavailable."))?;

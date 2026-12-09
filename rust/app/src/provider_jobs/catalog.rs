@@ -56,7 +56,7 @@ fn listed<'a>(dir: &Path, settings: &'a Value) -> Vec<(&'a str, Provider, PathBu
         .filter_map(|instance| {
             let (provider, executable) = resolve(settings, instance, true).ok()?;
             let item = &settings["providerInstances"][instance];
-            if provider == Provider::Antigravity {
+            if provider == Provider::Antigravity && !item["config"]["apiKey"].is_object() {
                 crate::serve::provider_configuration::antigravity_config(
                     dir, instance, item["config"].clone(),
                 ).ok()?;
@@ -381,7 +381,9 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
                 let remote = provider == Provider::OpenCode
                     && item["config"]["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some();
                 let installed = remote || (!executable.as_os_str().is_empty()
-                    && provider_run::check_executable(provider, &executable).is_ok());
+                    && crate::serve::provider_configuration::check_executable(
+                        dir, instance, item, provider, executable.clone(),
+                    ).is_ok());
                 json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
                     "status":if !enabled {"disabled"} else if installed {"ready"}
                         else if registry_agent && executable.as_os_str().is_empty() {"warning"}

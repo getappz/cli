@@ -34,7 +34,7 @@ pub(super) fn command(
         }
         Err(_) => Err("Could not open the cached ACP Registry index".into()),
     }?;
-    resolve(base, config, &index, &turn.executable, active)
+    resolve(base, config, &index, &turn.executable, &turn.environment, active)
 }
 
 fn read_index(reader: impl Read) -> Result<Value, String> {
@@ -54,6 +54,7 @@ fn resolve(
     config: &Value,
     index: &Value,
     override_path: &Path,
+    environment: &[(String, String)],
     active: &impl Fn() -> bool,
 ) -> Result<Command, String> {
     let id = config["agentId"]
@@ -144,7 +145,7 @@ fn resolve(
                         }
                 })
                 .ok_or("ACP Registry requires an exact package version")?;
-            let Ok(mut runner) = package_runner(kind) else {
+            let Ok(mut runner) = package_runner(kind, environment) else {
                 continue;
             };
             if kind == "npx" {
@@ -175,10 +176,16 @@ fn resolve(
     Err("No installed ACP Registry binary or compatible package runner was found".into())
 }
 
-fn package_runner(kind: &str) -> Result<Command, String> {
+fn package_runner(kind: &str, environment: &[(String, String)]) -> Result<Command, String> {
+    let binary = |name: &str| {
+        let path = provider_run::binary_on_instance_path(
+            provider_run::Provider::LocalAcp, name.into(), environment,
+        )?;
+        provider_run::binary(&path)
+    };
     if cfg!(windows) && kind == "npx" {
         // The Node distribution ships a cmd shim. Invoke its JS entry point directly.
-        let node = provider_run::binary(Path::new("node"))?;
+        let node = binary("node")?;
         let entry = node
             .with_file_name("node_modules")
             .join("npm/bin/npx-cli.js");
@@ -189,7 +196,7 @@ fn package_runner(kind: &str) -> Result<Command, String> {
         command.arg(entry);
         return Ok(command);
     }
-    provider_run::binary(Path::new(kind)).map(Command::new)
+    binary(kind).map(Command::new)
 }
 
 #[cfg(test)]
@@ -208,7 +215,7 @@ mod tests {
             let index = json!({"agents":[{"id":"fixture","version":"1.2.3",
                 "distribution":{"npx":{"package":package}}}]});
             let error =
-                resolve(Path::new("."), &config, &index, Path::new(""), &|| true).unwrap_err();
+                resolve(Path::new("."), &config, &index, Path::new(""), &[], &|| true).unwrap_err();
             assert_eq!(error, "ACP Registry requires an exact package version");
         }
     }

@@ -350,6 +350,10 @@ fn from_external(candidates: &[PathBuf], versions: &Path) -> Option<Executable> 
 /// `resolveCommandPath` for a path, or for each PATH entry (`commandCandidates`): Windows tries
 /// the PATHEXT extensions of a name without one.
 pub(crate) fn command_candidates(command: &str) -> Vec<PathBuf> {
+    command_candidates_on_path(command, None)
+}
+
+fn command_candidates_on_path(command: &str, path: Option<&str>) -> Vec<PathBuf> {
     let with_extensions = |path: PathBuf| -> Vec<PathBuf> {
         if !cfg!(windows) || path.extension().is_some() {
             return vec![path];
@@ -369,8 +373,10 @@ pub(crate) fn command_candidates(command: &str) -> Vec<PathBuf> {
             .into_iter()
             .collect();
     }
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|entry| !entry.as_os_str().is_empty())
+    let search_path = path.map(std::ffi::OsString::from)
+        .or_else(|| env::var_os("PATH")).unwrap_or_default();
+    env::split_paths(&search_path)
+        .filter(|entry| !entry.as_os_str().is_empty() && (path.is_none() || entry.is_absolute()))
         .filter_map(|entry| first_file(entry.join(command)))
         .filter_map(|path| std::path::absolute(path).ok())
         .collect()
@@ -390,7 +396,10 @@ fn expand_home(path: &str) -> String {
 
 /// `AntigravityInstallation.resolve`: the custom executable, else the managed install, else `agy`
 /// on PATH. `base` is the T3 home (the state folder's parent).
-pub(crate) fn resolve_executable(base: &Path, binary_path: &str) -> Result<Executable, String> {
+pub(crate) fn resolve_executable(
+    base: &Path, binary_path: &str, environment: &[(String, String)],
+) -> Result<Executable, String> {
+    let path = crate::provider_run::instance_path(environment);
     let (platform, arch) = target();
     let managed = base
         .join("tools")
@@ -399,7 +408,7 @@ pub(crate) fn resolve_executable(base: &Path, binary_path: &str) -> Result<Execu
     let versions = managed.join("versions");
     let override_path = expand_home(binary_path.trim());
     if !override_path.is_empty() {
-        return from_external(&command_candidates(&override_path), &versions).ok_or_else(|| {
+        return from_external(&command_candidates_on_path(&override_path, path), &versions).ok_or_else(|| {
             "The custom Antigravity executable is missing or not executable, or it is not the agy CLI."
                 .into()
         });
@@ -420,7 +429,7 @@ pub(crate) fn resolve_executable(base: &Path, binary_path: &str) -> Result<Execu
         }
         return Ok(installed);
     }
-    if let Some(found) = from_external(&command_candidates("agy"), &versions) {
+    if let Some(found) = from_external(&command_candidates_on_path("agy", path), &versions) {
         return Ok(found);
     }
     let supported =
@@ -1048,13 +1057,13 @@ impl Status {
     }
 
     /// The driver's `probe` with `checkAntigravityProvider`'s reading of it.
-    pub(crate) fn probe(dir: &Path, config: &Value) -> Self {
+    pub(crate) fn probe(dir: &Path, config: &Value, environment: &[(String, String)]) -> Self {
         let auth = Auth::of(config);
         let result = match auth.config_issue() {
             Some(issue) => Err((issue.to_owned(), false)),
             None => {
                 let base = dir.parent().unwrap_or(dir);
-                resolve_executable(base, config["binaryPath"].as_str().unwrap_or(""))
+                resolve_executable(base, config["binaryPath"].as_str().unwrap_or(""), environment)
                     .and_then(|executable| match &executable.version {
                         Some(version) => match runtime_refusal(version, &executable) {
                             Some(refusal) => Err(refusal),
@@ -1298,13 +1307,18 @@ mod tests {
         };
         let agy = named(if cfg!(windows) { "agy.exe" } else { "agy" });
         let other = named(if cfg!(windows) { "other.exe" } else { "other" });
-        let found = resolve_executable(dir.path(), &agy.display().to_string()).unwrap();
+        let found = resolve_executable(dir.path(), &agy.display().to_string(), &[]).unwrap();
         assert_eq!(
             (found.path, found.version, found.managed),
-            (agy, None, false)
+            (agy.clone(), None, false)
         );
+        let path = env::join_paths([dir.path()]).unwrap().into_string().unwrap();
+        for binary in ["", "agy"] {
+            let found = resolve_executable(dir.path(), binary, &[("PATH".into(), path.clone())]).unwrap();
+            assert_eq!(found.path, agy);
+        }
         assert!(
-            resolve_executable(dir.path(), &other.display().to_string())
+            resolve_executable(dir.path(), &other.display().to_string(), &[])
                 .unwrap_err()
                 .starts_with("The custom Antigravity executable is missing")
         );
@@ -1341,7 +1355,7 @@ mod tests {
             json!({"releaseId":release}).to_string(),
         )
         .unwrap();
-        let found = resolve_executable(base.path(), "").unwrap();
+        let found = resolve_executable(base.path(), "", &[]).unwrap();
         assert_eq!(
             (found.version.as_deref(), found.managed),
             (Some("1.5.22"), true)
@@ -1349,7 +1363,7 @@ mod tests {
         // A release this T3 Code no longer runs is withdrawn.
         std::fs::write(directory.join(".install-complete.json"), record("1.4.5")).unwrap();
         assert_eq!(
-            resolve_executable(base.path(), "").unwrap_err(),
+            resolve_executable(base.path(), "", &[]).unwrap_err(),
             "Antigravity 1.4.5 no longer works with this T3 Code release. Update it in Antigravity setup."
         );
     }
@@ -1439,7 +1453,7 @@ mod tests {
         );
         assert_eq!(fields(&Status::pending(), false)["status"], "disabled");
         // A missing custom executable is an error, and not installed (`isMissingInstallation`).
-        let missing = fields(&Status::probe(&dir, &config), true);
+        let missing = fields(&Status::probe(&dir, &config, &[]), true);
         assert_eq!(
             (missing["status"].clone(), missing["installed"].clone()),
             (json!("error"), json!(false))

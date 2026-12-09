@@ -135,7 +135,7 @@ fn parse_idle_compaction_mode(value: &Value) -> Option<&str> {
     value.as_str().filter(|mode| matches!(*mode, "off" | "beforeCacheExpires" | "onReturn"))
 }
 
-fn idle_compaction_mode(saved: &Value) -> &str {
+pub(crate) fn idle_compaction_mode(saved: &Value) -> &str {
     for key in ["idleCompaction", "compactIdleThreads"] {
         if let Some(mode) = parse_idle_compaction_mode(&saved[key]) {
             return mode;
@@ -1300,6 +1300,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn existing_provider_options_round_trip_and_use_the_instance_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join(if cfg!(windows) { "parity-fixture.exe" } else { "parity-fixture" });
+        fs::copy(std::env::current_exe().unwrap(), binary).unwrap();
+        let codex = json!({"setupMode":"managed","shadowHomePath":"~/shadow",
+            "launchArgs":"--enable fixture","binaryPath":"parity-fixture"});
+        let claude = json!({"launchArgs":"--chrome","autoCompactWindow":"300000",
+            "idleCompaction":"beforeCacheExpires","binaryPath":"parity-fixture"});
+        let payload = json!({"patch":{"providerInstances":{
+            "codex-fixture":{"driver":"codex","config":codex,
+                "environment":[{"name":"PATH","value":dir.path()}]},
+            "claude-fixture":{"driver":"claudeAgent","config":claude,
+                "environment":[{"name":"PATH","value":dir.path()}]},
+        }}});
+        // Exercise settings originally written by Node as well as a Rust save.
+        fs::write(dir.path().join("settings.json"), payload["patch"].to_string()).unwrap();
+        let projected = client_settings(&effective_saved_settings(dir.path()));
+        assert_eq!(projected["providerInstances"]["codex-fixture"]["config"], codex);
+        assert_eq!(projected["providerInstances"]["claude-fixture"]["config"], claude);
+        let saved = save_settings(dir.path(), &payload, || true).unwrap();
+        assert_eq!(saved["providerInstances"], projected["providerInstances"]);
+        crate::provider_jobs::validate_project_provider(dir.path(), "claude-fixture").unwrap();
+    }
+
+    #[test]
+    fn provider_secret_references_materialize_from_settings_without_storing_values() {
+        const RUN: &str = "T3_TEST_PROVIDER_SECRET_STATE";
+        let Some(state) = std::env::var_os(RUN) else {
+            let dir = tempfile::tempdir().unwrap();
+            let vault = dir.path().join(format!("vault{}", std::env::consts::EXE_SUFFIX));
+            crate::provider_run::compiler::copy_fixture("provider", &vault);
+            let script = dir.path().join("read-secret.cjs");
+            fs::write(&script, r#"
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+assert.deepEqual(JSON.parse(fs.readFileSync(0)), {action: "read", names: ["fixture"]});
+process.stdout.write(JSON.stringify({values: ["fixture resolved value"]}));
+"#).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::rpc_config::tests::provider_secret_references_materialize_from_settings_without_storing_values"])
+                .env(RUN, dir.path())
+                .env("T3CODE_VAULT_PATH", vault)
+                .env("T3_PARITY_SCRIPT", script)
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        };
+        let dir = Path::new(&state);
+        let reference = json!({"provider":"T3CodeBuiltInVault","reference":"vault://fixture"});
+        let payload = json!({"patch":{"providerInstances":{
+            "open":{"driver":"opencode","config":{"serverUrl":"https://example.test","serverPassword":reference},
+                "environment":[{"name":"FIXTURE","secret":reference}]},
+            "ag":{"driver":"antigravity","enabled":true,
+                "config":{"authMethod":"gemini-api-key","apiKey":reference}},
+        }}});
+        let projected = save_settings(dir, &payload, || true).unwrap();
+        assert_eq!(projected["providerInstances"]["open"]["config"]["serverPassword"], reference);
+        assert_eq!(projected["providerInstances"]["ag"]["config"]["apiKey"], reference);
+        let saved = effective_saved_settings(dir);
+        let open = &saved["providerInstances"]["open"];
+        assert_eq!(provider_configuration::environment(dir, "open", open).unwrap(),
+            [("FIXTURE".into(), "fixture resolved value".into())]);
+        for (id, driver, key) in [("open", "opencode", "serverPassword"), ("ag", "antigravity", "apiKey")] {
+            let config = saved["providerInstances"][id]["config"].clone();
+            let actual = provider_configuration::launch_config(dir, id, driver, config).unwrap();
+            assert_eq!(actual[key], "fixture resolved value");
+        }
+        assert!(!fs::read_to_string(dir.join("settings.json")).unwrap().contains("fixture resolved value"));
+        assert!(!projected.to_string().contains("fixture resolved value"));
+        assert!(crate::provider_jobs::instances(dir).iter().any(|item| item.id == "ag"));
     }
 
     #[test]

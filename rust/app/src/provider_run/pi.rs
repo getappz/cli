@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn command(executable: &Path) -> Result<Command, String> {
+pub(super) fn command(executable: &Path, environment: &[(String, String)]) -> Result<Command, String> {
+    let executable = super::binary_on_instance_path(super::Provider::Pi, executable.into(), environment)?;
+    let executable = executable.as_path();
     let resolved = super::binary(executable).map(Command::new);
     #[cfg(windows)]
     if resolved.is_err() {
@@ -38,7 +40,8 @@ pub(super) fn command(executable: &Path) -> Result<Command, String> {
                 .map(|scope| modules.join(scope).join("pi-coding-agent/dist/cli.js"))
                 .find(|file| file.is_file())
                 .ok_or("Could not find the Pi npm launcher")?;
-            let mut command = Command::new(super::binary(Path::new("node"))?);
+            let node = super::binary_on_instance_path(super::Provider::Pi, "node".into(), environment)?;
+            let mut command = Command::new(super::binary(&node)?);
             command.arg(entry);
             return Ok(command);
         }
@@ -61,11 +64,11 @@ pub(super) fn run(
     {
         return Err("Invalid provider prompt".into());
     }
-    let mut command = command(&turn.executable)?;
+    let mut command = command(&turn.executable, &turn.environment)?;
     command
         .current_dir(&turn.cwd)
         .args(["--mode", "rpc"])
-        .args(&turn.pi_launch_args);
+        .args(&turn.launch_args);
     let extension = supervised
         .then(tempfile::tempdir)
         .transpose()
@@ -318,7 +321,7 @@ const RESERVED_FLAGS: &[&str] = &[
     "-v",
 ];
 
-fn tokenize_args(input: &str) -> Vec<String> {
+pub(super) fn tokenize_args(input: &str) -> Vec<String> {
     let input = input.trim_start();
     let trimmed = input.trim_end();
     let input = if trimmed.ends_with('\\') {

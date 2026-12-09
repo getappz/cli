@@ -438,7 +438,7 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| "node".into()),
             environment: vec![("PARITY_TOKEN".into(), "fixture-token".into())],
-            pi_launch_args: Vec::new(),
+            launch_args: Vec::new(),
             local_acp: Some(
                 Options::new(
                     &json!({"commandArgs":[fixture,"literal argument"],"authMethodId":" preferred "}),

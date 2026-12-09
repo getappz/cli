@@ -1,4 +1,5 @@
 use super::limit_sources::SecretChanges;
+mod codex_shadow_home;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,7 @@ pub(crate) fn lock_settings() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+const MANAGED_CODEX_UNAVAILABLE: &str = "Managed Codex requires the Node token broker";
 const MASK: &str = "••••••";
 const API_KEY: &str = "apiKey";
 const SERVER_PASSWORD: &str = "serverPassword";
@@ -187,10 +189,21 @@ fn stored_env(row: &Value) -> bool {
     row["sensitive"] == true && row["valueRedacted"] == true && row.get("secret").is_none()
 }
 
-fn public_option(driver: &str, key: &str, value: &Value) -> bool {
+pub(crate) fn public_option(driver: &str, key: &str, value: &Value) -> bool {
     match key {
         "enabled" => value.is_boolean(),
-        "launchArgs" => driver == "pi" && literal(value).is_some(),
+        "launchArgs" => matches!(driver, "codex" | "claudeAgent" | "pi")
+            && literal(value).is_some(),
+        "shadowHomePath" => driver == "codex" && literal(value).is_some(),
+        "setupMode" => driver == "codex" && matches!(value.as_str(), Some("managed" | "existing")),
+        "autoCompactWindow" => driver == "claudeAgent" && value.as_str().is_some_and(|text| {
+            let text = text.trim();
+            text.is_empty() || text == "1000000" || (text.len() == 6
+                && !text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit()))
+        }),
+        "idleCompaction" => driver == "claudeAgent" && matches!(
+            value.as_str(), Some("default" | "onReturn" | "beforeCacheExpires" | "off"),
+        ),
         "binaryPath" => literal(value).is_some(),
         "customModels" => value.as_array().is_some_and(|items| {
             items.iter().all(|item| {
@@ -393,17 +406,7 @@ pub(crate) fn environment(
     let config = &instance["config"];
     for row in rows(&instance["environment"]) {
         let name = name(&row["name"]).ok_or("Invalid provider environment variable")?;
-        let value = if let Some(secret) = row.get("secret") {
-            super::provider_secret_reference::read(dir, secret)
-                .ok_or("Provider environment secret reference is unavailable")?
-        } else if stored_env(row) {
-            read(dir, &env_slot(id, name)).ok_or("Provider environment secret is unavailable")?
-        } else {
-            literal(&row["value"]).unwrap_or_default().to_owned()
-        };
-        if value.contains('\0') {
-            return Err("Invalid provider environment value".into());
-        }
+        let value = environment_value(dir, id, row, name)?;
         let key = if cfg!(windows) {
             name.to_ascii_uppercase()
         } else {
@@ -425,7 +428,86 @@ pub(crate) fn environment(
             environment.push((key.to_owned(), expand_home(key, home)));
         }
     }
+    match instance["driver"].as_str().unwrap_or(id) {
+        "codex" => {
+            if config["setupMode"] == "managed" {
+                return Err(MANAGED_CODEX_UNAVAILABLE.into());
+            }
+            if let Some(shadow) = config["shadowHomePath"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let shared = environment.iter().rev().find(|(name, _)| name == "CODEX_HOME")
+                    .map(|(_, value)| value.clone())
+                    .or_else(|| std::env::var("CODEX_HOME").ok())
+                    .filter(|home| !home.trim().is_empty())
+                    .unwrap_or_else(|| "~/.codex".into());
+                let shadow = codex_shadow_home::materialize(&expand_home_path(&shared), &expand_home_path(shadow))?;
+                environment.retain(|(name, _)| name != "CODEX_HOME");
+                environment.push(("CODEX_HOME".into(), shadow));
+            }
+        }
+        "claudeAgent" => {
+            if let Some(window) = config["autoCompactWindow"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !public_option("claudeAgent", "autoCompactWindow", &config["autoCompactWindow"]) {
+                    return Err("Invalid Claude auto-compaction window".into());
+                }
+                let key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+                environment.retain(|(name, _)| name != key);
+                environment.push((key.into(), window.into()));
+            }
+        }
+        _ => {}
+    }
     Ok(environment)
+}
+
+fn environment_value(dir: &Path, id: &str, row: &Value, name: &str) -> Result<String, String> {
+    let value = if let Some(secret) = row.get("secret") {
+        super::provider_secret_reference::read(dir, secret)
+            .ok_or("Provider environment secret reference is unavailable")?
+    } else if stored_env(row) {
+        read(dir, &env_slot(id, name)).ok_or("Provider environment secret is unavailable")?
+    } else {
+        literal(&row["value"]).unwrap_or_default().to_owned()
+    };
+    if value.contains('\0') {
+        return Err("Invalid provider environment value".into());
+    }
+    Ok(value)
+}
+
+pub(crate) fn path_environment(
+    dir: &Path,
+    id: &str,
+    instance: &Value,
+) -> Result<Option<(String, String)>, String> {
+    rows(&instance["environment"]).filter_map(|row| {
+        let name = name(&row["name"])?;
+        (name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH")))
+            .then_some((row, name))
+    }).last()
+        .map(|(row, name)| environment_value(dir, id, row, name).map(|value| ("PATH".into(), value)))
+        .transpose()
+}
+
+pub(crate) fn check_executable(
+    dir: &Path,
+    id: &str,
+    instance: &Value,
+    provider: crate::provider_run::Provider,
+    executable: PathBuf,
+) -> Result<(), String> {
+    let environment = path_environment(dir, id, instance)?;
+    match provider {
+        crate::provider_run::Provider::Antigravity => {
+            let base = dir.parent().unwrap_or(dir);
+            crate::provider_status::antigravity_executable(
+                base, &executable.to_string_lossy(), environment.as_slice(),
+            ).map(drop)
+        }
+        crate::provider_run::Provider::Codex if instance["config"]["setupMode"] == "managed" => {
+            Err(MANAGED_CODEX_UNAVAILABLE.into())
+        }
+        _ => crate::provider_run::check_executable(provider, executable, environment.as_slice()),
+    }
 }
 
 fn expand_home(name: &str, value: &str) -> String {

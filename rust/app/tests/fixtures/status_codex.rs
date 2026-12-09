@@ -32,6 +32,10 @@ fn main() {
         }
         return;
     }
+    std::fs::write(
+        std::env::current_exe().unwrap().with_extension("arguments"),
+        std::env::args().skip(1).collect::<Vec<_>>().join("\n"),
+    ).unwrap();
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         let Some((_, rest)) = line.split_once("\"id\"") else {
             continue;

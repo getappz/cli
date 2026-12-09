@@ -99,7 +99,7 @@ pub(super) fn run(
     }
     let base = launch.dir.parent().unwrap_or(&launch.dir);
     let executable =
-        antigravity_executable(base, launch.config["binaryPath"].as_str().unwrap_or(""))?;
+        antigravity_executable(base, launch.config["binaryPath"].as_str().unwrap_or(""), &turn.environment)?;
     if let Some(refusal) = executable
         .version
         .as_deref()
@@ -1080,7 +1080,7 @@ mod tests {
         let config = json!({"binaryPath":agy});
         let mut turn = Turn {
             environment: Vec::new(),
-            pi_launch_args: Vec::new(),
+            launch_args: Vec::new(),
             local_acp: None,
             provider: Provider::Antigravity,
             executable: agy.clone(),
@@ -1157,7 +1157,7 @@ mod tests {
         // agy's own Auto already reviewed what it asks: the user decides, so it is refused.
         assert!(first.contains(r#""optionId":"no""#), "{first}");
         // The session signed the account in and listed its models and commands.
-        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
+        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config, &[])
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(
             (fields["status"].clone(), fields["version"].clone()),
@@ -1206,7 +1206,7 @@ mod tests {
         // A sign-in link ends the turn and signs the account out.
         std::fs::write(dir.path().join("agy-signed-out"), "").unwrap();
         assert_eq!(run_exec(&turn, || true, |_| Ok(())).err().unwrap(), SIGN_IN_REQUIRED);
-        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
+        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config, &[])
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(
             (fields["status"].clone(), fields["models"].clone()),

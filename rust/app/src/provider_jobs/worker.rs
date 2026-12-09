@@ -394,7 +394,11 @@ fn execute(
         let (provider, executable) = driver(&cfg, instance)?;
         let item = &cfg["providerInstances"][instance];
         let environment = provider_configuration::environment(dir, instance, item)?;
-        let executable = provider_run::binary_on_instance_path(provider, executable, &environment)?;
+        let executable = if provider == Provider::Antigravity {
+            executable
+        } else {
+            provider_run::binary_on_instance_path(provider, executable, &environment)?
+        };
         let antigravity = (provider == Provider::Antigravity)
             .then(|| provider_configuration::launch_config(dir, instance, "antigravity", item["config"].clone()))
             .transpose()?;
@@ -444,7 +448,11 @@ fn execute(
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(100_000);
+    let idle_compaction = cfg["providerInstances"][instance]["config"]["idleCompaction"]
+        .as_str().filter(|mode| *mode != "default")
+        .unwrap_or_else(|| crate::serve::idle_compaction_mode(&cfg));
     let automatic = !compact
+        && (provider != Provider::Claude || idle_compaction != "off")
         && !prompt.trim_start().starts_with('/')
         && threshold > 0
         && db.query_row(
@@ -488,14 +496,10 @@ fn execute(
         provider,
         executable,
         local_acp,
-        pi_launch_args: if provider == Provider::Pi {
-            crate::provider_run::pi_launch_args(
-                cfg["providerInstances"][instance]["config"]["launchArgs"].as_str().unwrap_or(""),
-                compact || mode != "full-access",
-            )?
-        } else {
-            Vec::new()
-        },
+        launch_args: provider_run::launch_args(
+            provider, &cfg["providerInstances"][instance]["config"], &environment,
+            compact || mode != "full-access",
+        )?,
         environment,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),
@@ -553,6 +557,7 @@ fn execute(
                     &turn.executable,
                     &turn.cwd,
                     &turn.environment,
+                    &turn.launch_args,
                     &source.session,
                     source.cursor.as_deref(),
                     active,

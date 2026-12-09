@@ -435,14 +435,14 @@ fn chatgpt_models(
 /// Starts `codex app-server` as `binary`, with Node's identity and environment, and asks it who
 /// is signed in, then for its config, usage plan, skills and models. A timed-out optional request
 /// only costs the data it carried; a skills or models request Codex refuses fails the probe.
-fn ask(binary: &Path, environment: &[(String, String)]) -> Result<Probe, Failure> {
+fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String]) -> Result<Probe, Failure> {
     let mut command = Command::new(provider_run::binary(binary).map_err(|_| Failure::Spawn)?);
     provider_run::apply_environment(&mut command, environment);
     // The CLI and desktop apps share Codex's model cache; the originator keeps ours apart.
     if environment_value(environment, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none() {
         command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "T3 Code");
     }
-    command.env("MISE_OFFLINE", "1");
+    command.env("MISE_OFFLINE", "1").arg("app-server").args(launch_args);
     let client = json!({"clientInfo":{"name":"T3 Code","title":"T3 Code","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}});
     let timeout = timeout(PROBE_TIMEOUT_MS);
@@ -556,12 +556,12 @@ fn ask(binary: &Path, environment: &[(String, String)]) -> Result<Probe, Failure
 }
 
 /// Probes one configured Codex instance.
-pub(super) fn probe(binary: &str, environment: &[(String, String)]) -> Status {
+pub(super) fn probe(binary: &str, environment: &[(String, String)], launch_args: &[String]) -> Status {
     let home = environment_value(environment, "CODEX_HOME");
     status(
         binary,
         home.as_deref().filter(|home| !home.trim().is_empty()),
-        ask(Path::new(binary), environment),
+        ask(Path::new(binary), environment, launch_args),
         || cli_version(binary, environment),
     )
 }
@@ -849,9 +849,11 @@ mod tests {
         assert!(built.success());
         let home = dir.path().join("codex-profile");
         let settings = json!({"providerInstances":{"fixture":{
-            "driver":"codex", "config":{"binaryPath":"codex-fixture","homePath":home},
+            "driver":"codex", "config":{"binaryPath":"codex-fixture","homePath":home,
+                "launchArgs":"--enable fixture"},
             "environment":[
                 {"name":"PATH","value":dir.path()},
+                {"name":"T3CODE_CODEX_LAUNCH_ARGS","value":""},
                 {"name":"T3_TEST_CODEX_PROBE","value":"fixture-env"}
             ]
         }}});
@@ -869,9 +871,13 @@ mod tests {
                 expected
             );
         }
+        assert_eq!(
+            std::fs::read_to_string(exe.with_extension("arguments")).unwrap(),
+            "app-server\n--enable\nfixture"
+        );
         let listed = |table: &str| {
             std::fs::write(exe.with_extension("txt"), table).unwrap();
-            let status = probe(exe.to_str().unwrap(), &[]);
+            let status = probe(exe.to_str().unwrap(), &[], &[]);
             (status.fields(true, "now"), status.listing(&json!([])))
         };
         let run = |table: &str| listed(table).0;
@@ -929,7 +935,7 @@ mod tests {
         );
         assert_eq!(failed["version"], "0.149.1");
         assert_eq!(
-            probe("missing-codex-for-status-test", &[]).fields(true, "now")["installed"],
+            probe("missing-codex-for-status-test", &[], &[]).fields(true, "now")["installed"],
             false
         );
     }

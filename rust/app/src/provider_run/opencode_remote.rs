@@ -567,7 +567,7 @@ mod tests {
             provider: super::super::Provider::OpenCode,
             executable: "nonexistent-fixture-executable".into(),
             environment: vec![("OPENCODE_SERVER_PASSWORD".into(), "must-not-forward".into())],
-            pi_launch_args: Vec::new(),
+            launch_args: Vec::new(),
             local_acp: Some(super::super::LocalAcpOptions::new(&config, &Value::Null).unwrap()),
             cwd: cwd.into(),
             model: None,

@@ -273,7 +273,7 @@ fn probe_instance(
             &instance.id,
             instance.settings["config"].clone(),
         )?;
-        return Ok(Probed::Antigravity(AntigravityStatus::probe(dir, &config)));
+        return Ok(Probed::Antigravity(AntigravityStatus::probe(dir, &config, environment)));
     }
     let executable = provider_run::binary_on_instance_path(
         instance.provider,
@@ -284,7 +284,12 @@ fn probe_instance(
         .to_str()
         .ok_or("Invalid provider executable path")?;
     Ok(match instance.provider {
-        Provider::Codex => Probed::Codex(codex::probe(binary, environment)),
+        Provider::Codex => {
+            let args = provider_run::launch_args(
+                instance.provider, &instance.settings["config"], environment, true,
+            )?;
+            Probed::Codex(codex::probe(binary, environment, &args))
+        }
         Provider::Claude => Probed::Claude(claude::probe(dir, binary, environment)),
         Provider::Kiro => Probed::Kiro(kiro::probe(binary, environment)),
         Provider::Fx => Probed::Fx(fx::probe(binary, environment)),

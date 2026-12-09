@@ -155,13 +155,13 @@ impl<'a> Window<'a> {
     }
 }
 
-fn host_path() -> PathBuf {
+pub(super) fn host_path() -> PathBuf {
     env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .unwrap_or_default()
 }
 
-fn expand_home(path: &str) -> PathBuf {
+pub(super) fn expand_home(path: &str) -> PathBuf {
     if let Some(relative) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         host_path().join(relative)
     } else if path == "~" {
@@ -175,7 +175,7 @@ fn canonical_root(path: PathBuf) -> PathBuf {
     muse::canonical_root(std::path::absolute(&path).unwrap_or(path))
 }
 
-fn instance_environment(instance: &Value, key: &str) -> Option<String> {
+pub(super) fn instance_environment(instance: &Value, key: &str) -> Option<String> {
     let entry = instance["environment"]
         .as_array()
         .into_iter()

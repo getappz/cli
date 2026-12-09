@@ -41,7 +41,7 @@ pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
         "editors":super::editors::config()})
 }
 
-fn effective_saved_settings(dir: &Path) -> Value {
+pub(super) fn effective_saved_settings(dir: &Path) -> Value {
     let mut saved = fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|text| crate::theme_cli::parse_settings(&text))

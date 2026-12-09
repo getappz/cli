@@ -29,6 +29,7 @@ mod merge_back;
 mod projection;
 mod provider_turn;
 mod settlement;
+mod visit;
 mod worker;
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
@@ -36,7 +37,7 @@ pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
 pub(crate) use catalog::{
     ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models, instance_config,
     instances,
-    with_custom_models,
+    valid_instance_id, with_custom_models,
 };
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -313,6 +314,9 @@ pub(crate) fn dispatch_browser_command(
     input: &Value,
     authorized: impl Fn() -> bool,
 ) -> Result<Value> {
+    if input["type"] == "thread.visit" {
+        return visit::dispatch(dir, input, authorized);
+    }
     if input["type"] == "queued-run.edit" {
         return edit::dispatch(dir, input, authorized);
     }

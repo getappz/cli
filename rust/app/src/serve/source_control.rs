@@ -20,7 +20,7 @@ fn sign_in_error(provider: &str, host: &str, reason: &str, detail: &str) -> Valu
     })
 }
 
-fn normalize_repo(raw: &str) -> Option<(Option<String>, String)> {
+pub(super) fn normalize_repo(raw: &str) -> Option<(Option<String>, String)> {
     let trimmed = raw.trim().trim_end_matches(".git").trim_end_matches('/');
     if trimmed.is_empty() {
         return None;

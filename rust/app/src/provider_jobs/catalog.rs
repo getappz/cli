@@ -388,7 +388,7 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
     }).collect()
 }
 
-fn valid_instance_id(id: &str) -> bool {
+pub(crate) fn valid_instance_id(id: &str) -> bool {
     id.len() <= 64
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && id

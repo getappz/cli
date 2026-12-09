@@ -100,7 +100,7 @@ fn read_denied(id: &RpcId) -> Value {
 
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
-        "diagnostics:read" => READ_SCOPE,
+        "filesystem:read" | "diagnostics:read" => READ_SCOPE,
         "settings:write" | "providers:manage" => OPERATE_SCOPE,
         _ => scope,
     };
@@ -254,6 +254,7 @@ async fn process(
     connection: &Span,
     http_sources: bool,
 ) {
+    let activity = authority.activity.connect();
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
@@ -410,7 +411,38 @@ async fn process(
                     });
                     continue;
                 }
-                if matches!(input["tag"].as_str(), Some("server.updateServer" | "server.updateServerWithProgress")) {
+                if input["tag"] == "server.reportClientActivity" {
+                    if !authority.has_scope(&sid, READ_SCOPE) {
+                        read_denied(id)
+                    } else {
+                        match activity.report(&input["payload"]) {
+                            Some(()) => exit(id, Some(Value::Null)),
+                            None => exit(id, None),
+                        }
+                    }
+                } else if let Some(method @ ("filesystem.getMetadata" | "projects.readFile" | "server.getProviderRuntimeModeLimits" | "server.discoverSourceControl")) = input["tag"].as_str() {
+                    let scope = if matches!(method, "filesystem.getMetadata" | "projects.readFile") { "filesystem:read" } else { READ_SCOPE };
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    let request_id = id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        let result = match method.as_str() {
+                            "filesystem.getMetadata" => workspace_files::get_metadata(a.dir(), &payload),
+                            "projects.readFile" => workspace_files::read_file(a.dir(), &payload),
+                            "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),
+                            _ => Ok(desktop_providers::discover_source_control(a.dir())),
+                        };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if matches!(input["tag"].as_str(), Some("server.updateServer" | "server.updateServerWithProgress")) {
                     match update::Update::start(&authority, &sid, id, &input, updating.is_some()).await {
                         Ok((operation, initial)) => {
                             updating = Some(operation);
@@ -484,18 +516,17 @@ async fn process(
                         };
                         exit(&request_id, value)
                     }).await.unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "assets.createUrl" && input["payload"]["resource"]["_tag"] == "attachment" {
+                } else if input["tag"] == "assets.createUrl" {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let resource = input["payload"]["resource"].clone();
                     tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, READ_SCOPE) {
-                            return read_denied(&request_id);
-                        }
-                        match attachments::issue_view(&a, &session, &resource) {
-                            Some(asset) => exit(&request_id, Some(asset)),
-                            None => failure(&request_id, json!({"_tag":"AssetAttachmentNotFoundError","resource":resource})),
+                        let scope = attachments::asset_scope(&resource);
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        match attachments::create_url(&a, &session, &resource) {
+                            Ok(asset) => exit(&request_id, Some(asset)),
+                            Err(error) => failure(&request_id, error),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getTurnItem" {

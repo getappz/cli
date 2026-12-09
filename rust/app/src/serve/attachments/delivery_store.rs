@@ -21,18 +21,18 @@ pub(crate) struct DeliveredFile {
 }
 
 #[cfg(target_os = "linux")]
-fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn opened_path(_: &fs::File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(_: &fs::File) -> io::Result<PathBuf> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "macos")]
-fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
     use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
     let mut path = [0; libc::PATH_MAX as usize];
     // F_GETPATH writes the path of the open descriptor into a PATH_MAX buffer.
@@ -47,7 +47,7 @@ fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &fs::File) -> io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut path = vec![0; 32768];

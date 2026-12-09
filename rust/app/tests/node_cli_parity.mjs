@@ -26,12 +26,40 @@ const cases = configuredConnect
   ? [
       ["configured connect help", ["connect", "--help"], true],
       ["configured connect status", ["connect", "status", "--json"], true],
-      ["configured connect stored link", ["connect", "link", "--publish-only", "--headless", "--log-level", "error"], true, "link"],
+      [
+        "configured connect stored link",
+        ["connect", "link", "--publish-only", "--headless", "--log-level", "error"],
+        true,
+        "link",
+      ],
       ["configured connect stored status", ["connect", "status", "--json"], true, true],
-      ["configured connect stored login", ["connect", "login", "--headless", "--log-level", "error"], true, true],
+      ["configured setup status for managed link", ["status", "--json"], true, "setup-managed"],
+      [
+        "configured setup status for publish-only link",
+        ["status", "--json"],
+        true,
+        "setup-publish",
+      ],
+      ["configured setup status for revoked link", ["status", "--json"], true, "setup-revoked"],
+      ["configured setup status text for revoked link", ["status"], true, "setup-revoked"],
+      [
+        "configured connect stored login",
+        ["connect", "login", "--headless", "--log-level", "error"],
+        true,
+        true,
+      ],
       ["configured connect publish", ["connect", "publish", "--log-level", "error"], true],
-      ["configured connect cancel pending publish", ["connect", "publish", "--disable", "--log-level", "error"], true, "pending"],
-      ["configured connect logout without login", ["connect", "logout", "--log-level", "error"], true],
+      [
+        "configured connect cancel pending publish",
+        ["connect", "publish", "--disable", "--log-level", "error"],
+        true,
+        "pending",
+      ],
+      [
+        "configured connect logout without login",
+        ["connect", "logout", "--log-level", "error"],
+        true,
+      ],
     ]
   : command.length > 0
     ? [[command.join(" "), command]]
@@ -161,7 +189,21 @@ for (const [name, argv, configured, seedConnect] of binary === "--project-captur
           T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "test-client",
         }
       : referenceEnv;
-    if (seedConnect) {
+    if (typeof seedConnect === "string" && seedConnect.startsWith("setup-")) {
+      for (const subject of ["node", "rust"]) {
+        const secrets = NodePath.join(scratch.path, subject, "userdata", "secrets");
+        NodeFS.mkdirSync(secrets, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(secrets, "cloud-endpoint-runtime-config.bin"), "{}");
+        if (seedConnect === "setup-publish") {
+          NodeFS.writeFileSync(
+            NodePath.join(secrets, "cloud-cli-desired-link.bin"),
+            "publish_only",
+          );
+        } else if (seedConnect === "setup-revoked") {
+          NodeFS.writeFileSync(NodePath.join(secrets, "cloud-link-revoked.bin"), "true");
+        }
+      }
+    } else if (seedConnect) {
       for (const subject of ["node", "rust"]) {
         const secrets = NodePath.join(scratch.path, subject, "userdata", "secrets");
         NodeFS.mkdirSync(secrets, { recursive: true });

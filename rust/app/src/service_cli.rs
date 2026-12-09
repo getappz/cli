@@ -199,9 +199,12 @@ impl Status {
     fn log(&self) -> PathBuf {
         crate::observability::logs_dir(&self.base.join("userdata")).join("boot-service.log")
     }
+    fn connect(&self) -> Result<Option<crate::connect_cli::SetupStatus>> {
+        crate::connect_cli::setup_status(&self.base.join("userdata")).map_err(|err| err.to_string())
+    }
     fn json(&self) -> Result<Value> {
         Ok(
-            json!({"service":{"supported":self.unit.is_some(),"installed":self.installed(),"installedVersion":if self.installed(){self.version.as_deref()}else{None},"otherBaseDir":self.other()},"connect":null,"lan":{"enabled":self.lan()?,"inheritedDefault":self.inherited(),"hostOverride":self.variables.get("T3CODE_HOST")}}),
+            json!({"service":{"supported":self.unit.is_some(),"installed":self.installed(),"installedVersion":if self.installed(){self.version.as_deref()}else{None},"otherBaseDir":self.other()},"connect":self.connect()?,"lan":{"enabled":self.lan()?,"inheritedDefault":self.inherited(),"hostOverride":self.variables.get("T3CODE_HOST")}}),
         )
     }
 }
@@ -254,7 +257,19 @@ fn show_status(s: &Status, base: Option<&str>, change_hint: bool) -> Result<()> 
     } else {
         "off".into()
     };
-    println!("  {:15}{service}\n  {:15}{lan}", "Service", "Local network");
+    let connect = s.connect()?;
+    println!("  {:15}{service}", "Service");
+    if let Some(connect) = connect {
+        let access = if connect.enabled {
+            "on · your T3 account".to_owned()
+        } else if connect.revoked {
+            format!("off · link revoked. Run `{}`.", hint("connect", base))
+        } else {
+            "off".to_owned()
+        };
+        println!("  {:15}{access}", "T3 Connect");
+    }
+    println!("  {:15}{lan}", "Local network");
     if !s.variables.contains_key("T3CODE_HOST") && s.lan()? {
         println!(
             "\nAnyone on your LAN or tailnet can reach the port. A pairing code is the only lock."

@@ -275,6 +275,27 @@ fn require_allowed() -> Result<()> {
 
 struct Secrets(PathBuf);
 
+#[derive(serde::Serialize)]
+pub(crate) struct SetupStatus {
+    pub(crate) enabled: bool,
+    pub(crate) revoked: bool,
+}
+
+pub(crate) fn setup_status(state_dir: &Path) -> io::Result<Option<SetupStatus>> {
+    if Config::load().is_none() {
+        return Ok(None);
+    }
+    let secrets = Secrets(state_dir.join("secrets"));
+    let revoked = secrets.get(REVOKED)?.is_some();
+    let intent = secrets.get(DESIRED)?;
+    let managed_tunnel = secrets.get(TUNNEL)?.is_some();
+    let enabled = !revoked
+        && intent
+            .as_deref()
+            .map_or(managed_tunnel, |mode| mode != "publish_only");
+    Ok(Some(SetupStatus { enabled, revoked }))
+}
+
 impl Secrets {
     fn open(state_dir: &Path) -> io::Result<Self> {
         let dir = state_dir.join("secrets");
@@ -315,6 +336,36 @@ fn version_tuple(version: &str) -> Option<(u32, u32, u32)> {
         parts.next()?.parse().ok()?,
     );
     parts.next().is_none().then_some(version)
+}
+
+fn relay_client_version(output: &str) -> Option<String> {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?-u:\b[0-9]{4}\.[0-9]{1,2}\.[0-9]+\b)")
+            .expect("valid cloudflared version pattern")
+    });
+    let (year, month, patch) = version_tuple(VERSION.find(output)?.as_str())?;
+    ((year, month, patch) >= (2026, 10, 3)).then(|| format!("{year}.{month}.{patch}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_client_version;
+
+    #[test]
+    fn relay_client_version_accepts_node_version_output() {
+        assert_eq!(
+            relay_client_version("cloudflared version 2026.10.004-beta (built 2026-10-01)\n")
+                .as_deref(),
+            Some("2026.10.4"),
+        );
+        assert_eq!(
+            relay_client_version("Cloudflare Tunnel 2026.10.3\n").as_deref(),
+            Some("2026.10.3"),
+        );
+        assert_eq!(relay_client_version("cloudflared version 2026.10.2"), None);
+        assert_eq!(relay_client_version("cloudflared version 12026.10.4"), None);
+        assert_eq!(relay_client_version("cloudflared version 2026.100.4"), None);
+    }
 }
 
 fn relay_client(state_dir: &Path) -> Value {
@@ -365,17 +416,10 @@ fn relay_client(state_dir: &Path) -> Value {
         if !output.status.success() {
             return None;
         }
-        let output = String::from_utf8_lossy(&output.stdout);
-        let version = output
-            .split_once("cloudflared version ")?
-            .1
-            .split_whitespace()
-            .next()?;
-        (version_tuple(version)? >= (2026, 10, 3)).then(|| {
-            json!({
-                "status":"available", "executablePath":path, "source":source, "version":version
-            })
-        })
+        let version = relay_client_version(&String::from_utf8_lossy(&output.stdout))?;
+        Some(json!({
+            "status":"available", "executablePath":path, "source":source, "version":version
+        }))
     };
     let missing = || json!({"status":"missing", "version":PINNED});
     if let Some(path) = configured_value("T3CODE_CLOUDFLARED_PATH", None) {

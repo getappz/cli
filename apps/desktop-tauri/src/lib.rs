@@ -19,6 +19,8 @@ pub struct DesktopState {
     pub home: PathBuf,
     pub sidecar: Mutex<Option<std::process::Child>>,
     pub server: Mutex<Option<sidecar::ServerRuntime>>,
+    pub store_cache: Mutex<Option<serde_json::Value>>,
+    pub bearer_cache: Mutex<Option<String>>,
 }
 
 fn home_dir() -> PathBuf {
@@ -240,6 +242,8 @@ pub fn run() {
             home: home.clone(),
             sidecar: Mutex::new(None),
             server: Mutex::new(None),
+            store_cache: Mutex::new(None),
+            bearer_cache: Mutex::new(None),
         })
         .manage(preview::PreviewState::default())
         .manage(activation.clone());

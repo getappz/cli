@@ -270,13 +270,34 @@
       transcribe: () => Promise.reject(new Error("speech is not ported yet")),
     },
   };
+  let cachedBearerToken = null;
+  let pendingBearerToken = null;
+  function getLocalBearerToken() {
+    if (typeof cachedBearerToken === "string" && cachedBearerToken.length > 0) {
+      return Promise.resolve(cachedBearerToken);
+    }
+    if (!pendingBearerToken) {
+      pendingBearerToken = invoke("get_local_environment_bearer_token")
+        .then((token) => {
+          if (typeof token === "string" && token.length > 0) {
+            cachedBearerToken = token;
+          }
+          return token;
+        })
+        .finally(() => {
+          pendingBearerToken = null;
+        });
+    }
+    return pendingBearerToken;
+  }
+
   async function getDeliveredFiles(origin, threadId) {
     const local = window.__T3_NATIVE_SERVER__;
     if (!local || new URL(local).origin !== origin)
       throw new Error("Select a thread in the local environment.");
     const url = new URL("/api/delivered-files", local);
     url.searchParams.set("threadId", threadId);
-    const bearer = await invoke("get_local_environment_bearer_token");
+    const bearer = await getLocalBearerToken();
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${bearer}` },
       redirect: "error",
@@ -286,7 +307,7 @@
   }
 
   async function saveDeliveredFile(file) {
-    const bearer = await invoke("get_local_environment_bearer_token");
+    const bearer = await getLocalBearerToken();
     const response = await fetch(file.downloadUrl, {
       headers: { Authorization: `Bearer ${bearer}` },
       redirect: "error",
@@ -323,7 +344,7 @@
       return invoke("set_local_environment_enabled", { enabled: localEnvironmentEnabled });
     },
     getHostEnvironmentId: () => invoke("get_host_environment_id"),
-    getLocalEnvironmentBearerToken: () => invoke("get_local_environment_bearer_token"),
+    getLocalEnvironmentBearerToken: () => getLocalBearerToken(),
     getClientSettings: () => invoke("get_client_settings"),
     setClientSettings: (settings) => invoke("set_client_settings", { settings }),
     getConnectionCatalog: () => invoke("get_connection_catalog"),

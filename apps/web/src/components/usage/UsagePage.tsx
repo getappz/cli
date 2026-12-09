@@ -147,6 +147,25 @@ const selectedUsageModelKeyAtom = Atom.make<string | null>(null).pipe(
   Atom.withLabel("usage:selected-model-key"),
 );
 
+const chatGptSharingEnvironmentIdsKeyAtom = Atom.make((get): string =>
+  environmentIdsKey(
+    [...get(environmentPresentations.presentationsWithProvidersAtom)].flatMap(
+      ([id, presentation]) =>
+        (presentation.serverConfig?.providers ?? []).some(usesChatGptSharing) ? [id] : [],
+    ),
+  ),
+).pipe(Atom.withLabel("usage:chatgpt-sharing-environment-ids"));
+
+const connectedLimitsEnvironmentIdsKeyAtom = Atom.make((get): string =>
+  environmentIdsKey(
+    [...get(environmentPresentations.presentationsAtom)].flatMap(([id, presentation]) =>
+      presentation.connection.phase === "connected" && presentation.serverConfig !== null
+        ? [id]
+        : [],
+    ),
+  ),
+).pipe(Atom.withLabel("usage:connected-limits-environment-ids"));
+
 function selectUsageModel(key: string | null): void {
   appAtomRegistry.set(selectedUsageModelKeyAtom, key);
 }
@@ -230,10 +249,8 @@ export function UsagePage() {
   const shownHourly = shownWindow.resolution === "hour";
   const refreshingUsage = isRefreshing && !showingLimits;
   const showingKept = shown !== null && shown.window !== window;
-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const presentationsWithProviders = useAtomValue(
-    environmentPresentations.presentationsWithProvidersAtom,
-  );
+  const chatGptSharingEnvironmentIdsKey = useAtomValue(chatGptSharingEnvironmentIdsKeyAtom);
+  const connectedLimitsEnvironmentIdsKey = useAtomValue(connectedLimitsEnvironmentIdsKeyAtom);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
@@ -272,16 +289,23 @@ export function UsagePage() {
     // Settled so the timestamp still advances when a refresh throws.
     settlePromise(() =>
       Promise.all(
-        Array.from(presentations, ([environmentId, presentation]) => {
-          if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) return;
-          if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
-            return refreshUsageLimits(
-              environmentId,
-              () => refreshProviders({ environmentId, input: { limitsOnly: true } }),
-              automatic,
-            );
-          }
-        }),
+        Array.from(
+          appAtomRegistry.get(environmentPresentations.presentationsAtom),
+          ([environmentId, presentation]) => {
+            if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId))
+              return;
+            if (
+              presentation.connection.phase === "connected" &&
+              presentation.serverConfig !== null
+            ) {
+              return refreshUsageLimits(
+                environmentId,
+                () => refreshProviders({ environmentId, input: { limitsOnly: true } }),
+                automatic,
+              );
+            }
+          },
+        ),
       ),
     ).then((result) => {
       setLimitsNow(Date.now());
@@ -348,16 +372,16 @@ export function UsagePage() {
       setIsRefreshing(false);
     });
   };
-  const connectedLimitsEnvironments = environmentIdsKey(
-    [...presentations]
-      .filter(
-        ([environmentId, presentation]) =>
-          presentation.connection.phase === "connected" &&
-          presentation.serverConfig !== null &&
-          (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId)),
-      )
-      .map(([environmentId]) => environmentId),
-  );
+  const connectedLimitsEnvironments =
+    selectedEnvironmentIds === null
+      ? connectedLimitsEnvironmentIdsKey
+      : connectedLimitsEnvironmentIdsKey
+        ? environmentIdsKey(
+            (JSON.parse(connectedLimitsEnvironmentIdsKey) as EnvironmentId[]).filter(
+              (environmentId) => selectedEnvironmentIds.has(environmentId),
+            ),
+          )
+        : "";
   const autoRefreshLimits = useEffectEvent((automatic = true) => {
     if (globalThis.document?.visibilityState === "hidden") return;
     void refreshLimits(automatic);
@@ -379,11 +403,11 @@ export function UsagePage() {
       : enumerateHourStarts(shownWindow.sinceTime, shownWindow.untilTime);
   const showChatGptSharing =
     !hiddenProviders.has("codex") &&
-    [...presentationsWithProviders].some(
-      ([id, presentation]) =>
-        (selectedEnvironmentIds === null || selectedEnvironmentIds.has(id)) &&
-        (presentation.serverConfig?.providers ?? []).some(usesChatGptSharing),
-    );
+    chatGptSharingEnvironmentIdsKey !== "" &&
+    (selectedEnvironmentIds === null ||
+      (JSON.parse(chatGptSharingEnvironmentIdsKey) as EnvironmentId[]).some((id) =>
+        selectedEnvironmentIds.has(id),
+      ));
 
   const windowLabel =
     shownHourly && shownWindow.sinceTime !== undefined && shownWindow.untilTime !== undefined

@@ -17,7 +17,7 @@ import {
 } from "@t3tools/client-runtime/state/usage-access";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react";
-import { use, useEffect, useEffectEvent, useRef, useState } from "react";
+import { use, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { mergeUsage, type EnvironmentUsage, type MergedUsage } from "@t3tools/shared/usageMerge";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -40,9 +40,9 @@ export interface EnvironmentUsageStatus {
   readonly summary: UsageSummary | null;
 }
 
-const usageByWindowAtom = Atom.family((windowKey: string) =>
-  Atom.make((get): readonly EnvironmentUsageStatus[] => {
-    const input = JSON.parse(windowKey) as UsageSummaryInput;
+const usageByWindowAtom = Atom.family((windowKey: string) => {
+  const input = JSON.parse(windowKey) as UsageSummaryInput;
+  return Atom.make((get): readonly EnvironmentUsageStatus[] => {
     const presentations = get(environmentPresentations.presentationsAtom);
 
     const statuses: EnvironmentUsageStatus[] = [];
@@ -95,8 +95,8 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
       });
     }
     return statuses;
-  }).pipe(Atom.withLabel(`web-usage:window:${windowKey}`)),
-);
+  }).pipe(Atom.withLabel(`web-usage:window:${windowKey}`));
+});
 
 type RetainedUsage = NonNullable<UsageView["shown"]> & {
   readonly selection: ReadonlySet<EnvironmentId> | null;
@@ -206,13 +206,18 @@ export function useUsage(
   const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const backgroundRefreshingRef = useRef(false);
 
-  const environments = isBackgroundRefreshing
-    ? rawEnvironments.map((environment) =>
-        environment.summary !== null && environment.isPending
-          ? { ...environment, isPending: false }
-          : environment,
-      )
-    : rawEnvironments;
+  const environments = useMemo(
+    () =>
+      isBackgroundRefreshing &&
+      rawEnvironments.some((environment) => environment.summary !== null && environment.isPending)
+        ? rawEnvironments.map((environment) =>
+            environment.summary !== null && environment.isPending
+              ? { ...environment, isPending: false }
+              : environment,
+          )
+        : rawEnvironments,
+    [isBackgroundRefreshing, rawEnvironments],
+  );
 
   // Identity-based render sync needs a derivation retained by inputs across renders.
   const [derived, setDerived] = useState(() =>
@@ -288,16 +293,20 @@ export function useUsage(
       lastAnswered.selection !== selectedEnvironmentIds ||
       lastAnswered.hidden !== hiddenProviders)
   ) {
-    const nextRetained: RetainedUsage = {
+    setLastAnswered({
       window: input,
       merged,
       environments: selectedEnvironments,
       selection: selectedEnvironmentIds,
       hidden: hiddenProviders,
-    };
-    setLastAnswered(nextRetained);
-    registry.set(lastAnsweredUsageAtom, nextRetained);
+    });
   }
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists last answered usage to the keepAlive atom outside render
+  useEffect(() => {
+    if (lastAnswered !== null) {
+      registry.set(lastAnsweredUsageAtom, lastAnswered);
+    }
+  }, [registry, lastAnswered]);
   const kept =
     lastAnswered?.selection === selectedEnvironmentIds && lastAnswered.hidden === hiddenProviders
       ? lastAnswered

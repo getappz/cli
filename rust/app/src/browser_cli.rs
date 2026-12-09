@@ -172,7 +172,7 @@ mod linux {
                     .nth(5)
                     .map(PathBuf::from)
             });
-            name.unwrap_or_else(crate::policy_cli::home).join(".t3")
+            name.unwrap_or_else(crate::policy_cli::home).join(".appz")
         };
         let base = std::path::absolute(base).map_err(|e| e.to_string())?;
         let quoted = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));

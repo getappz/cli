@@ -334,7 +334,7 @@ fn trace_path(base: Option<OsString>) -> PathBuf {
     let home = std::env::home_dir().unwrap_or_default();
     let base = base.or_else(|| std::env::var_os("T3CODE_HOME"));
     let base = match base.as_deref().and_then(OsStr::to_str).map(str::trim) {
-        None | Some("") => home.join(".t3"),
+        None | Some("") => home.join(".appz"),
         Some("~") => home,
         Some(s) if s.starts_with("~/") || s.starts_with("~\\") => home.join(&s[2..]),
         Some(s) => PathBuf::from(s),

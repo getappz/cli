@@ -111,7 +111,7 @@ fn list(flags: &[OsString]) -> Result<(), String> {
     let development = dev.is_some() && base.is_none();
     let base = base
         .map(|s| crate::policy_cli::expand(s.trim()))
-        .unwrap_or_else(|| crate::policy_cli::home().join(".t3"));
+        .unwrap_or_else(|| crate::policy_cli::home().join(".appz"));
     let dir = base.join(if development { "dev" } else { "userdata" });
     let settings = fs::read_to_string(dir.join("settings.json"))
         .ok()

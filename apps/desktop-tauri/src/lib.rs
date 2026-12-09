@@ -24,24 +24,26 @@ pub struct DesktopState {
 }
 
 fn home_dir() -> PathBuf {
-    if let Ok(value) = env::var("T3CODE_HOME") {
-        if !value.trim().is_empty() {
-            return PathBuf::from(value.trim());
+    for key in ["APPZ_HOME", "T3CODE_HOME"] {
+        if let Ok(value) = env::var(key) {
+            if !value.trim().is_empty() {
+                return PathBuf::from(value.trim());
+            }
         }
     }
     #[cfg(windows)]
     {
         if let Ok(value) = env::var("USERPROFILE") {
-            return PathBuf::from(value).join(".t3");
+            return PathBuf::from(value).join(".appz");
         }
     }
     #[cfg(not(windows))]
     {
         if let Ok(value) = env::var("HOME") {
-            return PathBuf::from(value).join(".t3");
+            return PathBuf::from(value).join(".appz");
         }
     }
-    PathBuf::from(".t3")
+    PathBuf::from(".appz")
 }
 
 /// The main window holds the bootstrap token and full bridge access, so it may only show the

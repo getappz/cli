@@ -31,7 +31,7 @@ mod workspace_files;
 mod development;
 mod diagnostics;
 pub(crate) mod editors;
-mod git_vcs;
+pub(crate) mod git_vcs;
 mod keybindings;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;

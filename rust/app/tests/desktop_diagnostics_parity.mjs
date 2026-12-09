@@ -3,6 +3,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -25,6 +26,8 @@ const fallback = NodePath.join(base, "fallback.log");
 let credential = "diagnostics-fixture-credential-0000";
 let child;
 let socket;
+let previewServer;
+let apiServer;
 
 try {
   await NodeFSP.mkdir(repoDir, { recursive: true });
@@ -98,6 +101,10 @@ try {
         "orchestration:operate",
         "--scope",
         "filesystem:read",
+        "--scope",
+        "terminal:read",
+        "--scope",
+        "access:read",
         "--base-dir",
         base,
       ],
@@ -184,6 +191,179 @@ try {
     title: "Diagnostic test",
     workspaceRoot: repoDir,
   });
+  const nested = NodePath.join(repoDir, "nested");
+  await NodeFSP.mkdir(nested);
+  NodeChildProcess.execFileSync("git", ["init", "--quiet", nested], { windowsHide: true });
+  const folders = await success("workspace.listFolders", { projectId: "diagnostics-project" });
+  NodeAssert.default.deepEqual(folders.folders, [
+    { path: nested, name: "nested", discovered: true, state: "git", hasCommits: false },
+  ]);
+  const missingProject = await rpc("workspace.listFolders", { projectId: "missing" });
+  NodeAssert.default.equal(missingProject.cause[0].error._tag, "WorkspaceFoldersError");
+  const missingThread = await rpc("orchestration.subscribeThread", { threadId: "missing-thread" });
+  NodeAssert.default.equal(missingThread._tag, "Failure");
+  const startup = {};
+  {
+    previewServer = NodeHttp.createServer((_request, response) => {
+      response.setHeader("content-type", "text/html; charset=utf-8");
+      response.end("<title>Preview</title>");
+    });
+    previewServer.listen(0, "127.0.0.1");
+    await NodeEvents.once(previewServer, "listening");
+    const previewUrl = `http://127.0.0.1:${previewServer.address().port}/`;
+    apiServer = NodeHttp.createServer((_request, response) => {
+      response.setHeader("content-type", "application/json");
+      response.end("{}");
+    });
+    apiServer.listen(0, "127.0.0.1");
+    await NodeEvents.once(apiServer, "listening");
+    const apiPort = apiServer.address().port;
+    const subscriptions = {
+      subscribeDiscoveredLocalServers: {
+        configuredUrls: [previewUrl, previewUrl, `http://127.0.0.1:${apiPort}/`],
+      },
+      subscribeTerminalMetadata: {},
+      subscribeAuthAccess: {},
+      subscribeProjectClones: {},
+      subscribeDeviceState: {},
+      subscribePreviewEvents: {},
+    };
+    const expectedSnapshots = new Set([
+      "subscribeDiscoveredLocalServers",
+      "subscribeAuthAccess",
+      "subscribeProjectClones",
+      "subscribeDeviceState",
+      "subscribeTerminalMetadata",
+    ]);
+    const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(10_000) });
+    const active = new Map();
+    for (const [tag, payload] of Object.entries(subscriptions)) {
+      const id = String(++request);
+      active.set(id, tag);
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+    }
+    let interrupted = false;
+    for await (const [event] of replies) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      const tag = active.get(frame.requestId);
+      if (!tag) continue;
+      if (frame._tag === "Chunk") {
+        const [item] = frame.values;
+        NodeAssert.default.ok(expectedSnapshots.has(tag), `unexpected snapshot from ${tag}`);
+        startup[tag] = item;
+        if (tag === "subscribeDiscoveredLocalServers") {
+          NodeAssert.default.ok(Number.isFinite(Date.parse(item.scannedAt)));
+          const configured = item.servers.filter((server) =>
+            [previewServer.address().port, apiPort].includes(server.port),
+          );
+          startup[tag] = {
+            configuredUrlProbing: item.configuredUrlProbing,
+            configured: configured.map((server) => ({
+              port: server.port === apiPort ? "api" : "preview",
+              url: server.url.replace(/:\d+\//, ":PORT/"),
+            })),
+          };
+        }
+        if (tag === "subscribeAuthAccess") {
+          startup[tag] = {
+            ...item,
+            payload: {
+              ...item.payload,
+              clientSessions: item.payload.clientSessions.map(({ current }) => ({ current })),
+            },
+          };
+        }
+        if (tag === "subscribeTerminalMetadata") {
+          const { managerId, ...snapshot } = item;
+          startup[tag] = {
+            ...snapshot,
+            hasManagerId: typeof managerId === "string" && managerId.length > 0,
+          };
+        }
+        if (tag === "subscribeDeviceState") {
+          // The installed device tools and their host capabilities are outside the startup replay.
+          const {
+            hostStatus, hostStatuses, devices, sessions, onboardingCompleted,
+            agentAccessEnabled, hubBasePath, revision,
+          } = item;
+          startup[tag] = {
+            hostStatus, hostStatuses, devices, sessions, onboardingCompleted,
+            agentAccessEnabled, hubBasePath, revision,
+          };
+        }
+        expectedSnapshots.delete(tag);
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+      } else if (frame._tag === "Exit") {
+        NodeAssert.default.equal(frame.exit.cause[0]._tag, "Interrupt", JSON.stringify(frame));
+        active.delete(frame.requestId);
+      }
+      if (!interrupted && expectedSnapshots.size === 0) {
+        interrupted = true;
+        for (const requestId of active.keys()) {
+          socket.send(JSON.stringify({ _tag: "Interrupt", requestId }));
+        }
+      }
+      if (active.size === 0) break;
+    }
+    NodeAssert.default.equal(active.size, 0);
+  }
+  if (native) {
+    const limitedToken = /^Token: (.+)$/m.exec(
+      NodeChildProcess.execFileSync(
+        executable,
+        ["pair", "--scope", "access:read", "--base-dir", base],
+        { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
+      ),
+    )?.[1];
+    NodeAssert.default.ok(limitedToken);
+    const limitedSession = await fetch(`${origin}/api/auth/browser-session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ credential: limitedToken }),
+    });
+    NodeAssert.default.equal(limitedSession.status, 200);
+    const limitedCookie = limitedSession.headers.getSetCookie()[0].split(";", 1)[0];
+    await limitedSession.body.cancel();
+    const limitedTicket = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+      method: "POST",
+      headers: { cookie: limitedCookie },
+    });
+    NodeAssert.default.equal(limitedTicket.status, 200);
+    const limited = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent((await limitedTicket.json()).ticket)}`,
+    );
+    try {
+      await NodeEvents.once(limited, "open", { signal: AbortSignal.timeout(5_000) });
+      const frames = NodeEvents.on(limited, "message", { signal: AbortSignal.timeout(5_000) });
+      for (const [id, tag, payload] of [
+        ["1", "subscribeAuthAccess", {}],
+        ["2", "subscribeTerminalMetadata", {}],
+        ["3", "workspace.listFolders", { projectId: "diagnostics-project" }],
+      ]) {
+        limited.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+      }
+      const pending = new Set(["1", "2", "3"]);
+      for await (const [event] of frames) {
+        const frame = JSON.parse(event.data);
+        if (!pending.delete(frame.requestId)) continue;
+        if (frame.requestId === "1") {
+          NodeAssert.default.equal(frame._tag, "Chunk");
+          NodeAssert.default.equal(frame.values[0].type, "snapshot");
+        } else {
+          NodeAssert.default.equal(frame._tag, "Exit");
+          const error = frame.exit.cause[0].error;
+          NodeAssert.default.equal(error._tag, "EnvironmentAuthorizationError");
+          NodeAssert.default.equal(error.requiredPermission, frame.requestId === "2" ? "terminal:read" : "filesystem:read");
+          NodeAssert.default.equal(error.requiredScope, frame.requestId === "2" ? "terminal:operate" : "orchestration:read");
+        }
+        if (pending.size === 0) break;
+      }
+      NodeAssert.default.equal(pending.size, 0);
+    } finally {
+      limited.close();
+    }
+  }
   const asset = await success("assets.createUrl", {
     resource: {
       _tag: "draft-workspace-file",
@@ -213,6 +393,9 @@ try {
     missing,
     limits,
     activity,
+    folders: folders.folders.map(({ path, ...folder }) => folder),
+    missingThread: missingThread.cause[0].error?._tag,
+    startup,
     contents,
     systems: kinds(discovery.versionControlSystems),
     providers: kinds(discovery.sourceControlProviders),
@@ -224,6 +407,8 @@ try {
     }),
   );
 } finally {
+  apiServer?.close();
+  previewServer?.close();
   socket?.close();
   if (child && child.exitCode === null && child.signalCode === null) {
     const exited = NodeEvents.once(child, "exit");

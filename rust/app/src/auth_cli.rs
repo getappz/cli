@@ -119,9 +119,10 @@ struct Link {
     pair: Value,
     key: Option<String>,
     request: Option<Value>,
+    subject: String,
 }
 fn links(db: &Connection) -> Result<Vec<Link>> {
-    let mut stmt=db.prepare("SELECT id,label,scopes,created_at,expires_at,CASE WHEN requires_connect_approval=1 THEN proof_key_thumbprint END,requested_client_json FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL AND expires_at>? AND subject<>'administrative-bootstrap' AND subject NOT LIKE 'mcp-approval:%' AND NOT(requires_connect_approval=1 AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices)) ORDER BY created_at DESC,id DESC")?;
+    let mut stmt=db.prepare("SELECT id,label,scopes,created_at,expires_at,CASE WHEN requires_connect_approval=1 THEN proof_key_thumbprint END,requested_client_json,subject FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL AND expires_at>? AND subject<>'administrative-bootstrap' AND subject NOT LIKE 'mcp-approval:%' AND NOT(requires_connect_approval=1 AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices)) ORDER BY created_at DESC,id DESC")?;
     let mut rows = stmt.query([now()])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -144,11 +145,26 @@ fn links(db: &Connection) -> Result<Vec<Link>> {
             pair,
             key,
             request,
+            subject: r.get(7)?,
         })
     }
     Ok(out)
 }
-fn trusted(db: &Connection) -> Result<Vec<Value>> {
+
+pub(crate) fn pairing_links(db: &Connection) -> Result<Vec<Value>> {
+    Ok(links(db)?
+        .into_iter()
+        .map(|link| {
+            let mut pair = link.pair;
+            pair["subject"] = link.subject.into();
+            if let Some(request) = link.request {
+                pair["connectDeviceRequest"] = request;
+            }
+            pair
+        })
+        .collect())
+}
+pub(crate) fn trusted(db: &Connection) -> Result<Vec<Value>> {
     let mut stmt=db.prepare("SELECT proof_key_thumbprint,client_json,approved_at FROM auth_connect_devices ORDER BY approved_at DESC,proof_key_thumbprint")?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();

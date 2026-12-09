@@ -2,10 +2,10 @@
   {
     "surface": "rpc",
     "name": "terminal.open",
-    "status": "missing-rust-handler",
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/ws.ts",
     "rustSource": "rust/app/src/serve/socket.rs",
-    "evidence": "Node prepares a PTY and Rust has no terminal.open handler on #221. Scheduling and desktop ownership is assigned to thread 0ec4b2f6-3bc5-4a94-8fda-713e85b7b971."
+    "evidence": "The #226 branch at caccf2def0 implements the terminal lifecycle subset. The coordinator independently passed all eight paired lifecycle cases on that head. The handler and fixture are carried by #226."
   },
   {
     "surface": "rpc",
@@ -21,7 +21,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "rustSource": "rust/app/src/mcp_server/search.rs",
-    "evidence": "Paired fixtures exercise title and message search. Node's fuzzy ranking, exact matching edge cases, and Unicode snippets still need parity work."
+    "evidence": "Paired fixtures cover title and message search, curly-quoted exact Unicode title matching, and a single-word transposition. Shared palette ranking, multiword typos, and Unicode message snippets still need parity work."
   },
   {
     "surface": "mcp",
@@ -29,14 +29,14 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "rustSource": "rust/app/src/mcp_server/queue.rs",
-    "evidence": "Paired fixtures cover list, read, and read-only write denial. Rust delegates edit, reorder, and cancel for external full-access clients. Agent writes and promote_to_steer remain gaps."
+    "evidence": "Paired fixtures cover list, read, and read-only write denial. Rust supports edit, reorder, and cancel for external full-access clients and active agents in their own thread. Cross-thread agent writes and promote_to_steer remain gaps."
   },
   {
     "surface": "http",
     "name": "GET /oauth/mcp/authorize",
-    "status": "missing-rust-handler",
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/auth/mcpOAuthHttp.ts",
     "rustSource": "rust/app/src/environment_cli/oauth.rs",
-    "evidence": "Node's local browser PKCE fixture registers, authorizes, exchanges a one-use code, and revokes the resulting MCP token. Rust supports peer-link registration and token exchange while regular browser client registration and authorization are unavailable."
+    "evidence": "The paired loopback fixture covers regular dynamic registration, authorization, cookie approval with CSRF, pairing-code approval, one-use S256 exchange, and token revocation. Hosted approval, proxy deployment, and DPoP remain unverified."
   }
 ]

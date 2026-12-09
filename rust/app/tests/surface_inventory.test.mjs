@@ -44,7 +44,13 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
     withoutMappedCases.rpc,
     node.rpc.filter((name) => !Object.hasOwn(authenticatedComparisons.rpc, name)),
   );
-  NodeAssert.ok(withoutMappedCases.http.some(({ value }) => value === "GET /oauth/mcp/authorize"));
+  NodeAssert.ok(!withoutMappedCases.http.some(({ value }) => value === "GET /oauth/mcp/authorize"));
+  for (const declaration of Object.keys(authenticatedComparisons.http)) {
+    NodeAssert.ok(
+      node.http.some(({ value }) => value === declaration),
+      declaration,
+    );
+  }
   NodeAssert.deepEqual(anonymousHttpComparisons["GET /.well-known/oauth-protected-resource/mcp"], [
     "MCP protected resource metadata",
     "MCP protected resource metadata over forwarded HTTPS",
@@ -73,7 +79,7 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
   ]);
 });
 
-NodeTest.test("distinguishes absent handlers from partial implementations", () => {
+NodeTest.test("records reviewed gaps alongside declarations on this branch", () => {
   const {
     reviewedGaps,
     withoutMappedCases,
@@ -84,11 +90,11 @@ NodeTest.test("distinguishes absent handlers from partial implementations", () =
   NodeAssert.deepEqual(
     reviewedGaps.map(({ name, status }) => [name, status]),
     [
-      ["terminal.open", "missing-rust-handler"],
+      ["terminal.open", "partially-implemented"],
       ["orchestration.getThreadFamily", "partially-implemented"],
       ["t3_thread_search", "partially-implemented"],
       ["t3_queue", "partially-implemented"],
-      ["GET /oauth/mcp/authorize", "missing-rust-handler"],
+      ["GET /oauth/mcp/authorize", "partially-implemented"],
     ],
   );
   NodeAssert.ok(withoutMappedCases.rpc.includes("terminal.open"));

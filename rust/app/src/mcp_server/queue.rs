@@ -50,8 +50,8 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
         .filter(|id| !id.trim().is_empty())
         .ok_or("A threadId is required outside a thread.")?;
     if !matches!(input.action.as_str(), "list" | "read") {
-        if caller.is_some()
-            || principal.runtime_mode_ceiling != "full-access"
+        if caller.as_deref().is_some_and(|caller| caller != thread)
+            || caller.is_none() && principal.runtime_mode_ceiling != "full-access"
             || !principal
                 .scopes
                 .iter()
@@ -59,9 +59,9 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
         {
             return Err("Access denied.".into());
         }
-        // shortcut: outside full-access clients only, until caller/target mode limits are shared.
+        // shortcut: agent writes stay within their own thread until cross-thread mode checks are shared.
         tx.commit()?;
-        return mutate(dir, &db, principal, &input, args, thread);
+        return mutate(dir, &db, principal, &input, args, thread, caller.is_some());
     }
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads
@@ -152,6 +152,7 @@ fn mutate(
     input: &Input,
     args: &Value,
     thread: &str,
+    agent: bool,
 ) -> Result<Value> {
     let run = input
         .queued_run_id
@@ -187,15 +188,29 @@ fn mutate(
     }
     .into();
     let authorized = || {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_sessions
+        let active = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_sessions
              WHERE session_id=? AND subject='mcp-client' AND method='bearer-access-token'
                AND revoked_at IS NULL AND julianday(expires_at)>julianday('now')
                AND EXISTS(SELECT 1 FROM json_each(scopes) WHERE value='orchestration:operate'))",
-            [&principal.session_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
+                [&principal.session_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        active
+            && (!agent
+                || db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM native_agent_mcp_sessions a
+             JOIN native_provider_jobs j ON j.run_id=a.run_id AND j.thread_id=a.thread_id
+             JOIN orchestration_v2_projection_threads t ON t.thread_id=a.thread_id
+             WHERE a.session_id=?1 AND a.thread_id=?2 AND j.state='running'
+               AND j.mode=?3 AND t.runtime_mode=j.mode)",
+                        params![principal.session_id, thread, principal.runtime_mode_ceiling],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false))
     };
     crate::provider_jobs::dispatch_browser_command(dir, &command, authorized)
         .map_err(|error| error.to_string().into())

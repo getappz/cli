@@ -25,10 +25,28 @@ struct Subject {
 
 fn fold(value: &str) -> String {
     value
-        .nfd()
-        .filter(|c| !is_combining_mark(*c))
-        .flat_map(char::to_lowercase)
-        .map(|c| if matches!(c, '‘' | '’') { '\'' } else { c })
+        .nfc()
+        .flat_map(|character| {
+            let mut bytes = [0; 4];
+            let mut decomposed = character
+                .encode_utf8(&mut bytes)
+                .nfkd()
+                .filter(|c| !is_combining_mark(*c));
+            let folded = match (decomposed.next(), decomposed.next()) {
+                (Some(c), None) if character.len_utf16() == c.len_utf16() => c,
+                _ => character,
+            };
+            folded.to_lowercase().map(|c| match c {
+                '‘' | '’' => '\'',
+                'ς' => 'σ',
+                'ł' => 'l',
+                'ø' => 'o',
+                'đ' | 'ð' => 'd',
+                'ħ' => 'h',
+                'ı' => 'i',
+                _ => c,
+            })
+        })
         .collect()
 }
 
@@ -42,6 +60,47 @@ fn matching_text(query: &[&str], field: &str) -> bool {
             text.contains(word)
         }
     })
+}
+
+fn typo_match(query: &str, field: &str) -> bool {
+    let query: Vec<_> = query.chars().collect();
+    let len = query.len();
+    if len < 3 || !query.iter().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    fold(field)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| {
+            let prefix = word.chars().take(len + 1).collect::<Vec<_>>();
+            let keeps_initial = prefix.first() == query.first();
+            let swaps_initial = len > 3 && prefix.starts_with(&[query[1], query[0]]);
+            if !keeps_initial && !swaps_initial {
+                return false;
+            }
+            if prefix.len() >= len {
+                let mismatches = query
+                    .iter()
+                    .zip(&prefix)
+                    .enumerate()
+                    .filter_map(|(index, (a, b))| (a != b).then_some(index))
+                    .collect::<Vec<_>>();
+                match mismatches.as_slice() {
+                    [_] if len > 4 => return true,
+                    [a, b]
+                        if *b == *a + 1 && query[*a] == prefix[*b] && query[*b] == prefix[*a] =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            let deletion = |short: &[char], long: &[char]| {
+                let first = short.iter().zip(long).take_while(|(a, b)| a == b).count();
+                short[first..] == long[first + 1..]
+            };
+            prefix.len() == len + 1 && deletion(&query, &prefix)
+                || len > 4 && prefix.len() >= len - 1 && deletion(&prefix[..len - 1], &query)
+        })
 }
 
 fn result(subject: &Subject, environment: &str, source: &str) -> Value {
@@ -78,11 +137,13 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
     let environment = fs::read_to_string(dir.join("environment-id"))?;
     let environment = environment.trim();
     let folded = fold(query);
+    let quotes = ['"', '“', '”'];
+    let exact =
+        folded.chars().count() > 2 && folded.starts_with(quotes) && folded.ends_with(quotes);
     let words = folded
-        .trim_matches('"')
+        .trim_matches(quotes)
         .split_whitespace()
         .collect::<Vec<_>>();
-    let exact = folded.starts_with('"') && folded.ends_with('"');
     let phrase = words.join(" ");
     let mut select = tx.prepare(
         "SELECT t.thread_id,t.project_id,t.title,p.title,t.payload_json
@@ -99,6 +160,7 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
     let mut rows = select.query([project])?;
     let mut subjects = HashMap::new();
     let mut titles = Vec::new();
+    let mut typos = Vec::new();
     while let Some(row) = rows.next()? {
         let subject = Subject {
             id: row.get(0)?,
@@ -133,7 +195,7 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
             })
             .collect::<Vec<_>>();
         fields.extend(metadata.iter().map(String::as_str));
-        // shortcut: contiguous and token matching, until the shared Node palette scoring is ported.
+        // shortcut: basic word and single-token typo ranking, until the shared Node palette scoring is ported.
         let score = (!phrase.is_empty())
             .then(|| {
                 fields
@@ -158,8 +220,16 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
             .flatten();
         if let Some(score) = score {
             titles.push((score, subject.id.clone()));
+        } else if !exact
+            && words.len() == 1
+            && let Some(index) = fields.iter().position(|field| typo_match(words[0], field))
+        {
+            typos.push(((3, index), subject.id.clone()));
         }
         subjects.insert(subject.id.clone(), subject);
+    }
+    if titles.is_empty() {
+        titles = typos;
     }
     titles.sort_by_key(|(score, _)| *score);
     let shown = titles

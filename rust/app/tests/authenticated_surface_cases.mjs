@@ -93,12 +93,37 @@ export async function browserPkce({ origin, pair }, verify) {
   const authorize = await localRequest(origin, "/oauth/mcp/authorize?" + query);
   verify("browser OAuth authorize", authorize.status, 302);
   NodeAssert.equal(authorize.headers.get("location"), "/connect-agent?" + query);
+  NodeAssert.equal(authorize.headers.get("referrer-policy"), "no-referrer");
   await authorize.body?.cancel();
-  const cookie = await browserSession(origin, pair(read, operate));
+  const unregistered = new URLSearchParams({ ...authorization, redirect_uri: redirect + "/other" });
+  const refused = await localRequest(origin, "/oauth/mcp/authorize?" + unregistered);
+  NodeAssert.equal(refused.status, 400);
+  NodeAssert.equal(refused.headers.get("location"), null);
+  await refused.body?.cancel();
+  const insecure = new URLSearchParams({ ...authorization, code_challenge_method: "plain" });
+  const rejectedPkce = await localRequest(origin, "/oauth/mcp/authorize?" + insecure);
+  NodeAssert.equal(rejectedPkce.status, 302);
+  NodeAssert.equal(
+    new URL(rejectedPkce.headers.get("location")).searchParams.get("error"),
+    "invalid_request",
+  );
+  await rejectedPkce.body?.cancel();
+  const cookie = await browserSession(origin, pair(read, "access:write"));
   const details = await post(origin, "/oauth/mcp/approval", authorization, { cookie });
   NodeAssert.equal(details.status, 200);
   const { csrfToken } = await details.json();
   NodeAssert.ok(csrfToken);
+  const invalidApproval = await post(
+    origin,
+    "/oauth/mcp/decision",
+    {
+      authorization,
+      decision: { _tag: "browser-session", access: "read-only", csrfToken: "wrong-token" },
+    },
+    { cookie },
+  );
+  NodeAssert.equal(invalidApproval.status, 400);
+  await invalidApproval.body?.cancel();
   const approval = await post(
     origin,
     "/oauth/mcp/decision",
@@ -113,25 +138,37 @@ export async function browserPkce({ origin, pair }, verify) {
   NodeAssert.equal(callback.origin + callback.pathname, redirect);
   NodeAssert.equal(callback.searchParams.get("state"), authorization.state);
   NodeAssert.equal(callback.searchParams.get("iss"), origin);
-  const exchange = () =>
+  const exchange = (code, codeVerifier = verifier) =>
     localRequest(origin, "/oauth/mcp/token", {
       method: "POST",
       body: new URLSearchParams({
         grant_type: "authorization_code",
-        code: callback.searchParams.get("code"),
+        code,
         client_id: client.client_id,
         redirect_uri: redirect,
-        code_verifier: verifier,
+        code_verifier: codeVerifier,
         resource: authorization.resource,
       }),
     });
-  const tokenResponse = await exchange();
+  const code = callback.searchParams.get("code");
+  const tokenResponse = await exchange(code);
   verify("browser OAuth token", tokenResponse.status, 200);
   const token = await tokenResponse.json();
   NodeAssert.equal(token.scope, read);
-  const replay = await exchange();
+  const replay = await exchange(code);
   NodeAssert.equal(replay.status, 400);
-  await replay.body?.cancel();
+  NodeAssert.equal((await replay.json()).error, "invalid_grant");
+  const paired = await post(origin, "/oauth/mcp/decision", {
+    authorization,
+    decision: { _tag: "pairing-code", access: "read-only", code: pair(read) },
+  });
+  NodeAssert.equal(paired.status, 200);
+  const pairedCode = new URL((await paired.json()).redirectTo).searchParams.get("code");
+  for (const codeVerifier of ["x".repeat(43), verifier]) {
+    const invalid = await exchange(pairedCode, codeVerifier);
+    NodeAssert.equal(invalid.status, 400);
+    NodeAssert.equal((await invalid.json()).error, "invalid_grant");
+  }
   return {
     registration: registration.status,
     authorize: authorize.status,
@@ -141,7 +178,7 @@ export async function browserPkce({ origin, pair }, verify) {
   };
 }
 
-async function localFixtureCredential(home, access = "read-only") {
+async function localFixtureCredential(home, access = "read-only", agent = false) {
   const dir = NodePath.join(home, "userdata");
   const now = Date.now();
   const expires = now + 120_000;
@@ -155,6 +192,11 @@ async function localFixtureCredential(home, access = "read-only") {
        (session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at)
      VALUES (?,'mcp-client',?,'bearer-access-token','T3 parity fixture','bot',?,?)`,
   ).run(id, JSON.stringify(scopes), new Date(now).toISOString(), new Date(expires).toISOString());
+  if (agent) {
+    db.exec(`CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(
+      session_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL)`);
+    db.prepare("INSERT INTO native_agent_mcp_sessions VALUES (?,'root','agent-fixture')").run(id);
+  }
   const claims = Buffer.from(
     JSON.stringify({
       v: 1,
@@ -208,6 +250,7 @@ function seedThreads(home) {
     ["archive", "Golden archived", "root", "fork", at, null],
     ["deleted", "Golden deleted", "root", "fork", null, at],
     ["outside", "Unrelated", null, null, null, null],
+    ["unicode", "Łódź GitHub", null, null, null, null],
   ]) {
     insert.run(
       id,
@@ -365,21 +408,28 @@ async function checkNativeQueueWrites(home, origin) {
        FROM orchestration_v2_projection_runs WHERE thread_id='root';
      COMMIT`,
   );
+  db.exec(`INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+    SELECT 'agent-fixture',thread_id,project_id,selection,mode,prompt,'running'
+    FROM native_provider_jobs WHERE run_id='queued-1'`);
   const token = await localFixtureCredential(home, "full-access");
+  const agentToken = await localFixtureCredential(home, "full-access", true);
   const queue = (args) => toolResult(origin, token, "t3_queue", { threadId: "root", ...args });
+  const agentQueue = (args) => toolResult(origin, agentToken, "t3_queue", args);
   const action = { queuedRunId: "queued-1" };
   const signOut = await queue({ action: "edit", ...action, text: " /LOGOUT " });
   NodeAssert.equal(signOut.isError, true);
-  for (const command of [
-    { action: "edit", ...action, text: "Updated fixture" },
-    { action: "reorder", ...action, beforeRunId: "queued-2" },
-  ]) {
-    NodeAssert.ok((await queue(command)).sequence > 500);
-  }
+  const denied = await agentQueue({ action: "cancel", ...action, threadId: "outside" });
+  NodeAssert.match(denied.content[0].text, /Access denied/);
+  NodeAssert.ok(
+    (await agentQueue({ action: "edit", ...action, text: "Updated fixture" })).sequence > 500,
+  );
+  NodeAssert.ok(
+    (await queue({ action: "reorder", ...action, beforeRunId: "queued-2" })).sequence > 500,
+  );
   const list = await queue({ action: "list", limit: 1 });
   NodeAssert.equal(list.items[0].queuedRunId, "queued-1");
   NodeAssert.equal(list.items[0].text, "Updated fixture");
-  NodeAssert.ok((await queue({ action: "cancel", ...action })).sequence > 500);
+  NodeAssert.ok((await agentQueue({ action: "cancel", ...action })).sequence > 500);
   NodeAssert.equal((await queue({ action: "read", ...action })).isError, true);
   const remaining = await queue({ action: "list" });
   NodeAssert.deepEqual(
@@ -425,9 +475,13 @@ export async function authenticatedCases(context) {
     query: "first queued",
     projectId: "parity-project",
   });
-  for (const match of [...(search.matches ?? []), ...(messageSearch.matches ?? [])]) {
-    NodeAssert.ok(match.link.includes(environmentId), match.link);
-    match.link = match.link.replace(environmentId, "<environment>");
+  const unicodeSearch = await tool("t3_thread_search", { query: "“lodz github”" });
+  const typoSearch = await tool("t3_thread_search", { query: "githbu" });
+  for (const result of [search, messageSearch, unicodeSearch, typoSearch]) {
+    for (const match of result.matches ?? []) {
+      NodeAssert.ok(match.link.includes(environmentId), match.link);
+      match.link = match.link.replace(environmentId, "<environment>");
+    }
   }
   const denied = await tool("t3_queue", {
     action: "cancel",
@@ -440,6 +494,8 @@ export async function authenticatedCases(context) {
     "unknown family": await family(context, "unknown-thread"),
     "thread title search": search,
     "thread message search": messageSearch,
+    "exact Unicode title search": unicodeSearch,
+    "single-word typo title search": typoSearch,
     "queue list": await tool("t3_queue", { action: "list", threadId: "root", limit: 1 }),
     "read-only queue write": { denied: denied.isError },
     "queue read": await tool("t3_queue", {
@@ -458,6 +514,8 @@ export async function authenticatedCases(context) {
     NodeAssert.equal(results["queue list"].nextCursor, 1);
     NodeAssert.equal(results["queue read"].text, "First queued");
     NodeAssert.equal(messageSearch.matches[0]?.snippet, "First queued");
+    NodeAssert.equal(unicodeSearch.matches[0]?.threadId, "unicode");
+    NodeAssert.equal(typoSearch.matches[0]?.threadId, "unicode");
   }
   if (credential) {
     const revoke = await localRequest(origin, "/oauth/mcp/revoke", {

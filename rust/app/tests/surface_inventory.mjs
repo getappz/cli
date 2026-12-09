@@ -245,11 +245,26 @@ export function inventory() {
     (anonymousHttpComparisons[declaration] ??= []).push(name);
   }
   const authenticatedComparisons = {
+    http: Object.fromEntries(
+      [
+        "POST /oauth/mcp/register",
+        "GET /oauth/mcp/authorize",
+        "POST /oauth/mcp/approval",
+        "POST /oauth/mcp/decision",
+        "POST /oauth/mcp/token",
+        "POST /oauth/mcp/revoke",
+      ].map((route) => [route, ["local browser PKCE"]]),
+    ),
     rpc: {
       "orchestration.getThreadFamily": ["family from a deleted member", "unknown family"],
     },
     mcp: {
-      t3_thread_search: ["thread title search", "thread message search"],
+      t3_thread_search: [
+        "thread title search",
+        "thread message search",
+        "exact Unicode title search",
+        "single-word typo title search",
+      ],
       t3_queue: ["queue list", "queue read", "read-only queue write"],
     },
   };
@@ -272,7 +287,11 @@ export function inventory() {
       flags: node.flags,
       mcp: node.mcp.filter(({ value }) => !Object.hasOwn(authenticatedComparisons.mcp, value)),
       rpc: node.rpc.filter((name) => !Object.hasOwn(authenticatedComparisons.rpc, name)),
-      http: node.http.filter(({ value }) => !Object.hasOwn(anonymousHttpComparisons, value)),
+      http: node.http.filter(
+        ({ value }) =>
+          !Object.hasOwn(anonymousHttpComparisons, value) &&
+          !Object.hasOwn(authenticatedComparisons.http, value),
+      ),
     },
     withoutRustMcpDeclaration: sorted(node.mcp.map(({ value }) => value)).filter(
       (name) => !rust.mcp.some(({ value }) => value === name),

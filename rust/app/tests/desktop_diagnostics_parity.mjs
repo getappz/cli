@@ -284,12 +284,24 @@ try {
         if (tag === "subscribeDeviceState") {
           // The installed device tools and their host capabilities are outside the startup replay.
           const {
-            hostStatus, hostStatuses, devices, sessions, onboardingCompleted,
-            agentAccessEnabled, hubBasePath, revision,
+            hostStatus,
+            hostStatuses,
+            devices,
+            sessions,
+            onboardingCompleted,
+            agentAccessEnabled,
+            hubBasePath,
+            revision,
           } = item;
           startup[tag] = {
-            hostStatus, hostStatuses, devices, sessions, onboardingCompleted,
-            agentAccessEnabled, hubBasePath, revision,
+            hostStatus,
+            hostStatuses,
+            devices,
+            sessions,
+            onboardingCompleted,
+            agentAccessEnabled,
+            hubBasePath,
+            revision,
           };
         }
         expectedSnapshots.delete(tag);
@@ -354,8 +366,14 @@ try {
           NodeAssert.default.equal(frame._tag, "Exit");
           const error = frame.exit.cause[0].error;
           NodeAssert.default.equal(error._tag, "EnvironmentAuthorizationError");
-          NodeAssert.default.equal(error.requiredPermission, frame.requestId === "2" ? "terminal:read" : "filesystem:read");
-          NodeAssert.default.equal(error.requiredScope, frame.requestId === "2" ? "terminal:operate" : "orchestration:read");
+          NodeAssert.default.equal(
+            error.requiredPermission,
+            frame.requestId === "2" ? "terminal:read" : "filesystem:read",
+          );
+          NodeAssert.default.equal(
+            error.requiredScope,
+            frame.requestId === "2" ? "terminal:operate" : "orchestration:read",
+          );
         }
         if (pending.size === 0) break;
       }
@@ -393,7 +411,7 @@ try {
     missing,
     limits,
     activity,
-    folders: folders.folders.map(({ path, ...folder }) => folder),
+    folders: folders.folders.map(({ path: _path, ...folder }) => folder),
     missingThread: missingThread.cause[0].error?._tag,
     startup,
     contents,

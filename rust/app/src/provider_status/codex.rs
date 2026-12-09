@@ -94,8 +94,16 @@ impl Status {
     /// `custom_rows`; `None` when the probe failed, and the entry keeps its pending lists.
     pub(crate) fn listing(&self, custom_rows: &Value) -> Option<(Value, Value, Value)> {
         let listing = self.listing.as_ref()?;
+        let mut models = codex_models::listed(&listing.models, custom_rows, &listing.options);
+        if self.auth["subscriptionSharing"] == true {
+            for model in &mut models {
+                if let Some(options) = model["capabilities"]["optionDescriptors"].as_array_mut() {
+                    options.retain(|option| option["id"] != "serviceTier");
+                }
+            }
+        }
         Some((
-            codex_models::listed(&listing.models, custom_rows, &listing.options).into(),
+            models.into(),
             listing.skills.clone().into(),
             codex_models::slash_commands(),
         ))
@@ -124,6 +132,14 @@ impl Status {
         });
         if let Some(message) = &self.message {
             fields["message"] = message.as_str().into();
+        }
+        if self.auth["subscriptionSharing"] == true {
+            fields["usageLimits"] = json!({
+                "checkedAt": checked_at, "windows": [],
+                "unavailable": {"reason":"unsupported",
+                    "message":"ChatGPT tracks subscription usage across connected apps. Open Usage settings with the account you connected to Codex."},
+                "externalUsage": {"label":"ChatGPT usage", "url":"https://chatgpt.com/#settings/Usage"},
+            });
         }
         fields
     }
@@ -435,9 +451,9 @@ fn chatgpt_models(
 /// Starts `codex app-server` as `binary`, with Node's identity and environment, and asks it who
 /// is signed in, then for its config, usage plan, skills and models. A timed-out optional request
 /// only costs the data it carried; a skills or models request Codex refuses fails the probe.
-fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String]) -> Result<Probe, Failure> {
+fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String], managed: bool) -> Result<Probe, Failure> {
     let mut command = Command::new(provider_run::binary(binary).map_err(|_| Failure::Spawn)?);
-    provider_run::apply_environment(&mut command, environment);
+    crate::codex_managed::apply_environment(&mut command, environment, launch_args);
     // The CLI and desktop apps share Codex's model cache; the originator keeps ours apart.
     if environment_value(environment, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none() {
         command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "T3 Code");
@@ -466,7 +482,11 @@ fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String]) 
                 .is_none_or(|end| Instant::now() < end)
         },
         |initialized, request| {
-            let account = request(json!({"id":1,"method":"account/read","params":{}}), Some(1))?;
+            let account = if managed {
+                Value::Null
+            } else {
+                request(json!({"id":1,"method":"account/read","params":{}}), Some(1))?
+            };
             let mut probe = Probe {
                 version: initialized["userAgent"]
                     .as_str()
@@ -561,9 +581,51 @@ pub(super) fn probe(binary: &str, environment: &[(String, String)], launch_args:
     status(
         binary,
         home.as_deref().filter(|home| !home.trim().is_empty()),
-        ask(Path::new(binary), environment, launch_args),
+        ask(Path::new(binary), environment, launch_args, false),
         || cli_version(binary, environment),
     )
+}
+
+pub(super) fn probe_managed(
+    dir: &Path,
+    id: &str,
+    instance: &Value,
+    environment: Vec<(String, String)>,
+) -> Status {
+    use crate::codex_managed;
+    let (_, version) = match codex_managed::installed(dir) {
+        Ok(installed) => installed,
+        Err(error) => return Status::new(false, "error", error),
+    };
+    let unavailable = |message: String| Status {
+        version: Some(version.clone()),
+        auth: json!({"status":"unauthenticated"}),
+        ..Status::new(true, "warning", message)
+    };
+    let (_, profile) = match codex_managed::auth(dir, id) {
+        Ok(auth) => auth,
+        Err(error) => return unavailable(error.into()),
+    };
+    let broker = codex_managed::Broker::default();
+    let launch = match broker.prepare(dir, id, instance, environment) {
+        Ok(launch) => launch,
+        Err(error) => return unavailable(error),
+    };
+    let outcome = ask(&launch.executable, &launch.environment, &launch.launch_args, true)
+        .map_err(|error| match error {
+            Failure::Other(_) => Failure::Other("Could not query managed Codex".into()),
+            error => error,
+        });
+    let Ok((auth, current)) = codex_managed::auth(dir, id) else {
+        return unavailable("The ChatGPT connection changed while checking Codex. Retry.".into());
+    };
+    if current != launch.profile || current != profile {
+        return unavailable("The ChatGPT connection changed while checking Codex. Retry.".into());
+    }
+    let mut status = status("codex", None, outcome, || None);
+    status.auth = auth;
+    status.version.get_or_insert(version);
+    status
 }
 
 /// A ready API-key status listing one model, for the overlay test.

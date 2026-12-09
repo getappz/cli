@@ -108,6 +108,81 @@ fn lean_context_is_scoped_to_the_first_turn_across_providers() {
 }
 
 #[test]
+fn managed_codex_turn_uses_private_broker_and_node_account_store() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("t3");
+    let bin = temp.path().join("bin");
+    let project = temp.path().join("project");
+    let shared = temp.path().join("codex-home");
+    for dir in [&bin, &project, &shared] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(shared.join("auth.json"), "ambient auth fixture").unwrap();
+    fs::write(project.join("workspace"), "managed fixture").unwrap();
+    command(&home, &bin, &["project", "add", project.to_str().unwrap()]);
+
+    let tools = home.join("tools/codex");
+    let version = "0.166.0";
+    let release = tools.join(version);
+    fs::create_dir_all(release.join("bin")).unwrap();
+    fs::create_dir_all(release.join("codex-path")).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let entrypoint = format!("bin/codex{suffix}");
+    compiler::copy_fixture("provider", &release.join(&entrypoint));
+    for path in [format!("bin/codex-code-mode-host{suffix}"), format!("codex-path/rg{suffix}")] {
+        fs::hard_link(release.join(&entrypoint), release.join(path)).unwrap();
+    }
+    fs::write(tools.join("active.json"), json!({"version":version}).to_string()).unwrap();
+    fs::write(release.join(".install-complete.json"), json!({
+        "version":version, "target":"fixture", "sha256":"fixture"
+    }).to_string()).unwrap();
+    fs::write(release.join("codex-package.json"), json!({
+        "version":version, "target":"fixture", "layoutVersion":1, "entrypoint":entrypoint
+    }).to_string()).unwrap();
+
+    let state = home.join("userdata");
+    fs::create_dir_all(state.join("secrets")).unwrap();
+    let key = Sha256::digest("13:codex-chatgptcodex-managed");
+    fs::write(state.join(format!("secrets/provider-auth-{key:x}.bin")), json!({
+        "activeClientId":"oaiapp_fixture", "sessions":[{
+            "clientId":"oaiapp_fixture", "subject":"fixture-user", "idToken":"fixture-sign-in",
+            "email":null, "accessToken":"fixture-access", "refreshToken":"fixture-refresh",
+            "expiresAt":4102444800000_i64, "earliestRefreshAt":null,
+            "scopes":["chatgpt.tokens.use.direct"]
+        }]
+    }).to_string()).unwrap();
+    fs::write(state.join("settings.json"), json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{
+            "codex":{"driver":"codex","enabled":false},
+            "codex-managed":{"driver":"codex","enabled":true,"usageAccess":"allowed",
+                "config":{"setupMode":"managed","binaryPath":"ignored","launchArgs":"--oss","homePath":shared},
+                "environment":[{"name":"T3_FIXTURE_MANAGED_CODEX","value":"1"},
+                    {"name":"OPENAI_BASE_URL","value":"https://example.invalid"}]}
+        }
+    }).to_string()).unwrap();
+
+    let mut host = cli(&home, &bin);
+    host.env("OPENAI_API_KEY", "ambient-fixture").env("ACCESS_TOKEN", "ambient-fixture")
+        .env("T3CODE_CODEX_LAUNCH_ARGS", "--oss");
+    let _server = server_with_command(&home, host);
+    let reply: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "start", project.to_str().unwrap(), "fixture first", "--provider", "codex-managed",
+        "--model", "fixture-model", "--json",
+    ])).unwrap();
+    let db = Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    wait(&db, reply["runId"].as_str().unwrap(), "completed");
+    let tokens_on_timeline: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_projection_messages WHERE payload_json LIKE '%fixture-access%'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(tokens_on_timeline, 0);
+}
+
+#[test]
 fn auto_launch_checks_quota_before_selecting_the_provider() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");

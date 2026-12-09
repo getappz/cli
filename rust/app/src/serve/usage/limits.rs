@@ -270,10 +270,11 @@ fn refresh(
                 .into_iter()
                 .map(move |(id, instance)| (provider, home_var, id, instance))
         })
-        .filter(|(_, _, id, instance)| {
+        .filter(|(provider, _, id, instance)| {
             selected.is_none_or(|selected| selected == id)
                 && enabled(instance)
                 && instance["usageAccess"] == "allowed"
+                && !(*provider == "codex" && crate::codex_managed::managed(instance))
         })
         .collect();
     let active_ref = &active;
@@ -641,7 +642,9 @@ pub(in crate::serve) fn consume_reset_credit(
 }
 
 pub(super) fn get(dir: &Path, id: &str, instance: &Value) -> Option<Value> {
-    if instance["usageAccess"] != "allowed" {
+    if instance["usageAccess"] != "allowed"
+        || (instance["driver"].as_str().unwrap_or(id) == "codex" && crate::codex_managed::managed(instance))
+    {
         return None;
     }
     READINGS

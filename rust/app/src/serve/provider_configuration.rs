@@ -18,7 +18,6 @@ pub(crate) fn lock_settings() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-const MANAGED_CODEX_UNAVAILABLE: &str = "Managed Codex requires the Node token broker";
 const MASK: &str = "••••••";
 const API_KEY: &str = "apiKey";
 const SERVER_PASSWORD: &str = "serverPassword";
@@ -404,8 +403,13 @@ pub(crate) fn environment(
 ) -> Result<Vec<(String, String)>, String> {
     let mut environment = Vec::new();
     let config = &instance["config"];
+    let driver = instance["driver"].as_str().unwrap_or(id);
+    let managed_codex = driver == "codex" && crate::codex_managed::managed(instance);
     for row in rows(&instance["environment"]) {
         let name = name(&row["name"]).ok_or("Invalid provider environment variable")?;
+        if managed_codex && crate::codex_managed::reserved_environment(name) {
+            continue;
+        }
         let value = environment_value(dir, id, row, name)?;
         let key = if cfg!(windows) {
             name.to_ascii_uppercase()
@@ -419,7 +423,7 @@ pub(crate) fn environment(
         .map(str::trim)
         .filter(|home| !home.is_empty())
     {
-        if let Some(key) = match instance["driver"].as_str().unwrap_or(id) {
+        if let Some(key) = match driver {
             "codex" => Some("CODEX_HOME"),
             "claudeAgent" => Some("CLAUDE_CONFIG_DIR"),
             _ => None,
@@ -428,18 +432,10 @@ pub(crate) fn environment(
             environment.push((key.to_owned(), expand_home(key, home)));
         }
     }
-    match instance["driver"].as_str().unwrap_or(id) {
-        "codex" => {
-            if config["setupMode"] == "managed" {
-                return Err(MANAGED_CODEX_UNAVAILABLE.into());
-            }
+    match driver {
+        "codex" if !managed_codex => {
             if let Some(shadow) = config["shadowHomePath"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                let shared = environment.iter().rev().find(|(name, _)| name == "CODEX_HOME")
-                    .map(|(_, value)| value.clone())
-                    .or_else(|| std::env::var("CODEX_HOME").ok())
-                    .filter(|home| !home.trim().is_empty())
-                    .unwrap_or_else(|| "~/.codex".into());
-                let shadow = codex_shadow_home::materialize(&expand_home_path(&shared), &expand_home_path(shadow))?;
+                let shadow = codex_shadow_home::materialize(&codex_home(&environment), &expand_home_path(shadow))?;
                 environment.retain(|(name, _)| name != "CODEX_HOME");
                 environment.push(("CODEX_HOME".into(), shadow));
             }
@@ -457,6 +453,33 @@ pub(crate) fn environment(
         _ => {}
     }
     Ok(environment)
+}
+
+fn codex_home(environment: &[(String, String)]) -> String {
+    let home = environment.iter().rev().find(|(name, _)| name == "CODEX_HOME")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("CODEX_HOME").ok())
+        .filter(|home| !home.trim().is_empty());
+    expand_home_path(home.as_deref().unwrap_or("~/.codex"))
+}
+
+pub(crate) fn managed_codex_home(
+    dir: &Path, id: &str, instance: &Value,
+) -> Result<String, String> {
+    let config = &instance["config"];
+    let configured_home = config["homePath"].as_str().map(str::trim).filter(|path| !path.is_empty());
+    let shared = expand_home_path(configured_home.unwrap_or("~/.codex"));
+    let shadow = config["shadowHomePath"].as_str().map(str::trim)
+        .filter(|path| !path.is_empty()).map(expand_home_path)
+        .or_else(|| (id != "codex").then(|| dir.join("providers").join("codex").join(id)
+            .join("shadow").to_string_lossy().into_owned()));
+    if let Some(shadow) = shadow {
+        return codex_shadow_home::materialize(&shared, &shadow);
+    }
+    fs::create_dir_all(&shared)
+        .and_then(|_| fs::canonicalize(&shared))
+        .map(|home| home.to_string_lossy().into_owned())
+        .map_err(|_| "Could not prepare the managed Codex runtime.".into())
 }
 
 fn environment_value(dir: &Path, id: &str, row: &Value, name: &str) -> Result<String, String> {
@@ -495,6 +518,10 @@ pub(crate) fn check_executable(
     provider: crate::provider_run::Provider,
     executable: PathBuf,
 ) -> Result<(), String> {
+    if provider == crate::provider_run::Provider::Codex && crate::codex_managed::managed(instance) {
+        crate::codex_managed::installed(dir)?;
+        return crate::codex_managed::auth(dir, id).map(drop).map_err(str::to_owned);
+    }
     let environment = path_environment(dir, id, instance)?;
     match provider {
         crate::provider_run::Provider::Antigravity => {
@@ -502,9 +529,6 @@ pub(crate) fn check_executable(
             crate::provider_status::antigravity_executable(
                 base, &executable.to_string_lossy(), environment.as_slice(),
             ).map(drop)
-        }
-        crate::provider_run::Provider::Codex if instance["config"]["setupMode"] == "managed" => {
-            Err(MANAGED_CODEX_UNAVAILABLE.into())
         }
         _ => crate::provider_run::check_executable(provider, executable, environment.as_slice()),
     }
@@ -580,6 +604,24 @@ pub(crate) fn launch_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_managed_codex_ignores_auth_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance = json!({
+            "driver": "codex",
+            "config": {"setupMode": "managed"},
+            "environment": [
+                {"name": "OPENAI_API_KEY", "value": "fixture-override"},
+                {"name": "T3CODE_CODEX_LAUNCH_ARGS", "value": "--oss"},
+                {"name": "KEEP", "value": "fixture-value"}
+            ]
+        });
+        assert_eq!(
+            environment(dir.path(), "codex", &instance).unwrap(),
+            vec![("KEEP".into(), "fixture-value".into())]
+        );
+    }
 
     #[test]
     fn provider_secrets_use_node_slot_names() {

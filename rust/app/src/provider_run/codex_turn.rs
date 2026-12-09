@@ -57,6 +57,7 @@ impl Idle {
 #[derive(Default)]
 pub(crate) struct Pool {
     idle: Mutex<VecDeque<Idle>>,
+    pub(crate) managed: crate::codex_managed::Broker,
 }
 
 impl Pool {

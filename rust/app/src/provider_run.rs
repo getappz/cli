@@ -408,7 +408,11 @@ impl Turn {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        self.apply_environment(&mut cmd);
+        if self.provider == Provider::Codex {
+            crate::codex_managed::apply_environment(&mut cmd, &self.environment, &self.launch_args);
+        } else {
+            self.apply_environment(&mut cmd);
+        }
         if let Some(model) = &self.model
             && !valid_model(model)
         {

@@ -454,13 +454,17 @@ fn rewind_conversation(
                 if crate::policy_cli::installed_policy()?.is_some() {
                     return Err("Managed provider execution is unavailable".into());
                 }
-                let environment = crate::serve::provider_configuration::environment(
-                    dir, &instance, &config["providerInstances"][&instance],
-                )?;
-                let launch_args = provider_run::launch_args(
-                    provider, &config["providerInstances"][&instance]["config"], &environment, true,
-                )?;
+                let item = &config["providerInstances"][&instance];
+                let environment = crate::serve::provider_configuration::environment(dir, &instance, item)?;
                 drop(settings_lock);
+                let broker = crate::codex_managed::Broker::default();
+                let (executable, environment, launch_args) = if crate::codex_managed::managed(item) {
+                    let launch = broker.prepare(dir, &instance, item, environment)?;
+                    (launch.executable, launch.environment, launch.launch_args)
+                } else {
+                    let args = provider_run::launch_args(provider, &item["config"], &environment, true)?;
+                    (executable, environment, args)
+                };
                 provider_run::rewind_codex(&executable, workspace, &environment, &launch_args, &session, &cursor)?;
                 return Ok(true);
             }

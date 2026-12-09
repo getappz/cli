@@ -46,6 +46,17 @@ pub(crate) use antigravity::{
 };
 use claude::{cli_version, drain};
 
+pub(crate) fn supports_managed_codex(version: &str) -> bool {
+    let catalog: Value = serde_json::from_str(crate::provider_jobs::MODEL_MANIFEST).unwrap_or_default();
+    catalog["compatibility"].as_array().and_then(|policies| {
+        policies.iter().find(|policy| policy["driver"] == "codex"
+            && policy["t3CodeRange"].as_str().is_some_and(|range| semver::satisfies_range(env!("CARGO_PKG_VERSION"), range)))
+    }).and_then(|policy| {
+        policy["ranges"].as_array()?.iter().find(|entry| entry["range"].as_str()
+            .is_some_and(|range| semver::satisfies_range(version, range)))
+    }).is_some_and(|entry| entry["status"] == "supported")
+}
+
 /// What a probe found.
 #[derive(Clone)]
 enum Probed {
@@ -268,6 +279,11 @@ fn probe_instance(
 ) -> Result<Probed, String> {
     use crate::{provider_run, serve::provider_configuration};
 
+    if instance.provider == Provider::Codex && crate::codex_managed::managed(&instance.settings) {
+        return Ok(Probed::Codex(codex::probe_managed(
+            dir, &instance.id, &instance.settings, environment.to_vec(),
+        )));
+    }
     if instance.provider == Provider::Antigravity {
         let config = provider_configuration::antigravity_config(
             dir,

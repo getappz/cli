@@ -383,7 +383,7 @@ fn with_app_server<T>(
     let executable = super::binary_on_instance_path(super::Provider::Codex, executable.into(), environment)?;
     let mut command = Command::new(binary(&executable)?);
     command.current_dir(cwd).arg("app-server").args(launch_args);
-    super::apply_environment(&mut command, environment);
+    crate::codex_managed::apply_environment(&mut command, environment, launch_args);
     run_app_server(command, Duration::from_secs(25), active, operation)
 }
 

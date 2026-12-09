@@ -7,6 +7,9 @@ const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 const TURN: &str = "12345678-1234-4abc-8123-123456789ab0";
 
 pub fn run(args: &[String]) {
+    if std::env::var_os("T3_FIXTURE_MANAGED_CODEX").is_some() {
+        managed_token(args);
+    }
     let mut session = SESSION.to_owned();
     let mut resumed = false;
     let mut config = Value::Null;
@@ -195,6 +198,32 @@ pub fn run(args: &[String]) {
             _ => {}
         }
     }
+}
+
+fn managed_token(args: &[String]) {
+    for key in ["ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "T3CODE_CODEX_LAUNCH_ARGS"] {
+        assert!(std::env::var_os(key).is_none(), "managed override leaked: {key}");
+    }
+    assert!(args.iter().any(|arg| arg == "model_provider=\"openai_token_sharing\""));
+    assert!(!args.iter().any(|arg| arg == "--oss" || arg.contains("fixture-access")));
+    let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    assert!(home.ends_with("providers/codex/codex-managed/shadow"));
+    assert!(!home.join("auth.json").exists());
+    let config = args.iter().find(|arg| arg.starts_with("model_providers.openai_token_sharing=")).unwrap();
+    let auth = config.split_once("auth={command=").unwrap().1;
+    let (command, auth) = auth.split_once(",args=").unwrap();
+    let (args, _) = auth.split_once(",timeout_ms=").unwrap();
+    let command: String = serde_json::from_str(command).unwrap();
+    let args: Vec<String> = serde_json::from_str(args).unwrap();
+    assert_eq!(args[0], "__managed-chatgpt-token");
+    assert_eq!(args[2], "codex-managed");
+    let token = Command::new(&command).args(&args).output().unwrap();
+    assert!(token.status.success(), "{}", String::from_utf8_lossy(&token.stderr));
+    assert!(token.stdout == b"fixture-access");
+    let mut wrong_profile = args;
+    wrong_profile[4] = "0".repeat(64);
+    let rejected = Command::new(command).args(wrong_profile).output().unwrap();
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
 }
 
 fn notification(method: &str, thread_id: &str, mut params: Value) {

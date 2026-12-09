@@ -407,7 +407,9 @@ fn execute(
         let (provider, executable) = driver(&cfg, instance)?;
         let item = &cfg["providerInstances"][instance];
         let environment = provider_configuration::environment(dir, instance, item)?;
-        let executable = if provider == Provider::Antigravity {
+        let executable = if provider == Provider::Antigravity
+            || (provider == Provider::Codex && crate::codex_managed::managed(item))
+        {
             executable
         } else {
             provider_run::binary_on_instance_path(provider, executable, &environment)?
@@ -509,14 +511,19 @@ fn execute(
         db.busy_timeout(DB_BUSY_TIMEOUT)?;
         inputs?
     };
+    let item = &cfg["providerInstances"][instance];
+    let (executable, environment, launch_args) = if provider == Provider::Codex && crate::codex_managed::managed(item) {
+        let launch = codex.managed.prepare(dir, instance, item, environment)?;
+        (launch.executable, launch.environment, launch.launch_args)
+    } else {
+        let args = provider_run::launch_args(provider, &item["config"], &environment, compact || mode != "full-access")?;
+        (executable, environment, args)
+    };
     let mut turn = Turn {
         provider,
         executable,
         local_acp,
-        launch_args: provider_run::launch_args(
-            provider, &cfg["providerInstances"][instance]["config"], &environment,
-            compact || mode != "full-access",
-        )?,
+        launch_args,
         environment,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),

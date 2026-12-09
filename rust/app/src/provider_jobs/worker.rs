@@ -118,6 +118,16 @@ pub(crate) fn prepare(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    for (column, definition) in [("after_ordinal", "INTEGER"), ("rejected", "INTEGER NOT NULL DEFAULT 0")] {
+        let exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_provider_steers') WHERE name=?1)",
+            [column], |row| row.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())?;
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE native_provider_steers ADD COLUMN {column} {definition}"))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let active = tx
         .prepare("SELECT run_id FROM native_provider_jobs WHERE state='running'")
         .and_then(|mut q| {
@@ -666,7 +676,7 @@ fn execute(
                 "SELECT s.message_id,s.prompt,m.payload_json FROM native_provider_steers s
                  JOIN orchestration_v2_projection_messages m USING(message_id)
                  JOIN orchestration_v2_projection_runs r ON r.run_id=s.run_id
-                 WHERE s.run_id=?1 AND r.status='running'
+                 WHERE s.run_id=?1 AND r.status='running' AND s.rejected=0
                    AND NOT EXISTS(SELECT 1 FROM native_provider_restarts restart WHERE restart.run_id=r.run_id)
                  ORDER BY s.rowid LIMIT 1",
                 [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -729,12 +739,14 @@ fn execute(
                 provider_run::Event::SteerFinished { id, error } => {
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
                     let at = now();
-                    let status = if error.is_some() { "failed" } else { "completed" };
-                    control::steer_finished(&tx, tid, rid, id, status, &at)?;
-                    if let Some(error) = error {
-                        notice(&tx, rid, &format!("Codex did not accept the steering message: {error}"), &at)?;
-                    } else if let Some(native) = &native {
-                        provider_turn::claim(&tx, native, id, &at)?;
+                    if error.is_some() {
+                        tx.execute("UPDATE native_provider_steers SET rejected=1 WHERE message_id=?1 AND run_id=?2",
+                            params![id, rid])?;
+                    } else {
+                        control::steer_finished(&tx, tid, rid, id, "completed", &at)?;
+                        if let Some(native) = &native {
+                            provider_turn::claim(&tx, native, id, &at)?;
+                        }
                     }
                     tx.commit()?;
                 }
@@ -866,7 +878,13 @@ fn end(
         [rid], |row| row.get(0),
     )?;
     interactive::cancel(tx, &tid, rid, completed_at)?;
-    control::cancel_steers(tx, &tid, rid, completed_at)?;
+    if current == Some("interrupted") {
+        for text in control::cancel_steers(tx, &tid, rid, completed_at)? {
+            notice(tx, rid, &format!("The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: {text:?}"), completed_at)?;
+        }
+    } else {
+        control::recover_steers(tx, &tid, rid, completed_at)?;
+    }
     let restart: Option<(String, String, String)> = tx.query_row(
         "DELETE FROM native_provider_restarts WHERE run_id=?1 RETURNING message_id,prompt,selection",
         [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

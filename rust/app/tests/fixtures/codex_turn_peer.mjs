@@ -12,6 +12,37 @@ const { responses, rootThreadId } = JSON.parse(
   ),
 );
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+if (process.argv.at(-1) === "acp") {
+  process.on("uncaughtExceptionMonitor", (error) => {
+    NodeFS.appendFileSync(process.env.T3_CODEX_TURN_TRACE,
+      JSON.stringify({ method: "fixture-acp-error", message: error.message }) + "\n");
+  });
+  for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    let result = {};
+    if (method === "initialize") {
+      result = { agentInfo: { name: "agy", version: "1.5.9" }, protocolVersion: 1 };
+    } else if (method === "session/new") {
+      const claimed = NodeFS.statSync(params.cwd, { bigint: true });
+      const actual = NodeFS.statSync(process.cwd(), { bigint: true });
+      if (claimed.dev !== actual.dev || claimed.ino !== actual.ino || params.mcpServers.length !== 0) {
+        throw Error("Invalid title workspace");
+      }
+      result = { sessionId: rootThreadId, modes: { currentModeId: "default" } };
+    } else if (method === "session/prompt") {
+      if (!params.prompt[0].text.includes("parity title")) throw Error("Invalid title prompt");
+      write({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: rootThreadId,
+        update: { sessionUpdate: "agent_message_chunk", content: {
+          type: "text", text: JSON.stringify({ title: "Antigravity fixture title" }),
+        } },
+      } });
+      result = { stopReason: "end_turn" };
+    }
+    if (id !== undefined) write({ jsonrpc: "2.0", id, result });
+  }
+  process.exit(0);
+}
 async function waitForFile(path) {
   const signal = AbortSignal.timeout(45_000);
   const watcher = NodeFS.watch(NodePath.dirname(path), { signal });
@@ -25,6 +56,10 @@ const testPrompts = [
   "parity first", "parity resumed", "parity cancel", "parity replacement",
   "parity accept", "parity decline", "parity input yes", "parity input null",
   "parity steer target", "parity title", "parity input stop", "parity permission",
+  "parity legacy", "parity elicitation", "parity steer rejected", "parity steer followup",
+  "parity input attachment", "parity patch", "parity legacy session", "parity legacy reused",
+  "parity elicitation url", "parity steer queue before", "parity steer queue after",
+  "parity steer stop",
 ];
 let active;
 let preview;
@@ -93,6 +128,27 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     reply({ ...responses.turnStart, turn: active });
     notify("turn/started", { turn: active });
     if (prompt === "parity cancel" || prompt === "parity steer target") continue;
+    if (prompt === "parity steer rejected" || prompt === "parity steer stop") continue;
+    if (prompt.startsWith("parity legacy") || prompt === "parity patch" || prompt.startsWith("parity elicitation")) {
+      const legacy = prompt.startsWith("parity legacy");
+      const patch = prompt === "parity patch";
+      const url = prompt === "parity elicitation url";
+      write({
+        id: `fixture-request:${active.id}`,
+        method: legacy ? "execCommandApproval" : patch ? "applyPatchApproval" : "mcpServer/elicitation/request",
+        params: legacy || patch ? {
+          conversationId: rootThreadId, callId: "legacy", cwd: process.cwd(),
+          ...(legacy ? { command: ["echo", "fixture"] } : { changes: { "fixture.txt": { type: "delete" } } }),
+        } : {
+          threadId: rootThreadId, serverName: "fixture", message: "Allow access?",
+          ...(url ? { mode: "url", url: "https://example.invalid/confirm", elicitationId: "fixture-url" } :
+            { mode: "form", requestedSchema: {
+              properties: { persist: { type: "string", enum: ["once", "always"] } }, required: ["persist"],
+            } }),
+        },
+      });
+      continue;
+    }
     const question = prompt.startsWith("parity input");
     const permission = prompt === "parity permission";
     if (question || permission || prompt === "parity accept" || prompt === "parity decline") {
@@ -162,6 +218,13 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       process.env.T3_CODEX_TURN_TRACE,
       JSON.stringify({ method, ...params }) + "\n",
     );
+    if (params.input[0]?.text === "parity steer unread") continue;
+    if (params.input[0]?.text === "parity steer followup") {
+      await waitForFile(process.env.T3_CODEX_STEER_GATE);
+      write({ id, error: { code: -32600, message: "No active turn to steer" } });
+      notify("turn/completed", { turn: { ...active, status: "completed" } });
+      continue;
+    }
     if (params.expectedTurnId !== active.id || params.input[0]?.text !== "parity steering input") {
       write({ id, error: { code: -32602, message: "Wrong steering target or input" } });
       continue;

@@ -116,6 +116,14 @@ pub(super) fn request(
         item["questions"] = json!(questions);
     } else {
         item["requestKind"] = kind.into();
+        for field in ["appName", "options"] {
+            if let Some(value) = params.get(field) {
+                item[field] = value.clone();
+            }
+        }
+        if kind == "mcp-elicitation" {
+            item["prompt"] = params["message"].clone();
+        }
         if params["permissions"].is_object() {
             item["prompt"] = format!("Requested permissions: {}", params["permissions"]).into();
         }

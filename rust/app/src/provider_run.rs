@@ -14,7 +14,7 @@ use std::{
 };
 pub(crate) mod acp;
 pub(crate) mod antigravity;
-mod claude_input;
+pub(crate) mod claude_input;
 mod codex_fork;
 mod codex_turn;
 mod fx;

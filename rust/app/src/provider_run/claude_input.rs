@@ -44,7 +44,7 @@ pub(super) fn detected_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub(super) fn encode(prompt: &str, paths: &[PathBuf]) -> Result<Vec<u8>, String> {
+pub(crate) fn encode(prompt: &str, paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     let read_error = |err| format!("Claude image read: {err}");
     let images = paths
         .iter()

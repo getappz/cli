@@ -12,6 +12,7 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
         request_id: String,
         decision: Option<String>,
         answers: Option<serde_json::Map<String, Value>>,
+        attachments_by_question_id: Option<std::collections::BTreeMap<String, Vec<Value>>>,
     }
 
     let response = Response::deserialize(input)?;
@@ -26,17 +27,14 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
         return Err("Invalid runtime request identifier".into());
     }
     let mut db = open(dir)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !authorized() {
         return Err("Missing orchestration permission".into());
     }
     let key = browser_request_key(false, &response.command_id)?;
-    if let Some(receipt) = request_receipt(&tx, &key, input)? {
+    if let Some(receipt) = request_receipt(&db, &key, input)? {
         return Ok(receipt);
     }
-    let (rid, raw, item): (String, String, String) = tx
-        .query_row(
-            "SELECT n.run_id, q.payload_json, i.payload_json
+    const PENDING: &str = "SELECT n.run_id, q.payload_json, i.payload_json
          FROM orchestration_v2_projection_runtime_requests q
          JOIN orchestration_v2_projection_nodes n USING(node_id)
          JOIN orchestration_v2_projection_runs r ON r.run_id=n.run_id
@@ -50,17 +48,30 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
            AND t.archived_at IS NULL AND t.deleted_at IS NULL
            AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND json_extract(q.payload_json,'$.responseCapability.type')='live'
-           AND json_extract(q.payload_json,'$.nativeRequestRef.driver')='codex'",
+           AND json_extract(q.payload_json,'$.nativeRequestRef.driver')='codex'";
+    let pending = |db: &Connection| -> Result<(String, String, String)> {
+        db.query_row(
+            PENDING,
             params![response.request_id, response.thread_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
-        .ok_or("No pending Codex request in this thread")?;
-
-    let mut request: Value = serde_json::from_str(&raw)?;
+        .ok_or_else(|| "No pending Codex request in this thread".into())
+    };
+    let snapshot = pending(&db)?;
+    let (rid, raw, item) = &snapshot;
+    let mut request: Value = serde_json::from_str(raw)?;
     let decision = response.decision.as_deref();
+    let mut claimed = ClaimedAttachments::default();
+    let mut question_answer = None;
+    let attachments = response.attachments_by_question_id;
     if request["kind"] == "user_input" {
-        match (decision, response.answers) {
+        match (
+            decision,
+            response
+                .answers
+                .or_else(|| attachments.as_ref().map(|_| Default::default())),
+        ) {
             (Some("cancel"), None) => {}
             (None, Some(answers)) => {
                 let item: Value = serde_json::from_str(&item)?;
@@ -88,11 +99,63 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
                     };
                     normalized.insert(id, json!(strings));
                 }
+                let mut stored = serde_json::Map::new();
+                if let Some(attachments) = attachments {
+                    for question in attachments.keys() {
+                        if !item["questions"].as_array().is_some_and(|questions| {
+                            questions
+                                .iter()
+                                .any(|candidate| candidate["id"] == question.as_str())
+                        }) {
+                            return Err("Unknown Codex question identifier".into());
+                        }
+                    }
+                    let uploads: Vec<_> = attachments.values().flatten().cloned().collect();
+                    claimed =
+                        ClaimedAttachments::stage(dir, &response.thread_id, None, &uploads, &[])?;
+                    claimed.publish()?;
+                    let mut offset = 0;
+                    for (question, uploads) in attachments {
+                        if uploads.is_empty() {
+                            continue;
+                        }
+                        let range = offset..offset + uploads.len();
+                        offset = range.end;
+                        let references = claimed.answer_references(
+                            dir,
+                            &response.thread_id,
+                            range.clone(),
+                            &authorized,
+                        )?;
+                        let files = &claimed.metadata[range];
+                        let mut values = normalized
+                            .remove(&question)
+                            .and_then(|value| value.as_array().cloned())
+                            .unwrap_or_default();
+                        values.push(references.into());
+                        normalized.insert(question.clone(), json!(values));
+                        stored.insert(question, json!(files));
+                    }
+                }
+                let question_text: serde_json::Map<_, _> = item["questions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|question| {
+                        Some((
+                            question["id"].as_str()?.to_owned(),
+                            question["question"].clone(),
+                        ))
+                    })
+                    .collect();
                 request["answers"] = Value::Object(normalized);
+                question_answer = Some(json!({"requestId":response.request_id,
+                    "answers":request["answers"],"attachmentsByQuestionId":stored,"questionTextById":question_text}));
             }
             _ => return Err("Answer the question or cancel the request".into()),
         }
     } else if response.answers.is_some()
+        || attachments.is_some()
         || !matches!(
             decision,
             Some("accept" | "acceptForSession" | "acceptAlways" | "decline" | "cancel")
@@ -101,18 +164,45 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
         return Err("An approval requires a valid decision".into());
     }
     if let Some(decision) = decision {
+        if request["kind"] == "mcp-elicitation" {
+            let item: Value = serde_json::from_str(&item)?;
+            if !item["options"]
+                .as_array()
+                .is_some_and(|options| options.iter().any(|option| option["decision"] == decision))
+            {
+                return Err("The MCP request does not offer that decision".into());
+            }
+        }
         request["decision"] = decision.into();
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    if let Some(receipt) = request_receipt(&tx, &key, input)? {
+        return Ok(receipt);
+    }
+    if pending(&tx)? != snapshot {
+        return Err("The Codex request changed while processing the answer".into());
+    }
+    if let Some(answer) = question_answer {
+        tx.execute(
+            "UPDATE orchestration_v2_projection_turn_items
+            SET payload_json=json_set(payload_json,'$.questionAnswer',json(?2)) WHERE node_id=?1",
+            params![request["nodeId"].as_str(), answer.to_string()],
+        )?;
     }
     finish(
         &tx,
         &response.thread_id,
-        &rid,
+        rid,
         &mut request,
         "resolved",
         matches!(decision, Some("decline" | "cancel")),
         &now(),
     )?;
     let result = control::commit(tx, &response.thread_id, &key, input)?;
+    claimed.keep();
     publish_projection(&response.thread_id);
     Ok(result)
 }

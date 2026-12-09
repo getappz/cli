@@ -7,17 +7,20 @@ use std::{collections::VecDeque, sync::Mutex};
 const IDLE_LIMIT: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 struct Key {
     instance: String,
     cwd: PathBuf,
     executable: PathBuf,
 }
 
+mod elicitation;
+
 struct PendingRequest {
     wire_id: Value,
     kind: &'static str,
-    permissions: Option<Value>,
+    method: &'static str,
+    params: Value,
 }
 
 struct Idle {
@@ -61,6 +64,7 @@ impl Idle {
 #[derive(Default)]
 pub(crate) struct Pool {
     idle: Mutex<VecDeque<Idle>>,
+    approvals: Mutex<HashMap<(Key, String), (String, std::collections::HashSet<&'static str>)>>,
 }
 
 impl Pool {
@@ -144,7 +148,13 @@ pub(super) fn run(
             (server, session)
         }
     };
-    let result = run_on(&mut server, turn, &session, sandbox, startup, active, response, steer, emit);
+    let approval_key = (key.clone(), session.clone());
+    let mut approvals = pool.approvals.lock().unwrap().remove(&approval_key)
+        .filter(|(mode, _)| mode == &turn.runtime_mode).map(|(_, kinds)| kinds).unwrap_or_default();
+    let result = run_on(&mut server, turn, &session, sandbox, startup, active, response, steer, &mut approvals, emit);
+    if !approvals.is_empty() {
+        pool.approvals.lock().unwrap().insert(approval_key, (turn.runtime_mode.clone(), approvals));
+    }
     if result.is_ok() {
         pool.put(key, server, session);
     }
@@ -207,6 +217,7 @@ fn run_on(
     mut active: impl FnMut() -> bool,
     mut response: impl FnMut(&str) -> Result<Option<Value>, String>,
     mut steer: impl FnMut() -> Result<Option<Steer>, String>,
+    approvals: &mut std::collections::HashSet<&'static str>,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
     if !active() {
@@ -285,6 +296,11 @@ fn run_on(
             for (id, request) in &requests {
                 if let Some(answer) = response(id)? {
                     server.send(json!({"id":request.wire_id,"result":request.result(&answer)}))?;
+                    if matches!(request.method, "legacy" | "approval")
+                        && matches!(answer["decision"].as_str(), Some("acceptForSession" | "acceptAlways"))
+                    {
+                        approvals.insert(request.kind);
+                    }
                     answered.push(id.clone());
                 }
             }
@@ -346,27 +362,62 @@ fn run_on(
         let method = frame["method"].as_str().unwrap_or("");
         let params = &frame["params"];
         if !method.is_empty() && !frame["id"].is_null() {
-            let kind = match method {
-                "item/commandExecution/requestApproval" => Some("command"),
-                "item/fileChange/requestApproval" => Some("file-change"),
-                "item/tool/requestUserInput" => Some("user_input"),
+            let request = match method {
+                "item/commandExecution/requestApproval" => Some(("command", "approval")),
+                "item/fileChange/requestApproval" => Some(("file-change", "approval")),
+                "item/tool/requestUserInput" => Some(("user_input", "input")),
                 "item/permissions/requestApproval" if params["permissions"].is_object() =>
-                    Some(permission_kind(&params["permissions"])),
+                    Some((permission_kind(&params["permissions"]), "permissions")),
+                "execCommandApproval" => Some(("command", "legacy")),
+                "applyPatchApproval" => Some(("file-change", "legacy")),
+                "mcpServer/elicitation/request" => Some(("mcp-elicitation", "elicitation")),
                 _ => None,
             };
-            if let Some(kind) = kind
-                && params["threadId"] == session
-                && turn_id.is_some() && params["turnId"].as_str() == turn_id.as_deref()
-                && cancel_deadline.is_none()
-                && !requests.values().any(|request| request.wire_id == frame["id"])
+            if requests.values().any(|request| request.wire_id == frame["id"]) {
+                continue;
+            }
+            if let Some((kind, protocol)) = request
+                && turn_id.is_some() && cancel_deadline.is_none()
+                && if protocol == "legacy" {
+                    params["conversationId"] == session
+                } else {
+                    params["threadId"] == session
+                        && ((protocol == "elicitation" && params["turnId"].is_null())
+                            || params["turnId"].as_str() == turn_id.as_deref())
+                }
             {
+                if matches!(protocol, "legacy" | "approval") && approvals.contains(kind) {
+                    let decision = if protocol == "legacy" { "approved_for_session" } else { "acceptForSession" };
+                    server.send(json!({"id":frame["id"],"result":{"decision":decision}}))?;
+                    continue;
+                }
+                let mut projection = params.clone();
+                if protocol == "elicitation" {
+                    if elicitation::result(params, "accept")["action"] != "accept" {
+                        server.send(json!({"id":frame["id"],"result":{"action":"cancel"}}))?;
+                        continue;
+                    }
+                    elicitation::describe(params, &mut projection);
+                } else if protocol == "legacy" {
+                    projection["itemId"] = params["callId"].clone();
+                    if let Some(command) = params["command"].as_array() {
+                        projection["command"] = command.iter().filter_map(Value::as_str)
+                            .collect::<Vec<_>>().join(" ").into();
+                    }
+                    if kind == "file-change" && let Some(changes) = params["changes"].as_object() {
+                        projection["command"] = changes.keys().cloned().collect::<Vec<_>>().join("\n").into();
+                    }
+                }
                 let id = uuid::Uuid::new_v4().to_string();
-                emit(&Event::Request { id: id.clone(), kind, params: params.clone() })?;
+                emit(&Event::Request { id: id.clone(), kind, params: projection })?;
                 requests.insert(id, PendingRequest {
                     wire_id: frame["id"].clone(),
                     kind,
-                    permissions: (method == "item/permissions/requestApproval").then(|| params["permissions"].clone()),
+                    method: protocol,
+                    params: params.clone(),
                 });
+            } else if method == "mcpServer/elicitation/request" {
+                server.send(json!({"id":frame["id"],"result":{"action":"cancel"}}))?;
             } else {
                 server.send(json!({"id":frame["id"],"error":{"code":-32601,"message":"Request is unsupported or does not belong to the active Codex turn"}}))?;
             }
@@ -525,7 +576,20 @@ fn permission_kind(permissions: &Value) -> &'static str {
 impl PendingRequest {
     fn result(&self, answer: &Value) -> Value {
         let decision = answer["decision"].as_str();
-        if let Some(permissions) = &self.permissions {
+        if self.method == "elicitation" {
+            return elicitation::result(&self.params, decision.unwrap_or("cancel"));
+        }
+        if self.method == "legacy" {
+            let decision = match decision {
+                Some("accept") => json!("approved"),
+                Some("acceptForSession" | "acceptAlways") => json!("approved_for_session"),
+                Some("decline") => json!({"denied":{"rejection":"User declined the request."}}),
+                _ => json!("abort"),
+            };
+            return json!({"decision":decision});
+        }
+        if self.method == "permissions" {
+            let permissions = &self.params["permissions"];
             return match decision {
                 Some("accept") => json!({"permissions":permissions,"scope":"turn"}),
                 Some("acceptForSession") => json!({"permissions":permissions,"scope":"session"}),

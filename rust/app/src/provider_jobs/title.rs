@@ -118,11 +118,6 @@ fn generate(
         .as_str()
         .ok_or("Missing title provider")?;
     let (provider, executable) = driver(&config, instance)?;
-    if provider != Provider::Codex {
-        return Err(
-            "The configured title provider is unavailable for Rust title generation".into(),
-        );
-    }
     let model = selection["model"]
         .as_str()
         .filter(|model| provider_run::valid_model(model))
@@ -149,14 +144,28 @@ User request:
     );
     let temp = tempfile::tempdir()?;
     let schema = temp.path().join("schema.json");
+    const SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+    if provider == Provider::Antigravity {
+        let json = provider_run::antigravity::generate_title(
+            dir, instance, &config, selection, model, &prompt, stop,
+        )?;
+        return parse_title(&json);
+    }
+    if !matches!(provider, Provider::Codex | Provider::Claude) {
+        return Err("The configured provider does not support title generation".into());
+    }
     let input = temp.path().join("prompt");
     let output = temp.path().join("title.json");
     let listed = temp.path().join("mcp.json");
-    fs::write(
-        &schema,
-        r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#,
-    )?;
-    fs::write(&input, prompt)?;
+    fs::write(&schema, SCHEMA)?;
+    if provider == Provider::Claude && !images.is_empty() {
+        fs::write(
+            &input,
+            provider_run::claude_input::encode(&prompt, &images)?,
+        )?;
+    } else {
+        fs::write(&input, &prompt)?;
+    }
     let binary = provider_run::binary(&executable)?;
     let command = || {
         let mut command = Command::new(&binary);
@@ -171,6 +180,58 @@ User request:
         command.env_remove(crate::serve::preview::TOKEN_ENV);
         command
     };
+    if provider == Provider::Claude {
+        let mut exec = command();
+        exec.args([
+            "--print",
+            "--json-schema",
+            SCHEMA,
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--permission-mode",
+            "dontAsk",
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+        ]);
+        if model != "default" {
+            exec.args(["--model", model]);
+        }
+        if let Some(effort) = model_option(selection, "effort") {
+            exec.args(["--effort", effort]);
+        }
+        if images.is_empty() {
+            exec.args(["--output-format", "json"]);
+        } else {
+            exec.args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ]);
+        }
+        wait(
+            exec.stdin(fs::File::open(input)?)
+                .stdout(fs::File::create(&output)?),
+            stop,
+            Duration::from_secs(60),
+        )?;
+        let stdout = read(&output)?;
+        let envelope: Value = serde_json::from_str(
+            stdout
+                .trim()
+                .lines()
+                .last()
+                .ok_or("Claude returned no title")?,
+        )?;
+        if envelope["is_error"] == true {
+            return Err("Claude title generation failed".into());
+        }
+        return parse_title(&envelope["structured_output"]);
+    }
     const DISABLE_EXTENSIONS: &[&str] = &[
         "-c",
         "features.plugins=false",
@@ -233,7 +294,10 @@ User request:
         stop,
         Duration::from_secs(60),
     )?;
-    let payload: Value = serde_json::from_str(&read(&output)?)?;
+    parse_title(&serde_json::from_str(&read(&output)?)?)
+}
+
+fn parse_title(payload: &Value) -> Result<String> {
     payload["title"]
         .as_str()
         .map(str::trim)
@@ -243,7 +307,7 @@ User request:
                 && !title.chars().any(char::is_control)
         })
         .map(str::to_owned)
-        .ok_or_else(|| "Codex returned an invalid thread title".into())
+        .ok_or_else(|| "The provider returned an invalid thread title".into())
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -262,10 +326,10 @@ fn wait(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<(
             return if status.success() {
                 Ok(())
             } else {
-                Err("Codex title command failed".into())
+                Err("Title generation command failed".into())
             };
         }
         thread::sleep(Duration::from_millis(25));
     }
-    Err("Codex title generation was stopped or timed out".into())
+    Err("Title generation was stopped or timed out".into())
 }

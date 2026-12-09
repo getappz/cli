@@ -35,10 +35,14 @@ run = "cargo tauri build --bundles nsis --config tauri.rust-bundle.conf.json -- 
 [tasks."install:cli"]
 description = "Build and install the Rust t3 CLI into the desktop app (`t3 dev-install`)"
 shell = "pwsh -NoProfile -Command"
+# dev-install replaces the t3 that runs it, so the first install copies the build into place.
 run = '''
 $installed = "$env:LOCALAPPDATA\T3 Code\standalone-rust\t3.exe"
-if (Test-Path $installed) { & $installed dev-install } else { cargo run --locked --release --manifest-path rust/app/Cargo.toml --bin t3 -- dev-install }
-exit $LASTEXITCODE
+if (Test-Path $installed) { & $installed dev-install; exit $LASTEXITCODE }
+cargo build --locked --release --manifest-path rust/app/Cargo.toml --bin t3
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+New-Item -ItemType Directory -Force (Split-Path $installed) | Out-Null
+Copy-Item rust/app/target/release/t3.exe $installed
 '''
 
 [tasks."install:desktop"]

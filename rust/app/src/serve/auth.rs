@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use rusqlite::{OpenFlags, params};
+use rusqlite::{OpenFlags, OptionalExtension, params};
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -231,6 +231,7 @@ impl Drop for CliSession {
     fn drop(&mut self) {
         if let Ok(db) = db(&self.database) {
             let _=db.execute("UPDATE auth_sessions SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE session_id=?1 AND subject IN ('cli','mcp-client') AND revoked_at IS NULL",[&self.id]);
+            let _ = db.execute("DELETE FROM native_agent_mcp_sessions WHERE session_id=?1", [&self.id]);
         }
     }
 }
@@ -241,6 +242,19 @@ pub(crate) fn cli_session(dir: &Path, scopes: &[&str]) -> Result<CliSession> {
 pub(crate) fn mcp_session(dir: &Path, label: &str, access: &str, ttl: i64) -> Result<CliSession> {
     let scopes = crate::environment_cli::access(access).ok_or("Invalid MCP access level")?;
     local_session(dir, &scopes, Some((access, ttl)), label)
+}
+pub(crate) fn agent_mcp_session(dir: &Path, run: &str) -> Result<CliSession> {
+    let conn = db(&dir.join("statev2.sqlite"))?;
+    let (thread, mode): (String, String) = conn.query_row(
+        "SELECT thread_id,mode FROM native_provider_jobs WHERE run_id=?1 AND state='running'",
+        [run], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let session = mcp_session(dir, "T3 agent tools", &mode, crate::mcp_client::LONG_LEASE)?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(
+        session_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL)")?;
+    conn.execute("INSERT INTO native_agent_mcp_sessions(session_id,thread_id,run_id) VALUES(?1,?2,?3)",
+        params![session.id, thread, run])?;
+    Ok(session)
 }
 fn local_session(
     dir: &Path,
@@ -512,9 +526,25 @@ impl Authority {
         let peer = v["plk"] == 1;
         let ceiling = v["rtc"].as_str().unwrap_or("read-only");
         let expected = crate::environment_cli::access(ceiling).ok_or("Invalid MCP access level")?;
+        let sid = v["sid"].as_str().ok_or("Missing session id")?;
+        let conn = db(&self.path)?;
+        let has_agent_sessions: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_agent_mcp_sessions')",
+            [], |row| row.get(0))?;
+        let agent = if has_agent_sessions {
+            conn.query_row("SELECT a.thread_id,j.mode,j.state FROM native_agent_mcp_sessions a
+                LEFT JOIN native_provider_jobs j ON j.run_id=a.run_id AND j.thread_id=a.thread_id
+                WHERE a.session_id=?1", [sid], |row| Ok((row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))).optional()?
+        } else { None };
+        if let Some((_, mode, state)) = &agent
+            && (mode.as_deref() != Some(ceiling) || state.as_deref() != Some("running"))
+        {
+            return Err("Agent run is no longer active".into());
+        }
         if v["sub"] != "mcp-client"
             || v["method"] != "bearer-access-token"
-            || (!peer && !matches!(ceiling, "full-access" | "read-only"))
+            || (!peer && agent.is_none() && !matches!(ceiling, "full-access" | "read-only"))
             || v["scopes"] != json!(expected)
             || peer && !crate::environment_cli::enabled(self.dir())
         {
@@ -855,6 +885,34 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_mcp_grant_tracks_active_run_and_runtime_ceiling() {
+        let (_dir, authority, _, _) = paired();
+        let conn = db(&authority.path).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS native_provider_jobs(
+            run_id TEXT PRIMARY KEY,thread_id TEXT,mode TEXT,state TEXT);
+            CREATE TABLE native_agent_mcp_sessions(session_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT);
+            INSERT INTO native_provider_jobs(run_id,thread_id,mode,state)
+                VALUES('agent-run','agent-thread','auto-accept-edits','running')").unwrap();
+        let scopes = crate::environment_cli::access("auto-accept-edits").unwrap();
+        let now = millis();
+        conn.execute("INSERT INTO auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at)
+            VALUES('agent-session','mcp-client',?1,'bearer-access-token','Agent','bot',?2,?3)",
+            params![serde_json::to_string(&scopes).unwrap(), iso(now).unwrap(), iso(now+60_000).unwrap()]).unwrap();
+        let claims = json!({"v":1,"kind":"session","sid":"agent-session","sub":"mcp-client",
+            "scopes":scopes,"method":"bearer-access-token","iat":now,"exp":now+60_000,"rtc":"auto-accept-edits"});
+        let token = authority.sign(&claims);
+        assert!(authority.mcp_principal(&token).is_err(), "Unbound clients cannot claim an agent ceiling");
+        conn.execute("INSERT INTO native_agent_mcp_sessions VALUES('agent-session','agent-thread','agent-run')", []).unwrap();
+        assert_eq!(authority.mcp_principal(&token).unwrap().runtime_mode_ceiling, "auto-accept-edits");
+        let mut escalated = claims;
+        escalated["rtc"] = json!("full-access");
+        escalated["scopes"] = json!(crate::environment_cli::access("full-access").unwrap());
+        assert!(authority.mcp_principal(&authority.sign(&escalated)).is_err());
+        conn.execute("UPDATE native_provider_jobs SET state='succeeded' WHERE run_id='agent-run'", []).unwrap();
+        assert!(authority.mcp_principal(&token).is_err(), "Completed runs lose access");
+    }
 
     const DAY: i64 = 86_400_000;
 

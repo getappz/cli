@@ -19,8 +19,12 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
     ("t3_workflow", "Read and change durable workflows."),
+    ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
+    ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
+    ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
 ];
 fn tool_schema(name: &str) -> Value {
+    if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
     let string = json!({"type":"string"});
     let mut props = json!({});
@@ -160,6 +164,9 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                 }
                 if tool == "t3_workflow" {
                     return workflow(&dir, &principal, &args);
+                }
+                if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task") {
+                    return crate::serve::scheduled_tasks::mcp::call(&dir,&principal,&tool,&args);
                 }
                 if matches!(tool.as_str(),"t3_thread_launch"|"t3_thread_send"){
                     if !principal.scopes.iter().any(|s|s=="orchestration:operate"){return Err("Access denied.".into())}

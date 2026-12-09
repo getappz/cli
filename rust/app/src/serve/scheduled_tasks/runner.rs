@@ -235,15 +235,12 @@ fn dispatch(dir: &Path, task: &Task, fire: &Fire) -> Result<String> {
             "workspaceStrategy": task.workspace_strategy, "message": task.prompt,
         }),
         Some(thread) => {
-            // Each run in a new provider session needs the provider runtime to restart its context.
-            if task.thread_mode == "fresh_session" {
-                return Err("Automations that start each run in a fresh session are not supported by this server yet.".into());
-            }
             // The stored model only seeds a new thread; a bound run follows the thread's provider.
             json!({"threadId": thread, "message": task.prompt, "mode": "queue"})
         }
     };
     let origin = crate::provider_jobs::ScheduledDispatch {
+        fresh_session: task.thread_mode == "fresh_session",
         task_id: &task.id,
         created_by: &task.created_by,
         creation_source: &task.creation_source,

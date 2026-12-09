@@ -194,6 +194,10 @@ impl Turn {
                     "command": exe,
                     "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
                 }));
+                mcp_servers.insert("t3".into(), json!({
+                    "command": exe,
+                    "args": ["__agent-mcp", &dir.to_string_lossy(), run],
+                }));
             }
             if let Some(dir) = &self.skill_state_dir {
                 let dir = std::path::absolute(dir).map_err(|error| error.to_string())?;

@@ -195,6 +195,7 @@ struct BrowserIds<'a> {
 
 /// An automation firing: the thread and its message record the task they came from.
 pub(crate) struct ScheduledDispatch<'a> {
+    pub(crate) fresh_session: bool,
     pub(crate) task_id: &'a str,
     pub(crate) created_by: &'a str,
     pub(crate) creation_source: &'a str,
@@ -1054,6 +1055,9 @@ fn submit_tx(
         projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
         projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
+        if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {
+            tx.execute("INSERT INTO native_provider_fresh_sessions(run_id) VALUES(?1)", [&rid])?;
+        }
         if args["design"] == true && !text.trim_start().starts_with('/') {
             let selected = crate::design::selection(dir, &project)?
                 .ok_or("Select a design system for this project before sending a design turn.")?;

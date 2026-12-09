@@ -1,0 +1,7 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "t3-scheduled-parity",
+  "run": ["node", "launch-original.mjs"],
+  "timeout_secs": 180,
+  "recorded": ["scheduled-task-lifecycle"]
+}

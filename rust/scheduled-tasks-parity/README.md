@@ -1,0 +1,44 @@
+# Scheduled agent task parity
+
+This recording uses the Node server as the oracle for the Rust server's timer-based
+scheduled agent tasks. Both run with disposable profiles and authenticated RPC;
+the developer's installed server and database are not used.
+
+From the repository root:
+
+```powershell
+cargo build --locked --manifest-path rust/app/Cargo.toml --bin t3
+$native = (Resolve-Path rust/app/target/debug/t3.exe).Path
+node rust/app/tests/scheduled_tasks_parity.mjs --compare $native
+rust-anything app replay rust/scheduled-tasks-parity --build "node $((Resolve-Path rust/app/tests/scheduled_tasks_parity.mjs).Path) --native $native" --json
+```
+
+The recording covers create/edit, pause/resume/delete, initial subscription state,
+interval/once/fixed-time schedules, UTC normalization, all three thread modes,
+binding preservation/unbinding, invalid inputs, and persistence after restart.
+Only generated timestamps are normalized; enabled schedules also have explicit
+checks on their next-run times.
+
+The native run additionally exercises the actual stdio MCP bridge injected into
+provider turns: numeric request IDs, tool discovery, schedule creation, listing,
+caller-thread binding, and credential cleanup. This uses a fixture active job,
+not a paid provider. Its fallback log must remain empty.
+
+The Rust tests exercise the existing scheduler, permission ceilings, idempotency,
+and run-bound credential lifetime. The scheduled-worker integration test checks
+provider execution, continued sessions, and fresh sessions on the same thread.
+The agent tools reuse the socket scheduler's validation and transaction logic.
+These checks establish parity for the recorded timer behavior, not every Node
+server capability. Remote environment routing and plan-mode provider execution
+remain outside this repair. Unbound MCP tasks use the project folder because
+native provider dispatch does not support worktree creation. Existing webhook
+behavior is unchanged.
+
+To refresh the Node oracle deliberately:
+
+```powershell
+rust-anything app record rust/scheduled-tasks-parity --inputs rust/scheduled-tasks-parity/inputs.jsonl --name t3-scheduled-parity --no-traps --timeout 180 -- node launch-original.mjs
+```
+
+`rust-anything` records each case twice and rejects unstable recordings. Keep the
+Node implementation unchanged when diagnosing a Rust mismatch.

@@ -6,6 +6,36 @@ use serde_json::{Value,json};
 use std::{fs,io::Write,net::TcpListener,path::Path,process::{Child,Command,Stdio},thread,time::{Duration,Instant}};
 struct Server(Child);
 impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+#[test]
+fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session() {
+    let temp=tempfile::tempdir().unwrap();let home=temp.path().join("home");let bin=temp.path().join("bin");let project=temp.path().join("project");
+    fs::create_dir_all(&bin).unwrap();fs::create_dir(&project).unwrap();fs::write(project.join("workspace"),"Scheduled").unwrap();
+    let provider=bin.join(format!("codex{}",std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("scheduled_worker", &provider);
+    command(&home,&bin,&["project","add",project.to_str().unwrap()]);
+    fs::write(home.join("userdata/settings.json"),json!({"providerInstances":{"codex":{"config":{"binaryPath":provider}}}}).to_string()).unwrap();
+    let _server=server(&home,&bin);let db=Connection::open(home.join("userdata/statev2.sqlite")).unwrap();db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let pid:String=db.query_row("SELECT project_id FROM projection_projects LIMIT 1",[],|r|r.get(0)).unwrap();
+    let stamp=||chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
+    let due=stamp();
+    db.execute("INSERT INTO scheduled_tasks(task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,created_at,updated_at,next_run_at,last_run_status,run_count) VALUES('native-schedule','Audit','Inspect the scheduled report',1,'{\"type\":\"interval\",\"everyMs\":3600000}',?1,NULL,'continue','{\"type\":\"root\"}','{\"instanceId\":\"codex\",\"model\":\"fixture-model\"}','auto-accept-edits','default','agent','mcp',?2,?2,?2,'never',0)",params![pid,due]).unwrap();
+    let get_run=|expected:i64| {
+        let end=Instant::now()+Duration::from_secs(20);
+        loop {
+            let task:Option<(i64,String)>=db.query_row("SELECT run_count,thread_id FROM scheduled_tasks WHERE task_id='native-schedule'",[],|r|Ok((r.get(0)?,r.get(1)?))).ok();
+            if let Some((count,tid))=task {if count>=expected {let rid:String=db.query_row("SELECT run_id FROM native_provider_jobs WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1",[&tid],|r|r.get(0)).unwrap();return (tid,rid)}}
+            assert!(Instant::now()<end,"scheduled dispatch timed out");thread::sleep(Duration::from_millis(60));
+        }
+    };
+    let (tid,first)=get_run(1);wait(&db,&first,"completed");
+    db.execute("UPDATE scheduled_tasks SET next_run_at=?1 WHERE task_id='native-schedule'",[stamp()]).unwrap();
+    let (continued,second)=get_run(2);wait(&db,&second,"completed");assert_eq!(continued,tid);
+    db.execute("UPDATE scheduled_tasks SET next_run_at=?1,thread_mode='fresh_session' WHERE task_id='native-schedule'",[stamp()]).unwrap();
+    let (fresh,third)=get_run(3);wait(&db,&third,"completed");assert_eq!(fresh,tid);
+    assert_eq!(fs::read_to_string(project.join("scheduled-runs")).unwrap(),"false\ntrue\nfalse\n");
+    assert_eq!(db.query_row("SELECT count(*) FROM native_provider_jobs",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+    assert_eq!(db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE role='assistant' AND json_extract(payload_json,'$.text')='Scheduled report checked'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+}
 fn cli(home:&Path,bin:&Path)->Command{
     let mut cmd=Command::new(env!("CARGO_BIN_EXE_t3"));
     cmd.env("T3CODE_HOME",home).env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());

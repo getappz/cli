@@ -99,6 +99,7 @@ fn stamp() -> String {
 #[derive(Default)]
 struct Buffer {
     history: String,
+    history_start: history::Sequence,
     history_dirty: bool,
     closed: bool,
     sequence: u64,
@@ -106,6 +107,16 @@ struct Buffer {
 }
 
 impl Buffer {
+    fn history_tail(&self, limit: usize) -> &str {
+        let mut state = self.history_start;
+        let start = self
+            .history
+            .ceil_char_boundary(self.history.len().saturating_sub(limit));
+        state.advance(&self.history.as_bytes()[..start]);
+        let offset = state.ground_offset(&self.history.as_bytes()[start..]);
+        &self.history[self.history.ceil_char_boundary(start + offset)..]
+    }
+
     fn add(&mut self, mut event: Value) {
         self.sequence += 1;
         event["sequence"] = json!(self.sequence);
@@ -125,6 +136,8 @@ impl Buffer {
             .history
             .ceil_char_boundary(self.history.len().saturating_sub(MAX_HISTORY));
         if start != 0 {
+            self.history_start
+                .advance(&self.history.as_bytes()[..start]);
             self.history.drain(..start);
         }
         let mut event = key.event("output");
@@ -231,10 +244,7 @@ impl Session {
             .as_object_mut()
             .unwrap()
             .remove("hasRunningSubprocess");
-        let start = buffer
-            .history
-            .ceil_char_boundary(buffer.history.len().saturating_sub(max_history));
-        value["history"] = json!(&buffer.history[start..]);
+        value["history"] = json!(buffer.history_tail(max_history));
         value["sequence"] = json!(buffer.sequence);
         value["cols"] = json!(self.size.cols);
         value["rows"] = json!(self.size.rows);
@@ -531,6 +541,7 @@ impl Manager {
         if method == "terminal.clear" {
             let mut buffer = session.buffer.lock().unwrap();
             buffer.history.clear();
+            buffer.history_start = history::Sequence::default();
             buffer.history_dirty = true;
             history::flush(&self.dir, &key, &mut buffer);
             buffer.add(key.event("cleared"));

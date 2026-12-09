@@ -279,6 +279,46 @@ export async function terminalLifecycleCases({ base, rpc, success, workspace }) 
     NodeAssert.doesNotMatch(afterDelete.history, /fixture-history-marker/);
     await success("terminal.close", { ...ids, deleteHistory: true });
     await waitForExit(afterDelete.pid);
+
+    const reset =
+      "\x1b[?1049h\x1b[<100u\x1b[=0;1u\x1b[?1049l" +
+      "\x1b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l" +
+      "\x1b[?25;1035;1036h\x1b[<100u\x1b[=0;1u\x1b[>4m";
+    const display = "main\x1b[2J\x1b[3;4H\x1b[4 q\x1b[32m\x1b]0;title\x07";
+    for (const mode of [47, 1047, 1049, null]) {
+      const inherited =
+        display +
+        (mode === null ? "" : `\x1b[?${mode}halt`) +
+        "\x1b[?1004;2004h\x1b[?25l\x1b[>3u\x1b[>4;2m";
+      await NodeFSP.writeFile(history, inherited);
+      const cold = await open();
+      NodeAssert.ok(
+        cold.history.startsWith(inherited + (mode === null ? "" : `\x1b7\x1b[?${mode}l`) + reset),
+        `Cold replay must preserve display controls and neutralize inherited modes (screen ${mode})`,
+      );
+      await success("terminal.close", { ...ids, deleteHistory: true });
+      await waitForExit(cold.pid);
+    }
+
+    const oversizedTitle = "\x1b]0;" + "cut-control".repeat(50_000);
+    const bounded = [
+      [oversizedTitle + "\x07" + display, display + reset],
+      ["discard-line\n".repeat(5_000) + display, "discard-line\n".repeat(4_999) + display + reset],
+      [oversizedTitle, null],
+    ];
+    for (const [inherited, expected] of bounded) {
+      await NodeFSP.writeFile(history, inherited);
+      const cold = await open();
+      NodeAssert.doesNotMatch(cold.history, /cut-control/);
+      if (expected !== null) {
+        NodeAssert.ok(
+          cold.history.startsWith(expected),
+          "Cold replay must start at a safe boundary",
+        );
+      }
+      await success("terminal.close", { ...ids, deleteHistory: true });
+      await waitForExit(cold.pid);
+    }
   } finally {
     await rpc("terminal.close", { threadId: ids.threadId, deleteHistory: true });
   }
@@ -295,5 +335,7 @@ export async function terminalLifecycleCases({ base, rpc, success, workspace }) 
     "unknown-provider-error",
     "settle-and-resumed-opt-out",
     "retained-and-deleted-history",
+    "cold-display-and-inherited-input-modes",
+    "bounded-cold-history",
   ];
 }

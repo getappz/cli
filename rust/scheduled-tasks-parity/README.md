@@ -11,6 +11,9 @@ cargo build --locked --manifest-path rust/app/Cargo.toml --bin appz-code
 $native = (Resolve-Path rust/app/target/debug/appz-code.exe).Path
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --workspace
+node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --desktop
+node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --desktop --no-listener-scan
+node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --mcp-isolation
 rust-anything app replay rust/scheduled-tasks-parity --build "node $((Resolve-Path rust/app/tests/scheduled_tasks_parity.mjs).Path) --native $native" --json
 ```
 
@@ -37,6 +40,21 @@ comparison with `--workspace` also launches a thread into two selected Git
 repositories, verifies their isolated branches and clean files, and verifies
 that replaying the launch preserves the task folder. The timer recording
 retains its original cases.
+
+The desktop comparison checks the initial terminal metadata subscription and
+configured discovery over authenticated WebSocket RPC. Its loopback fixtures cover
+HTML, a redirect that must stay unfollowed, JSON, duplicate URLs, and an
+unconfigured listener that must receive no request. The second command disables
+OS discovery to verify that configured probing remains active. A populated
+terminal snapshot and terminal-owned discovery require the Rust terminal manager.
+
+The MCP isolation comparison creates an unbound task through authenticated
+`/mcp`. Node uses an OAuth client bearer token and Rust uses its stdio bridge
+with a run-bound bearer token from a seeded active turn. Both trigger the
+task through `scheduledTasks.runNow` over WebSocket RPC and check that the
+worktree starts from committed files and that edits there leave the dirty
+project checkout intact. The fixture configures a missing Codex executable
+so the comparison stops at workspace preparation and dispatch.
 
 To refresh the Node oracle deliberately:
 

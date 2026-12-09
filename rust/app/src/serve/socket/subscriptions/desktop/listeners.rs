@@ -86,9 +86,17 @@ fn windows_name(pid: u32) -> Option<String> {
         return None;
     }
     let path = String::from_utf16_lossy(&path[..size as usize]);
-    std::path::Path::new(&path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    let path = std::path::Path::new(&path);
+    let has_exe_suffix = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    let name = if has_exe_suffix {
+        path.file_stem()
+    } else {
+        path.file_name()
+    }?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 #[cfg(target_os = "linux")]

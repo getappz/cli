@@ -9,27 +9,36 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
+import { desktopDiscoveryCases } from "./desktop_discovery_cases.mjs";
+import { scheduledMcpIsolationCases } from "./scheduled_mcp_isolation_cases.mjs";
+
 // Real Node and Rust servers, disposable profiles, identical authenticated RPC requests.
 const args = process.argv.slice(2);
-const compareWorkspace = args.includes("--workspace");
+const modes = args.filter((arg) =>
+  ["--workspace", "--desktop", "--no-listener-scan", "--mcp-isolation"].includes(arg),
+);
+const compareWorkspace = modes.includes("--workspace");
+const desktop = modes.includes("--desktop");
+const mcpIsolation = modes.includes("--mcp-isolation");
 if (args[0] === "--compare") {
   NodeAssert.ok(args[1], "Pass the Rust t3 executable");
   const script = NodeURL.fileURLToPath(import.meta.url);
   const capture = (...extra) =>
     JSON.parse(
-      NodeChildProcess.execFileSync(
-        process.execPath,
-        [script, ...extra, ...(compareWorkspace ? ["--workspace"] : [])],
-        {
-          encoding: "utf8",
-          timeout: 360_000,
-          windowsHide: true,
-        },
-      ),
+      NodeChildProcess.execFileSync(process.execPath, [script, ...extra, ...modes], {
+        encoding: "utf8",
+        timeout: 360_000,
+        windowsHide: true,
+      }),
     );
   const expected = capture();
   NodeAssert.deepEqual(capture("--native", args[1]), expected);
-  console.log(`Node and Rust match ${expected.length} scheduled-task lifecycle checks.`);
+  const suite = desktop
+    ? "desktop"
+    : mcpIsolation
+      ? "MCP schedule isolation"
+      : "scheduled-task lifecycle";
+  console.log(`Node and Rust match ${expected.length} ${suite} checks.`);
   process.exit(0);
 }
 const native = args[0] === "--native" ? NodePath.resolve(args[1]) : null;
@@ -47,8 +56,10 @@ const env = {
   RUST_ANYTHING_FALLBACK_LOG: fallback,
 };
 for (const key of Object.keys(env)) if (key.startsWith("T3CODE_RUST_")) delete env[key];
+if (desktop) env.T3CODE_PORT_DISCOVERY = modes.includes("--no-listener-scan") ? "0" : "1";
 let child;
 let socket;
+let origin;
 const output = [];
 let sequence = 0;
 
@@ -78,7 +89,7 @@ async function start() {
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
   await new Promise((done) => reservation.close(done));
-  const origin = `http://127.0.0.1:${port}`;
+  origin = `http://127.0.0.1:${port}`;
   const flags = [
     "serve",
     "--host",
@@ -130,6 +141,7 @@ async function start() {
         "orchestration:read",
         "--scope",
         "orchestration:operate",
+        ...(desktop ? ["--scope", "terminal:read"] : []),
         "--base-dir",
         base,
       ],
@@ -181,9 +193,7 @@ async function success(tag, input) {
   return exit.value;
 }
 
-try {
-  await NodeFSP.mkdir(workspace);
-  await start();
+async function scheduledTaskCases() {
   const projectId = "schedule-parity-project";
   await success("projects.mutate", {
     type: "project.create",
@@ -459,6 +469,40 @@ try {
     } finally {
       db.close();
     }
+  }
+}
+
+try {
+  await NodeFSP.mkdir(workspace);
+  if (mcpIsolation) {
+    await NodeFSP.mkdir(NodePath.join(base, "userdata"));
+    await NodeFSP.writeFile(
+      NodePath.join(base, "userdata", "settings.json"),
+      JSON.stringify({
+        defaultModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        providerInstances: {
+          codex: { driver: "codex", config: { binaryPath: NodePath.join(base, "missing-codex") } },
+        },
+      }),
+    );
+  }
+  await start();
+  if (desktop) {
+    output.push(...(await desktopDiscoveryCases(rpc, env.T3CODE_PORT_DISCOVERY === "0")));
+  } else if (mcpIsolation) {
+    output.push(
+      ...(await scheduledMcpIsolationCases({
+        base,
+        env,
+        native,
+        origin,
+        repo,
+        success,
+        workspace,
+      })),
+    );
+  } else {
+    await scheduledTaskCases();
   }
   if (native)
     NodeAssert.equal(

@@ -227,7 +227,8 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
             })
             .map(|instance| {
                 let environment = if instance.provider == Provider::Antigravity {
-                    Ok(Vec::new())
+                    provider_configuration::path_environment(dir, &instance.id, &instance.settings)
+                        .map(|path| path.into_iter().collect())
                 } else {
                     provider_configuration::environment(dir, &instance.id, &instance.settings)
                 };
@@ -517,6 +518,32 @@ mod tests {
         assert_eq!(missing["models"].as_array().unwrap().len(), 2);
         assert!(missing.get("modelsIncomplete").is_none());
         assert!(missing.get("updateRequiredModels").is_none());
+    }
+
+    #[test]
+    fn antigravity_refresh_uses_the_instance_path() {
+        let home = tempfile::tempdir().unwrap();
+        let userdata = home.path().join("userdata");
+        let tools = home.path().join("bin");
+        std::fs::create_dir(&userdata).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        let binary = tools.join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().unwrap(), binary).unwrap();
+
+        let id = "antigravity-fixture";
+        for (path, installed, status) in [(&tools, true, "warning"), (&userdata, false, "error")] {
+            let settings = json!({"providerInstances":{(id):{
+                "driver":"antigravity", "enabled":true, "config":{"binaryPath":"agy"},
+                "environment":[{"name":"PATH","value":path}],
+            }}});
+            std::fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
+            refresh(&userdata, Some(id));
+
+            let mut entries = [json!({"instanceId":id,"driver":"antigravity","enabled":true})];
+            overlay(&userdata, &mut entries);
+            assert_eq!(entries[0]["installed"], installed, "{}", entries[0]);
+            assert_eq!(entries[0]["status"], status);
+        }
     }
 
     #[test]

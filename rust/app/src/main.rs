@@ -10,6 +10,7 @@ mod design_cli;
 mod design_import;
 mod dev_install;
 mod launcher_watch;
+mod legacy_history;
 mod doctor_cli;
 mod environment_cli;
 mod environment_id;

@@ -101,6 +101,7 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
 
     let internal = StatusCode::INTERNAL_SERVER_ERROR;
     let db = shell::open(dir).map_err(|_| internal)?;
+    crate::legacy_history::ensure_transcript(dir, &db, id).map_err(|_| internal)?;
     let tx = db.unchecked_transaction().map_err(|_| internal)?;
     let exists: bool = tx
         .query_row(
@@ -495,6 +496,7 @@ fn page(
 /// `orchestration.getTurnItem`.
 pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
     let db = shell::open(dir)?;
+    crate::legacy_history::ensure_transcript(dir, &db, thread)?;
     let tx = db.unchecked_transaction()?;
     tx.query_row("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
         [thread], |_| Ok(()))?;
@@ -578,6 +580,7 @@ fn snapshot_with_options(
     deferred: bool,
 ) -> Result<Option<Value>> {
     let db = shell::open(dir)?;
+    crate::legacy_history::ensure_transcript(dir, &db, id)?;
     let tx = db.unchecked_transaction()?;
     let result = read(&tx, id, bounded, deferred)?;
     tx.commit()?;
@@ -618,10 +621,21 @@ impl Feed {
         if self.db.is_none() {
             self.db = Some(shell::open(dir)?);
         }
-        let tx = self.db.as_ref().unwrap().unchecked_transaction()?;
-        let version = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let db = self.db.as_ref().unwrap();
         let mut result = BTreeMap::new();
+        for (request_id, (selection, _)) in requested {
+            if !self.snapshots.contains_key(selection)
+                && let Err(error) = crate::legacy_history::ensure_transcript(dir, db, &selection.id)
+            {
+                result.insert(request_id.clone(), Err(error));
+            }
+        }
+        let tx = db.unchecked_transaction()?;
+        let version = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         for (request_id, (selection, after)) in requested {
+            if result.contains_key(request_id) {
+                continue;
+            }
             let entry = self
                 .snapshots
                 .entry(selection.clone())

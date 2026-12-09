@@ -40,8 +40,7 @@ function encodeCursor(id, ordinal) {
   ).toString("base64url");
 }
 
-async function run(kind) {
-  const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-history-proof-"));
+async function startServer(kind, base) {
   const fallbackLog = NodePath.join(base, "rust-fallback.log");
 
   const env = {
@@ -88,6 +87,14 @@ async function run(kind) {
   child.stdout.on("data", (data) => (logs = (logs + data).slice(-3000)));
   child.stderr.on("data", (data) => (logs = (logs + data).slice(-3000)));
   let socket;
+  const close = async () => {
+    socket?.close();
+    if (child.exitCode === null) child.kill();
+    await closed;
+    if (kind === "rust" && NodeFS.existsSync(fallbackLog)) {
+      NodeAssert.equal(NodeFS.readFileSync(fallbackLog, "utf8").trim(), "", "Rust fell back");
+    }
+  };
   try {
     const deadline = Date.now() + 300_000;
     for (;;) {
@@ -117,8 +124,8 @@ async function run(kind) {
     NodeAssert.equal(auth.status, 200);
     const cookie = auth.headers.getSetCookie()[0].split(";")[0];
     await auth.body.cancel();
-    const get = async (path) => {
-      const res = await fetch(origin + "/api/orchestration/threads/fixture-thread" + path, {
+    const get = async (path, threadId = "fixture-thread") => {
+      const res = await fetch(origin + "/api/orchestration/threads/" + threadId + path, {
         headers: { cookie, "x-t3-orchestration-protocol": "2" },
       });
       NodeAssert.equal(
@@ -128,6 +135,40 @@ async function run(kind) {
       );
       return await res.json();
     };
+    const connect = async () => {
+      const ticket = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
+        method: "POST",
+        headers: { cookie },
+      });
+      NodeAssert.equal(ticket.status, 200);
+      socket = new WebSocket(
+        origin.replace("http:", "ws:") +
+          "/ws?orchestrationProtocol=2&wsTicket=" +
+          encodeURIComponent((await ticket.json()).ticket),
+      );
+      await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
+      return socket;
+    };
+    return { get, connect, origin, cookie, logs: () => logs, [Symbol.asyncDispose]: close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+function cleanup(base) {
+  try {
+    NodeFS.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    console.warn("Scratch cleanup:", error.code);
+  }
+}
+
+async function run(kind) {
+  const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-history-proof-"));
+  try {
+    await using server = await startServer(kind, base);
+    const { get, connect, origin, cookie, logs } = server;
     using db = new NodeSqlite.DatabaseSync(NodePath.join(base, "userdata/statev2.sqlite"));
     const thread = {
       id: "fixture-thread",
@@ -141,7 +182,11 @@ async function run(kind) {
       worktreePath: null,
       forkedFrom: null,
       activeProviderThreadId: null,
-      lineage: { rootThreadId: "fixture-thread", parentThreadId: null, relationshipToParent: null },
+      lineage: {
+        rootThreadId: "fixture-thread",
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
       createdBy: "user",
       creationSource: "web",
       createdAt: at,
@@ -331,19 +376,10 @@ async function run(kind) {
     const old = await get("/history?cursor=" + detached.nextCursor);
     const nearby = await get("/history?cursor=" + cursor + "&throughEntryId=message-1230&detach=1");
     NodeAssert.equal(nearby.detached, undefined);
-    const ticket = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
-      method: "POST",
-      headers: { cookie },
+    const socket = await connect();
+    const initialFrames = NodeEvents.on(socket, "message", {
+      signal: AbortSignal.timeout(20_000),
     });
-    NodeAssert.equal(ticket.status, 200);
-    socket = new WebSocket(
-      "ws://127.0.0.1:" +
-        port +
-        "/ws?orchestrationProtocol=2&wsTicket=" +
-        encodeURIComponent((await ticket.json()).ticket),
-    );
-    await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
-    const initialFrames = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(20_000) });
     socket.send(
       JSON.stringify({
         _tag: "Request",
@@ -561,8 +597,14 @@ async function run(kind) {
     }
     NodeAssert.equal(richEvents.length, rich.length);
     const replayed = (id) => richEvents.find((event) => event.payload?.id === id)?.payload;
-    NodeAssert.deepEqual(replayed("wrapped-error").output, { isError: true, sentMessage: "hello" });
-    NodeAssert.deepEqual(replayed("terminal-output").output, { isError: true, taskId: "task-id" });
+    NodeAssert.deepEqual(replayed("wrapped-error").output, {
+      isError: true,
+      sentMessage: "hello",
+    });
+    NodeAssert.deepEqual(replayed("terminal-output").output, {
+      isError: true,
+      taskId: "task-id",
+    });
     for (const [i, failed] of [true, undefined, true].entries()) {
       const command = replayed("command-" + i);
       NodeAssert.equal(command.outputIndicatesFailure, failed);
@@ -578,7 +620,11 @@ async function run(kind) {
       id: forkId,
       title: "Child",
       forkedFrom: fork,
-      lineage: { rootThreadId: thread.id, parentThreadId: thread.id, relationshipToParent: "fork" },
+      lineage: {
+        rootThreadId: thread.id,
+        parentThreadId: thread.id,
+        relationshipToParent: "fork",
+      },
     };
     db.exec("BEGIN");
     db.prepare(
@@ -991,7 +1037,7 @@ async function run(kind) {
       200,
       (await cohortResponse.clone().text()) +
         "\n" +
-        logs.slice(logs.lastIndexOf("environment api operation failed")),
+        logs().slice(logs().lastIndexOf("environment api operation failed")),
     );
     const snapshot = (await cohortResponse.json()).projection;
     const cohort = {
@@ -1208,14 +1254,6 @@ async function run(kind) {
       socket.send(JSON.stringify({ _tag: "Ack", requestId: "2" }));
     }
     NodeAssert.deepEqual(deletion, ["thread.deleted", "synchronized"]);
-    const fallbackCommands = NodeFS.existsSync(fallbackLog)
-      ? NodeFS.readFileSync(fallbackLog, "utf8").trim().split("\n").filter(Boolean)
-      : [];
-    NodeAssert.deepEqual(
-      fallbackCommands.map((command) => command.split(" ")[0]),
-      [],
-      "Rust delegated a fixture command to Node",
-    );
     return {
       deletion,
       cohort,
@@ -1232,14 +1270,174 @@ async function run(kind) {
       events,
     };
   } finally {
-    socket?.close();
-    if (child.exitCode === null) child.kill();
-    await closed;
-    try {
-      NodeFS.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch (error) {
-      console.warn("Scratch cleanup:", error.code);
+    cleanup(base);
+  }
+}
+
+async function runLegacy(kind) {
+  const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-history-legacy-"));
+  try {
+    const userdata = NodePath.join(base, "userdata");
+    NodeFS.mkdirSync(userdata);
+    const legacy = NodePath.join(userdata, "state.sqlite");
+    NodeChildProcess.execFileSync(rust, ["__migrate-database", legacy, "54", "migrate"]);
+    {
+      using db = new NodeSqlite.DatabaseSync(legacy);
+      db.prepare(`INSERT INTO projection_projects
+        (project_id,title,workspace_root,scripts_json,created_at,updated_at)
+        VALUES ('legacy-project','Legacy project',?,'[]',?,?)`).run(base, at, at);
+      db.prepare(`INSERT INTO projection_threads
+        (thread_id,project_id,title,branch,created_at,updated_at)
+        VALUES ('legacy-thread','legacy-project','Legacy thread','main',?,?)`).run(at, at);
+      db.prepare(
+        "UPDATE projection_threads SET model_selection_json=? WHERE thread_id='legacy-thread'",
+      ).run(JSON.stringify({ instanceId: "codex", model: "legacy-model" }));
+      const attachment = {
+        type: "file",
+        id: "legacy-file",
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 12,
+      };
+      const insert = db.prepare(`INSERT INTO projection_thread_messages
+        (message_id,thread_id,role,text,is_streaming,created_at,updated_at,attachments_json,context_json)
+        VALUES (?,'legacy-thread',?,?,?,?,?,?,?)`);
+      for (const [id, role, streaming] of [
+        ["01", "user", 0],
+        ["02", "assistant", 0],
+        ["03", "system", 0],
+        ["04", "user", 0],
+        ["05", "assistant", 1],
+      ]) {
+        insert.run(
+          "legacy-" + id,
+          role,
+          "message " + id,
+          streaming,
+          at,
+          at,
+          id === "01" ? JSON.stringify([attachment]) : null,
+          id === "01" ? JSON.stringify({ version: 1, records: [] }) : null,
+        );
+      }
+      NodeAssert.equal(
+        db.prepare("SELECT max(migration_id) AS id FROM effect_sql_migrations").get().id,
+        54,
+      );
     }
+
+    const read = async (expectPreviews) => {
+      await using server = await startServer(kind, base);
+      const { connect, get } = server;
+      using db = new NodeSqlite.DatabaseSync(NodePath.join(userdata, "statev2.sqlite"), {
+        readOnly: true,
+      });
+      if (expectPreviews) {
+        const marker = db
+          .prepare(`SELECT transcript_imported_at AS at, imported_message_count AS count
+          FROM orchestration_v2_legacy_imports WHERE thread_id='legacy-thread'`)
+          .get();
+        NodeAssert.deepEqual({ ...marker }, { at: null, count: 2 });
+      }
+      const socket = await connect();
+      const frames = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(20_000) });
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "legacy",
+          tag: "orchestration.subscribeThread",
+          headers: [],
+          payload: { threadId: "legacy-thread", requestCompletionMarker: true },
+        }),
+      );
+      let first;
+      for await (const [message] of frames) {
+        const frame = JSON.parse(message.data);
+        if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+        if (frame.requestId !== "legacy") continue;
+        NodeAssert.equal(frame._tag, "Chunk", JSON.stringify(frame));
+        first ??= frame.values.find((item) => item.kind === "snapshot");
+        if (frame.values.some((item) => item.kind === "synchronized")) break;
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: "legacy" }));
+      }
+      NodeAssert.ok(first, kind + " first legacy snapshot");
+      const again = await get("", "legacy-thread");
+      const project = ({ projection }) => ({
+        title: projection.thread.title,
+        branch: projection.thread.branch,
+        origin: projection.thread.historyOrigin,
+        model: projection.thread.modelSelection.model,
+        attachments: projection.messages[0].attachments,
+        context: projection.messages[0].context,
+        messages: projection.messages.map(({ id, role, text, streaming }) => [
+          id,
+          role,
+          text,
+          streaming,
+        ]),
+        items: projection.visibleTurnItems.map(({ item }) => [
+          item.id,
+          item.ordinal,
+          item.type,
+          item.status,
+        ]),
+      });
+      const result = project(first);
+      NodeAssert.deepEqual(project(again), result);
+      NodeAssert.equal(again.snapshotSequence, first.snapshotSequence);
+      NodeAssert.equal(result.model, "legacy-model");
+      NodeAssert.deepEqual(
+        result.attachments.map(({ name }) => name),
+        ["notes.txt"],
+      );
+      NodeAssert.deepEqual(result.context, { version: 1, records: [] });
+      NodeAssert.deepEqual(result.messages, [
+        ["legacy-01", "user", "message 01", false],
+        ["legacy-02", "assistant", "message 02", false],
+        ["legacy-04", "user", "message 04", false],
+        ["legacy-05", "assistant", "message 05", false],
+      ]);
+      NodeAssert.deepEqual(result.items, [
+        ["migration:v1:turn-item:legacy-01", 1, "user_message", "completed"],
+        ["migration:v1:turn-item:legacy-02", 2, "assistant_message", "completed"],
+        ["migration:v1:turn-item:legacy-04", 3, "user_message", "completed"],
+        ["migration:v1:turn-item:legacy-05", 4, "assistant_message", "interrupted"],
+      ]);
+      const marker = db
+        .prepare(`SELECT transcript_imported_at AS at, imported_message_count AS count
+        FROM orchestration_v2_legacy_imports WHERE thread_id='legacy-thread'`)
+        .get();
+      NodeAssert.ok(marker.at);
+      NodeAssert.equal(marker.count, 4);
+      const events = db
+        .prepare(`SELECT event_id FROM orchestration_events
+        WHERE application_event_version=2 AND stream_id='legacy-thread' ORDER BY event_id`)
+        .all()
+        .map((row) => row.event_id);
+      NodeAssert.equal(events.length, 10);
+      const positions = db
+        .prepare(`SELECT ordinal FROM orchestration_v2_turn_item_positions
+        WHERE thread_id='legacy-thread' ORDER BY ordinal`)
+        .all()
+        .map((row) => row.ordinal);
+      NodeAssert.deepEqual(positions, [1, 2, 3, 4]);
+      return { result, sequence: first.snapshotSequence, events, importedAt: marker.at };
+    };
+    const first = await read(kind === "rust");
+    NodeAssert.deepEqual(await read(false), first, kind + " restart");
+    using source = new NodeSqlite.DatabaseSync(legacy, { readOnly: true });
+    NodeAssert.equal(
+      source.prepare("SELECT max(migration_id) AS id FROM effect_sql_migrations").get().id,
+      54,
+    );
+    NodeAssert.equal(
+      source.prepare("SELECT count(*) AS count FROM projection_thread_messages").get().count,
+      5,
+    );
+    console.log(kind + ": V1-only first subscription, repeat read, and restart passed");
+    return { ...first.result, events: first.events };
+  } finally {
+    cleanup(base);
   }
 }
 
@@ -1249,9 +1447,10 @@ NodeAssert.ok(
   "Expected node and/or rust",
 );
 const results = [];
-if (kinds.includes("rust")) NodeFS.accessSync(rust);
+NodeFS.accessSync(rust);
 for (const kind of kinds) {
-  results.push(await run(kind));
+  const legacy = await runLegacy(kind);
+  results.push({ legacy, ...(await run(kind)) });
   console.log(
     `${kind}: authenticated bounded snapshots, history cursors, tool details, counts, deletion, and ${results.at(-1).richEvents.length} rich replay records passed`,
   );

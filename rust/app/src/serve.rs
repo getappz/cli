@@ -839,6 +839,7 @@ pub(crate) fn bootstrap_with_report(
         fs::rename(snapshot, &db)?;
     }
     let head = crate::migrations::startup::standalone(&db, report)?;
+    crate::legacy_history::reconcile_shells(&db).map_err(|error| error.to_string())?;
     Ok((
         crate::environment_id::load(&dir.join("environment-id"))?,
         head,

@@ -21,16 +21,18 @@ pub(super) fn read(dir: &Path, tool: &str, args: &Value) -> Result<Value> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let tx = db.unchecked_transaction()?;
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let env = env.trim();
     if tool == "t3_thread_list" {
+        let tx = db.unchecked_transaction()?;
         return list(&tx, env, args);
     }
     let id = args["threadId"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or("Missing thread id.")?;
+    crate::legacy_history::ensure_transcript(dir, &db, id)?;
+    let tx = db.unchecked_transaction()?;
     let mut thread =
         summary(&tx, env, id, true)?.ok_or_else(|| format!("Thread {id} was not found."))?;
     let mut query = tx.prepare(

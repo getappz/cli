@@ -9,6 +9,7 @@ use serde::Serialize;
 mod legacy_copy;
 pub(crate) use legacy_copy::replace_stale;
 mod pull_requests;
+pub(crate) use pull_requests::links as legacy_pull_request_links;
 pub(crate) use pull_requests::canonical_repository_key;
 mod search;
 pub(crate) use search::rebuild as rebuild_message_search;

@@ -70,7 +70,7 @@ export async function desktopDiscoveryCases(rpc, listenerScanDisabled) {
         NodeAssert.equal(server.host, "localhost");
         NodeAssert.equal(server.pid, process.pid);
         NodeAssert.ok(server.processName);
-        if (process.platform === "win32") {
+        if (NodePath.extname(process.execPath).toLowerCase() === ".exe") {
           NodeAssert.equal(server.processName, NodePath.basename(process.execPath, ".exe"));
         }
       }

@@ -44,7 +44,7 @@ fn request(port: u16, path: &str, method: &str) -> (u16, Vec<u8>) {
 fn starts_standalone_with_packaged_assets_and_no_node() {
     let temp = tempfile::tempdir().unwrap();
     let isolated = temp.path();
-    let executable = isolated.join(if cfg!(windows) { "t3.exe" } else { "t3" });
+    let executable = isolated.join(if cfg!(windows) { "appz-code.exe" } else { "appz-code" });
     fs::copy(env!("CARGO_BIN_EXE_appz-code"), &executable).unwrap();
     let public = isolated.join("client");
     fs::create_dir_all(public.join("assets")).unwrap();

@@ -418,6 +418,12 @@ pub(crate) fn reply_exit(reply: &Value) -> Exit {
                     let error = &cause["error"];
                     match (error["_tag"].as_str(), error["message"].as_str()) {
                         (Some(tag), Some(message)) => format!("{tag}: {message}"),
+                        (Some(tag @ "ServerSettingsError"), None) => match error["operation"].as_str() {
+                            Some(operation @ ("normalize" | "read-file" | "write-file" | "write-managed-setting")) => {
+                                format!("{tag}: {operation}")
+                            }
+                            _ => tag.to_owned(),
+                        },
                         (Some(tag), None) => tag.to_owned(),
                         _ => error.to_string(),
                     }
@@ -608,6 +614,12 @@ mod tests {
             {"_tag": "Fail", "error": {"_tag": "EnvironmentAuthorizationError", "message": "no scope"}}]}});
         assert!(
             matches!(reply_exit(&denied), Exit::Failure(cause) if cause == "EnvironmentAuthorizationError: no scope")
+        );
+        let settings = json!({"exit": {"_tag": "Failure", "cause": [
+            {"_tag": "Fail", "error": {"_tag": "ServerSettingsError",
+                "operation": "normalize", "settingsPath": "/private/settings.json"}}]}});
+        assert!(
+            matches!(reply_exit(&settings), Exit::Failure(cause) if cause == "ServerSettingsError: normalize")
         );
         let died = json!({"exit": {"_tag": "Failure", "cause": [{"_tag": "Die", "defect": "RPC unavailable"}]}});
         assert!(

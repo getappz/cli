@@ -1,35 +1,13 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
-    path::Path,
+    path::{Component, Path, PathBuf},
     process::Command,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
-
-const LIST_REFS_CACHE_TTL: Duration = Duration::from_secs(3);
-
-#[derive(Clone, Eq, PartialEq, Hash)]
-struct ListRefsCacheKey {
-    cwd: String,
-    ref_kind: String,
-    include_remote: bool,
-    query: String,
-    cursor: usize,
-    limit: usize,
-}
-
-static LIST_REFS_CACHE: LazyLock<Mutex<HashMap<ListRefsCacheKey, (Instant, Value)>>> =
-    LazyLock::new(Mutex::default);
-
-fn invalidate_list_refs_cache(cwd: &str) {
-    let mut cache = LIST_REFS_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    cache.retain(|key, _| key.cwd != cwd);
-}
 
 fn now_iso() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -142,72 +120,38 @@ pub(crate) fn origin_remote_url(cwd: &Path) -> Option<String> {
     None
 }
 
-fn worktree_branches(cwd: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok((0, out, _)) = git_cmd(cwd, &["worktree", "list", "--porcelain"]) else {
-        return map;
-    };
-    let mut cur_path: Option<String> = None;
-    for line in out.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            cur_path = Some(p.trim().to_owned());
-        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
-            if let Some(p) = &cur_path {
-                map.insert(b.trim().to_owned(), p.clone());
-            }
-        } else if line.trim().is_empty() {
-            cur_path = None;
-        }
-    }
-    map
-}
-
-pub(crate) fn handle(tag: &str, payload: &Value) -> std::result::Result<Value, Value> {
+pub(super) fn handle(
+    tag: &str,
+    payload: &Value,
+    ref_cache: &RefCache,
+) -> std::result::Result<Value, Value> {
     let cwd_str = payload["cwd"].as_str().unwrap_or("").trim();
     if cwd_str.is_empty() {
         return Err(git_error(tag, "git", "", "Missing cwd", None));
     }
     let cwd = Path::new(cwd_str);
     match tag {
-        "vcs.init" => {
-            let res = vcs_init(cwd, cwd_str);
-            invalidate_list_refs_cache(cwd_str);
-            res
-        }
+        "vcs.init" => vcs_init(cwd, cwd_str),
         "vcs.refreshBranch" => Ok(Value::Null),
         "vcs.refreshStatus" => vcs_refresh_status(cwd, cwd_str),
-        "vcs.listRefs" => vcs_list_refs(cwd, cwd_str, payload),
-        "vcs.createRef" => {
-            let res = vcs_create_ref(cwd, cwd_str, payload);
-            invalidate_list_refs_cache(cwd_str);
-            res
-        }
-        "vcs.switchRef" => {
-            let res = vcs_switch_ref(cwd, cwd_str, payload);
-            invalidate_list_refs_cache(cwd_str);
-            res
-        }
-        "vcs.pull" => {
-            let res = vcs_pull(cwd, cwd_str);
-            invalidate_list_refs_cache(cwd_str);
-            res
-        }
-        "vcs.createWorktree" => {
-            let res = vcs_create_worktree(cwd, cwd_str, payload);
-            invalidate_list_refs_cache(cwd_str);
-            res
-        }
-        "vcs.removeWorktree" => {
-            let res = vcs_remove_worktree(cwd, cwd_str, payload);
-            invalidate_list_refs_cache(cwd_str);
-            res
-        }
+        "vcs.listRefs" => vcs_list_refs(cwd, payload, ref_cache),
+        "vcs.createRef" => vcs_create_ref(cwd, cwd_str, payload),
+        "vcs.switchRef" => vcs_switch_ref(cwd, cwd_str, payload),
+        "vcs.pull" => vcs_pull(cwd, cwd_str),
+        "vcs.createWorktree" => vcs_create_worktree(cwd, cwd_str, payload),
+        "vcs.removeWorktree" => vcs_remove_worktree(cwd, cwd_str, payload),
         "review.getBranchCommits" => review_branch_commits(cwd, cwd_str, payload),
         "review.getDiffPreview" => review_diff_preview(cwd, cwd_str, payload),
         "review.getDiffFileContents" => review_diff_file_contents(cwd, cwd_str, payload),
         "git.resolvePullRequest" => git_resolve_pull_request(cwd, cwd_str, payload),
         "git.preparePullRequestThread" => git_prepare_pull_request_thread(cwd, cwd_str, payload),
-        _ => Err(git_error(tag, "git", cwd_str, "Unsupported git operation", None)),
+        _ => Err(git_error(
+            tag,
+            "git",
+            cwd_str,
+            "Unsupported git operation",
+            None,
+        )),
     }
 }
 
@@ -333,31 +277,190 @@ fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, 
     }))
 }
 
-fn vcs_list_refs(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
-    let ref_kind = payload["refKind"].as_str().unwrap_or("all");
-    let include_remote = payload["includeMatchingRemoteRefs"].as_bool().unwrap_or(false)
-        || matches!(ref_kind, "all" | "remote");
-    let query = payload["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-    let cursor = payload["cursor"].as_u64().unwrap_or(0) as usize;
-    let limit = payload["limit"].as_u64().unwrap_or(200).clamp(1, 200) as usize;
-    let cache_key = ListRefsCacheKey {
-        cwd: cwd_str.to_owned(),
-        ref_kind: ref_kind.to_owned(),
-        include_remote,
-        query: query.clone(),
-        cursor,
-        limit,
-    };
-    if let Some(cached) = LIST_REFS_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&cache_key)
-        .filter(|(at, _)| at.elapsed() < LIST_REFS_CACHE_TTL)
-        .map(|(_, value)| value.clone())
-    {
-        return Ok(cached);
+pub(crate) fn loose_head_stamp(git: &Path) -> Option<(String, Option<String>)> {
+    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    let reference = loose_head_target(git, &head)?;
+    Some((head, reference))
+}
+
+fn loose_head_target(git: &Path, head: &str) -> Option<Option<String>> {
+    for unsupported in ["commondir", "reftable"] {
+        if git.join(unsupported).try_exists().ok()? {
+            return None;
+        }
     }
-    if !is_git_repo(cwd) {
+    let reference = head.trim_end().strip_prefix("ref: ")?;
+    if !reference.starts_with("refs/heads/")
+        || reference.contains(['\\', ':'])
+        || !Path::new(reference)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let target = match fs::read_to_string(git.join(reference)) {
+        Ok(target) if !target.starts_with("ref:") => Some(target),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !git.join("packed-refs").try_exists().ok()? =>
+        {
+            None
+        }
+        _ => return None,
+    };
+    Some(target)
+}
+
+#[derive(Default)]
+pub(super) struct RefCache(Mutex<RefCacheState>);
+
+#[derive(Default)]
+struct RefCacheState {
+    generation: u64,
+    entries: VecDeque<(PathBuf, Arc<RefSnapshot>)>,
+}
+
+struct RefSnapshot {
+    started: Instant,
+    git_dir: PathBuf,
+    head: Option<Vec<u8>>,
+    loose_head_target: Option<Option<String>>,
+    is_at_root: bool,
+    remotes: String,
+    rows: String,
+}
+
+impl RefCache {
+    pub(super) fn invalidate(&self) {
+        let mut cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entries.clear();
+    }
+
+    fn read(&self, cwd: &Path, refresh: bool) -> Result<Option<Arc<RefSnapshot>>, Value> {
+        let (generation, previous) = {
+            let cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            let previous = cache
+                .entries
+                .iter()
+                .find(|(path, snapshot)| {
+                    path == cwd && snapshot.started.elapsed() < Duration::from_secs(5)
+                })
+                .map(|(_, snapshot)| Arc::clone(snapshot));
+            (cache.generation, previous)
+        };
+        if !refresh
+            && let Some(snapshot) = previous
+            && cwd.is_dir()
+            && let Ok(head) = fs::read(snapshot.git_dir.join("HEAD"))
+            && snapshot.head.as_deref() == Some(head.as_slice())
+            && snapshot.loose_head_target == cached_head_target(&snapshot.git_dir, &head)
+        {
+            return Ok(Some(snapshot));
+        }
+
+        let Some(snapshot) = read_refs(cwd)?.map(Arc::new) else {
+            return Ok(None);
+        };
+        let mut cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if generation == cache.generation
+            && snapshot.head.is_some()
+            && snapshot.rows.len() + snapshot.remotes.len() <= 1024 * 1024
+            && !cache
+                .entries
+                .iter()
+                .any(|(path, cached)| path == cwd && cached.started > snapshot.started)
+        {
+            cache.entries.retain(|(path, _)| path != cwd);
+            if cache.entries.len() >= 64 {
+                cache.entries.pop_front();
+            }
+            cache.entries.push_back((cwd.to_owned(), Arc::clone(&snapshot)));
+        }
+        Ok(Some(snapshot))
+    }
+}
+
+fn cached_head_target(git_dir: &Path, head: &[u8]) -> Option<Option<String>> {
+    loose_head_target(git_dir, std::str::from_utf8(head).ok()?)
+}
+
+fn read_refs(cwd: &Path) -> Result<Option<RefSnapshot>, Value> {
+    let started = Instant::now();
+    let Ok((0, paths, _)) = git_cmd(cwd, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])
+    else {
+        return Ok(None);
+    };
+    let Some((root, git_dir)) = paths.trim_end_matches(['\r', '\n']).split_once('\n') else {
+        return Ok(None);
+    };
+    let git_dir = PathBuf::from(git_dir);
+    let head_path = git_dir.join("HEAD");
+    // Check this again on a hit so an external checkout is visible immediately.
+    let head = fs::read(&head_path).ok();
+    let loose_head_target = head.as_deref().and_then(|head| cached_head_target(&git_dir, head));
+    let is_at_root = Path::new(root.trim_end_matches('\r'))
+        .canonicalize()
+        .ok()
+        .zip(cwd.canonicalize().ok())
+        .is_some_and(|(root, cwd)| root == cwd);
+    let (remotes, rows) = std::thread::scope(|scope| {
+        let remotes = scope.spawn(|| git_cmd(cwd, &["remote"]));
+        // Read HEAD, upstreams, remote symrefs and worktree occupancy in the same Git process.
+        let rows = git_cmd(
+            cwd,
+            &[
+                "for-each-ref",
+                "--sort=refname",
+                "--sort=-committerdate",
+                "--format=%(refname)%09%(HEAD)%09%(symref)%09%(upstream)%09%(worktreepath)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        );
+        (remotes.join().unwrap(), rows)
+    });
+    let remotes = remotes
+        .ok()
+        .filter(|(code, _, _)| *code == 0)
+        .map(|(_, out, _)| out)
+        .unwrap_or_default();
+    let rows = rows.map_err(|err| {
+        git_error(
+            "vcs.listRefs",
+            "git for-each-ref",
+            &cwd.to_string_lossy(),
+            &err,
+            None,
+        )
+    })?;
+    let (code, stdout, stderr) = rows;
+    if code != 0 {
+        return Err(git_error(
+            "vcs.listRefs",
+            "git for-each-ref",
+            &cwd.to_string_lossy(),
+            &stderr,
+            Some(code),
+        ));
+    }
+    let head = head.filter(|value| {
+        fs::read(&head_path).ok().as_ref() == Some(value)
+            && loose_head_target == cached_head_target(&git_dir, value)
+    });
+    Ok(Some(RefSnapshot {
+        started,
+        git_dir,
+        head,
+        loose_head_target,
+        is_at_root,
+        remotes,
+        rows: stdout,
+    }))
+}
+
+fn vcs_list_refs(cwd: &Path, payload: &Value, cache: &RefCache) -> Result<Value, Value> {
+    let Some(snapshot) = cache.read(cwd, payload["refresh"] == true)? else {
         return Ok(json!({
             "isRepo": false,
             "hasPrimaryRemote": false,
@@ -365,112 +468,113 @@ fn vcs_list_refs(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Res
             "nextCursor": null,
             "totalCount": 0
         }));
-    }
-    let top = git_cmd(cwd, &["rev-parse", "--show-toplevel"])
-        .ok()
-        .filter(|(c, _, _)| *c == 0)
-        .map(|(_, o, _)| o.trim().to_owned());
-    let is_at_root = top
-        .as_deref()
-        .and_then(|t| {
-            let a = Path::new(t).canonicalize().ok()?;
-            let b = cwd.canonicalize().ok()?;
-            Some(a == b)
+    };
+    let mut remote_names: Vec<_> = snapshot
+        .remotes
+        .lines()
+        .filter(|name| !name.is_empty())
+        .collect();
+    let primary = remote_names
+        .iter()
+        .copied()
+        .find(|name| *name == "origin")
+        .or_else(|| remote_names.first().copied());
+    remote_names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let rows: Vec<_> = snapshot
+        .rows
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(5, '\t');
+            Some((
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            ))
         })
-        .unwrap_or(false);
-    let has_remote = has_primary_remote(cwd);
-    let def = default_branch(cwd);
-    let cur = current_branch(cwd);
-    let worktrees = worktree_branches(cwd);
-
-    let mut refs = Vec::new();
-    if matches!(ref_kind, "all" | "local") {
-        if let Ok((0, out, _)) = git_cmd(
-            cwd,
-            &[
-                "for-each-ref",
-                "--sort=-committerdate",
-                "--format=%(refname:short)\t%(HEAD)\t%(upstream:short)",
-                "refs/heads",
-            ],
-        ) {
-            for line in out.lines() {
-                let mut parts = line.splitn(3, '\t');
-                let name = parts.next().unwrap_or("").trim();
-                if name.is_empty() {
-                    continue;
-                }
-                let head_mark = parts.next().unwrap_or("").trim();
-                let upstream = parts.next().unwrap_or("").trim();
-                if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
-                    continue;
-                }
-                let is_current = head_mark == "*" || cur.as_deref() == Some(name);
-                let is_default = def.as_deref() == Some(name);
-                let wt = worktrees.get(name).cloned();
-                let mut item = json!({
-                    "name": name,
-                    "isRemote": false,
-                    "current": is_current,
-                    "isDefault": is_default,
-                    "worktreePath": wt,
-                });
-                if !upstream.is_empty() {
-                    item["upstreamRef"] = json!(format!("refs/remotes/{upstream}"));
-                }
-                refs.push(item);
-            }
-        }
-    }
-    if include_remote {
-        if let Ok((0, out, _)) = git_cmd(
-            cwd,
-            &[
-                "for-each-ref",
-                "--sort=-committerdate",
-                "--format=%(refname:short)",
-                "refs/remotes",
-            ],
-        ) {
-            for line in out.lines() {
-                let name = line.trim();
-                if name.is_empty() || name.ends_with("/HEAD") {
-                    continue;
-                }
-                if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
-                    continue;
-                }
-                let remote_name = name.split('/').next().unwrap_or("origin");
-                refs.push(json!({
-                    "name": name,
-                    "isRemote": true,
-                    "remoteName": remote_name,
-                    "current": false,
-                    "isDefault": false,
-                    "worktreePath": null,
-                }));
-            }
-        }
-    }
-
-    let total = refs.len();
-    let start = cursor.min(total);
-    let end = (start + limit).min(total);
-    let next_cursor = if end < total { Some(end) } else { None };
-    let page = refs[start..end].to_vec();
-    let result = json!({
-        "isAtRepositoryRoot": is_at_root,
-        "refs": page,
-        "isRepo": true,
-        "hasPrimaryRemote": has_remote,
-        "nextCursor": next_cursor,
-        "totalCount": total,
+        .collect();
+    let primary_prefix = primary.map(|name| format!("refs/remotes/{name}/"));
+    let default_branch = primary_prefix.as_deref().and_then(|prefix| {
+        let head_ref = format!("{prefix}HEAD");
+        rows.iter()
+            .find(|(name, _, _, _, _)| *name == head_ref)
+            .and_then(|(_, _, target, _, _)| target.strip_prefix(prefix))
     });
-    LIST_REFS_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(cache_key, (Instant::now(), result.clone()));
-    Ok(result)
+    let locals: HashSet<_> = rows
+        .iter()
+        .filter(|(_, _, symref, _, _)| symref.is_empty())
+        .filter_map(|(name, _, _, _, _)| name.strip_prefix("refs/heads/"))
+        .collect();
+    let ref_kind = payload["refKind"].as_str().unwrap_or("all");
+    let matching_remote = payload["includeMatchingRemoteRefs"] == true;
+    let query = payload["query"].as_str().unwrap_or("").to_lowercase();
+    let mut refs = Vec::new();
+    for (full_name, head, symref, upstream, worktree) in rows {
+        if !symref.is_empty() {
+            continue;
+        }
+        if let Some(name) = full_name.strip_prefix("refs/heads/") {
+            if ref_kind == "remote" || !name.to_lowercase().contains(&query) {
+                continue;
+            }
+            let mut item = json!({
+                "name": name, "isRemote": false, "current": head == "*",
+                "isDefault": default_branch == Some(name),
+                "worktreePath": (!worktree.is_empty()).then_some(worktree),
+            });
+            if !upstream.is_empty() {
+                item["upstreamRef"] = json!(upstream);
+            }
+            refs.push(item);
+        } else if let Some(name) = full_name.strip_prefix("refs/remotes/") {
+            if ref_kind == "local" || !name.to_lowercase().contains(&query) {
+                continue;
+            }
+            let remote = remote_names.iter().find_map(|&remote| {
+                name.strip_prefix(remote)?
+                    .strip_prefix('/')
+                    .map(|branch| (remote, branch))
+            });
+            if !matching_remote
+                && remote
+                    .is_some_and(|(remote, branch)| remote == "origin" && locals.contains(branch))
+            {
+                continue;
+            }
+            if !matching_remote && ref_kind != "remote" && locals.contains(name) {
+                continue;
+            }
+            let mut item = json!({
+                "name": name, "isRemote": true, "current": false,
+                "isDefault": remote.is_some_and(|(remote, branch)| primary == Some(remote) && default_branch == Some(branch)),
+                "worktreePath": null,
+            });
+            if let Some((remote, _)) = remote {
+                item["remoteName"] = json!(remote);
+            }
+            refs.push(item);
+        }
+    }
+    refs.sort_by_key(|item| {
+        (
+            item["current"] != true,
+            item["isDefault"] != true,
+            item["isRemote"] == true,
+        )
+    });
+    let total = refs.len();
+    let limit = payload["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
+    let start = payload["cursor"].as_u64().unwrap_or(0).min(total as u64) as usize;
+    let end = (start + limit).min(total);
+    Ok(json!({
+        "isAtRepositoryRoot": snapshot.is_at_root,
+        "refs": &refs[start..end],
+        "isRepo": true,
+        "hasPrimaryRemote": !remote_names.is_empty(),
+        "nextCursor": (end < total).then_some(end),
+        "totalCount": total,
+    }))
 }
 
 fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {

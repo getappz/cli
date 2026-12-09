@@ -196,8 +196,37 @@ try {
       switchRef: true,
     });
     NodeAssert.default.equal(created._tag, "Success", JSON.stringify(created));
-    const refs = await rpc("vcs.listRefs", { cwd: repoDir });
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, { cwd: repoDir, windowsHide: true });
+    git("branch", "-f", "main");
+    git("remote", "add", "origin", ".");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    const refs = await rpc("vcs.listRefs", { cwd: repoDir, refresh: true });
     NodeAssert.default.equal(refs._tag, "Success", JSON.stringify(refs));
+    NodeAssert.default.deepEqual(
+      refs.value.refs.slice(0, 2).map((ref) => [ref.name, ref.current, ref.isDefault]),
+      [
+        ["feature/test", true, false],
+        ["main", false, true],
+      ],
+    );
+    NodeAssert.default.ok(!refs.value.refs.some((ref) => ref.name === "origin/main"));
+    const remote = await rpc("vcs.listRefs", {
+      cwd: repoDir,
+      refKind: "remote",
+      includeMatchingRemoteRefs: true,
+      limit: 1,
+    });
+    NodeAssert.default.equal(remote._tag, "Success", JSON.stringify(remote));
+    NodeAssert.default.deepEqual(
+      remote.value.refs.map((ref) => [ref.name, ref.remoteName, ref.isDefault]),
+      [["origin/main", "origin", true]],
+    );
+    git("checkout", "--quiet", "main");
+    const afterCheckout = await rpc("vcs.listRefs", { cwd: repoDir });
+    NodeAssert.default.equal(afterCheckout._tag, "Success", JSON.stringify(afterCheckout));
+    NodeAssert.default.equal(afterCheckout.value.refs.find((ref) => ref.current)?.name, "main");
     const current = refs.value.refs.find((r) => r.current);
     const switched = await rpc("vcs.switchRef", { cwd: repoDir, refName: current.name });
     NodeAssert.default.equal(switched._tag, "Success", JSON.stringify(switched));

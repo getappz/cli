@@ -434,13 +434,15 @@ async fn process(
                             "filesystem.getMetadata" => workspace_files::get_metadata(a.dir(), &payload),
                             "projects.readFile" => workspace_files::read_file(a.dir(), &payload),
                             "workspace.listFolders" => match payload["projectId"].as_str() {
-                                Some(project_id) if !project_id.trim().is_empty() => shell::open(a.dir())
-                                    .and_then(|db| crate::project_cli::workspace_folders(&db, project_id))
-                                    .map_err(|_| json!({"_tag":"WorkspaceFoldersError","operation":"list","detail":"Failed to read project folders."})),
+                                Some(project_id) if !project_id.trim().is_empty() => a
+                                    .read_state(|db| crate::project_cli::workspace_folder_projection(db, project_id))
+                                    .ok()
+                                    .and_then(|projection| crate::project_cli::workspace_folders(projection, &a.workspace_heads).ok())
+                                    .ok_or_else(|| json!({"_tag":"WorkspaceFoldersError","operation":"list","detail":"Failed to read project folders."})),
                                 _ => Err(Value::Null),
                             },
                             "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),
-                            _ => Ok(desktop_providers::discover_source_control(a.dir())),
+                            _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         match result {
@@ -830,7 +832,11 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
-                        match super::git_vcs::handle(&tag, &payload) {
+                        let result = super::git_vcs::handle(&tag, &payload, &a.git_refs);
+                        if needs_operate {
+                            a.git_refs.invalidate();
+                        }
+                        match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(cause) => failure(&request_id, cause),
                         }

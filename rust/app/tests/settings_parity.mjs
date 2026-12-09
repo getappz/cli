@@ -18,6 +18,7 @@ NodeAssert.ok(
     "clone-layout",
     "corrupt-file",
     "thread-tags",
+    "idle-compaction",
     "update-response",
     "provider-mutation",
     "access-denied",
@@ -173,6 +174,15 @@ try {
       reset: await update({ hiddenThreadTags: [], hideTaggedThreads: false }),
       readAfterReset: await read(keys),
     };
+  } else if (scenario === "idle-compaction") {
+    const keys = ["idleCompaction", "compactIdleThreads"];
+    result = {
+      defaults: await read(keys),
+      update: await update({ idleCompaction: "beforeCacheExpires" }, keys),
+      read: await read(keys),
+      reset: await update({ idleCompaction: "off" }, keys),
+      readAfterReset: await read(keys),
+    };
   } else if (scenario === "corrupt-file") {
     result = {
       update: await update({ ghqCloneLayout: true }),
@@ -181,18 +191,35 @@ try {
   } else if (scenario === "update-response") {
     result = await rpc("server.updateSettings", { patch: { ghqCloneLayout: true } });
   } else if (scenario === "provider-mutation") {
-    result = await rpc(
-      "server.updateSettings",
-      {
-        patch: {},
-        providerInstanceMutation: {
-          operation: "upsert",
-          instanceId: "fixture",
-          instance: { driver: "codex", enabled: false, displayName: "Fixture" },
+    const keys = ["providerInstances", "ghqCloneLayout"];
+    const instance = { driver: "codex", enabled: false, displayName: "Fixture" };
+    const mutate = (operation, fields = {}, patch = {}) =>
+      rpc(
+        "server.updateSettings",
+        {
+          patch,
+          providerInstanceMutation: { operation, instanceId: "fixture", ...fields },
         },
-      },
-      ["providerInstances"],
-    );
+        keys,
+      );
+    const created = await mutate("create", { instance });
+    NodeAssert.deepEqual(created.providerInstances?.fixture, instance);
+    const duplicate = await mutate("create", { instance }, { ghqCloneLayout: true });
+    const cause = duplicate.cause?.[0]?.error;
+    NodeAssert.equal(cause?.operation, "create-provider-instance");
+    NodeAssert.equal(cause.providerInstanceId, "fixture");
+    NodeAssert.deepEqual(await read(keys), created);
+    const renamed = { driver: "codex", displayName: "Renamed" };
+    const updated = await mutate("upsert", { instance: renamed }, { ghqCloneLayout: true });
+    NodeAssert.deepEqual(updated, {
+      providerInstances: { fixture: renamed },
+      ghqCloneLayout: true,
+    });
+    NodeAssert.deepEqual(await read(keys), updated);
+    const removed = await mutate("remove");
+    NodeAssert.deepEqual(removed, { providerInstances: {}, ghqCloneLayout: true });
+    NodeAssert.deepEqual(await read(keys), removed);
+    result = { created, updated, removed };
   } else if (scenario === "access-denied") {
     result = await update({ requireConnectDeviceApproval: true });
   } else if (scenario === "script-denied") {

@@ -712,7 +712,7 @@ pub(super) fn is_native_service(s: &Status) -> Result<bool> {
         let Some(v) = e.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let exe = e.path().join(if cfg!(windows) { "t3.exe" } else { "t3" });
+        let exe = e.path().join(if cfg!(windows) { "appz-code.exe" } else { "appz-code" });
         if definition(s, &exe)? == unit_text
             && crate::install_cli::pinned_service_binary(&s.base, &v).is_ok()
         {

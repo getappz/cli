@@ -1,0 +1,4 @@
+bin.name = "t3"
+args = ["--version", "--log-level", "none"]
+status.code = 0
+fs.sandbox = true

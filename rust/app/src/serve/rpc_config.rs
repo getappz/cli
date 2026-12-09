@@ -62,9 +62,13 @@ fn defaults() -> &'static serde_json::Map<String, Value> {
     })
 }
 
+fn parse_idle_compaction_mode(value: &Value) -> Option<&str> {
+    value.as_str().filter(|mode| matches!(*mode, "off" | "beforeCacheExpires" | "onReturn"))
+}
+
 fn idle_compaction_mode(saved: &Value) -> &str {
     for key in ["idleCompaction", "compactIdleThreads"] {
-        if let Some(mode @ ("off" | "beforeCacheExpires" | "onReturn")) = saved[key].as_str() {
+        if let Some(mode) = parse_idle_compaction_mode(&saved[key]) {
             return mode;
         }
     }
@@ -97,10 +101,26 @@ fn with_defaults(saved: &Value, mut projected: Value) -> Value {
 
 pub(super) fn client_settings(saved: &Value) -> Value {
     // Send only allowlisted settings to clients so saved secrets and provider config stay on disk.
-    let mut instances = super::usage::client_instances(saved);
-    if let Some(instances) = instances.as_object_mut() {
-        instances.retain(|id, _| saved["providerInstances"].get(id).is_some());
-    }
+    let instances: serde_json::Map<String, Value> = saved["providerInstances"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, instance)| {
+            let driver = provider_slug(&instance["driver"])?;
+            let mut projected = json!({"driver": driver});
+            for key in ["displayName", "accentColor", "usageAccess"] {
+                if let Some(value) = instance[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    projected[key] = value.into();
+                }
+            }
+            let enabled = instance["enabled"].as_bool();
+            let legacy = instance["config"]["enabled"].as_bool();
+            if let Some(enabled) = if legacy == Some(false) { legacy } else { enabled.or(legacy) } {
+                projected["enabled"] = enabled.into();
+            }
+            Some((id.clone(), projected))
+        })
+        .collect();
     let mut settings = json!({
         "workflowsEnabled": saved["workflowsEnabled"].as_bool().unwrap_or(false),
         "linkedEnvironmentsEnabled": saved["linkedEnvironmentsEnabled"].as_bool().unwrap_or(false),
@@ -140,6 +160,80 @@ pub(super) fn client_settings(saved: &Value) -> Value {
 
 pub(super) fn settings_error(dir: &Path, operation: &str) -> Value {
     json!({"_tag":"ServerSettingsError","settingsPath":dir.join("settings.json"),"operation":operation})
+}
+
+pub(super) fn provider_slug(value: &Value) -> Option<&str> {
+    value.as_str().filter(|slug| {
+        slug.len() <= 64
+            && slug.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+fn mutate_provider_instance(dir: &Path, settings: &mut Value, mutation: &Value) -> Result<(), Value> {
+    let error = || settings_error(dir, "normalize");
+    let id = provider_slug(&mutation["instanceId"]).ok_or_else(error)?;
+    if settings.get("providerInstances").is_none() {
+        settings["providerInstances"] = json!({});
+    }
+    let instances = settings["providerInstances"].as_object_mut().ok_or_else(error)?;
+    let existing = instances.get(id);
+    let has_config = existing.is_some_and(|entry| {
+        entry.get("environment").is_some() || entry.get("config").is_some()
+    });
+    match mutation["operation"].as_str() {
+        Some("create") if existing.is_some() => {
+            let mut failure = settings_error(dir, "create-provider-instance");
+            failure["providerInstanceId"] = id.into();
+            Err(failure)
+        }
+        Some("create" | "upsert") => {
+            let instance = mutation["instance"].as_object().ok_or_else(error)?;
+            if provider_slug(&mutation["instance"]["driver"]).is_none()
+                || instance.iter().any(|(key, value)| match key.as_str() {
+                    "driver" => false,
+                    "displayName" | "accentColor" => value.as_str().is_none_or(|text| {
+                        text.is_empty() || text.trim() != text
+                    }),
+                    "enabled" => !value.is_boolean(),
+                    // shortcut: accept metadata only until Rust can persist provider secrets.
+                    _ => true,
+                })
+            {
+                return Err(error());
+            }
+            let mut updated = mutation["instance"].clone();
+            if let Some(entry) = existing {
+                if entry["driver"] == updated["driver"] {
+                    for key in ["config", "environment", "usageAccess"] {
+                        if let Some(value) = entry.get(key) {
+                            updated[key] = value.clone();
+                        }
+                    }
+                } else if has_config {
+                    return Err(error());
+                }
+            }
+            instances.insert(id.into(), updated);
+            Ok(())
+        }
+        Some("remove") if !has_config => {
+            let removed = instances.shift_remove(id);
+            if let Some(entry) = removed {
+                if entry["driver"] != id {
+                    if let Some(overrides) = settings.get_mut("projectSettingsOverrides").and_then(Value::as_object_mut) {
+                        for entry in overrides.values_mut() {
+                            if let Some(instances) = entry.get_mut("providerInstances").and_then(Value::as_object_mut) {
+                                instances.shift_remove(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(error()),
+    }
 }
 
 pub(super) fn write_scopes(payload: &Value) -> Vec<&'static str> {
@@ -275,12 +369,11 @@ pub(super) fn save_settings(
 ) -> Result<Value, Value> {
     let error = || settings_error(dir, "normalize");
     let patch = payload["patch"].as_object().ok_or_else(error)?;
-    if payload.get("providerInstanceMutation").is_some() {
-        return Err(error());
+    let mutation = payload.get("providerInstanceMutation");
+    if patch.is_empty() && mutation.is_none() {
+        return Ok(get_settings(dir));
     }
-    let Some(first_key) = patch.keys().next() else {
-        return Ok(state(dir, false)["settings"].take());
-    };
+    let first_key = patch.keys().next().map_or("providerInstances", String::as_str);
     let _source_lock = patch.contains_key("usageLimitSources").then(limit_sources::lock_settings);
     edit_settings_inner(dir, first_key, authorized, |settings| {
         let mut secrets = limit_sources::SecretChanges::default();
@@ -292,6 +385,17 @@ pub(super) fn save_settings(
                 }
                 "addProjectBaseDirectory" => {
                     settings[key] = value.as_str().ok_or_else(error)?.trim().into();
+                }
+                "idleCompaction" => {
+                    settings[key] = parse_idle_compaction_mode(value).ok_or_else(error)?.into();
+                }
+                "compactIdleThreads" => {
+                    let mode = parse_idle_compaction_mode(value).or_else(|| {
+                        value.as_bool().map(|enabled| if enabled { "beforeCacheExpires" } else { "onReturn" })
+                    }).ok_or_else(error)?;
+                    if !patch.contains_key("idleCompaction") {
+                        settings["idleCompaction"] = mode.into();
+                    }
                 }
                 key if WORKTREE_SETTINGS.contains(&key) => {
                     settings[key] = normalize_worktree_setting(key, value).ok_or_else(error)?;
@@ -362,6 +466,9 @@ pub(super) fn save_settings(
         }
         if let Some(value) = patch.get("projectSettingsOverrides") {
             crate::project_scripts::patch(settings, "projectSettingsOverrides", value).ok_or_else(error)?;
+        }
+        if let Some(mutation) = mutation {
+            mutate_provider_instance(dir, settings, mutation)?;
         }
         let idle_compaction = idle_compaction_mode(settings).to_owned();
         settings["idleCompaction"] = idle_compaction.into();
@@ -462,6 +569,48 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_metadata_update_preserves_private_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let config = json!({"apiKey":"private"});
+        fs::write(&path, json!({"providerInstances":{"fixture":{
+            "driver":"codex", "config":config, "usageAccess":"denied"
+        }}}).to_string()).unwrap();
+        let update = |instance| json!({"patch":{},"providerInstanceMutation":{
+            "operation":"upsert", "instanceId":"fixture", "instance":instance
+        }});
+        let payload = update(json!({"driver":"codex","displayName":"Renamed"}));
+        let settings = save_settings(dir.path(), &payload, || true).unwrap();
+        assert_eq!(settings["providerInstances"]["fixture"], json!({
+            "driver":"codex", "displayName":"Renamed", "usageAccess":"denied"
+        }));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["providerInstances"]["fixture"]["config"], config);
+        let unsupported = update(json!({"driver":"codex","config":{"apiKey":"new"}}));
+        assert!(save_settings(dir.path(), &unsupported, || true).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), saved);
+    }
+
+    #[test]
+    fn saves_idle_compaction_from_current_and_legacy_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        for (patch, mode, compact) in [
+            (json!({"idleCompaction":"off","compactIdleThreads":true}), "off", false),
+            (json!({"compactIdleThreads":true}), "beforeCacheExpires", true),
+            (json!({"compactIdleThreads":"onReturn"}), "onReturn", false),
+        ] {
+            let settings = save_settings(dir.path(), &json!({"patch": patch}), || true).unwrap();
+            assert_eq!(settings["idleCompaction"], mode);
+            assert_eq!(settings["compactIdleThreads"], compact);
+            assert_eq!(get_settings(dir.path())["idleCompaction"], mode);
+        }
+        let error = save_settings(dir.path(), &json!({"patch":{"idleCompaction":"invalid"}}), || true)
+            .unwrap_err();
+        assert_eq!(error["operation"], "normalize");
+        assert_eq!(get_settings(dir.path())["idleCompaction"], "onReturn");
+    }
 
     #[test]
     fn saving_over_a_non_object_settings_file_is_a_typed_error() {

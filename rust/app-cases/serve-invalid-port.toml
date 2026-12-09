@@ -1,4 +1,4 @@
-bin.name = "t3-migration-baseline"
+bin.name = "t3"
 args = ["serve", "--port", "invalid"]
 status.code = 1
 fs.sandbox = true

@@ -8,6 +8,9 @@ fn version_runs_without_node_on_path() {
         &["--version=true"],
         &["serve", "--version"],
         &["serve", "-v"],
+        &["--version", "--log-level", "none"],
+        &["--log-level", "none", "serve", "--version"],
+        &["serve", "--version", "--log-level=error"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args(args)

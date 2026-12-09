@@ -1,11 +1,12 @@
 use super::effective_saved_settings;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     io::{self, Read},
     path::Path,
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -493,12 +494,42 @@ mod tests {
     }
 }
 
-pub(in crate::serve) fn discover_source_control(dir: &Path) -> Value {
-    let mut settings = effective_saved_settings(dir);
-    if let Some(hosts) = settings.get_mut("sourceControlHosts") {
-        read_host_secrets(dir, hosts);
+#[derive(Default)]
+pub(in crate::serve) struct SourceControlDiscovery(Mutex<Option<DiscoverySnapshot>>);
+
+struct DiscoverySnapshot {
+    checked_at: Instant,
+    settings_digest: [u8; 32],
+    value: Value,
+}
+
+impl SourceControlDiscovery {
+    pub(in crate::serve) fn read(&self, dir: &Path) -> Value {
+        let mut snapshot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut settings = effective_saved_settings(dir);
+        if let Some(hosts) = settings.get_mut("sourceControlHosts") {
+            read_host_secrets(dir, hosts);
+        }
+        let hosts = &settings["sourceControlHosts"];
+        let settings_digest: [u8; 32] = Sha256::digest(hosts.to_string()).into();
+        // CLI installs and sign-ins outside T3 have no settings event to invalidate discovery.
+        if let Some(previous) = &*snapshot
+            && previous.settings_digest == settings_digest
+            && previous.checked_at.elapsed() < Duration::from_secs(10)
+        {
+            return previous.value.clone();
+        }
+        let value = discover_source_control(hosts);
+        *snapshot = Some(DiscoverySnapshot {
+            checked_at: Instant::now(),
+            settings_digest,
+            value: value.clone(),
+        });
+        value
     }
-    let hosts = &settings["sourceControlHosts"];
+}
+
+fn discover_source_control(hosts: &Value) -> Value {
     let (systems, providers) = thread::scope(|scope| {
         let systems: Vec<_> = VCS
             .iter()

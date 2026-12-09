@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
+import { authenticatedCases } from "./authenticated_surface_cases.mjs";
 import { anonymousHttpCases } from "./http_surface_cases.mjs";
 
 const [binary, selected] = process.argv.slice(2);
@@ -30,8 +31,10 @@ async function capture(native, casesToRun) {
       /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key),
     ),
   );
+  const devCredential = "authenticated-surface-fixture-credential-0000";
   Object.assign(env, {
     HOME: home,
+    ...(casesToRun.length === 0 && !native ? { T3CODE_DEV_AUTH_TOKEN: devCredential } : {}),
     USERPROFILE: home,
     T3CODE_HOME: home,
     CI: "1",
@@ -138,6 +141,31 @@ async function capture(native, casesToRun) {
         body: data,
       });
     }
+    const authenticated =
+      casesToRun.length > 0
+        ? null
+        : await authenticatedCases({
+            home,
+            native,
+            origin,
+            pair: (...scopes) => {
+              if (!native) return devCredential;
+              const flags = [
+                "pair",
+                "--base-dir",
+                home,
+                ...scopes.flatMap((scope) => ["--scope", scope]),
+              ];
+              const output = NodeChildProcess.execFileSync(
+                native ?? process.execPath,
+                native ? flags : [original, ...flags],
+                { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
+              );
+              const token = /^Token: (.+)$/m.exec(output)?.[1]?.trim();
+              NodeAssert.ok(token, "Expected a disposable pairing credential");
+              return token;
+            },
+          });
     if (native) {
       const log = await NodeFSP.readFile(fallback, "utf8").catch((error) => {
         if (error.code !== "ENOENT") throw error;
@@ -145,7 +173,7 @@ async function capture(native, casesToRun) {
       });
       NodeAssert.equal(log, "", "Rust delegated a request to Node");
     }
-    return results;
+    return authenticated ?? results;
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed.catch(() => {});
@@ -156,34 +184,48 @@ async function capture(native, casesToRun) {
 const selectedCases = selected
   ? anonymousHttpCases.filter(({ name }) => name === selected)
   : anonymousHttpCases;
-NodeAssert.ok(selectedCases.length, "Unknown case " + selected);
-NodeTest.test("anonymous HTTP requests match the Node wire contract", async (t) => {
-  const expected = await capture(null, selectedCases);
-  const actual = await capture(NodePath.resolve(binary), selectedCases);
-  for (const [index, { name, metadataUrls }] of selectedCases.entries()) {
-    await t.test(name, () => {
-      if (metadataUrls) {
-        NodeAssert.equal(expected[index].status, 200);
-        NodeAssert.equal(expected[index].type, "application/json");
-      } else {
-        NodeAssert.ok(
-          expected[index].status >= 400,
-          "Node accepted an anonymous protected request",
-        );
-      }
-      if (name.startsWith("MCP tool list")) {
-        NodeAssert.deepEqual(expected[index], {
-          status: 401,
-          type: "application/json",
-          cacheControl: "no-store",
-          challenge: 'Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"',
-          body: {
-            error: "invalid_mcp_credential",
-            message: "A valid T3 Code MCP credential is required.",
-          },
-        });
-      }
-      NodeAssert.deepEqual(actual[index], expected[index]);
-    });
-  }
-});
+if (selected === "authenticated" || selected === "browser-oauth") {
+  NodeTest.test("authenticated RPC, MCP, and browser OAuth match Node", async (t) => {
+    const [expected, actual] = await Promise.all([
+      capture(null, []),
+      capture(NodePath.resolve(binary), []),
+    ]);
+    for (const [name, result] of Object.entries(expected)) {
+      if ((name === "oauth") !== (selected === "browser-oauth")) continue;
+      await t.test(name, () => NodeAssert.deepEqual(actual[name], result));
+    }
+  });
+} else {
+  NodeAssert.ok(selectedCases.length, "Unknown case " + selected);
+  NodeTest.test("anonymous HTTP requests match the Node wire contract", async (t) => {
+    const expected = await capture(null, selectedCases);
+    const actual = await capture(NodePath.resolve(binary), selectedCases);
+    for (const [index, { name, metadataUrls }] of selectedCases.entries()) {
+      await t.test(name, () => {
+        if (metadataUrls) {
+          NodeAssert.equal(expected[index].status, 200);
+          NodeAssert.equal(expected[index].type, "application/json");
+        } else {
+          NodeAssert.ok(
+            expected[index].status >= 400,
+            "Node accepted an anonymous protected request",
+          );
+        }
+        if (name.startsWith("MCP tool list")) {
+          NodeAssert.deepEqual(expected[index], {
+            status: 401,
+            type: "application/json",
+            cacheControl: "no-store",
+            challenge:
+              'Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"',
+            body: {
+              error: "invalid_mcp_credential",
+              message: "A valid T3 Code MCP credential is required.",
+            },
+          });
+        }
+        NodeAssert.deepEqual(actual[index], expected[index]);
+      });
+    }
+  });
+}

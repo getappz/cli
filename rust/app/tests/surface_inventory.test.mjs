@@ -24,14 +24,26 @@ NodeTest.test("discovers each migration surface from current source", () => {
 });
 
 NodeTest.test("tracks declarations without a mapped case and names the HTTP comparisons", () => {
-  const { node, withoutCliFixture, withoutMappedCases, anonymousHttpComparisons } = inventory();
+  const {
+    node,
+    withoutCliFixture,
+    withoutMappedCases,
+    anonymousHttpComparisons,
+    authenticatedComparisons,
+  } = inventory();
   NodeAssert.ok(!withoutCliFixture.includes("app"));
   NodeAssert.ok(withoutMappedCases.commands.includes("app"));
   NodeAssert.ok(withoutMappedCases.commands.includes("workflow store delete"));
   NodeAssert.ok(!withoutMappedCases.commands.includes("project add"));
   NodeAssert.deepEqual(withoutMappedCases.flags, node.flags);
-  NodeAssert.deepEqual(withoutMappedCases.mcp, node.mcp);
-  NodeAssert.deepEqual(withoutMappedCases.rpc, node.rpc);
+  NodeAssert.deepEqual(
+    withoutMappedCases.mcp,
+    node.mcp.filter(({ value }) => !Object.hasOwn(authenticatedComparisons.mcp, value)),
+  );
+  NodeAssert.deepEqual(
+    withoutMappedCases.rpc,
+    node.rpc.filter((name) => !Object.hasOwn(authenticatedComparisons.rpc, name)),
+  );
   NodeAssert.ok(withoutMappedCases.http.some(({ value }) => value === "GET /oauth/mcp/authorize"));
   NodeAssert.deepEqual(anonymousHttpComparisons["GET /.well-known/oauth-protected-resource/mcp"], [
     "MCP protected resource metadata",
@@ -61,24 +73,31 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
   ]);
 });
 
-NodeTest.test("keeps reviewed implementation gaps in the unresolved inventory", () => {
-  const { reviewedGaps, withoutMappedCases, withoutRustMcpDeclaration, withoutRustRpcLiteral } =
-    inventory();
+NodeTest.test("distinguishes absent handlers from partial implementations", () => {
+  const {
+    reviewedGaps,
+    withoutMappedCases,
+    withoutRustMcpDeclaration,
+    withoutRustRpcLiteral,
+    authenticatedComparisons,
+  } = inventory();
   NodeAssert.deepEqual(
-    reviewedGaps.map(({ name }) => name),
-    ["terminal.open", "orchestration.getThreadFamily", "t3_thread_search", "t3_queue"],
+    reviewedGaps.map(({ name, status }) => [name, status]),
+    [
+      ["terminal.open", "missing-rust-handler"],
+      ["orchestration.getThreadFamily", "partially-implemented"],
+      ["t3_thread_search", "partially-implemented"],
+      ["t3_queue", "partially-implemented"],
+      ["GET /oauth/mcp/authorize", "missing-rust-handler"],
+    ],
   );
-  for (const { surface, name, status } of reviewedGaps) {
-    NodeAssert.equal(status, "missing-rust-handler");
-    if (surface === "rpc") {
-      NodeAssert.ok(withoutMappedCases.rpc.includes(name), name);
-      NodeAssert.ok(withoutRustRpcLiteral.includes(name), name);
-    } else {
-      NodeAssert.ok(
-        withoutMappedCases.mcp.some(({ value }) => value === name),
-        name,
-      );
-      NodeAssert.ok(withoutRustMcpDeclaration.includes(name), name);
-    }
-  }
+  NodeAssert.ok(withoutMappedCases.rpc.includes("terminal.open"));
+  NodeAssert.ok(withoutRustRpcLiteral.includes("terminal.open"));
+  NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.getThreadFamily"));
+  NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_thread_search"));
+  NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_queue"));
+  NodeAssert.deepEqual(authenticatedComparisons.rpc["orchestration.getThreadFamily"], [
+    "family from a deleted member",
+    "unknown family",
+  ]);
 });

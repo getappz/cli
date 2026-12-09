@@ -1,0 +1,475 @@
+import * as NodeAssert from "node:assert/strict";
+import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+const read = "orchestration:read";
+const operate = "orchestration:operate";
+const redirect = "http://127.0.0.1:51234/callback";
+const verifier = "fixture-pkce-verifier-for-disposable-home-0123456789";
+const localRequest = (origin, path, options) =>
+  fetch(origin + path, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+    ...options,
+  });
+
+const post = (origin, path, body, headers) =>
+  localRequest(origin, path, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+
+function callTool(origin, token, name, args, session) {
+  return post(
+    origin,
+    "/mcp",
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+    { ...session, authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+  );
+}
+
+async function toolResult(origin, token, name, args, session) {
+  const response = await callTool(origin, token, name, args, session);
+  const body = await response.text();
+  NodeAssert.equal(response.status, 200, name + ": " + body);
+  const data = response.headers.get("content-type").startsWith("text/event-stream")
+    ? JSON.parse(
+        body
+          .split("\n")
+          .find((line) => line.startsWith("data: "))
+          .slice(6),
+      )
+    : JSON.parse(body);
+  return data.result?.structuredContent ?? data.error ?? data.result;
+}
+
+export async function browserPkce({ origin, pair }, verify) {
+  const registration = await post(origin, "/oauth/mcp/register", {
+    client_name: "T3 parity fixture",
+    redirect_uris: [redirect],
+    grant_types: ["authorization_code", "refresh_token"],
+    token_endpoint_auth_method: "none",
+  });
+  verify("browser OAuth registration", registration.status, 201);
+  if (registration.status !== 201) {
+    await registration.body?.cancel();
+    const [authorize, token, revoke] = await Promise.all([
+      localRequest(origin, "/oauth/mcp/authorize"),
+      localRequest(origin, "/oauth/mcp/token", {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "authorization_code" }),
+      }),
+      localRequest(origin, "/oauth/mcp/revoke", {
+        method: "POST",
+        body: new URLSearchParams({ token: "unknown-fixture-token" }),
+      }),
+    ]);
+    const status = [authorize.status, token.status, revoke.status];
+    await Promise.all([authorize, token, revoke].map((response) => response.body?.cancel()));
+    return {
+      registration: registration.status,
+      authorize: status[0],
+      token: status[1],
+      revoke: status[2],
+    };
+  }
+  const client = await registration.json();
+  NodeAssert.equal(client.token_endpoint_auth_method, "none");
+  NodeAssert.deepEqual(client.redirect_uris, [redirect]);
+  const authorization = {
+    response_type: "code",
+    client_id: client.client_id,
+    redirect_uri: redirect,
+    code_challenge_method: "S256",
+    code_challenge: NodeCrypto.createHash("sha256").update(verifier).digest("base64url"),
+    resource: origin + "/mcp",
+    state: "t3-parity-state",
+  };
+  const query = new URLSearchParams(authorization);
+  const authorize = await localRequest(origin, "/oauth/mcp/authorize?" + query);
+  verify("browser OAuth authorize", authorize.status, 302);
+  NodeAssert.equal(authorize.headers.get("location"), "/connect-agent?" + query);
+  await authorize.body?.cancel();
+  const cookie = await browserSession(origin, pair(read, operate));
+  const details = await post(origin, "/oauth/mcp/approval", authorization, { cookie });
+  NodeAssert.equal(details.status, 200);
+  const { csrfToken } = await details.json();
+  NodeAssert.ok(csrfToken);
+  const approval = await post(
+    origin,
+    "/oauth/mcp/decision",
+    {
+      authorization,
+      decision: { _tag: "browser-session", access: "read-only", csrfToken },
+    },
+    { cookie },
+  );
+  NodeAssert.equal(approval.status, 200);
+  const callback = new URL((await approval.json()).redirectTo);
+  NodeAssert.equal(callback.origin + callback.pathname, redirect);
+  NodeAssert.equal(callback.searchParams.get("state"), authorization.state);
+  NodeAssert.equal(callback.searchParams.get("iss"), origin);
+  const exchange = () =>
+    localRequest(origin, "/oauth/mcp/token", {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: callback.searchParams.get("code"),
+        client_id: client.client_id,
+        redirect_uri: redirect,
+        code_verifier: verifier,
+        resource: authorization.resource,
+      }),
+    });
+  const tokenResponse = await exchange();
+  verify("browser OAuth token", tokenResponse.status, 200);
+  const token = await tokenResponse.json();
+  NodeAssert.equal(token.scope, read);
+  const replay = await exchange();
+  NodeAssert.equal(replay.status, 400);
+  await replay.body?.cancel();
+  return {
+    registration: registration.status,
+    authorize: authorize.status,
+    token: tokenResponse.status,
+    revoke: 200,
+    credential: token.access_token,
+  };
+}
+
+async function localFixtureCredential(home, access = "read-only") {
+  const dir = NodePath.join(home, "userdata");
+  const now = Date.now();
+  const expires = now + 120_000;
+  const id = NodeCrypto.randomUUID();
+  const scopes =
+    access === "read-only" ? [read] : [read, operate, "settings:write", "source-control:write"];
+  using db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000");
+  db.prepare(
+    `INSERT INTO auth_sessions
+       (session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at)
+     VALUES (?,'mcp-client',?,'bearer-access-token','T3 parity fixture','bot',?,?)`,
+  ).run(id, JSON.stringify(scopes), new Date(now).toISOString(), new Date(expires).toISOString());
+  const claims = Buffer.from(
+    JSON.stringify({
+      v: 1,
+      kind: "session",
+      sid: id,
+      sub: "mcp-client",
+      scopes,
+      method: "bearer-access-token",
+      rtc: access,
+      iat: now,
+      exp: expires,
+    }),
+  ).toString("base64url");
+  // Read the server key generated inside this test's temporary home.
+  const key = await NodeFSP.readFile(NodePath.join(dir, "secrets", "server-signing-key.bin"));
+  return claims + "." + NodeCrypto.createHmac("sha256", key).update(claims).digest("base64url");
+}
+
+function seedThreads(home) {
+  const dir = NodePath.join(home, "userdata");
+  using db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000");
+  const at = "2026-01-02T03:04:05.000Z";
+  const projectId = "parity-project";
+  const modelSelection = { instanceId: "codex", model: "gpt-5.4" };
+  db.prepare(
+    `INSERT INTO projection_projects
+      (project_id,title,workspace_root,scripts_json,created_at,updated_at)
+     VALUES (?,'Surface Project',?,'[]',?,?)`,
+  ).run(projectId, home, at, at);
+  // Fix the application high-water mark above backend-specific startup events.
+  db.prepare(
+    `INSERT INTO orchestration_events
+      (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,
+       occurred_at,actor_kind,payload_json,metadata_json)
+     VALUES (500,'fixture-project-event','project',?,1,'project.created',?,'user',?,'{}')`,
+  ).run(
+    projectId,
+    at,
+    JSON.stringify({ projectId, title: "Surface Project", workspaceRoot: home }),
+  );
+  const insert = db.prepare(
+    `INSERT INTO orchestration_v2_projection_threads
+      (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,
+       interaction_mode,created_at,updated_at,archived_at,deleted_at,payload_json)
+     VALUES (?,?,?,'codex','codex','full-access','default',?,?,?,?,?)`,
+  );
+  for (const [id, title, parent, relationship, archivedAt, deletedAt] of [
+    ["root", "Golden fixture", null, null, null, null],
+    ["child", "Golden hidden child", "root", "subagent", null, null],
+    ["archive", "Golden archived", "root", "fork", at, null],
+    ["deleted", "Golden deleted", "root", "fork", null, at],
+    ["outside", "Unrelated", null, null, null, null],
+  ]) {
+    insert.run(
+      id,
+      projectId,
+      title,
+      at,
+      at,
+      archivedAt,
+      deletedAt,
+      JSON.stringify({
+        id,
+        title,
+        projectId,
+        modelSelection,
+        providerInstanceId: "codex",
+        createdBy: "user",
+        creationSource: "web",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        forkedFrom: null,
+        createdAt: at,
+        updatedAt: at,
+        archivedAt,
+        deletedAt,
+        lineage: {
+          rootThreadId: parent ?? id,
+          parentThreadId: parent,
+          relationshipToParent: relationship,
+        },
+      }),
+    );
+  }
+  for (const [id, ordinal, queuePosition, text] of [
+    ["queued-1", 1, 2, "First queued"],
+    ["queued-2", 2, 1, "Second queued " + "😀".repeat(1024)],
+  ]) {
+    const userMessageId = id + "-message";
+    const run = {
+      id,
+      threadId: "root",
+      ordinal,
+      queuePosition,
+      providerInstanceId: "codex",
+      modelSelection,
+      providerThreadId: null,
+      userMessageId,
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "queued",
+      requestedAt: at,
+      startedAt: null,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const message = {
+      id: userMessageId,
+      threadId: "root",
+      runId: id,
+      nodeId: null,
+      role: "user",
+      text,
+      createdBy: "user",
+      creationSource: "web",
+      attachments: [],
+      streaming: false,
+      createdAt: at,
+      updatedAt: at,
+    };
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+       VALUES (?,'root',?,'codex','codex','queued',?,?)`,
+    ).run(id, ordinal, at, JSON.stringify(run));
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_messages
+        (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+       VALUES (?,'root',?,'user',0,?,?,?)`,
+    ).run(userMessageId, id, at, at, JSON.stringify(message));
+  }
+}
+
+async function browserSession(origin, credential) {
+  const session = await post(origin, "/api/auth/browser-session", { credential });
+  NodeAssert.equal(session.status, 200);
+  const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
+  await session.body?.cancel();
+  return cookie;
+}
+
+async function family({ origin, pair, home }, threadId) {
+  const cookie = await browserSession(origin, pair(read, operate));
+  const response = await localRequest(origin, "/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  NodeAssert.equal(response.status, 200);
+  const { ticket } = await response.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    await NodeEvents.once(socket, "open", { signal });
+    const messages = NodeEvents.on(socket, "message", { signal });
+    socket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id: "1",
+        tag: "orchestration.getThreadFamily",
+        payload: { threadId },
+        headers: [],
+      }),
+    );
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame._tag !== "Exit" || frame.requestId !== "1") continue;
+      if (frame.exit._tag === "Success") {
+        using db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"), {
+          readOnly: true,
+        });
+        const { sequence } = db
+          .prepare(
+            `SELECT max(sequence) AS sequence FROM orchestration_events
+           WHERE aggregate_kind='project' OR (aggregate_kind='thread' AND application_event_version=2)`,
+          )
+          .get();
+        NodeAssert.ok(sequence >= 500);
+        NodeAssert.equal(frame.exit.value.snapshotSequence, sequence);
+        frame.exit.value.snapshotSequence = "<application sequence>";
+      }
+      return frame.exit;
+    }
+  } finally {
+    socket.close();
+  }
+}
+
+async function checkNativeQueueWrites(home, origin) {
+  using db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000; BEGIN IMMEDIATE");
+  db.exec(
+    `UPDATE orchestration_v2_projection_runs
+       SET payload_json=json_set(payload_json,'$.queueHeld',json('true'))
+       WHERE thread_id='root';
+     INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+       SELECT run_id,'root','parity-project',json_extract(payload_json,'$.modelSelection'),
+         'full-access','fixture','queued'
+       FROM orchestration_v2_projection_runs WHERE thread_id='root';
+     COMMIT`,
+  );
+  const token = await localFixtureCredential(home, "full-access");
+  const queue = (args) => toolResult(origin, token, "t3_queue", { threadId: "root", ...args });
+  const action = { queuedRunId: "queued-1" };
+  const signOut = await queue({ action: "edit", ...action, text: " /LOGOUT " });
+  NodeAssert.equal(signOut.isError, true);
+  for (const command of [
+    { action: "edit", ...action, text: "Updated fixture" },
+    { action: "reorder", ...action, beforeRunId: "queued-2" },
+  ]) {
+    NodeAssert.ok((await queue(command)).sequence > 500);
+  }
+  const list = await queue({ action: "list", limit: 1 });
+  NodeAssert.equal(list.items[0].queuedRunId, "queued-1");
+  NodeAssert.equal(list.items[0].text, "Updated fixture");
+  NodeAssert.ok((await queue({ action: "cancel", ...action })).sequence > 500);
+  NodeAssert.equal((await queue({ action: "read", ...action })).isError, true);
+  const remaining = await queue({ action: "list" });
+  NodeAssert.deepEqual(
+    remaining.items.map(({ queuedRunId }) => queuedRunId),
+    ["queued-2"],
+  );
+}
+
+export async function authenticatedCases(context) {
+  const { origin, home, native } = context;
+  seedThreads(home);
+  const oauth = await browserPkce(context, (label, actual, expected) => {
+    if (!native) NodeAssert.equal(actual, expected, label);
+  });
+  const { credential, ...oauthStatus } = oauth;
+  const token = credential ?? (await localFixtureCredential(home));
+  const session = {};
+  const init = await post(
+    origin,
+    "/mcp",
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "parity", version: "1" },
+      },
+    },
+    { authorization: "Bearer " + token, accept: "application/json, text/event-stream" },
+  );
+  NodeAssert.equal(init.status, 200, await init.text());
+  const sessionId = init.headers.get("mcp-session-id");
+  if (sessionId) session["mcp-session-id"] = sessionId;
+  session["mcp-protocol-version"] = "2025-06-18";
+  const tool = (name, args) => toolResult(origin, token, name, args, session);
+  const search = await tool("t3_thread_search", { query: "Golden", projectId: "parity-project" });
+  const environmentId = (
+    await NodeFSP.readFile(NodePath.join(home, "userdata", "environment-id"), "utf8")
+  ).trim();
+  const messageSearch = await tool("t3_thread_search", {
+    query: "first queued",
+    projectId: "parity-project",
+  });
+  for (const match of [...(search.matches ?? []), ...(messageSearch.matches ?? [])]) {
+    NodeAssert.ok(match.link.includes(environmentId), match.link);
+    match.link = match.link.replace(environmentId, "<environment>");
+  }
+  const denied = await tool("t3_queue", {
+    action: "cancel",
+    threadId: "root",
+    queuedRunId: "queued-1",
+  });
+  NodeAssert.equal(denied.isError, true, "A read-only MCP client cannot cancel queued work");
+  const results = {
+    "family from a deleted member": await family(context, "deleted"),
+    "unknown family": await family(context, "unknown-thread"),
+    "thread title search": search,
+    "thread message search": messageSearch,
+    "queue list": await tool("t3_queue", { action: "list", threadId: "root", limit: 1 }),
+    "read-only queue write": { denied: denied.isError },
+    "queue read": await tool("t3_queue", {
+      action: "read",
+      threadId: "root",
+      queuedRunId: "queued-1",
+    }),
+  };
+  if (!native) {
+    NodeAssert.deepEqual(
+      search.matches.map(({ threadId }) => threadId),
+      ["root"],
+    );
+    NodeAssert.equal(results["queue list"].items[0].queuedRunId, "queued-2");
+    NodeAssert.equal(results["queue list"].items[0].truncated, true);
+    NodeAssert.equal(results["queue list"].nextCursor, 1);
+    NodeAssert.equal(results["queue read"].text, "First queued");
+    NodeAssert.equal(messageSearch.matches[0]?.snippet, "First queued");
+  }
+  if (credential) {
+    const revoke = await localRequest(origin, "/oauth/mcp/revoke", {
+      method: "POST",
+      body: new URLSearchParams({ token }),
+    });
+    oauthStatus.revoke = revoke.status;
+    await revoke.body?.cancel();
+    const rejected = await callTool(origin, token, "t3_thread_search", { query: "absent fixture" });
+    NodeAssert.equal(rejected.status, 401);
+    await rejected.body?.cancel();
+  }
+  if (native) await checkNativeQueueWrites(home, origin);
+  return { ...results, oauth: oauthStatus };
+}

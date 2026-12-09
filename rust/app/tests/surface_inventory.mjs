@@ -244,6 +244,16 @@ export function inventory() {
   for (const { method, path, declaration = `${method} ${path}`, name } of anonymousHttpCases) {
     (anonymousHttpComparisons[declaration] ??= []).push(name);
   }
+  const authenticatedComparisons = {
+    rpc: {
+      "orchestration.getThreadFamily": ["family from a deleted member", "unknown family"],
+    },
+    mcp: {
+      t3_thread_search: ["thread title search", "thread message search"],
+      t3_queue: ["queue list", "queue read", "read-only queue write"],
+    },
+  };
+
   return {
     node,
     rust,
@@ -254,13 +264,14 @@ export function inventory() {
     reviewedGaps: JSON.parse(read("rust/app/tests/surface_gaps.json")),
     recordedCliFlags,
     anonymousHttpComparisons,
+    authenticatedComparisons,
     // Flag spellings alone do not identify a declaration. HTTP rejection
     // cases do not exercise individual MCP tools or RPC methods.
     withoutMappedCases: {
       commands: withoutCliRecording,
       flags: node.flags,
-      mcp: node.mcp,
-      rpc: node.rpc,
+      mcp: node.mcp.filter(({ value }) => !Object.hasOwn(authenticatedComparisons.mcp, value)),
+      rpc: node.rpc.filter((name) => !Object.hasOwn(authenticatedComparisons.rpc, name)),
       http: node.http.filter(({ value }) => !Object.hasOwn(anonymousHttpComparisons, value)),
     },
     withoutRustMcpDeclaration: sorted(node.mcp.map(({ value }) => value)).filter(

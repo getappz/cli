@@ -5,30 +5,38 @@
     "status": "missing-rust-handler",
     "nodeSource": "apps/server/src/ws.ts",
     "rustSource": "rust/app/src/serve/socket.rs",
-    "evidence": "Node prepares and opens a terminal session. An authenticated Rust WebSocket request hits the unavailable RPC response. The terminal.cleanup label in project deletion belongs to the deletion workflow."
+    "evidence": "Node prepares a PTY and Rust has no terminal.open handler on #221. Scheduling and desktop ownership is assigned to thread 0ec4b2f6-3bc5-4a94-8fda-713e85b7b971."
   },
   {
     "surface": "rpc",
     "name": "orchestration.getThreadFamily",
-    "status": "missing-rust-handler",
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/ws.ts",
-    "rustSource": "rust/app/src/serve/socket.rs",
-    "evidence": "Node reads shell rows for the requested thread family. An authenticated Rust WebSocket request hits the unavailable RPC response."
+    "rustSource": "rust/app/src/serve/shell.rs",
+    "evidence": "Paired fixtures cover active family rows from a deleted member and an unknown family. Derived shell metadata for active provider work and inherited history still needs parity evidence."
   },
   {
     "surface": "mcp",
     "name": "t3_thread_search",
-    "status": "missing-rust-handler",
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
-    "rustSource": "rust/app/src/mcp_server.rs",
-    "evidence": "Node invokes project-scoped message search. Rust maintains search indexes in migrations but the HTTP MCP dispatcher has no tool entry."
+    "rustSource": "rust/app/src/mcp_server/search.rs",
+    "evidence": "Paired fixtures exercise title and message search. Node's fuzzy ranking, exact matching edge cases, and Unicode snippets still need parity work."
   },
   {
     "surface": "mcp",
     "name": "t3_queue",
-    "status": "missing-rust-handler",
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
-    "rustSource": "rust/app/src/mcp_server.rs",
-    "evidence": "Node exposes queue reads and mutations as a toolkit tool. Rust has some queued-run operations in provider_jobs.rs, but the HTTP MCP dispatcher has no tool entry."
+    "rustSource": "rust/app/src/mcp_server/queue.rs",
+    "evidence": "Paired fixtures cover list, read, and read-only write denial. Rust delegates edit, reorder, and cancel for external full-access clients. Agent writes and promote_to_steer remain gaps."
+  },
+  {
+    "surface": "http",
+    "name": "GET /oauth/mcp/authorize",
+    "status": "missing-rust-handler",
+    "nodeSource": "apps/server/src/auth/mcpOAuthHttp.ts",
+    "rustSource": "rust/app/src/environment_cli/oauth.rs",
+    "evidence": "Node's local browser PKCE fixture registers, authorizes, exchanges a one-use code, and revokes the resulting MCP token. Rust supports peer-link registration and token exchange while regular browser client registration and authorization are unavailable."
   }
 ]

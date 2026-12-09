@@ -701,6 +701,33 @@ async fn process(
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getThreadFamily" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let thread_id = input["payload"]["threadId"].as_str().map(str::to_owned);
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        let Some(thread_id) = thread_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+                            return failure(&request_id, json!({
+                                "_tag":"OrchestrationV2GetShellSnapshotError",
+                                "message":"Invalid thread identifier"
+                            }));
+                        };
+                        let result = shell::family(a.dir(), thread_id);
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(_) => failure(&request_id, json!({
+                                "_tag":"OrchestrationV2GetShellSnapshotError",
+                                "message":"Failed to load the thread family"
+                            })),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.getSettings" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
                     let a = authority.clone();
                     let session = sid.clone();

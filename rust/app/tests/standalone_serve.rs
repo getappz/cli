@@ -1384,11 +1384,14 @@ fn edits_and_runs_automations_over_the_socket() {
     })));
     assert_eq!(worktree["exit"]["value"]["task"]["workspaceStrategy"], serde_json::json!({"type": "root"}), "{worktree}");
     let fresh = rpc(&mut operator, "fresh", "scheduledTasks.upsert", task(serde_json::json!({"commandId": "e2e-fresh", "threadMode": "fresh_session"})));
-    assert_eq!(
-        fresh["exit"]["cause"][0]["error"]["message"],
-        "Automations that start each run in a fresh session are not supported by this server yet.",
-        "{fresh}"
-    );
+    assert_eq!(fresh["exit"]["_tag"], "Success", "{fresh}");
+    let fresh = &fresh["exit"]["value"]["task"];
+    assert_eq!(fresh["threadMode"], "fresh_session", "{fresh}");
+    let tasks = listed_automations(&mut operator, "list-fresh");
+    let listed = tasks.iter().find(|task| task["id"] == fresh["id"]).unwrap();
+    assert_eq!(listed["threadMode"], "fresh_session", "{listed}");
+    let removed = rpc(&mut operator, "unfresh", "scheduledTasks.delete", serde_json::json!({"id": fresh["id"]}));
+    assert_eq!(removed["exit"]["_tag"], "Success", "{removed}");
     let removed = rpc(&mut operator, "unworktree", "scheduledTasks.delete", serde_json::json!({"id": "scheduled-task:e2e-worktree"}));
     assert_eq!(removed["exit"]["_tag"], "Success", "{removed}");
     let invalid = rpc(&mut operator, "invalid", "scheduledTasks.upsert", task(serde_json::json!({"schedule": {"type": "interval", "everyMs": 1000}})));

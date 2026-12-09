@@ -65,7 +65,7 @@ impl Subscriptions {
     }
 
     pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
-        if self.active.len() >= 8 || !input["payload"].is_object() {
+        if !input["payload"].is_object() {
             return false;
         }
         let changes = match input["payload"].get("changes") {
@@ -88,7 +88,7 @@ impl Subscriptions {
                     return false;
                 };
                 let after_sequence = match input["payload"].get("afterSequence") {
-                    None => None,
+                    None | Some(Value::Null) => None,
                     Some(sequence) => match sequence.as_u64() {
                         Some(sequence) => Some(sequence),
                         None => return false,
@@ -419,6 +419,36 @@ mod tests {
 
         subscriptions.ack(&id);
         assert!(subscriptions.needs_refresh());
+    }
+
+    #[test]
+    fn allows_more_than_eight_concurrent_subscriptions_like_node() {
+        let mut subs = Subscriptions::new(Arc::new(json!({})), false);
+        let tags = [
+            "subscribeServerConfig",
+            "orchestration.subscribeShell",
+            "subscribeServerLifecycle",
+            "subscribeResourceTelemetry",
+            "scheduledTasks.subscribe",
+            "subscribeVcsStatus",
+            "subscribeWorktreeSetup",
+            "workflows.subscribe",
+            "workflows.counts",
+            "pullRequests.subscribeRefreshes",
+            "pullRequests.subscribeLinkedThreadRefreshes",
+        ];
+        for (idx, tag) in tags.iter().enumerate() {
+            let id = RpcId::Text(format!("req-{idx}"));
+            let input = json!({ "tag": tag, "payload": {} });
+            assert!(subs.start(&id, &input), "failed to start {tag}");
+        }
+        let thread_id = RpcId::Text("req-thread".to_owned());
+        let thread_input = json!({
+            "tag": "orchestration.subscribeThread",
+            "payload": { "threadId": "thread-1", "afterSequence": null }
+        });
+        assert!(subs.start(&thread_id, &thread_input));
+        assert_eq!(subs.active.len(), 12);
     }
 }
 

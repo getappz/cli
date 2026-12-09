@@ -20,7 +20,17 @@ pub(in crate::serve) struct SecretChanges(Vec<(PathBuf, Option<String>)>);
 
 impl SecretChanges {
     pub(in crate::serve) fn stage(&mut self, path: PathBuf, value: Option<String>) {
-        self.0.push((path, value));
+        if let Some((_, pending)) = self.0.iter_mut().find(|(candidate, _)| candidate == &path) {
+            *pending = value;
+        } else {
+            self.0.push((path, value));
+        }
+    }
+
+    pub(in crate::serve) fn contains_case_alias(&self, path: &Path) -> bool {
+        self.0.iter().any(|(other, _)| {
+            other.as_os_str() != path.as_os_str() && other.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+        })
     }
 
     pub(in crate::serve) fn patch(

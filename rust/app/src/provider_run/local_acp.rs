@@ -1,0 +1,430 @@
+use super::{
+    Completed, Event, Turn,
+    acp::{
+        Connection, Failure, Incoming,
+        turn::{State, prompt, select_values, unfinished_stop_message},
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+mod registry;
+
+pub(crate) struct Options {
+    registry: Option<(std::path::PathBuf, Value)>,
+    remote: Option<super::opencode_remote::Remote>,
+    server_password: Option<String>,
+    args: Vec<String>,
+    options: Vec<Value>,
+}
+
+impl Options {
+    pub(crate) fn new(config: &Value, selection: &Value) -> Result<Self, String> {
+        Ok(Self {
+            registry: None,
+            remote: super::opencode_remote::Remote::from_config(config, selection)?,
+            server_password: config["serverPassword"]
+                .as_str()
+                .filter(|password| !password.is_empty())
+                .map(str::to_owned),
+            args: command_args(config.get("commandArgs"))?,
+            options: selection["options"].as_array().cloned().unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn with_registry(mut self, dir: &std::path::Path, config: &Value) -> Self {
+        if config["source"] != "local"
+            && config["agentId"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            let base = dir.parent().unwrap_or(dir);
+            self.registry = Some((base.to_owned(), config.clone()));
+        }
+        self
+    }
+}
+
+fn command_args(value: Option<&Value>) -> Result<Vec<String>, String> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .filter(|args| args.len() <= 64)
+            .and_then(|args| {
+                args.iter()
+                    .map(|arg| {
+                        arg.as_str()
+                            .filter(|arg| !arg.contains('\0'))
+                            .map(str::to_owned)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| "Invalid ACP command arguments".into()),
+    }
+}
+
+pub(super) fn run(
+    turn: &Turn,
+    active: impl FnMut() -> bool,
+    mut emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    if let Some(remote) = turn
+        .local_acp
+        .as_ref()
+        .and_then(|options| options.remote.as_ref())
+        && turn.provider == super::Provider::OpenCode
+    {
+        return super::opencode_remote::run(turn, remote, active, emit);
+    }
+    if turn.provider == super::Provider::OpenCode
+        && turn
+            .resume
+            .as_deref()
+            .is_some_and(|session| session.starts_with(super::opencode_remote::SESSION_PREFIX))
+    {
+        return Err(
+            "The external OpenCode connection changed since this conversation started".into(),
+        );
+    }
+    if turn.runtime_mode != "approval-required" {
+        return Err("Local ACP supports only supervised turns".into());
+    }
+    if (turn.prompt.trim().is_empty() && turn.images.is_empty())
+        || turn.prompt.len() > super::MAX_PROMPT_BYTES
+    {
+        return Err("Invalid provider prompt".into());
+    }
+    let options = turn
+        .local_acp
+        .as_ref()
+        .ok_or("Missing local ACP configuration")?;
+    let cwd = std::fs::canonicalize(&turn.cwd).map_err(|_| "Invalid local ACP workspace")?;
+    let cwd = cwd.to_str().ok_or("Invalid local ACP workspace")?;
+    let active = RefCell::new(active);
+    let active = || (active.borrow_mut())();
+    let mut command = if let Some((base, config)) = &options.registry {
+        registry::command(base, config, turn, &active)?
+    } else {
+        let mut command = Command::new(super::binary(&turn.executable)?);
+        match turn.provider {
+            super::Provider::Cursor | super::Provider::OpenCode => {
+                command.arg("acp");
+            }
+            _ => {
+                command.args(&options.args);
+            }
+        }
+        command
+    };
+    if !active() {
+        return Err(super::CANCELED.into());
+    }
+    command.current_dir(&turn.cwd);
+    turn.apply_environment(&mut command);
+    if turn.provider == super::Provider::OpenCode
+        && let Some(password) = &options.server_password
+    {
+        command.env("OPENCODE_SERVER_PASSWORD", password);
+    }
+    let mut connection =
+        Connection::start(&mut command).map_err(|_| "Could not start local ACP command")?;
+    let setup = Instant::now() + Duration::from_secs(60);
+    let ignore = |connection: &mut Connection, incoming| match incoming {
+        Incoming::Request { id, .. } => connection.decline(id),
+        Incoming::Notification { .. } => Ok(()),
+    };
+    let initialization = json!({
+        "protocolVersion":1,
+        "clientCapabilities":{},
+        "clientInfo":{"name":"t3-code","version":"0.0.0"},
+    });
+    let initialized = connection
+        .request_while("initialize", initialization, setup, active, ignore)
+        .map_err(|error| failure("initialize", error))?;
+    if initialized["protocolVersion"] != 1 {
+        return Err("Local ACP agent does not support protocol version 1".into());
+    }
+    if !turn.images.is_empty()
+        && initialized["agentCapabilities"]["promptCapabilities"]["image"] != true
+    {
+        return Err("Local ACP agent does not support images".into());
+    }
+    let mcp_servers: Vec<_> = turn.mcp_servers()?.into_iter().map(|(name, server)| {
+        json!({"name":name,"command":server["command"],"args":server["args"],"env":[]})
+    }).collect();
+    let (session, opened) = if let Some(id) = &turn.resume {
+        if initialized["agentCapabilities"]["loadSession"] != true {
+            return Err("Local ACP agent cannot resume this conversation".into());
+        }
+        let opened = connection
+            .request_while(
+                "session/load",
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}),
+                setup,
+                active,
+                ignore,
+            )
+            .map_err(|error| failure("session/load", error))?;
+        (id.clone(), opened)
+    } else {
+        let opened = connection
+            .request_while(
+                "session/new",
+                json!({"cwd":cwd,"mcpServers":mcp_servers}),
+                setup,
+                active,
+                ignore,
+            )
+            .map_err(|error| failure("session/new", error))?;
+        let id = opened["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Local ACP agent returned no session ID")?
+            .to_owned();
+        (id, opened)
+    };
+
+    emit(&Event::Started(session.clone()))?;
+    let mut config = opened["configOptions"].clone();
+    let mut desired = options.options.clone();
+    if let Some(model) = turn
+        .model
+        .as_deref()
+        .filter(|model| !model.eq_ignore_ascii_case("default"))
+    {
+        if let Some(id) = config
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|option| option["category"] == "model")
+        {
+            if !option_offered(id, &json!(model)) && turn.provider != super::Provider::LocalAcp {
+                return Err("ACP agent does not offer the requested model".into());
+            }
+            desired.insert(0, json!({"id":id["id"],"value":model}));
+        } else if opened["models"]["availableModels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|candidate| candidate["modelId"] == model)
+        {
+            if opened["models"]["currentModelId"] != model {
+                connection
+                    .request_while(
+                        "session/set_model",
+                        json!({"sessionId":session,"modelId":model}),
+                        setup,
+                        active,
+                        ignore,
+                    )
+                    .map_err(|error| failure("session/set_model", error))?;
+            }
+        } else if turn.provider != super::Provider::LocalAcp {
+            return Err("ACP agent does not offer the requested model".into());
+        }
+    }
+    for selection in desired {
+        let Some(offered) = config
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|option| option["id"] == selection["id"])
+        else {
+            continue;
+        };
+        if matches!(
+            offered["category"].as_str(),
+            Some("mode" | "collaboration_mode")
+        ) || !option_offered(offered, &selection["value"])
+            || offered["currentValue"] == selection["value"]
+        {
+            continue;
+        }
+        let response = connection
+            .request_while(
+                "session/set_config_option",
+                json!({
+                    "sessionId":session,"configId":selection["id"],"value":selection["value"],
+                }),
+                setup,
+                active,
+                ignore,
+            )
+            .map_err(|error| failure("session/set_config_option", error))?;
+        config = response["configOptions"].clone();
+    }
+
+    if !active() {
+        return Err(super::CANCELED.into());
+    }
+    let mut state = State::default();
+    let prompt = prompt(turn, "local ACP")?;
+    let id = connection
+        .send(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":prompt}),
+        )
+        .map_err(|error| failure("session/prompt", error))?;
+    let outcome = connection.wait_for(
+        id,
+        Instant::now() + Duration::from_secs(24 * 60 * 60),
+        active,
+        |connection, incoming| match incoming {
+            Incoming::Notification { method, params }
+                if method == "session/update" && params["sessionId"] == session =>
+            {
+                state
+                    .update(&params["update"], &mut emit)
+                    .map_err(Failure::Stopped)
+            }
+            Incoming::Request { id, method, params } if method == "session/request_permission" => {
+                let selected = if params["sessionId"] == session {
+                    let choices = permission_choices(&params["options"]);
+                    let title = params["toolCall"]["title"]
+                        .as_str()
+                        .unwrap_or("ACP requests permission");
+                    let detail = params["toolCall"]["rawInput"]["command"]
+                        .as_str()
+                        .or(params["toolCall"]["rawInput"]["path"].as_str());
+                    let prompt = detail.map(|detail| format!("{title}\n{detail}"));
+                    match super::approve(
+                        turn,
+                        prompt.as_deref().unwrap_or(title),
+                        &choices,
+                        &active,
+                    ) {
+                        Err(error) if error != super::CANCELED => {
+                            return Err(Failure::Stopped(error));
+                        }
+                        result => result.ok().flatten(),
+                    }
+                } else {
+                    None
+                };
+                let outcome = selected.map_or_else(
+                    || json!({"outcome":"cancelled"}),
+                    |option| json!({"outcome":"selected","optionId":option}),
+                );
+                connection.respond(id, Ok(json!({"outcome":outcome})))
+            }
+            other => ignore(connection, other),
+        },
+    );
+    if matches!(&outcome, Err(Failure::Stopped(reason)) if reason == "canceled") {
+        let _ = connection.notify("session/cancel", json!({"sessionId":session}));
+        let _ = connection.wait_for(id, Instant::now() + Duration::from_secs(2), || true, ignore);
+    }
+    state.flush(&mut emit)?;
+    let result = outcome.map_err(|error| failure("session/prompt", error))?;
+    match result["stopReason"].as_str() {
+        Some("cancelled") => return Err(super::CANCELED.into()),
+        Some("end_turn") => {}
+        Some(reason) => {
+            return Err(unfinished_stop_message(reason)
+                .unwrap_or("Local ACP agent ended before completing the turn")
+                .into());
+        }
+        None => return Err("Local ACP agent returned no stop reason".into()),
+    }
+    Ok(Completed {
+        session_id: session,
+        cursor: None,
+        text: state.messages.last().cloned().unwrap_or_default(),
+        completed_at: None,
+        context_tokens: None,
+    })
+}
+
+pub(super) fn permission_choices(options: &Value) -> Vec<(&str, &str, &str)> {
+    let mut choices: Vec<(&str, &str, &str)> = Vec::new();
+    for option in options.as_array().into_iter().flatten().take(64) {
+        let decision = match option["kind"].as_str() {
+            Some("allow_once") => "accept",
+            Some("allow_always") => "acceptAlways",
+            Some("reject_once" | "reject_always") => "decline",
+            _ => continue,
+        };
+        let Some(id) = option["optionId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 1024)
+        else {
+            continue;
+        };
+        let label = option["name"].as_str().unwrap_or(decision);
+        if let Some(existing) = choices.iter_mut().find(|entry| entry.0 == decision) {
+            if option["kind"] == "reject_once" {
+                *existing = (decision, label, id);
+            }
+        } else {
+            choices.push((decision, label, id));
+        }
+    }
+    choices
+}
+
+fn option_offered(option: &Value, value: &Value) -> bool {
+    match option["type"].as_str() {
+        Some("select") => value
+            .as_str()
+            .is_some_and(|value| select_values(option).contains(&value)),
+        Some("boolean") => value.is_boolean(),
+        _ => false,
+    }
+}
+
+fn failure(method: &str, error: Failure) -> String {
+    match error {
+        Failure::Stopped(reason) if reason == "canceled" => super::CANCELED.into(),
+        Failure::Stopped(reason) => reason,
+        _ => format!("Local ACP {method} failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires Node for the fake ACP subprocess"]
+    fn local_acp_fake_process() {
+        let workspace = tempfile::tempdir().unwrap();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/local_acp_fixture.cjs");
+        let turn = Turn {
+            provider: super::super::Provider::LocalAcp,
+            executable: std::env::var_os("T3_TEST_NODE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "node".into()),
+            environment: vec![("PARITY_TOKEN".into(), "fixture-token".into())],
+            pi_launch_args: Vec::new(),
+            local_acp: Some(
+                Options::new(
+                    &json!({"commandArgs":[fixture,"literal argument"]}),
+                    &json!({"options":[{"id":"mode","value":"unoffered"}]}),
+                )
+                .unwrap(),
+            ),
+            cwd: workspace.path().to_owned(),
+            model: Some("new".into()),
+            effort: None,
+            service_tier: None,
+            runtime_mode: "approval-required".into(),
+            prompt: "question".into(),
+            resume: None,
+            fork_session: false,
+            resume_cursor: None,
+            images: Vec::new(),
+            delivery_scope: None,
+            preview: None,
+            skill_state_dir: None,
+            antigravity: None,
+        };
+        let result = run(&turn, || true, |_| Ok(())).unwrap();
+        assert_eq!(result.session_id, "fixture");
+        assert_eq!(result.text, "answer");
+    }
+}

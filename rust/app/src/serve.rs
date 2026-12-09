@@ -41,6 +41,8 @@ pub(crate) mod preview;
 mod pull_requests;
 mod source_control;
 mod rpc_config;
+pub(crate) mod provider_configuration;
+mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 mod shell;
 mod socket;

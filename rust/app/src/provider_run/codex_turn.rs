@@ -12,6 +12,7 @@ struct Key {
     instance: String,
     cwd: PathBuf,
     executable: PathBuf,
+    environment: Vec<(String, String)>,
 }
 
 struct Idle {
@@ -111,6 +112,7 @@ pub(super) fn run(
         instance: instance.into(),
         cwd: command.get_current_dir().unwrap_or(&turn.cwd).to_owned(),
         executable: command.get_program().into(),
+        environment: turn.environment.clone(),
     };
     let startup = Instant::now() + Duration::from_secs(25);
     let warm = pool.take(&key).and_then(|mut idle| {

@@ -19,6 +19,13 @@ mod codex_fork;
 mod codex_turn;
 mod fx;
 mod kiro;
+mod local_acp;
+mod opencode_remote;
+pub(crate) use opencode_remote::server_url as open_code_url;
+mod muse;
+mod pi;
+pub(crate) use local_acp::Options as LocalAcpOptions;
+pub(crate) use pi::launch_args as pi_launch_args;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 pub(crate) use codex_turn::Pool as CodexPool;
@@ -37,6 +44,11 @@ pub(crate) enum Provider {
     Fx,
     /// Antigravity's `agy acp`, an ACP agent.
     Antigravity,
+    LocalAcp,
+    Cursor,
+    OpenCode,
+    Pi,
+    Muse,
 }
 
 impl Provider {
@@ -48,11 +60,16 @@ impl Provider {
             Self::Kiro => "kiro",
             Self::Fx => "fx",
             Self::Antigravity => "antigravity",
+            Self::LocalAcp => "acpRegistry",
+            Self::Cursor => "cursor",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+            Self::Muse => "muse",
         }
     }
 
     pub(crate) fn from_driver(driver: &str) -> Option<Self> {
-        [Self::Codex, Self::Claude, Self::Kiro, Self::Fx, Self::Antigravity]
+        [Self::Codex, Self::Claude, Self::Kiro, Self::Fx, Self::Antigravity, Self::LocalAcp, Self::Cursor, Self::OpenCode, Self::Pi, Self::Muse]
             .into_iter()
             .find(|provider| provider.driver() == driver)
     }
@@ -61,6 +78,9 @@ pub(crate) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub(crate) struct Turn {
     pub provider: Provider,
     pub executable: PathBuf,
+    pub environment: Vec<(String, String)>,
+    pub pi_launch_args: Vec<String>,
+    pub local_acp: Option<local_acp::Options>,
     pub cwd: PathBuf,
     pub model: Option<String>,
     /// Codex `model_reasoning_effort` or Claude `--effort`.
@@ -95,6 +115,25 @@ pub(crate) enum Event {
     /// starts, updates or completes.
     Item(Value),
 }
+fn approve(
+    turn: &Turn,
+    prompt: &str,
+    choices: &[(&str, &str, &str)],
+    active: &impl Fn() -> bool,
+) -> Result<Option<String>, String> {
+    let prompt: String = prompt.chars().filter(|c| !c.is_control() || *c == '\n').take(2048).collect();
+    let options: Vec<Value> = choices.iter().map(|(decision, label, _)| {
+        let label: String = label.chars().filter(|c| !c.is_control()).take(120).collect();
+        serde_json::json!({"decision":decision,"label":if label.trim().is_empty() { decision } else { label.trim() }})
+    }).collect();
+    let decision = crate::provider_jobs::approvals::ask(
+        turn.delivery_scope.as_ref(), turn.provider, &prompt, &options, active,
+    ).map_err(|_| "Could not process provider approval")?;
+    if !active() { return Err(CANCELED.into()); }
+    Ok(decision.and_then(|decision| choices.iter().find(|choice| choice.0 == decision))
+        .map(|choice| choice.2.to_owned()))
+}
+
 pub(crate) struct Completed {
     pub session_id: String,
     pub cursor: Option<String>,
@@ -114,6 +153,42 @@ struct CachedBinary {
 }
 
 static BINARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinary>>> = OnceLock::new();
+
+/// Select a launch binary from an instance's PATH when it overrides the host PATH.
+pub(crate) fn binary_on_instance_path(
+    provider: Provider,
+    name: PathBuf,
+    environment: &[(String, String)],
+) -> Result<PathBuf, String> {
+    let Some((_, path)) = environment.iter().rev().find(|(key, _)| {
+        key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH"))
+    }) else {
+        return Ok(name);
+    };
+    if name.is_absolute() || name.components().count() != 1 {
+        return Ok(name);
+    }
+    let mut names = vec![name.clone()];
+    if cfg!(windows) && name.extension().is_none() {
+        names[0].set_extension("exe");
+        if provider == Provider::Pi && name == Path::new("pi") {
+            names.push(PathBuf::from("pi.cmd"));
+        }
+    }
+    env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .find_map(|directory| {
+            names.iter().map(|name| directory.join(name)).find(|path| path.is_file())
+        })
+        .ok_or_else(|| "Provider executable was not found on the instance PATH".into())
+}
+
+pub(crate) fn check_executable(provider: Provider, name: &Path) -> Result<(), String> {
+    if provider == Provider::Pi {
+        return pi::command(name).map(drop);
+    }
+    binary(name).map(drop)
+}
 
 pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
     let cache = BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -186,6 +261,14 @@ pub(crate) fn valid_model(model: &str) -> bool {
     !model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
 }
 
+fn apply_environment(command: &mut Command, environment: &[(String, String)]) {
+    command.envs(environment.iter().map(|(name, value)| (name, value)));
+    for key in crate::serve::preview::RELAY_ENV {
+        command.env_remove(key);
+    }
+    command.env_remove(crate::serve::preview::TOKEN_ENV);
+}
+
 impl Turn {
     fn mcp_servers(&self) -> Result<Map<String, Value>, String> {
         let mut mcp_servers = Map::new();
@@ -212,6 +295,10 @@ impl Turn {
         Ok(mcp_servers)
     }
 
+    fn apply_environment(&self, command: &mut Command) {
+        apply_environment(command, &self.environment);
+    }
+
     fn command(&self, app_server: bool) -> Result<(Command, Option<tempfile::TempDir>), String> {
         if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > MAX_PROMPT_BYTES {
             return Err("Invalid provider prompt".into());
@@ -230,10 +317,7 @@ impl Turn {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for key in crate::serve::preview::RELAY_ENV {
-            cmd.env_remove(key);
-        }
-        cmd.env_remove(crate::serve::preview::TOKEN_ENV);
+        self.apply_environment(&mut cmd);
         if let Some(model) = &self.model
             && !valid_model(model)
         {
@@ -246,7 +330,7 @@ impl Turn {
         let mut mcp_servers = self.mcp_servers()?;
         let mut image_dir = None;
         match self.provider {
-            Provider::Kiro | Provider::Fx | Provider::Antigravity => {
+            Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => {
                 return Err("ACP turns run through their own client".into());
             }
             Provider::Codex => {
@@ -587,7 +671,9 @@ fn run_with_transport(
     let (name, driver) = match turn.provider {
         Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
         Provider::Claude => ("ClaudeAdapterV2.startTurn", "claudeAgent"),
-        Provider::Kiro | Provider::Fx => ("AcpAdapterV2.startTurn", turn.provider.driver()),
+        Provider::Kiro | Provider::Fx | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => ("AcpAdapterV2.startTurn", turn.provider.driver()),
+        Provider::Pi => ("PiRpcAdapter.startTurn", "pi"),
+        Provider::Muse => ("MuseMspAdapter.startTurn", "muse"),
         Provider::Antigravity => ("AntigravityAdapterV2.startTurn", "antigravity"),
     };
     let span = Span::start(
@@ -622,6 +708,9 @@ fn run_turn(
         return Err("Provider turn canceled".into());
     }
     match turn.provider {
+        Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => return local_acp::run(turn, active, emit),
+        Provider::Pi => return pi::run(turn, active, emit),
+        Provider::Muse => return muse::run(turn, active, emit),
         Provider::Kiro => return kiro::run(turn, active, emit),
         Provider::Fx => return fx::run(turn, active, emit),
         Provider::Antigravity => return antigravity::run(turn, active, emit),
@@ -755,7 +844,7 @@ fn run_turn(
     }
     let session_id = state.session.ok_or("Missing native session id")?;
     let cursor = match turn.provider {
-        Provider::Kiro | Provider::Fx | Provider::Antigravity => None,
+        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => None,
         Provider::Claude => state.cursor,
         Provider::Codex => started_at.zip(epoch_seconds()).zip(state.messages.last())
             .and_then(|((started, finished), reply)| {
@@ -780,6 +869,71 @@ mod compiler;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore = "requires the provider fixture executable and Node"]
+    fn remaining_adapter_subprocesses() {
+        let exe = std::env::var_os("T3_TEST_PROVIDER_FIXTURE").expect("T3_TEST_PROVIDER_FIXTURE");
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/remaining_provider_fixture.cjs");
+        for (provider, mode) in [
+            (Provider::Cursor, "approval-required"),
+            (Provider::OpenCode, "approval-required"),
+            (Provider::LocalAcp, "approval-required"),
+            (Provider::Muse, "approval-required"),
+            (Provider::Pi, "full-access"),
+            (Provider::Pi, "approval-required"),
+            (Provider::Pi, "auto-accept-edits"),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut options = LocalAcpOptions::new(&Value::Null, &Value::Null).unwrap();
+            if provider == Provider::LocalAcp {
+                let cache = workspace.path().join("caches/acp-registry");
+                fs::create_dir_all(&cache).unwrap();
+                fs::write(cache.join("registry.json"), json!({"agents":[{
+                    "id":"fixture","version":"1.2.3",
+                    "distribution":{"npx":{"package":"fixture@1.2.3","args":["acp"]}}
+                }]}).to_string()).unwrap();
+                options = options.with_registry(&workspace.path().join("userdata"), &json!({
+                    "source":"registry","agentId":"fixture","distribution":"npx",
+                }));
+            }
+            let mut turn = Turn {
+                provider, executable: exe.clone().into(),
+                environment: vec![
+                    ("T3_PARITY_PROVIDER".into(), provider.driver().into()),
+                    ("T3_PARITY_SCRIPT".into(), fixture.into()),
+                ],
+                pi_launch_args: if provider == Provider::Pi {
+                    pi::launch_args(r#"--skill="fixture skill" --offline"#, mode != "full-access").unwrap()
+                } else { Vec::new() },
+                local_acp: Some(options),
+                cwd: workspace.path().to_owned(),
+                model: (provider == Provider::Pi).then(|| "provider/model".into()),
+                effort: None, service_tier: None, runtime_mode: mode.into(),
+                prompt: "question".into(), resume: None, fork_session: false, resume_cursor: None,
+                images: Vec::new(), delivery_scope: None, preview: None,
+                skill_state_dir: None, antigravity: None,
+            };
+            let first = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
+            assert_eq!(first.text, "answer", "{provider:?}");
+            turn.resume = Some(first.session_id.clone());
+            let resumed = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
+            assert_eq!(resumed.text, "answer", "{provider:?}");
+            assert_eq!(resumed.session_id, first.session_id);
+            if provider == Provider::Pi && mode == "full-access" {
+                turn.environment.push(("T3_PARITY_CANCEL".into(), "yes".into()));
+                let result = run_turn(&turn, || !workspace.path().join("ready").exists(), |_| Ok(()));
+                assert!(matches!(result, Err(error) if error == CANCELED));
+                assert!(workspace.path().join("aborted").is_file());
+            }
+            if provider == Provider::Pi && mode == "approval-required" {
+                turn.environment.push(("T3_PARITY_NO_EXTENSION".into(), "yes".into()));
+                let result = run_turn(&turn, || true, |_| Ok(()));
+                assert!(matches!(result, Err(error) if error.contains("could not load")));
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -838,6 +992,9 @@ mod tests {
             .join(if cfg!(windows) { "kiro.exe" } else { "kiro" });
         compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
+            environment: Vec::new(),
+            pi_launch_args: Vec::new(),
+            local_acp: None,
             provider: Provider::Kiro,
             executable: exe,
             cwd: dir.path().to_owned(),
@@ -926,6 +1083,9 @@ mod tests {
         let exe = dir.path().join(if cfg!(windows) { "fx.exe" } else { "fx" });
         compiler::copy_fixture("provider", &exe);
         let mut turn = Turn {
+            environment: Vec::new(),
+            pi_launch_args: Vec::new(),
+            local_acp: None,
             provider: Provider::Fx,
             executable: exe,
             cwd: dir.path().to_owned(),
@@ -1042,6 +1202,9 @@ mod tests {
         compiler::copy_fixture("provider", &exe);
         fs::write(dir.path().join("workspace"), "test").unwrap();
         let mut turn = Turn {
+            environment: Vec::new(),
+            pi_launch_args: Vec::new(),
+            local_acp: None,
             provider: Provider::Codex,
             executable: exe,
             cwd: dir.path().to_owned(),
@@ -1125,12 +1288,12 @@ mod tests {
         let session = "12345678-1234-4abc-8123-123456789abc";
         fs::write(&fixture_mode, "large").unwrap();
         assert_eq!(
-            fork_codex(&turn.executable, &turn.cwd, session, None, || true).unwrap(),
+            fork_codex(&turn.executable, &turn.cwd, &turn.environment, session, None, || true).unwrap(),
             "12345678-1234-4abc-8123-123456789abd"
         );
         fs::write(&fixture_mode, "malformed").unwrap();
         assert_eq!(
-            fork_codex(&turn.executable, &turn.cwd, session, None, || true).unwrap_err(),
+            fork_codex(&turn.executable, &turn.cwd, &turn.environment, session, None, || true).unwrap_err(),
             "Codex App Server protocol operation 'decode-wire-message' failed."
         );
         fs::remove_file(fixture_mode).unwrap();

@@ -445,13 +445,20 @@ fn rewind_conversation(
     tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [thread])?;
     tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [thread])?;
     if let Some((session, cursor, instance)) = boundary {
-        let (provider, executable) = driver(&settings(dir)?, &instance)?;
+        let settings_lock = crate::serve::provider_configuration::lock_settings();
+        let config = settings(dir)?;
+        let (provider, executable) = driver(&config, &instance)?;
         match provider {
+            Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => return Err("Conversation rollback is unavailable for this provider".into()),
             Provider::Codex => {
                 if crate::policy_cli::installed_policy()?.is_some() {
                     return Err("Managed provider execution is unavailable".into());
                 }
-                provider_run::rewind_codex(&executable, workspace, &session, &cursor)?;
+                let environment = crate::serve::provider_configuration::environment(
+                    dir, &instance, &config["providerInstances"][&instance],
+                )?;
+                drop(settings_lock);
+                provider_run::rewind_codex(&executable, workspace, &environment, &session, &cursor)?;
                 return Ok(true);
             }
             // Node replaces an ACP session on rollback (`startReplacementAcpRuntime`): the next

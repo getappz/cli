@@ -22,6 +22,7 @@ NodeAssert.ok(
     "idle-compaction",
     "update-response",
     "provider-mutation",
+    "provider-secrets",
     "provider-map",
     "access-denied",
     "script-denied",
@@ -108,7 +109,9 @@ try {
     "--scope",
     "settings:write",
   ];
-  if (["provider-mutation", "provider-map", "text-generators"].includes(scenario)) {
+  if (
+    ["provider-mutation", "provider-secrets", "provider-map", "text-generators"].includes(scenario)
+  ) {
     pair.push("--scope", "providers:manage");
   }
   const pairing = NodeChildProcess.execFileSync(
@@ -233,6 +236,43 @@ try {
     NodeAssert.deepEqual(removed, { providerInstances: {}, ghqCloneLayout: true });
     NodeAssert.deepEqual(await read(keys), removed);
     result = { created, updated, removed };
+  } else if (scenario === "provider-secrets") {
+    const instanceId = "fixture";
+    const environment = [
+      { name: "FIXTURE_TOKEN", value: "private fixture token", sensitive: true },
+      { name: "PUBLIC_VALUE", value: "fixture value", sensitive: false },
+    ];
+    const updateInstance = (instance) =>
+      rpc(
+        "server.updateSettings",
+        {
+          patch: {},
+          providerInstanceMutation: { operation: "upsert", instanceId, instance },
+        },
+        ["providerInstances"],
+      );
+    const updated = await updateInstance({ driver: "codex", enabled: false, environment });
+    const projected = updated.providerInstances?.[instanceId]?.environment;
+    NodeAssert.deepEqual(projected, [
+      { name: "FIXTURE_TOKEN", value: "", sensitive: true, valueRedacted: true },
+      environment[1],
+    ]);
+    const encode = (value) => Buffer.from(value).toString("base64url");
+    const slot = ["provider-env", encode(instanceId), encode("FIXTURE_TOKEN")].join("-") + ".bin";
+    const path = NodePath.join(base, "userdata", "secrets", slot);
+    NodeAssert.equal(await NodeFSP.readFile(path, "utf8"), environment[0].value);
+    NodeAssert.ok(!(await NodeFSP.readFile(settingsPath, "utf8")).includes(environment[0].value));
+    const kept = await updateInstance({ driver: "codex", enabled: false, environment: projected });
+    NodeAssert.deepEqual(kept, updated);
+    NodeAssert.equal(await NodeFSP.readFile(path, "utf8"), environment[0].value);
+    const replaced = await updateInstance({
+      driver: "codex",
+      enabled: false,
+      environment: [environment[1]],
+    });
+    NodeAssert.deepEqual(replaced.providerInstances?.[instanceId]?.environment, [environment[1]]);
+    await NodeAssert.rejects(NodeFSP.access(path), { code: "ENOENT" });
+    result = { updated, replaced };
   } else if (scenario === "provider-map") {
     const keys = ["providerInstances"];
     const first = { codex: { driver: "codex", displayName: "Local" } };
@@ -333,7 +373,7 @@ try {
     };
     const saved = await update({ textGenerators: { fixture: generator } });
     const apiKey = saved.textGenerators?.fixture?.apiKey;
-    NodeAssert.equal(apiKey, "••••••");
+    NodeAssert.equal(apiKey, "â€¢â€¢â€¢â€¢â€¢â€¢");
     NodeAssert.ok(!(await NodeFSP.readFile(settingsPath, "utf8")).includes(key));
     NodeAssert.deepEqual(await read(["textGenerators"]), saved);
     const echoed = await update({ textGenerators: { fixture: { ...generator, apiKey } } });

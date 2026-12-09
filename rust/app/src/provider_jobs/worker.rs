@@ -386,9 +386,30 @@ fn execute(
     if crate::policy_cli::installed_policy()?.is_some() {
         return Err("Managed provider execution is unavailable".into());
     }
-    let cfg = settings(dir)?;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
-    let (provider, executable) = driver(&cfg, instance)?;
+    let (cfg, provider, executable, environment, antigravity_config, local_acp) = {
+        use crate::serve::provider_configuration;
+        let _settings = provider_configuration::lock_settings();
+        let cfg = settings(dir)?;
+        let (provider, executable) = driver(&cfg, instance)?;
+        let item = &cfg["providerInstances"][instance];
+        let environment = provider_configuration::environment(dir, instance, item)?;
+        let executable = provider_run::binary_on_instance_path(provider, executable, &environment)?;
+        let antigravity = (provider == Provider::Antigravity)
+            .then(|| provider_configuration::launch_config(dir, instance, "antigravity", item["config"].clone()))
+            .transpose()?;
+        let local_acp = matches!(provider, Provider::LocalAcp | Provider::Cursor | Provider::OpenCode)
+            .then(|| {
+                let config = if provider == Provider::OpenCode {
+                    provider_configuration::launch_config(dir, instance, "opencode", item["config"].clone())?
+                } else {
+                    item["config"].clone()
+                };
+                provider_run::LocalAcpOptions::new(&config, &selection)
+                    .map(|options| options.with_registry(dir, &config))
+            }).transpose()?;
+        (cfg, provider, executable, environment, antigravity, local_acp)
+    };
     if check_worktree {
         worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), stop)?;
     }
@@ -466,6 +487,16 @@ fn execute(
     let mut turn = Turn {
         provider,
         executable,
+        local_acp,
+        pi_launch_args: if provider == Provider::Pi {
+            crate::provider_run::pi_launch_args(
+                cfg["providerInstances"][instance]["config"]["launchArgs"].as_str().unwrap_or(""),
+                compact || mode != "full-access",
+            )?
+        } else {
+            Vec::new()
+        },
+        environment,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),
         effort: match provider {
@@ -473,7 +504,9 @@ fn execute(
             Provider::Claude => super::model_option(&selection, "effort"),
             Provider::Fx => super::model_option(&selection, "effort"),
             // Not ported: Kiro's reasoning effort. Antigravity's thinking level rides in its launch.
-            Provider::Kiro | Provider::Antigravity => None,
+            Provider::Pi => super::model_option(&selection, "thinking"),
+            Provider::Muse => super::model_option(&selection, "reasoningEffort"),
+            Provider::Kiro | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => None,
         }.map(str::to_owned),
         service_tier: (provider == Provider::Codex)
             .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
@@ -486,10 +519,10 @@ fn execute(
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
         preview: preview.filter(|_| !compact).map(|service| service.authorize()),
-        antigravity: (provider == Provider::Antigravity).then(|| provider_run::AntigravityLaunch {
+        antigravity: antigravity_config.map(|config| provider_run::AntigravityLaunch {
             dir: dir.to_owned(),
             instance: instance.to_owned(),
-            config: cfg["providerInstances"][instance]["config"].clone(),
+            config,
             options: selection["options"]
                 .as_array()
                 .into_iter()
@@ -519,6 +552,7 @@ fn execute(
                 Provider::Codex => provider_run::fork_codex(
                     &turn.executable,
                     &turn.cwd,
+                    &turn.environment,
                     &source.session,
                     source.cursor.as_deref(),
                     active,
@@ -548,7 +582,7 @@ fn execute(
                 }
                 // Not ported: native forks over ACP (`session/fork` at a prompt); the fork hands
                 // over the transcript instead.
-                Provider::Kiro | Provider::Fx | Provider::Antigravity => None,
+                Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => None,
             };
         }
         if turn.resume.is_some() {

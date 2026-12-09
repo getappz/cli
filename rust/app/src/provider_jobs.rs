@@ -28,6 +28,7 @@ mod handoff;
 mod lean_ctx;
 mod merge_back;
 mod projection;
+pub(crate) mod approvals;
 mod provider_turn;
 mod settlement;
 mod visit;
@@ -78,7 +79,7 @@ fn rank(mode: &str) -> Result<usize> {
 }
 fn settings(dir: &Path) -> Result<Value> {
     match fs::read(dir.join("settings.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Ok(b) => crate::theme_cli::parse_settings(std::str::from_utf8(&b)?).ok_or_else(|| "Invalid settings file".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(e.into()),
     }
@@ -91,7 +92,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
 fn disabled(item: &Value, provider: Provider) -> bool {
     let enabled = item["enabled"].as_bool().or_else(|| item["config"]["enabled"].as_bool());
     match provider {
-        Provider::Kiro | Provider::Fx | Provider::Antigravity => enabled != Some(true),
+        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => enabled != Some(true),
         _ => item["enabled"] == false || item["config"]["enabled"] == false,
     }
 }
@@ -104,25 +105,38 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
         "claudeAgent" => (Provider::Claude, "claude"),
         "kiro" => (Provider::Kiro, "kiro-cli"),
         "fx" => (Provider::Fx, "fx"),
+        "acpRegistry" => (Provider::LocalAcp, ""),
+        "cursor" => (Provider::Cursor, "cursor-agent"),
+        "opencode" => (Provider::OpenCode, "opencode"),
+        "pi" => (Provider::Pi, "pi"),
+        "muse" => (Provider::Muse, "muse"),
         // Antigravity finds its runtime itself (`provider_status::antigravity_executable`).
         "antigravity" => (Provider::Antigravity, ""),
         _ => return Err("This provider driver has no standalone execution adapter".into()),
     };
-    if (!listed_if_disabled && disabled(item, provider)) || item.get("environment").is_some() {
-        return Err("Provider disabled or uses an unsupported environment override".into());
+    if !listed_if_disabled && disabled(item, provider) {
+        return Err("Provider disabled".into());
     }
     let cfg = &item["config"];
+    if provider == Provider::LocalAcp {
+        let key = if cfg["source"] == "local" { "commandPath" } else { "agentId" };
+        if cfg[key].as_str().is_none_or(|value| value.trim().is_empty()) {
+            return Err("ACP Registry execution requires a local command or registry agent ID".into());
+        }
+    }
     let supported = |key: &str, value: &Value| match key {
         "enabled" | "binaryPath" | "customModels" => true,
+        "launchArgs" => provider == Provider::Pi && value.is_string(),
         "authMethod" | "gcpProject" | "gcpLocation" => provider == Provider::Antigravity,
-        // A key kept in the secret store (settings.json holds a mask or a reference) cannot be
-        // read here yet.
-        "apiKey" => {
-            provider == Provider::Antigravity
-                && value
-                    .as_str()
-                    .is_some_and(|key| key != crate::provider_status::ANTIGRAVITY_SECRET_REDACTED)
-        }
+        "apiKey" => provider == Provider::Antigravity && (value.is_string() || value.is_object()),
+        "source" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("local" | "registry")),
+        "agentId" | "authMethodId" | "commandPath" | "commandArgs" => provider == Provider::LocalAcp,
+        "distribution" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("auto" | "binary" | "npx" | "uvx")),
+        "homePath" => matches!(provider, Provider::Codex | Provider::Claude) && value.is_string(),
+        "serverUrl" => provider == Provider::OpenCode && value.as_str().is_some_and(|url| {
+            url.trim().is_empty() || provider_run::open_code_url(url).is_some()
+        }),
+        "serverPassword" => provider == Provider::OpenCode && (value.is_string() || value.is_object()),
         _ => false,
     };
     if cfg.as_object().is_some_and(|o| {
@@ -135,15 +149,12 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
     }) {
         return Err("Provider-specific configuration requires an unsupported option".into());
     }
-    Ok((
-        provider,
-        cfg["binaryPath"]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or(default)
-            .into(),
-    ))
+    if provider == Provider::OpenCode && cfg["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some() {
+        return Ok((provider, PathBuf::new()));
+    }
+    let key = if provider == Provider::LocalAcp { "commandPath" } else { "binaryPath" };
+    let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
+    Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
 pub(crate) use worker::{prepare, settled_epoch, wait_settled};
 
@@ -316,6 +327,9 @@ pub(crate) fn dispatch_browser_command(
     input: &Value,
     authorized: impl Fn() -> bool,
 ) -> Result<Value> {
+    if input["type"] == "runtime-request.respond" {
+        return approvals::dispatch(dir, input, authorized);
+    }
     if input["type"] == "thread.visit" {
         return visit::dispatch(dir, input, authorized);
     }
@@ -445,8 +459,12 @@ pub(crate) fn project_submission(
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
-    let (_, executable) = driver(&settings(dir)?, instance)?;
-    provider_run::binary(&executable)?;
+    let (provider, executable) = driver(&settings(dir)?, instance)?;
+    if matches!(provider, Provider::LocalAcp | Provider::OpenCode) && executable.as_os_str().is_empty() {
+        // Registry and external OpenCode connections are resolved outside the project transaction.
+        return Ok(());
+    }
+    provider_run::check_executable(provider, &executable)?;
     Ok(())
 }
 
@@ -1093,6 +1111,25 @@ fn submit_tx(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn resolves_enabled_remaining_builtin_adapters() {
+        for (kind, executable) in [
+            ("cursor", "cursor-agent"),
+            ("opencode", "opencode"),
+            ("pi", "pi"),
+            ("muse", "muse"),
+        ] {
+            let settings = serde_json::json!({
+                "providerInstances":{"fixture":{"driver":kind,"enabled":true}}
+            });
+            let (provider, binary) = super::driver(&settings, "fixture").unwrap();
+            assert_eq!(provider.driver(), kind);
+            assert_eq!(binary, std::path::Path::new(executable));
+            assert!(super::driver(&serde_json::json!({}), kind).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]

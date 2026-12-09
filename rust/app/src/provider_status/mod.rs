@@ -203,14 +203,18 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                 let checked_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let status = match instance.provider {
+                    Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => return,
                     Provider::Codex => Probed::Codex(codex::probe(&instance.binary)),
                     Provider::Claude => Probed::Claude(claude::probe(dir, &instance.binary)),
                     Provider::Kiro => Probed::Kiro(kiro::probe(&instance.binary)),
                     Provider::Fx => Probed::Fx(fx::probe(&instance.binary)),
-                    Provider::Antigravity => Probed::Antigravity(AntigravityStatus::probe(
-                        dir,
-                        &crate::provider_jobs::instance_config(dir, &instance.id),
-                    )),
+                    Provider::Antigravity => {
+                        let config = crate::provider_jobs::instance_config(dir, &instance.id);
+                        let config = crate::serve::provider_configuration::antigravity_config(
+                            dir, &instance.id, config.clone(),
+                        ).unwrap_or(config);
+                        Probed::Antigravity(AntigravityStatus::probe(dir, &config))
+                    }
                 };
                 STATUSES
                     .lock()

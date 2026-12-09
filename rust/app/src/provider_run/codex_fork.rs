@@ -73,6 +73,7 @@ mod tests {
 pub(crate) fn fork_codex(
     executable: &Path,
     cwd: &Path,
+    environment: &[(String, String)],
     source: &str,
     cursor: Option<&str>,
     active: impl FnMut() -> bool,
@@ -86,7 +87,7 @@ pub(crate) fn fork_codex(
     if let Some(cursor) = cursor {
         params["lastTurnId"] = cursor.into();
     }
-    with_app_server(executable, cwd, active, |request| {
+    with_app_server(executable, cwd, environment, active, |request| {
         let result = request(
             serde_json::json!({"id":1,"method":"thread/fork","params":params}),
             Some(1),
@@ -109,6 +110,7 @@ pub(crate) fn fork_codex(
 pub(crate) fn rewind_codex(
     executable: &Path,
     cwd: &Path,
+    environment: &[(String, String)],
     session: &str,
     kept: &str,
 ) -> Result<(), String> {
@@ -122,6 +124,7 @@ pub(crate) fn rewind_codex(
     with_app_server(
         executable,
         cwd,
+        environment,
         || true,
         |request| {
             let thread = request(
@@ -202,7 +205,7 @@ pub(super) fn exec_cursor(
     active: impl FnMut() -> bool,
 ) -> Option<String> {
     // exec --json omits the turn ID. Correlate its successful turn with persisted history.
-    with_app_server(&turn.executable, &turn.cwd, active, |request| {
+    with_app_server(&turn.executable, &turn.cwd, &turn.environment, active, |request| {
         let history = request(turns_request(source, 2, "full"), Some(2))?;
         let turns = &history["data"];
         if turns[1]["completedAt"]
@@ -367,6 +370,7 @@ fn with_codex_account<T>(
 fn with_app_server<T>(
     executable: &Path,
     cwd: &Path,
+    environment: &[(String, String)],
     active: impl FnMut() -> bool,
     operation: impl FnOnce(
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
@@ -374,6 +378,7 @@ fn with_app_server<T>(
 ) -> Result<T, String> {
     let mut command = Command::new(binary(executable)?);
     command.current_dir(cwd);
+    super::apply_environment(&mut command, environment);
     run_app_server(command, Duration::from_secs(25), active, operation)
 }
 

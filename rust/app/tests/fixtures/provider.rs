@@ -9,6 +9,14 @@ use std::{
 };
 const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 fn main() {
+    if let Some(script) = env::var_os("T3_PARITY_SCRIPT") {
+        let status = Command::new("node")
+            .arg(script)
+            .args(env::args_os().skip(1))
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     if args.starts_with(&["call".into(), "ctx_compose".into()]) {
         assert_eq!(args.len(), 6);

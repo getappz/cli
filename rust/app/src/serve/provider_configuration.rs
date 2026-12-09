@@ -1,0 +1,547 @@
+use super::limit_sources::SecretChanges;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
+
+static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_settings() -> MutexGuard<'static, ()> {
+    SETTINGS_WRITE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+const MASK: &str = "••••••";
+const API_KEY: &str = "apiKey";
+const SERVER_PASSWORD: &str = "serverPassword";
+
+fn legacy_path(dir: &Path, slot: &str) -> PathBuf {
+    dir.join("secrets").join(format!(
+        "provider-{:x}.bin",
+        Sha256::digest(slot.as_bytes())
+    ))
+}
+
+fn path(dir: &Path, slot: &str) -> PathBuf {
+    let file = format!("{slot}.bin");
+    let directory = dir.join("secrets");
+    let canonical = directory.join(&file);
+    // Node uses the base64url slot directly. Keep a private fallback for filenames the OS aliases.
+    if slot.len() > 240
+        || (cfg!(windows)
+            && canonical.exists()
+            && !fs::read_dir(&directory).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.file_name() == file.as_str())
+            }))
+    {
+        legacy_path(dir, slot)
+    } else {
+        canonical
+    }
+}
+
+fn read(dir: &Path, slot: &str) -> Option<String> {
+    fs::read_to_string(path(dir, slot))
+        .or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound && cfg!(windows) {
+                fs::read_to_string(legacy_path(dir, slot))
+            } else {
+                Err(error)
+            }
+        })
+        .ok()
+}
+
+fn stage(secrets: &mut SecretChanges, dir: &Path, slot: &str, value: Option<String>) {
+    let mut path = path(dir, slot);
+    if cfg!(windows) {
+        let legacy = legacy_path(dir, slot);
+        if secrets.contains_case_alias(&path) {
+            path = legacy.clone();
+        }
+        if legacy != path && legacy.exists() {
+            secrets.stage(legacy, None);
+        }
+    }
+    secrets.stage(path, value);
+}
+
+fn env_slot(id: &str, name: &str) -> String {
+    format!(
+        "provider-env-{}-{}",
+        URL_SAFE_NO_PAD.encode(id),
+        URL_SAFE_NO_PAD.encode(name)
+    )
+}
+
+fn key_slot(id: &str, driver: &str, key: &str) -> String {
+    format!(
+        "provider-config-{}-{}-{}",
+        URL_SAFE_NO_PAD.encode(id),
+        URL_SAFE_NO_PAD.encode(driver),
+        URL_SAFE_NO_PAD.encode(key)
+    )
+}
+
+fn name(value: &Value) -> Option<&str> {
+    value.as_str().filter(|name| {
+        name.len() <= 128
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+fn literal(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.contains('\0'))
+}
+
+fn reference(value: &Value) -> Option<Value> {
+    let provider = value["provider"].as_str()?;
+    let reference = value["reference"].as_str()?;
+    (provider.len() <= 64
+        && provider
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && provider
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && !reference.is_empty()
+        && reference.trim() == reference
+        && reference.encode_utf16().count() <= 1024
+        && !reference.contains(['\r', '\n', '\0']))
+    .then(|| json!({"provider":provider,"reference":reference}))
+}
+
+fn rows(environment: &Value) -> impl Iterator<Item = &Value> {
+    environment.as_array().into_iter().flatten()
+}
+
+pub(super) fn write_environment(
+    dir: &Path,
+    id: &str,
+    input: &Value,
+    previous: Option<&Value>,
+    secrets: &mut SecretChanges,
+) -> Option<Value> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for row in input.as_array()? {
+        let name = name(&row["name"])?;
+        if !seen.insert(if cfg!(windows) {
+            name.to_ascii_uppercase()
+        } else {
+            name.to_owned()
+        }) {
+            return None;
+        }
+        let sensitive = row.get("sensitive").map_or(Some(false), Value::as_bool)?;
+        let redacted = row
+            .get("valueRedacted")
+            .map_or(Some(false), Value::as_bool)?;
+        let value = row.get("value").map_or(Some(""), literal)?;
+        let slot = env_slot(id, name);
+        let next = if let Some(secret) = row.get("secret") {
+            stage(secrets, dir, &slot, None);
+            json!({"name":name,"value":"","sensitive":true,"secret":reference(secret)?})
+        } else if redacted {
+            let old = rows(previous?).find(|entry| entry["name"] == name)?;
+            if !sensitive || old["sensitive"] != true {
+                return None;
+            }
+            if stored_env(old) {
+                read(dir, &slot)?;
+            } else {
+                let old = literal(&old["value"]).filter(|value| !value.is_empty())?;
+                stage(secrets, dir, &slot, Some(old.to_owned()));
+            }
+            json!({"name":name,"value":"","sensitive":true,"valueRedacted":true})
+        } else if sensitive && !value.is_empty() {
+            stage(secrets, dir, &slot, Some(value.to_owned()));
+            json!({"name":name,"value":"","sensitive":true,"valueRedacted":true})
+        } else {
+            stage(secrets, dir, &slot, None);
+            json!({"name":name,"value":value,"sensitive":sensitive})
+        };
+        result.push(next);
+    }
+    Some(json!(result))
+}
+
+fn stored_env(row: &Value) -> bool {
+    row["sensitive"] == true && row["valueRedacted"] == true && row.get("secret").is_none()
+}
+
+fn public_option(driver: &str, key: &str, value: &Value) -> bool {
+    match key {
+        "enabled" => value.is_boolean(),
+        "launchArgs" => driver == "pi" && literal(value).is_some(),
+        "binaryPath" => literal(value).is_some(),
+        "customModels" => value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_str()
+                    .or(item["slug"].as_str())
+                    .is_some_and(crate::provider_run::valid_model)
+            })
+        }),
+        "source" => driver == "acpRegistry" && matches!(value.as_str(), Some("local" | "registry")),
+        "commandPath" | "agentId" | "authMethodId" => {
+            driver == "acpRegistry" && literal(value).is_some()
+        }
+        "commandArgs" => {
+            driver == "acpRegistry"
+                && value.as_array().is_some_and(|args| {
+                    args.len() <= 64 && args.iter().all(|arg| literal(arg).is_some())
+                })
+        }
+        "distribution" => {
+            driver == "acpRegistry"
+                && matches!(value.as_str(), Some("auto" | "binary" | "npx" | "uvx"))
+        }
+        "homePath" => matches!(driver, "codex" | "claudeAgent") && literal(value).is_some(),
+        "serverUrl" => {
+            driver == "opencode"
+                && literal(value).is_some_and(|url| {
+                    url.trim().is_empty() || crate::provider_run::open_code_url(url).is_some()
+                })
+        }
+        "authMethod" => {
+            driver == "antigravity"
+                && matches!(
+                    value.as_str(),
+                    Some("oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform")
+                )
+        }
+        "gcpProject" | "gcpLocation" => driver == "antigravity" && literal(value).is_some(),
+        _ => false,
+    }
+}
+
+fn open_code_destination(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(crate::provider_run::open_code_url)
+        .map(|url| url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn private_option(driver: &str, key: &str) -> bool {
+    matches!(
+        (driver, key),
+        ("antigravity", API_KEY) | ("opencode", SERVER_PASSWORD)
+    )
+}
+
+pub(super) fn write_config(
+    dir: &Path,
+    id: &str,
+    driver: &str,
+    input: &Value,
+    previous: Option<&Value>,
+    secrets: &mut SecretChanges,
+) -> Option<Value> {
+    let mut next = json!({});
+    for (key, value) in input.as_object()? {
+        next[key] = if driver == "opencode"
+            && key == SERVER_PASSWORD
+            && previous.is_some_and(|old| {
+                (value == MASK || (value.is_object() && old[key] == *value))
+                    && open_code_destination(&old["serverUrl"])
+                        != open_code_destination(&input["serverUrl"])
+            }) {
+            stage(secrets, dir, &key_slot(id, driver, key), None);
+            "".into()
+        } else if public_option(driver, key, value) {
+            value.clone()
+        } else if private_option(driver, key) {
+            let slot = key_slot(id, driver, key);
+            if let Some(reference) = reference(value) {
+                stage(secrets, dir, &slot, None);
+                reference
+            } else {
+                let value = literal(value)?;
+                if value == MASK {
+                    let old = previous?.get(key)?;
+                    if old == MASK {
+                        read(dir, &slot)?;
+                        MASK.into()
+                    } else if let Some(reference) = reference(old) {
+                        reference
+                    } else {
+                        let old = literal(old).filter(|value| !value.is_empty())?;
+                        stage(secrets, dir, &slot, Some(old.to_owned()));
+                        MASK.into()
+                    }
+                } else {
+                    stage(
+                        secrets,
+                        dir,
+                        &slot,
+                        (!value.is_empty()).then(|| value.to_owned()),
+                    );
+                    if value.is_empty() {
+                        "".into()
+                    } else {
+                        MASK.into()
+                    }
+                }
+            }
+        } else {
+            return None;
+        };
+    }
+    Some(next)
+}
+
+pub(super) fn remove_unused(
+    dir: &Path,
+    id: &str,
+    old: &Value,
+    new: &Value,
+    secrets: &mut SecretChanges,
+) {
+    for row in rows(&old["environment"]).filter(|row| stored_env(row)) {
+        if let Some(name) = name(&row["name"]) {
+            if !rows(&new["environment"]).any(|entry| entry["name"] == name && stored_env(entry)) {
+                stage(secrets, dir, &env_slot(id, name), None);
+            }
+        }
+    }
+    for (driver, key) in [("antigravity", API_KEY), ("opencode", SERVER_PASSWORD)] {
+        if old["driver"] == driver
+            && old["config"][key] == MASK
+            && !(new["driver"] == driver && new["config"][key] == MASK)
+        {
+            stage(secrets, dir, &key_slot(id, driver, key), None);
+        }
+    }
+}
+
+pub(super) fn project(instance: &Value, projected: &mut Value) {
+    let driver = instance["driver"].as_str().unwrap_or_default();
+    if let Some(config) = instance["config"].as_object() {
+        let mut result = serde_json::Map::new();
+        for (key, value) in config {
+            if public_option(driver, key, value) {
+                result.insert(key.clone(), value.clone());
+            } else if private_option(driver, key) {
+                let value = reference(value).unwrap_or_else(|| {
+                    if value.as_str().is_some_and(str::is_empty) {
+                        "".into()
+                    } else {
+                        MASK.into()
+                    }
+                });
+                result.insert(key.clone(), value);
+            }
+        }
+        if !result.is_empty() {
+            projected["config"] = Value::Object(result);
+        }
+    }
+    if let Some(environment) = instance["environment"].as_array() {
+        projected["environment"] = json!(
+            environment
+                .iter()
+                .filter_map(|row| {
+                    let name = name(&row["name"])?;
+                    let mut output =
+                        json!({"name":name,"value":"","sensitive":row["sensitive"] == true});
+                    if let Some(secret) = reference(&row["secret"]) {
+                        output["secret"] = secret;
+                        output["sensitive"] = true.into();
+                    } else if row["sensitive"] == true {
+                        if stored_env(row)
+                            || literal(&row["value"]).is_some_and(|value| !value.is_empty())
+                        {
+                            output["valueRedacted"] = true.into();
+                        }
+                    } else {
+                        output["value"] = literal(&row["value"]).unwrap_or_default().into();
+                    }
+                    Some(output)
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+pub(crate) fn environment(
+    dir: &Path,
+    id: &str,
+    instance: &Value,
+) -> Result<Vec<(String, String)>, String> {
+    let mut environment = Vec::new();
+    let config = &instance["config"];
+    for row in rows(&instance["environment"]) {
+        let name = name(&row["name"]).ok_or("Invalid provider environment variable")?;
+        let value = if let Some(secret) = row.get("secret") {
+            super::provider_secret_reference::read(dir, secret)
+                .ok_or("Provider environment secret reference is unavailable")?
+        } else if stored_env(row) {
+            read(dir, &env_slot(id, name)).ok_or("Provider environment secret is unavailable")?
+        } else {
+            literal(&row["value"]).unwrap_or_default().to_owned()
+        };
+        if value.contains('\0') {
+            return Err("Invalid provider environment value".into());
+        }
+        let key = if cfg!(windows) {
+            name.to_ascii_uppercase()
+        } else {
+            name.to_owned()
+        };
+        environment.push((key.clone(), expand_home(&key, &value)));
+    }
+    if let Some(home) = config["homePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|home| !home.is_empty())
+    {
+        if let Some(key) = match instance["driver"].as_str().unwrap_or(id) {
+            "codex" => Some("CODEX_HOME"),
+            "claudeAgent" => Some("CLAUDE_CONFIG_DIR"),
+            _ => None,
+        } {
+            environment.retain(|(name, _)| name != key);
+            environment.push((key.to_owned(), expand_home(key, home)));
+        }
+    }
+    Ok(environment)
+}
+
+fn expand_home(name: &str, value: &str) -> String {
+    if matches!(name, "CODEX_HOME" | "CLAUDE_CONFIG_DIR" | "GROK_HOME") {
+        expand_home_path(value)
+    } else {
+        value.to_owned()
+    }
+}
+
+pub(crate) fn expand_home_path(value: &str) -> String {
+    if let Some(home) = std::env::home_dir() {
+        if value == "~" {
+            return home.to_string_lossy().into_owned();
+        }
+        if let Some(suffix) = value
+            .strip_prefix("~/")
+            .or_else(|| value.strip_prefix("~\\"))
+        {
+            return home.join(suffix).to_string_lossy().into_owned();
+        }
+    }
+    value.to_owned()
+}
+
+pub(crate) fn antigravity_config(dir: &Path, id: &str, mut config: Value) -> Result<Value, String> {
+    if config[API_KEY] == MASK {
+        config[API_KEY] = read(dir, &key_slot(id, "antigravity", API_KEY))
+            .ok_or("Antigravity API key is unavailable")?
+            .into();
+    } else if config[API_KEY].is_object() {
+        return Err("Antigravity API key reference requires provider execution".into());
+    }
+    Ok(config)
+}
+
+pub(crate) fn open_code_config(dir: &Path, id: &str, mut config: Value) -> Result<Value, String> {
+    if config[SERVER_PASSWORD] == MASK {
+        config[SERVER_PASSWORD] = read(dir, &key_slot(id, "opencode", SERVER_PASSWORD))
+            .ok_or("OpenCode server password is unavailable")?
+            .into();
+    } else if config[SERVER_PASSWORD].is_object() {
+        return Err("OpenCode server password reference requires provider execution".into());
+    }
+    Ok(config)
+}
+/// Resolving a reference can start an unlock, so only the turn path uses this helper.
+pub(crate) fn launch_config(
+    dir: &Path,
+    id: &str,
+    driver: &str,
+    mut config: Value,
+) -> Result<Value, String> {
+    let field = match driver {
+        "antigravity" => API_KEY,
+        "opencode" => SERVER_PASSWORD,
+        _ => return Ok(config),
+    };
+    if config[field].is_object() {
+        config[field] = super::provider_secret_reference::read(dir, &config[field])
+            .ok_or("Provider configuration secret reference is unavailable")?
+            .into();
+    }
+    match driver {
+        "antigravity" => antigravity_config(dir, id, config),
+        _ => open_code_config(dir, id, config),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_secrets_use_node_slot_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut secrets = SecretChanges::default();
+        write_environment(
+            dir.path(),
+            "fixture",
+            &json!([{"name":"TOKEN","value":"fixture-secret","sensitive":true}]),
+            None,
+            &mut secrets,
+        )
+        .unwrap();
+        assert_eq!(
+            path(dir.path(), &env_slot("fixture", "TOKEN")),
+            dir.path()
+                .join("secrets/provider-env-Zml4dHVyZQ-VE9LRU4.bin")
+        );
+    }
+
+    #[test]
+    fn changing_open_code_address_clears_kept_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        for password in [
+            json!(MASK),
+            json!({"provider":"work","reference":"op://vault/item/field"}),
+        ] {
+            let old = json!({"serverUrl":"https://original.example/", "serverPassword":password});
+            let next = json!({"serverUrl":"https://different.example", "serverPassword":password});
+            let written = write_config(
+                dir.path(),
+                "open",
+                "opencode",
+                &next,
+                Some(&old),
+                &mut SecretChanges::default(),
+            )
+            .unwrap();
+            assert_eq!(written["serverPassword"], "");
+        }
+    }
+
+    #[test]
+    fn pi_settings_keep_launch_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut secrets = SecretChanges::default();
+        let input = json!({"launchArgs":"--skill \"two words\""});
+        assert_eq!(
+            write_config(dir.path(), "pi", "pi", &input, None, &mut secrets),
+            Some(input)
+        );
+    }
+}

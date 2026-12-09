@@ -366,6 +366,12 @@ fn refresh(
                         &consent_current,
                     ))
                 } else if provider == "opencode" {
+                    let mut instance = instance.clone();
+                    if let Ok(config) = crate::serve::provider_configuration::open_code_config(
+                        dir, &id, instance["config"].clone(),
+                    ) {
+                        instance["config"] = config;
+                    }
                     Ok(Some(json!({
                         "usageLimits": super::opencode_limits::read(&instance, &consent_current)
                     })))

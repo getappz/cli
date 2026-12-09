@@ -687,43 +687,65 @@ fn summarize(
     } else {
         pricing::read(dir, Duration::from_secs(86_400))
     };
-    let mut scanned = Vec::new();
-    for (provider, supplemental, discovered, allowed) in planned {
-        let scans: Vec<_> = match provider {
-            "cursor" => cursor::scan(
-                dir,
-                &allowed,
-                window.scan_since,
-                retained_since,
-                input["awaitRefresh"] == true,
-            ),
-            "antigravity" => {
-                antigravity::scan(dir, &allowed, &settings, window.scan_since, &window)
-            }
-            "opencode" => allowed
-                .iter()
-                .flat_map(|(_, instance)| opencode::roots(instance))
-                .filter(|root| seen.insert((provider, root.clone())))
-                .map(|root| {
-                    let scan = opencode::scan_root(&root, window.scan_since, &window);
-                    (root, scan)
-                })
-                .collect(),
-            _ => discovered
-                .into_iter()
-                .map(|root| {
-                    let oldest = window.scan_since.max(retained_since);
-                    let scan = if from_memory {
-                        transcripts::cached_scan(dir, provider, &root, oldest, window)
-                    } else {
-                        transcripts::scan(dir, provider, &root, window.scan_since, oldest, window)
+    let await_refresh = input["awaitRefresh"] == true;
+    let scanned: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = planned
+            .into_iter()
+            .map(|(provider, supplemental, discovered, allowed)| {
+                let settings_ref = &settings;
+                scope.spawn(move || {
+                    let scans: Vec<_> = match provider {
+                        "cursor" => cursor::scan(
+                            dir,
+                            &allowed,
+                            window.scan_since,
+                            retained_since,
+                            await_refresh,
+                        ),
+                        "antigravity" => {
+                            antigravity::scan(dir, &allowed, settings_ref, window.scan_since, window)
+                        }
+                        "opencode" => {
+                            let mut opencode_seen = HashSet::new();
+                            allowed
+                                .iter()
+                                .flat_map(|(_, instance)| opencode::roots(instance))
+                                .filter(|root| opencode_seen.insert(root.clone()))
+                                .map(|root| {
+                                    let scan = opencode::scan_root(&root, window.scan_since, window);
+                                    (root, scan)
+                                })
+                                .collect()
+                        }
+                        _ => discovered
+                            .into_iter()
+                            .map(|root| {
+                                let oldest = window.scan_since.max(retained_since);
+                                let scan = if from_memory {
+                                    transcripts::cached_scan(dir, provider, &root, oldest, window)
+                                } else {
+                                    transcripts::scan(
+                                        dir,
+                                        provider,
+                                        &root,
+                                        window.scan_since,
+                                        oldest,
+                                        window,
+                                    )
+                                };
+                                (root, scan)
+                            })
+                            .collect(),
                     };
-                    (root, scan)
+                    (provider, supplemental, scans)
                 })
-                .collect(),
-        };
-        scanned.push((provider, supplemental, scans));
-    }
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("usage provider scan panicked"))
+            .collect()
+    });
     if !from_memory
         && scanned
             .iter()

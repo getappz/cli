@@ -17,7 +17,7 @@ fn sleeper() -> Child {
 
 fn serve(home: &Path, launcher: Option<u32>) -> Child {
     let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port().to_string();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_t3"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_appz-code"));
     command.env("T3CODE_HOME", home).env("HOME", home).env("USERPROFILE", home)
         .args(["serve", "--host", "127.0.0.1", "--port", &port, "--no-browser"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());

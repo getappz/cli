@@ -15,7 +15,7 @@ pub(super) use crate::ownership::NODE_OWNER_ATTEMPT as OWNER_ATTEMPT;
 
 pub(super) fn candidate(base: &Path, version: &str) -> io::Result<Option<PathBuf>> {
     let runtime = base.join("runtime/versions").join(version);
-    let executable = runtime.join(if cfg!(windows) { "t3.exe" } else { "t3" });
+    let executable = runtime.join(if cfg!(windows) { "appz-code.exe" } else { "appz-code" });
     let marker = runtime.join(".install-complete");
     for path in [&executable, &marker] {
         match fs::metadata(path) {

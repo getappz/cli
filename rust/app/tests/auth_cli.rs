@@ -5,7 +5,7 @@ use std::{
 };
 use tempfile::tempdir;
 fn run(base: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_t3"))
+    Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("auth")
         .args(args)
         .env("T3CODE_HOME", base)
@@ -129,7 +129,7 @@ fn bearer_authenticates_and_live_revocation_prevents_ticket_use() {
         .unwrap()
         .port();
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .args([
                 "serve",
                 "--host",

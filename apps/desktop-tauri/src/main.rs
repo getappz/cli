@@ -7,6 +7,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return t3_native_http::run_attached();
     }
-    t3_desktop_tauri_lib::run();
+    appz_studio_lib::run();
     Ok(())
 }

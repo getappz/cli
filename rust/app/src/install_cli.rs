@@ -18,8 +18,8 @@ pub(crate) const IMAGE_ID: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "/END"
 );
-const BIN: &str = if cfg!(windows) { "t3.exe" } else { "t3" };
-const LAUNCHER: &str = if cfg!(windows) { "t3.cmd" } else { "t3" };
+const BIN: &str = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+const LAUNCHER: &str = if cfg!(windows) { "appz-code.cmd" } else { "appz-code" };
 fn metadata(p: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),

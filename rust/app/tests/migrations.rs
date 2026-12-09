@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 fn read(path: &Path) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("__recorded-migrations")
         .arg(path)
         .env("PATH", "")
@@ -54,7 +54,7 @@ fn snapshots_only_committed_v1_data_with_incremental_vacuum() {
     )
     .unwrap();
     let snapshot = || {
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__snapshot-v1-database")
             .arg(&source)
             .arg(&destination)
@@ -86,7 +86,7 @@ fn native_schema_resumes_from_history_and_rolls_back_failed_ddl() {
     let path = dir.path().join("state v2.sqlite");
     let db = Connection::open(&path).unwrap();
     let apply = |id: &str| {
-        Command::new(env!("CARGO_BIN_EXE_t3"))
+        Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__apply-schema-migration")
             .arg(&path)
             .arg(id)
@@ -129,7 +129,7 @@ fn worker_preserves_existing_columns_and_continues_after_an_unsupported_request(
          CREATE TABLE projection_threads(settled_override INTEGER);
          INSERT INTO projection_threads VALUES (42);"
     ).unwrap();
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .arg("__schema-migration-worker")
         .arg(&path)
         .env("PATH", "")
@@ -167,7 +167,7 @@ fn runs_all_133_migrations_and_rechecks_current_history_without_node() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.sqlite");
     let start = || {
-        let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__migrate-database")
             .arg(&path)
             .args(["133", "setup"])
@@ -205,7 +205,7 @@ fn current_migrations_strip_unserved_images_from_projections_and_events() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.sqlite");
     let migrate = |through: &str| {
-        let result = Command::new(env!("CARGO_BIN_EXE_t3"))
+        let result = Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .arg("__migrate-database")
             .arg(&path)
             .args([through, "setup"])

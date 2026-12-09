@@ -16,7 +16,7 @@ impl Fixture {
         Self { root, base }
     }
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_t3"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_appz-code"));
         c.current_dir(self.root.path())
             .env("T3CODE_HOME", &self.base)
             .env("HOME", self.root.path())
@@ -103,7 +103,7 @@ if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}
     fn node_candidate(&self, version: &str) -> PathBuf {
         let dir = self.base.join("runtime/versions").join(version);
         fs::create_dir_all(&dir).unwrap();
-        let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+        let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
         fs::write(dir.join(executable), "fixture candidate").unwrap();
         dir
     }
@@ -111,7 +111,7 @@ if env::var("T3_TEST_FAIL").is_ok_and(|v|a.contains(&v)){std::process::exit(1);}
     fn native_candidate(&self, version: &str, body: &str) {
         let dir = self.base.join("runtime/standalone").join(version);
         fs::create_dir_all(&dir).unwrap();
-        let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+        let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
         let source = self.root.path().join("candidate.rs");
         fs::write(&source, format!(
             r#"fn main() {{ eprintln!("T3CODE-STANDALONE-RUST/1/v{version}/END"); {body} }}"#,
@@ -498,7 +498,7 @@ fn launcher_rolls_back_when_the_staged_candidate_is_missing_or_incomplete() {
             fs::create_dir(f.node_candidate("2.0.0").join(".install-complete")).unwrap();
             let native = runtime.join("standalone/2.0.0");
             fs::create_dir_all(&native).unwrap();
-            let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+            let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
             fs::write(native.join(executable), "").unwrap();
             fs::create_dir_all(&backup).unwrap();
             fs::write(backup.join("database"), "previous database").unwrap();
@@ -875,7 +875,7 @@ fn launcher_applies_an_update_requested_by_the_active_node_server() {
         .unwrap();
     let active = runtime.join("versions/0.0.1");
     fs::create_dir_all(&active).unwrap();
-    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
     fs::copy(String::from_utf8_lossy(&node.stdout).trim(), active.join(executable)).unwrap();
     fs::write(active.join(".install-complete"), "0.0.1\n").unwrap();
     fs::write(&selection, r#"{"protocol":4,"activeVersion":"0.0.1"}"#).unwrap();
@@ -937,7 +937,7 @@ fn launcher_commits_and_restarts_a_node_backed_candidate() {
     fs::write(&database, "fixture database").unwrap();
     let candidate = runtime.join("versions/2.0.0");
     fs::create_dir_all(&candidate).unwrap();
-    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
     fs::copy(String::from_utf8_lossy(&node.stdout).trim(), candidate.join(executable)).unwrap();
     let companion = if cfg!(windows) { "t3-native.exe" } else { "t3-native" };
     let companion = candidate.join(companion);
@@ -1755,7 +1755,7 @@ fn launcher_falls_back_to_packaged_node_http_server() {
     assert_eq!(selected["activeVersion"], version);
     assert_eq!(selected["update"]["status"], "rolled-back");
     assert_eq!(selected["update"]["reason"], "candidate-exited:17");
-    let executable = if cfg!(windows) { "t3.exe" } else { "t3" };
+    let executable = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
     let pair = Command::new(candidate.join(executable))
         .args(["pair", "--scope", "orchestration:read", "--base-dir"])
         .arg(&f.base).output().unwrap();

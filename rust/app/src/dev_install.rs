@@ -83,7 +83,7 @@ fn manifest(cwd: &Path) -> Option<PathBuf> {
 
 fn build(manifest: &Path, release: bool) -> Result<PathBuf, String> {
     let mut cmd = Command::new("cargo");
-    cmd.args(["build", "--locked", "--bin", "t3", "--message-format", "json-render-diagnostics", "--manifest-path"])
+    cmd.args(["build", "--locked", "--bin", "appz-code", "--message-format", "json-render-diagnostics", "--manifest-path"])
         .arg(manifest);
     if release {
         cmd.arg("--release");
@@ -98,14 +98,14 @@ fn build(manifest: &Path, release: bool) -> Result<PathBuf, String> {
     if !status.success() {
         return Err("cargo build failed".into());
     }
-    executable(&json).ok_or_else(|| "cargo build did not report a t3 executable".into())
+    executable(&json).ok_or_else(|| "cargo build did not report an appz-code executable".into())
 }
 
 /// The `t3` binary in cargo's JSON output, wherever a target triple or profile put it.
 fn executable(json: &str) -> Option<PathBuf> {
     json.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|row| row["reason"] == "compiler-artifact" && row["target"]["name"] == "t3")
+        .filter(|row| row["reason"] == "compiler-artifact" && row["target"]["name"] == "appz-code")
         .filter_map(|row| row["executable"].as_str().map(PathBuf::from))
         .last()
 }
@@ -177,12 +177,12 @@ mod tests {
     fn executable_reads_the_t3_artifact_under_a_target_triple() {
         let json = concat!(
             r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}"#, "\n",
-            r#"{"reason":"compiler-artifact","target":{"name":"t3"},"executable":"/repo/target/x86_64-pc-windows-msvc/release/t3.exe"}"#, "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"appz-code"},"executable":"/repo/target/x86_64-pc-windows-msvc/release/appz-code.exe"}"#, "\n",
             "not json\n",
             r#"{"reason":"build-finished","success":true}"#, "\n",
         );
-        assert_eq!(executable(json), Some(PathBuf::from("/repo/target/x86_64-pc-windows-msvc/release/t3.exe")));
-        assert_eq!(executable(r#"{"reason":"compiler-artifact","target":{"name":"t3"},"executable":null}"#), None);
+        assert_eq!(executable(json), Some(PathBuf::from("/repo/target/x86_64-pc-windows-msvc/release/appz-code.exe")));
+        assert_eq!(executable(r#"{"reason":"compiler-artifact","target":{"name":"appz-code"},"executable":null}"#), None);
     }
 
     #[test]

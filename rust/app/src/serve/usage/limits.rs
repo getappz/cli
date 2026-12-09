@@ -224,14 +224,18 @@ pub(in crate::serve) fn claude_usage(response: &Value) -> Value {
     report
 }
 
-pub(crate) fn refresh_codex_limits(dir: &Path, selected: Option<&str>, active: impl Fn() -> bool) {
+pub(crate) fn refresh_codex_limits(
+    dir: &Path,
+    selected: Option<&str>,
+    active: impl Fn() -> bool + Sync,
+) {
     refresh(dir, selected, &[("codex", "codex", "CODEX_HOME")], active);
 }
 
 pub(in crate::serve) fn refresh_limits(
     dir: &Path,
     selected: Option<&str>,
-    active: impl Fn() -> bool,
+    active: impl Fn() -> bool + Sync,
 ) {
     refresh(
         dir,
@@ -251,7 +255,7 @@ fn refresh(
     dir: &Path,
     selected: Option<&str>,
     drivers: &[(&str, &str, &str)],
-    active: impl Fn() -> bool,
+    active: impl Fn() -> bool + Sync,
 ) {
     if !matches!(crate::policy_cli::installed_policy(), Ok(None)) {
         return;
@@ -259,135 +263,141 @@ fn refresh(
     let Some(settings) = settings(dir) else {
         return;
     };
-    for (provider, home_var, id, instance) in
-        drivers.iter().flat_map(|&(driver, provider, home_var)| {
+    let targets: Vec<_> = drivers
+        .iter()
+        .flat_map(|&(driver, provider, home_var)| {
             instances(&settings, driver)
                 .into_iter()
                 .map(move |(id, instance)| (provider, home_var, id, instance))
         })
-    {
-        if !active() {
-            break;
-        }
-        if selected.is_some_and(|selected| selected != id)
-            || !enabled(&instance)
-            || instance["usageAccess"] != "allowed"
-        {
-            continue;
-        }
-        let local = if matches!(provider, "antigravity" | "cursor" | "opencode") {
-            None
-        } else {
-            let Some(config) = local_config(&instance, provider, home_var) else {
-                continue;
-            };
-            Some(config)
-        };
-        let key = (dir.to_owned(), id.clone());
-        let signature = signature(&instance);
-        let attempted = {
-            let readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
-            let (mut readings, _) = READING_READY
-                .wait_timeout_while(readings, Duration::from_secs(8), |readings| {
-                    readings
-                        .get(&key)
-                        .is_some_and(|entry| entry.signature == signature && entry.refreshing)
-                })
-                .unwrap_or_else(|error| error.into_inner());
-            let previous = readings
-                .get(&key)
-                .filter(|entry| entry.signature == signature);
-            if previous.is_some_and(|entry| entry.attempted.elapsed() < Duration::from_secs(30)) {
-                continue;
-            }
-            let previous_provider = previous.and_then(|entry| entry.provider.clone());
-            let attempted = Instant::now();
-            readings.insert(
-                key.clone(),
-                Reading {
-                    signature,
-                    login: local
-                        .as_ref()
-                        .map(|(_, home)| (provider.to_owned(), login_path(home))),
-                    attempted,
-                    refreshing: true,
-                    provider: previous_provider,
-                },
-            );
-            attempted
-        };
-        let consent_current = || active() && same_settings(dir, &id, &instance);
-        let response = if !consent_current() {
-            Err(())
-        } else if let Some((executable, home)) = &local {
-            if provider == "claude" {
-                crate::provider_status::claude_limits(executable, dir, home, &active)
-                    .map(|report| report.map(|usage| {
-                        let mut report = json!({"auth":usage.auth,"usageLimits":claude_usage(&usage.response)});
-                        if usage.saved_oauth && active() && same_settings(dir, &id, &instance) {
-                            let organization = reset_credits::organization(&account_path(&instance, home)).ok().flatten();
-                            if let Some(organization) = organization.as_deref() {
-                                report["auth"]["workspaceId"] = organization.into();
-                            }
-                            if let Some(version) = usage.version
-                                && report["usageLimits"]["unavailable"].is_null()
-                                && let Ok(Some(token)) = reset_credits::token(home)
-                                && active() && same_settings(dir, &id, &instance)
-                                && let Some(credits) = reset_credits::read_claude(&token, &version)
-                            {
-                                report["usageLimits"]["resetCredits"] = credits;
-                                report["resetIdentity"] = reset_credits::claude_identity(&token, organization.as_deref()).into();
-                                report["resetVersion"] = version.into();
-                            }
-                        }
-                        report
-                    }))
-            } else {
-                codex_usage(executable, home)
-            }
-        } else if provider == "cursor" {
-            Ok(super::cursor::usage_limits(
-                dir,
-                &id,
-                &instance,
-                &consent_current,
-            ))
-        } else if provider == "opencode" {
-            Ok(Some(json!({
-                "usageLimits": super::opencode_limits::read(&instance, &consent_current)
-            })))
-        } else {
-            Ok(Some(
-                json!({"usageLimits":crate::provider_status::antigravity_limits(
-                    dir, &id, &instance, &consent_current
-                )}),
-            ))
-        };
-        let mut readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
-        READING_READY.notify_all();
-        let Some(entry) = readings
-            .get_mut(&key)
-            .filter(|entry| entry.signature == signature && entry.attempted == attempted)
-        else {
-            continue;
-        };
-        entry.refreshing = false;
-        match response {
-            Ok(Some(provider)) if active() => {
-                let keep_previous = provider["usageLimits"]["unavailable"]["reason"]
-                    == "probeFailed"
-                    && entry.provider.as_ref().is_some_and(|prior| {
-                        prior["usageLimits"]["unavailable"].is_null()
-                            && (provider["auth"].is_null() || provider["auth"] == prior["auth"])
-                    });
-                if !keep_previous {
-                    entry.provider = Some(provider);
+        .filter(|(_, _, id, instance)| {
+            selected.is_none_or(|selected| selected == id)
+                && enabled(instance)
+                && instance["usageAccess"] == "allowed"
+        })
+        .collect();
+    let active_ref = &active;
+    std::thread::scope(|scope| {
+        for (provider, home_var, id, instance) in targets {
+            scope.spawn(move || {
+                if !active_ref() {
+                    return;
                 }
-            }
-            Ok(None) => entry.provider = None,
-            _ => {}
+                let local = if matches!(provider, "antigravity" | "cursor" | "opencode") {
+                    None
+                } else {
+                    let Some(config) = local_config(&instance, provider, home_var) else {
+                        return;
+                    };
+                    Some(config)
+                };
+                let key = (dir.to_owned(), id.clone());
+                let signature = signature(&instance);
+                let attempted = {
+                    let readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
+                    let (mut readings, _) = READING_READY
+                        .wait_timeout_while(readings, Duration::from_secs(8), |readings| {
+                            readings
+                                .get(&key)
+                                .is_some_and(|entry| entry.signature == signature && entry.refreshing)
+                        })
+                        .unwrap_or_else(|error| error.into_inner());
+                    let previous = readings
+                        .get(&key)
+                        .filter(|entry| entry.signature == signature);
+                    if previous.is_some_and(|entry| entry.attempted.elapsed() < Duration::from_secs(30)) {
+                        return;
+                    }
+                    let previous_provider = previous.and_then(|entry| entry.provider.clone());
+                    let attempted = Instant::now();
+                    readings.insert(
+                        key.clone(),
+                        Reading {
+                            signature,
+                            login: local
+                                .as_ref()
+                                .map(|(_, home)| (provider.to_owned(), login_path(home))),
+                            attempted,
+                            refreshing: true,
+                            provider: previous_provider,
+                        },
+                    );
+                    attempted
+                };
+                let consent_current = || active_ref() && same_settings(dir, &id, &instance);
+                let response = if !consent_current() {
+                    Err(())
+                } else if let Some((executable, home)) = &local {
+                    if provider == "claude" {
+                        crate::provider_status::claude_limits(executable, dir, home, active_ref)
+                            .map(|report| report.map(|usage| {
+                                let mut report = json!({"auth":usage.auth,"usageLimits":claude_usage(&usage.response)});
+                                if usage.saved_oauth && active_ref() && same_settings(dir, &id, &instance) {
+                                    let organization = reset_credits::organization(&account_path(&instance, home)).ok().flatten();
+                                    if let Some(organization) = organization.as_deref() {
+                                        report["auth"]["workspaceId"] = organization.into();
+                                    }
+                                    if let Some(version) = usage.version
+                                        && report["usageLimits"]["unavailable"].is_null()
+                                        && let Ok(Some(token)) = reset_credits::token(home)
+                                        && active_ref() && same_settings(dir, &id, &instance)
+                                        && let Some(credits) = reset_credits::read_claude(&token, &version)
+                                    {
+                                        report["usageLimits"]["resetCredits"] = credits;
+                                        report["resetIdentity"] = reset_credits::claude_identity(&token, organization.as_deref()).into();
+                                        report["resetVersion"] = version.into();
+                                    }
+                                }
+                                report
+                            }))
+                    } else {
+                        codex_usage(executable, home)
+                    }
+                } else if provider == "cursor" {
+                    Ok(super::cursor::usage_limits(
+                        dir,
+                        &id,
+                        &instance,
+                        &consent_current,
+                    ))
+                } else if provider == "opencode" {
+                    Ok(Some(json!({
+                        "usageLimits": super::opencode_limits::read(&instance, &consent_current)
+                    })))
+                } else {
+                    Ok(Some(
+                        json!({"usageLimits":crate::provider_status::antigravity_limits(
+                            dir, &id, &instance, &consent_current
+                        )}),
+                    ))
+                };
+                let mut readings = READINGS.lock().unwrap_or_else(|error| error.into_inner());
+                READING_READY.notify_all();
+                let Some(entry) = readings
+                    .get_mut(&key)
+                    .filter(|entry| entry.signature == signature && entry.attempted == attempted)
+                else {
+                    return;
+                };
+                entry.refreshing = false;
+                match response {
+                    Ok(Some(provider)) if active_ref() => {
+                        let keep_previous = provider["usageLimits"]["unavailable"]["reason"]
+                            == "probeFailed"
+                            && entry.provider.as_ref().is_some_and(|prior| {
+                                prior["usageLimits"]["unavailable"].is_null()
+                                    && (provider["auth"].is_null() || provider["auth"] == prior["auth"])
+                            });
+                        if !keep_previous {
+                            entry.provider = Some(provider);
+                        }
+                    }
+                    Ok(None) => entry.provider = None,
+                    _ => {}
+                }
+            });
         }
-    }
+    });
 }
 
 fn codex_usage(executable: &Path, home: &Path) -> Result<Option<Value>, ()> {
@@ -445,7 +455,7 @@ fn claude_grant<'a>(credits: &'a Value, selected: Option<&str>) -> Option<&'a st
 pub(in crate::serve) fn consume_reset_credit(
     dir: &Path,
     input: &Value,
-    active: impl Fn() -> bool,
+    active: impl Fn() -> bool + Sync,
 ) -> Result<Value, Value> {
     let id = input["instanceId"].as_str().unwrap_or_default().trim();
     let error = |detail: &str| {

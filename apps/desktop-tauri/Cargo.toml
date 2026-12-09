@@ -1,13 +1,13 @@
 [package]
-name = "t3-desktop-tauri"
+name = "appz-studio"
 version = "0.1.13"
-description = "Tauri shell for T3 Code, reusing the Electron app's web frontend"
+description = "Tauri shell for Appz Studio"
 edition = "2024"
 rust-version = "1.89"
 publish = false
 
 [lib]
-name = "t3_desktop_tauri_lib"
+name = "appz_studio_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

@@ -150,7 +150,7 @@ fn diagnostics_rpcs_return_structured_data_over_websocket() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let exe = env!("CARGO_BIN_EXE_t3");
+    let exe = env!("CARGO_BIN_EXE_appz-code");
     let _server = Server(
         Command::new(exe)
             .args(["serve", "--port", &port.to_string(), "--base-dir"])

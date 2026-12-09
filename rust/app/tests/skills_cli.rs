@@ -6,7 +6,7 @@ use std::{
 use tempfile::tempdir;
 
 fn cli(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_t3"))
+    Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .env("T3CODE_HOME", home)
         .args(["skills"])
         .args(args)
@@ -40,7 +40,7 @@ fn write_bundle(root: &Path, name: &str, body: &str) {
 #[test]
 fn skills_ignore_server_only_environment_options() {
     let scratch = tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+    let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
         .env("T3CODE_PORT", "invalid")
         .env("T3CODE_NO_BROWSER", "invalid")
         .env("VITE_DEV_SERVER_URL", "invalid")

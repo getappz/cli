@@ -20,7 +20,7 @@ fn help_runs_without_node_on_path() {
             &["--version", "--help"],
             &["--version", "-h"],
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_t3"))
+            let output = Command::new(env!("CARGO_BIN_EXE_appz-code"))
                 .args(prefix)
                 .args(flags)
                 .env("PATH", "")

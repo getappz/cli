@@ -37,7 +37,7 @@ fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session()
     assert_eq!(db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE role='assistant' AND json_extract(payload_json,'$.text')='Scheduled report checked'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
 }
 fn cli(home:&Path,bin:&Path)->Command{
-    let mut cmd=Command::new(env!("CARGO_BIN_EXE_t3"));
+    let mut cmd=Command::new(env!("CARGO_BIN_EXE_appz-code"));
     cmd.env("T3CODE_HOME",home).env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }

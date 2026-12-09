@@ -77,9 +77,11 @@ fn lean_context_is_scoped_to_the_first_turn_across_providers() {
         fs::write(cwd.join("workspace"), "test").unwrap();
         command(home, &bin, &["project", "add", cwd.to_str().unwrap()]);
     }
-    fs::write(home.join("userdata/settings.json"), r#"{"defaultRuntimeMode":"approval-required"}"#).unwrap();
+    fs::write(home.join("userdata/settings.json"), json!({
+        "defaultRuntimeMode": "approval-required", "leanCtxWorkspaces": [&project]
+    }).to_string()).unwrap();
     let mut host = cli(home, &bin);
-    host.env("T3CODE_LEAN_CTX_WORKSPACES", &project);
+    host.env_remove("T3CODE_LEAN_CTX_WORKSPACES");
     let _server = server_with_command(home, host);
     let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(3)).unwrap();

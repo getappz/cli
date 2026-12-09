@@ -990,6 +990,7 @@ async fn run(config: Config) -> Result<()> {
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
     if local_pairing {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
+        descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});

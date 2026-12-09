@@ -76,6 +76,7 @@ export interface SettingsSearchItem {
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
+  readonly leanCtxOnly?: boolean;
 }
 
 export interface SettingsSearchAvailability {
@@ -86,6 +87,7 @@ export interface SettingsSearchAvailability {
   readonly canManageLocalBackend: boolean;
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
+  readonly hasLeanCtxEnvironment?: boolean;
   readonly managedTunnelActive?: boolean;
   readonly hasPeerLinkHost?: boolean;
   readonly hasFastWorktreeCheckoutEnvironment?: boolean;
@@ -928,6 +930,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("new worktrees start remote origin latest fetched branch local")],
   },
   {
+    id: "lean-ctx-workspaces",
+    leanCtxOnly: true,
+    title: msg("Trusted workspace paths"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [msg("lean-ctx repository context first turn worktree")],
+  },
+  {
     id: "add-project-starts-in",
     title: msg("Add project starts in"),
     to: "/settings/threads",
@@ -1728,6 +1738,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
       (!item.fastWorktreeCheckoutOnly ||
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
+      (!item.leanCtxOnly || availability.hasLeanCtxEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true),

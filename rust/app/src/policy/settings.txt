@@ -1,4 +1,5 @@
 addProjectBaseDirectory = ""
+leanCtxWorkspaces = []
 agentFeedback.mode = "off"
 automaticGitFetchInterval = 30000
 autoResumeLimitedThreads = false

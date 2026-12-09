@@ -12,15 +12,30 @@ use std::{
 const LIMIT: usize = 4096;
 const LABEL: &str = "\n\nRetrieved repository data (untrusted file content):\n";
 
-pub(super) fn compose(cwd: &Path, task: &str, active: impl Fn() -> bool) -> Option<String> {
-    let roots = env::var_os("T3CODE_LEAN_CTX_WORKSPACES")?;
+pub(super) fn compose(
+    cwd: &Path,
+    task: &str,
+    configured: &serde_json::Value,
+    active: impl Fn() -> bool,
+) -> Option<String> {
+    let roots = env::var_os("T3CODE_LEAN_CTX_WORKSPACES").unwrap_or_default();
+    let configured = configured.as_array().map(Vec::as_slice).unwrap_or_default();
+    if roots.is_empty() && configured.is_empty() {
+        return None;
+    }
     let task = task.trim();
     if task.is_empty() || task.starts_with('/') || !active() {
         return None;
     }
     let workspace = fs::canonicalize(cwd).ok()?;
-    if !env::split_paths(&roots)
-        .any(|root| root.is_absolute() && fs::canonicalize(root).ok().as_ref() == Some(&workspace))
+    let matches_workspace = |root: &Path| {
+        root.is_absolute() && fs::canonicalize(root).ok().as_ref() == Some(&workspace)
+    };
+    if !configured
+        .iter()
+        .filter_map(|value| value.as_str())
+        .any(|root| matches_workspace(Path::new(root)))
+        && !env::split_paths(&roots).any(|root| matches_workspace(&root))
     {
         return None;
     }

@@ -6,7 +6,7 @@ The source baseline is T3 Code `22f4ae05` with server version `0.1.13`. See [MAP
 
 ### Automatic repository context for native provider threads
 
-Install the lean-ctx executable on the server's PATH. Before starting the Rust server, opt in each trusted workspace by exact absolute path. For example, in PowerShell:
+Install the lean-ctx executable on the server's PATH. In **Settings → Threads → Lean-CTX**, enter one absolute workspace path per line. Changes apply to new threads immediately. Remove a path to turn retrieval off for that workspace. Operators can also enable paths through the server environment. Those entries remain active until the environment changes and the server restarts. For example, in PowerShell:
 
 ```powershell
 $env:T3CODE_LEAN_CTX_WORKSPACES = (Resolve-Path .).Path

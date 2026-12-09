@@ -97,6 +97,7 @@ import {
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
+import { Textarea } from "../ui/textarea";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -641,6 +642,7 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.addProjectBaseDirectory !== DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory
       ? [gt`Add project base directory`]
       : []),
+    ...(settings.leanCtxWorkspaces.length ? [gt`Trusted workspace paths`] : []),
     ...(settings.ghqCloneLayout !== DEFAULT_UNIFIED_SETTINGS.ghqCloneLayout
       ? [gt`Clone into host folders`]
       : []),
@@ -767,6 +769,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       defaultThreadEnvMode: DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode,
       newWorktreesStartFromOrigin: DEFAULT_UNIFIED_SETTINGS.newWorktreesStartFromOrigin,
       addProjectBaseDirectory: DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory,
+      ...(settings.leanCtxWorkspaces.length ? { leanCtxWorkspaces: [] } : {}),
       ghqCloneLayout: DEFAULT_UNIFIED_SETTINGS.ghqCloneLayout,
       confirmThreadArchive: DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive,
       confirmTerminalClose: DEFAULT_UNIFIED_SETTINGS.confirmTerminalClose,
@@ -1905,6 +1908,40 @@ function ScopedCompactIdleThreadsRow() {
   );
 }
 
+function LeanCtxWorkspacePaths({
+  workspacePaths,
+  mixedLeanCtx,
+}: {
+  workspacePaths: string;
+  mixedLeanCtx: boolean;
+}) {
+  const gt = useGT();
+  const updateSettings = useUpdateScopedSettings();
+  const [pathsDraft, setPathsDraft] = useState<string | null>(null);
+  return (
+    <Textarea
+      size="sm"
+      rows={3}
+      className="w-full sm:w-72"
+      value={pathsDraft ?? (mixedLeanCtx ? "" : workspacePaths)}
+      onChange={(event) => setPathsDraft(event.currentTarget.value)}
+      placeholder={mixedLeanCtx ? gt`Mixed` : undefined}
+      aria-label={gt`Trusted workspace paths`}
+      spellCheck={false}
+      onBlur={() => {
+        setPathsDraft(null);
+        if (pathsDraft !== null && (mixedLeanCtx || pathsDraft !== workspacePaths)) {
+          const paths = pathsDraft
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+          updateSettings({ leanCtxWorkspaces: [...new Set(paths)] });
+        }
+      }}
+    />
+  );
+}
+
 export function ThreadsSettingsPanel() {
   const setting = useSearchableSetting();
   const messages = useMessages();
@@ -1966,6 +2003,13 @@ export function ThreadsSettingsPanel() {
     textGenerationModelInstanceEntries,
     true,
   );
+  const mixedLeanCtx = useScopedSettingsMixed(["leanCtxWorkspaces"]);
+  const supportsLeanCtx =
+    hasServerTargets &&
+    connectedEnvironments.every(
+      (item) => item.serverConfig?.environment.capabilities.leanCtxWorkspaces === true,
+    );
+  const workspacePaths = settings.leanCtxWorkspaces.join("\n");
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
   const mixedTextGenerationModel = useScopedSettingsMixed(["textGenerationModelSelection"]);
 
@@ -2028,6 +2072,24 @@ export function ThreadsSettingsPanel() {
           }
         />
       </SettingsSection>
+
+      {supportsLeanCtx && !isProjectScope ? (
+        <SettingsSection id="lean-ctx" title="Lean-CTX">
+          <SettingsRow
+            serverScoped
+            settingKeys={["leanCtxWorkspaces"]}
+            {...setting("lean-ctx-workspaces")}
+            description={gt`Enter one absolute workspace path per line. New threads in these workspaces use the server’s lean-ctx executable to retrieve repository context. Paths enabled by the server environment also stay active.`}
+            control={
+              <LeanCtxWorkspacePaths
+                key={JSON.stringify(connectedEnvironments.map((env) => env.environmentId))}
+                workspacePaths={workspacePaths}
+                mixedLeanCtx={mixedLeanCtx}
+              />
+            }
+          />
+        </SettingsSection>
+      ) : null}
 
       <ProjectDefaultsSettings category="general" />
 

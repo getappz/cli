@@ -22,6 +22,7 @@ const ORDINARY_SETTINGS: &[&str] = &[
     "favorites",
     "guestSharingEnabled",
     "keepAwakeWhileAgentsWork",
+    "leanCtxWorkspaces",
     "offeredSourceControlProviders",
     "promptSuggestionsEnabled",
     "providerModelPreferences",
@@ -279,6 +280,11 @@ fn ordinary_setting(key: &str, value: &Value) -> Option<Value> {
         && defaults()
             .get(key)
             .is_some_and(|default| !default.is_null())
+    {
+        return None;
+    }
+    if key == "leanCtxWorkspaces"
+        && !value.as_array()?.iter().all(|root| root.as_str().is_some_and(|path| Path::new(path).is_absolute()))
     {
         return None;
     }
@@ -1152,6 +1158,19 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lean_ctx_workspace_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "leanCtxWorkspaces";
+        let save = |paths| save_settings(dir.path(), &json!({"patch":{(key):paths}}), || true);
+        assert_eq!(get_settings(dir.path())[key], json!([]));
+        let paths = json!([dir.path()]);
+        assert_eq!(save(paths.clone()).unwrap()[key], paths);
+        assert!(save(json!(["relative"])).is_err());
+        assert_eq!(get_settings(dir.path())[key], paths);
+        assert_eq!(save(json!([])).unwrap()[key], json!([]));
+    }
 
     #[test]
     fn provider_metadata_update_preserves_private_settings() {

@@ -448,7 +448,7 @@ fn execute(
         is_active
     };
     let excerpt = if first_run && resume.is_none() && fork.is_none() && merge.is_none() && !switching {
-        lean_ctx::compose(Path::new(&workspace), &prompt, &active)
+        lean_ctx::compose(Path::new(&workspace), &prompt, &cfg["leanCtxWorkspaces"], &active)
     } else {
         None
     };

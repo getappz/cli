@@ -353,7 +353,7 @@ try {
   );
   try {
     await NodeEvents.once(control, "open", { signal: AbortSignal.timeout(5000) });
-    const dispatch = async (payload, tag = "orchestration.dispatchCommand") => {
+    const dispatch = async (payload, tag = "orchestration.dispatchCommand", expected = "Success") => {
       const reply = NodeEvents.once(control, "message", { signal: AbortSignal.timeout(10_000) });
       control.send(JSON.stringify({
         _tag: "Request",
@@ -363,13 +363,64 @@ try {
         payload: { threadId: fresh.threadId, ...payload },
       }));
       const [event] = await reply;
-      NodeAssert.default.equal(JSON.parse(event.data).exit._tag, "Success", event.data);
+      NodeAssert.default.equal(JSON.parse(event.data).exit._tag, expected, event.data);
     };
     const pending = (run, kind) => db.prepare(
       `SELECT q.runtime_request_id FROM orchestration_v2_projection_runtime_requests q
         JOIN orchestration_v2_projection_nodes n USING(node_id)
         WHERE n.run_id=? AND q.status='pending' AND q.kind=?`,
     ).get(run, kind)?.runtime_request_id;
+    const projectId = db.prepare("SELECT project_id FROM projection_projects").get().project_id;
+    const automaticAcceptance = { action: "accept", content: { persist: "once" } };
+    for (const [runtimeMode, scenario, decision, expected] of [
+      ["approval-required", "form", "acceptAlways",
+        { action: "accept", content: { persist: "always" }, _meta: { persist: "always" } }],
+      ["full-access", "form", null, automaticAcceptance],
+      ["full-access", "invalid", null, { action: "cancel" }],
+      ["full-access", "url", null, { action: "cancel" }],
+      // Node has no registered T3-owned request with this prompt. Rust reserves the name.
+      ["full-access", "t3", build ? "decline" : null, build ? { action: "decline" } : automaticAcceptance],
+    ]) {
+      const threadId = `fixture-mcp-${runtimeMode}-${scenario}`;
+      await dispatch({
+        commandId: threadId,
+        threadId,
+        projectId,
+        title: "MCP elicitation",
+        modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+        runtimeMode,
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: { text: `parity elicitation ${scenario}`, attachments: [] },
+      }, "orchestration.launchThread");
+      const { run_id: runId } = await waitFor(() => db.prepare(
+        "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?",
+      ).get(threadId), `${threadId} did not create a run`);
+      if (decision !== null) {
+        const reply = {
+          type: "runtime-request.respond",
+          threadId,
+          commandId: `${threadId}-reply`,
+          requestId: await waitFor(() => pending(runId, "mcp-elicitation"), `${threadId} did not ask for approval`),
+          decision,
+        };
+        if (build && decision === "decline") {
+          await dispatch({ ...reply, commandId: `${threadId}-feedback`, feedback: "Try again." },
+            "orchestration.dispatchCommand", "Failure");
+          NodeAssert.default.equal(pending(runId, "mcp-elicitation"), reply.requestId);
+        }
+        await dispatch(reply);
+      }
+      await waitFor(() => status(runId) === "completed", `${threadId} did not settle`);
+      NodeAssert.default.deepEqual(requests().filter((call) => call.method === "request-reply").at(-1),
+        { method: "request-reply", ...expected });
+      NodeAssert.default.equal(db.prepare(
+        `SELECT count(*) AS requests FROM orchestration_v2_projection_runtime_requests
+         JOIN orchestration_v2_projection_nodes USING(node_id) WHERE run_id=?`,
+      ).get(runId).requests, decision === null ? 0 : 1, threadId);
+    }
+    console.log("MCP elicitation policy checks passed");
+
     for (const decision of ["accept", "decline"]) {
       const approval = cli("thread", "send", fresh.threadId, `parity ${decision}`);
       await dispatch({
@@ -380,6 +431,55 @@ try {
       });
       await waitFor(() => status(approval.runId) === "completed", "Approval reply did not settle");
       NodeAssert.default.ok(requests().some((call) => call.decision === decision));
+    }
+    if (build) {
+      const approval = cli("thread", "send", fresh.threadId, "parity decline");
+      const requestId = await waitFor(() => pending(approval.runId, "file-change"));
+      const readRequest = () => JSON.parse(db.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
+      ).get(requestId).payload_json);
+      const decline = {
+        type: "runtime-request.respond",
+        commandId: "fixture-approval-feedback",
+        threadId: fresh.threadId,
+        requestId,
+        decision: "decline",
+        feedback: "Please ask before changing this file.",
+      };
+      const replyCount = requests().filter((call) => call.method === "request-reply").length;
+      for (const [label, overrides] of [
+        ["accept", { decision: "accept" }],
+        ["blank", { feedback: "  " }],
+        ["null", { feedback: null }],
+      ]) {
+        await dispatch({ ...decline, ...overrides, commandId: `fixture-feedback-${label}` },
+          "orchestration.dispatchCommand", "Failure");
+        NodeAssert.default.equal(readRequest().status, "pending");
+      }
+      await dispatch(decline);
+      await dispatch(decline);
+      await waitFor(() => status(approval.runId) === "completed");
+      const request = readRequest();
+      NodeAssert.default.equal(request.responseCapability.supportsFeedback, true);
+      NodeAssert.default.equal(request.status, "resolved");
+      NodeAssert.default.equal(request.feedback, decline.feedback);
+      const messageId = `approval-feedback:${requestId}`;
+      const message = JSON.parse(db.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?",
+      ).get(messageId).payload_json);
+      NodeAssert.default.equal(message.nodeId, request.nodeId);
+      NodeAssert.default.equal(message.role, "user");
+      NodeAssert.default.equal(message.text, decline.feedback);
+      const item = JSON.parse(db.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?",
+      ).get(`item:${messageId}`).payload_json);
+      NodeAssert.default.equal(item.inputIntent, "steer");
+      NodeAssert.default.equal(item.providerTurnId, request.providerTurnId);
+      NodeAssert.default.equal(item.text, decline.feedback);
+      NodeAssert.default.deepEqual(requests().filter((call) => call.method === "request-reply").slice(replyCount),
+        [{ method: "request-reply", decision: "decline" }]);
+      NodeAssert.default.ok(!requests().some((call) => JSON.stringify(call).includes(decline.feedback)));
+      console.log("Composer approval feedback checks passed");
     }
     const permission = cli("thread", "send", fresh.threadId, "parity permission");
     await dispatch({
@@ -453,9 +553,6 @@ try {
       ["patch", "file-change", "accept", { decision: "approved" }],
       ["legacy session", "command", "acceptForSession", { decision: "approved_for_session" }],
       ["legacy reused", "command", null, { decision: "approved_for_session" }],
-      ["elicitation url", "mcp-elicitation", null, { action: "cancel" }],
-      ["elicitation", "mcp-elicitation", "acceptAlways",
-        { action: "accept", content: { persist: "always" }, _meta: { persist: "always" } }],
     ]) {
       const run = cli("thread", "send", fresh.threadId, `parity ${scenario}`);
       if (decision !== null) {
@@ -615,47 +712,6 @@ try {
       "SELECT status FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
     ).get(waitingRequest).status === "cancelled", "Stopping did not cancel the outstanding input");
     const titleThread = "fixture-auto-title";
-    const projectId = db.prepare("SELECT project_id FROM projection_projects").get().project_id;
-    const automaticAcceptance = { action: "accept", content: { persist: "once" } };
-    for (const [scenario, decision, expected] of [
-      ["full access", null, automaticAcceptance],
-      // Node has no registered T3-owned request with this prompt. Rust reserves the name.
-      ["t3", build ? "decline" : null, build ? { action: "decline" } : automaticAcceptance],
-    ]) {
-      const threadId = `fixture-mcp-${scenario.replaceAll(" ", "-")}`;
-      await dispatch({
-        commandId: threadId,
-        threadId,
-        projectId,
-        title: "MCP elicitation",
-        modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        workspaceStrategy: { type: "root" },
-        initialMessage: { text: `parity elicitation ${scenario}`, attachments: [] },
-      }, "orchestration.launchThread");
-      const { run_id: runId } = await waitFor(() => db.prepare(
-        "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?",
-      ).get(threadId));
-      if (decision !== null) {
-        await dispatch({
-          type: "runtime-request.respond",
-          threadId,
-          commandId: `${threadId}-reply`,
-          requestId: await waitFor(() => pending(runId, "mcp-elicitation")),
-          decision,
-        });
-      }
-      await waitFor(() => status(runId) === "completed", `Full-access MCP ${scenario} did not settle`);
-      NodeAssert.default.deepEqual(requests().filter((call) => call.method === "request-reply").at(-1),
-        { method: "request-reply", ...expected });
-      if (decision === null) {
-        NodeAssert.default.equal(db.prepare(
-          `SELECT count(*) AS requests FROM orchestration_v2_projection_runtime_requests
-           JOIN orchestration_v2_projection_nodes USING(node_id) WHERE run_id=?`,
-        ).get(runId).requests, 0);
-      }
-    }
 
     await dispatch({
       commandId: "fixture-title-launch",
@@ -732,6 +788,72 @@ try {
     }
   } finally {
     control.close();
+  }
+  if (build) {
+    const liveTurn = db.prepare(`SELECT 1 FROM orchestration_v2_projection_provider_turns t
+      JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id
+      WHERE a.run_id=? AND t.status='running'`);
+    const mcpSend = (runId, args) => {
+      const output = NodeChildProcess.execFileSync(
+        executable, ["__agent-mcp", NodePath.join(home, "userdata"), runId], {
+          env,
+          cwd,
+          encoding: "utf8",
+          timeout: 45_000,
+          windowsHide: true,
+          input: JSON.stringify({
+            jsonrpc: "2.0", id: 1, method: "tools/call",
+            params: { name: "t3_thread_send", arguments: { threadId: fresh.threadId, ...args } },
+          }) + "\n",
+        },
+      );
+      const { result } = JSON.parse(output);
+      NodeAssert.default.ok(result && !result.isError, output);
+      return result.structuredContent;
+    };
+    for (const [entry, mode] of [
+      ["mcp", undefined], ["mcp", "auto"], ["mcp", "steer"], ["mcp", "restart"],
+      ["cli", "auto"], ["cli", "steer"], ["cli", "restart"],
+    ]) {
+      const target = cli("thread", "send", fresh.threadId, "parity steer target");
+      await waitFor(() => liveTurn.get(target.runId), "Native control target did not start");
+      const queued = mode === undefined
+        ? cli("thread", "send", fresh.threadId, "parity resumed")
+        : null;
+      if (queued) {
+        NodeAssert.default.equal(queued.delivery, "queued");
+        NodeAssert.default.notEqual(queued.runId, target.runId);
+      }
+      const before = requests().length;
+      const restart = mode === "restart";
+      const message = restart ? "parity replacement" : "parity steering input";
+      const sent = entry === "mcp"
+        ? mcpSend(target.runId, { message, ...(mode === undefined ? {} : { mode }) })
+        : cli("thread", "send", fresh.threadId, message, "--mode", mode);
+      NodeAssert.default.equal(sent.runId, target.runId);
+      NodeAssert.default.equal(sent.delivery, restart ? "restarted" : "steered");
+      await waitFor(() => status(target.runId) === "completed", "Native active delivery did not settle");
+      const trace = requests().slice(before);
+      if (restart) {
+        NodeAssert.default.ok(trace.some(({ method }) => method === "turn/interrupt"));
+        NodeAssert.default.ok(trace.some(({ prompt, threadId }) =>
+          prompt === message && threadId === native[0].threadId));
+      } else {
+        NodeAssert.default.ok(trace.some(({ method, input }) =>
+          method === "turn/steer" && input[0].text === message));
+        NodeAssert.default.ok(!trace.some(({ prompt }) => prompt === message));
+      }
+      if (queued) await waitFor(() => status(queued.runId) === "completed", "Queued CLI send did not run");
+    }
+    for (const mode of ["steer", "restart"]) {
+      const refused = NodeChildProcess.spawnSync(
+        executable, [...prefix, "thread", "send", fresh.threadId, "parity resumed", "--mode", mode],
+        { env, cwd, encoding: "utf8", timeout: 45_000, windowsHide: true },
+      );
+      NodeAssert.default.equal(refused.status, 1);
+      NodeAssert.default.match(refused.stderr, new RegExp(`No active provider turn available for ${mode}`));
+    }
+    console.log("Native CLI and MCP active delivery checks passed");
   }
   console.log(JSON.stringify(outcome, null, 2));
 } finally {

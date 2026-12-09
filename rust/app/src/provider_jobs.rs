@@ -807,11 +807,10 @@ fn prepare_submission(
         None if launch => None,
         None => return Err("Missing message".into()),
     };
-    if args["mode"]
-        .as_str()
-        .is_some_and(|s| !matches!(s, "auto" | "queue") && !(matches!(s, "steer" | "restart") && browser.is_some()))
+    if !args["mode"].is_null()
+        && !matches!(args["mode"].as_str(), Some("auto" | "queue" | "steer" | "restart"))
     {
-        return Err("This provider supports queue and idle auto send".into());
+        return Err("Send mode must be auto, queue, steer, or restart".into());
     }
     let settings = settings(dir)?;
 
@@ -926,9 +925,6 @@ fn prepare_submission(
     let mut active = false;
     if let Some(text) = prompt {
         active=db.query_row("SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE thread_id=?1 AND state IN ('queued','running'))",[&thread],|r|r.get(0))?;
-        if active && !matches!(args["mode"].as_str(), Some("queue" | "restart" | "steer")) {
-            return Err("Send with queue mode while a native provider turn is active".into());
-        }
         if provider == "claudeAgent" && attachments.iter().any(|attachment| attachment["type"] == "image") {
             provider_run::check_claude_image_budget(text, image_sizes(attachments))?;
         }
@@ -1067,28 +1063,34 @@ fn submit_tx(
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
         let source = browser.map_or("mcp", |b| b.source);
-        let restart = args["mode"] == "restart";
-        let delivery = if args["design"] != true &&
-            (restart || (args["mode"] == "steer" && !text.trim_start().starts_with('/')))
-        {
+        let send_mode = args["mode"].as_str().unwrap_or("auto");
+        let restart = send_mode == "restart";
+        let steer = send_mode == "steer" || (browser.is_none() && send_mode == "auto");
+        let target = if active && args["design"] != true && (restart || steer) {
             control::active_codex(tx, &tid)?.filter(|(_, current)| {
-                current == &selection || (restart && current["instanceId"] == selection["instanceId"])
+                browser.is_none() || current == &selection
+                    || (restart && current["instanceId"] == selection["instanceId"])
             })
         } else {
             None
         };
+        if browser.is_none() && matches!(send_mode, "steer" | "restart") && target.is_none() {
+            return Err(format!("No active provider turn available for {send_mode}").into());
+        }
+        let delivery = target.filter(|_| restart || !text.trim_start().starts_with('/'));
         if let Some(target) = browser.filter(|browser| browser.input["deliveryIntent"].is_null())
             .and_then(|browser| browser.input["dispatchMode"]["targetRunId"].as_str())
             && delivery.as_ref().is_none_or(|(rid, _)| rid != target)
         {
             return Err("The requested run is no longer available for active delivery".into());
         }
-        if let Some((target, _)) = delivery {
+        if let Some((target, current)) = delivery {
             projection::message(tx, &tid, &target, &mid, "user", source, text,
                 &claimed.metadata, context.as_ref(), None, &at)?;
             if restart {
+                let replacement = if browser.is_none() { &current } else { &selection };
                 tx.execute("INSERT INTO native_provider_restarts(run_id,message_id,prompt,selection)
-                            VALUES (?1,?2,?3,?4)",params![target, mid, prompt, selection.to_string()])?;
+                            VALUES (?1,?2,?3,?4)",params![target, mid, prompt, replacement.to_string()])?;
             } else {
                 control::enqueue_steer(tx, &tid, &target, &mid, &prompt, &at)?;
             }

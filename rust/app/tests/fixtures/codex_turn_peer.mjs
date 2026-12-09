@@ -56,10 +56,10 @@ const testPrompts = [
   "parity first", "parity resumed", "parity cancel", "parity replacement",
   "parity accept", "parity decline", "parity input yes", "parity input null",
   "parity steer target", "parity title", "parity title held", "parity input stop", "parity permission",
-  "parity legacy", "parity elicitation", "parity steer rejected", "parity steer followup",
+  "parity legacy", "parity elicitation form", "parity steer rejected", "parity steer followup",
   "parity input attachment", "parity patch", "parity legacy session", "parity legacy reused",
   "parity elicitation url", "parity steer queue before", "parity steer queue after",
-  "parity steer stop", "parity elicitation full access", "parity elicitation t3",
+  "parity steer stop", "parity elicitation invalid", "parity elicitation t3",
 ];
 let active;
 let preview;
@@ -146,7 +146,10 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
           message: "Allow access?",
           ...(url ? { mode: "url", url: "https://example.invalid/confirm", elicitationId: "fixture-url" } :
             { mode: "form", requestedSchema: {
-              type: "object", properties: { persist: { type: "string", enum: ["once", "always"] } }, required: ["persist"],
+              type: "object", properties: {
+                persist: { type: "string", enum: ["once", "always"] },
+                answer: { type: "string" },
+              }, required: [prompt === "parity elicitation invalid" ? "answer" : "persist"],
             } }),
         },
       });

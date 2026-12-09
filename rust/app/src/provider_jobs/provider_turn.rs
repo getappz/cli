@@ -95,10 +95,13 @@ pub(super) fn request(
         "rootNodeId":root(rid),"kind":item_type,"status":"waiting","countsForRun":false,
         "providerThreadId":native.thread,"providerTurnId":native.turn,"nativeItemRef":native_item,
         "runtimeRequestId":request,"checkpointScopeId":null,"startedAt":at,"completedAt":null});
-    let payload = json!({"id":request,"nodeId":node_id,"providerTurnId":native.turn,
+    let mut payload = json!({"id":request,"nodeId":node_id,"providerTurnId":native.turn,
         "kind":kind,"nativeRequestRef":native_request,"status":"pending",
         "responseCapability":{"type":"live","providerSessionId":native.thread},
         "createdAt":at,"resolvedAt":null});
+    if native.driver == "codex" && matches!(kind, "command" | "file-change") {
+        payload["responseCapability"]["supportsFeedback"] = true.into();
+    }
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
         [tid], |row| row.get(0),

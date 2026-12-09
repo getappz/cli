@@ -737,7 +737,7 @@ fn execute(
                             projection::update_assistant(&tx, tid, rid, mid, text, *streaming, &at)?;
                         } else if !text.is_empty() {
                             let mid = id();
-                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming)?;
+                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming, None)?;
                             if let Some(native) = &native {
                                 provider_turn::claim(&tx, native, &mid, &at)?;
                             }

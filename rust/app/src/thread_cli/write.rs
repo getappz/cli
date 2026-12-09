@@ -57,6 +57,7 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
             continue;
         }
         if !matches!(k, "base-dir" | "output-schema")
+            && !(action == "send" && k == "mode")
             && !(action == "start"
                 && matches!(
                     k,
@@ -157,7 +158,11 @@ fn run(action: &str, args: &[OsString]) -> Result<u8, String> {
             return Err(format!("'{target}' is not a thread id."));
         }
         input["threadId"] = target.trim().into();
-        input["mode"] = "queue".into();
+        let mode = flags.get("mode").copied().unwrap_or("queue");
+        if !matches!(mode, "auto" | "queue" | "steer" | "restart") {
+            return Err("Send mode must be auto, queue, steer, or restart".into());
+        }
+        input["mode"] = mode.into();
     }
     let lease = if wait {
         crate::mcp_client::LONG_LEASE

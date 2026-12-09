@@ -11,6 +11,7 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
         thread_id: String,
         request_id: String,
         decision: Option<String>,
+        feedback: Option<String>,
         answers: Option<serde_json::Map<String, Value>>,
         attachments_by_question_id: Option<std::collections::BTreeMap<String, Vec<Value>>>,
     }
@@ -62,6 +63,19 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
     let (rid, raw, item) = &snapshot;
     let mut request: Value = serde_json::from_str(raw)?;
     let decision = response.decision.as_deref();
+    if input.get("feedback").is_some()
+        && (request["responseCapability"]["supportsFeedback"] != true
+            || request["kind"] == "user_input"
+            || decision != Some("decline")
+            || response
+                .feedback
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty()))
+    {
+        return Err(
+            "Feedback requires a live approval that supports it and a decline decision.".into(),
+        );
+    }
     let mut claimed = ClaimedAttachments::default();
     let mut question_answer = None;
     let attachments = response.attachments_by_question_id;
@@ -175,6 +189,9 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
         }
         request["decision"] = decision.into();
     }
+    if let Some(feedback) = &response.feedback {
+        request["feedback"] = feedback.as_str().into();
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !authorized() {
         return Err("Missing orchestration permission".into());
@@ -192,6 +209,7 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
             params![request["nodeId"].as_str(), answer.to_string()],
         )?;
     }
+    let at = now();
     finish(
         &tx,
         &response.thread_id,
@@ -199,8 +217,25 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
         &mut request,
         "resolved",
         matches!(decision, Some("decline" | "cancel")),
-        &now(),
+        &at,
     )?;
+    if let Some(feedback) = response.feedback {
+        projection::message_state(
+            &tx,
+            &response.thread_id,
+            rid,
+            &format!("approval-feedback:{}", response.request_id),
+            "user",
+            "server",
+            &feedback,
+            &[],
+            None,
+            None,
+            &at,
+            false,
+            Some(&serde_json::from_str(item)?),
+        )?;
+    }
     let result = control::commit(tx, &response.thread_id, &key, input)?;
     claimed.keep();
     publish_projection(&response.thread_id);

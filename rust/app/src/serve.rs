@@ -31,6 +31,7 @@ mod workspace_files;
 mod development;
 mod diagnostics;
 pub(crate) mod editors;
+mod gc;
 pub(crate) mod git_vcs;
 mod keybindings;
 mod limit_sources;
@@ -1107,6 +1108,7 @@ async fn run(config: Config) -> Result<()> {
         () = crate::project_coordination::schedule::run(&dir), if local_pairing => {}
         () = scheduled_tasks::run(&dir), if local_pairing => {}
         () = limit_sources::poll(&dir, authority.as_ref()) => {}
+        () = gc::run(dir.clone()), if local_pairing => {}
     }
     Ok(())
 }

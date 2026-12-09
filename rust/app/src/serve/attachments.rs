@@ -202,20 +202,36 @@ pub(super) fn delete(authority: &auth::Authority, input: &Value) {
 }
 
 pub(super) async fn receive(authority: Arc<auth::Authority>, request: Request) -> Response {
-    let status = match receive_status(authority, request).await {
-        Ok(status) | Err(status) => status,
+    let (parts, mut body) = request.into_parts();
+    let status = match receive_status(authority, &parts, &mut body).await {
+        Ok(status) => status,
+        Err(status) => {
+            // Read what the client is still sending before answering: closing a socket
+            // with unread bytes resets it, and the client then never sees this status.
+            let mut drained = 0;
+            while drained <= MAX_FILE_BYTES {
+                match poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                    Some(Ok(frame)) => {
+                        drained += frame.data_ref().map_or(0, |bytes| bytes.len() as u64)
+                    }
+                    _ => break,
+                }
+            }
+            status
+        }
     };
     (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
 }
 
 async fn receive_status(
     authority: Arc<auth::Authority>,
-    request: Request,
+    request: &axum::http::request::Parts,
+    body: &mut axum::body::Body,
 ) -> std::result::Result<StatusCode, StatusCode> {
     use StatusCode as Status;
 
     let token = request
-        .uri()
+        .uri
         .path()
         .strip_prefix(UPLOAD_PREFIX)
         .filter(|token| token.len() <= 4096)
@@ -242,7 +258,7 @@ async fn receive_status(
     // A file upload carries its extension in the id; an image upload does not.
     let image = suffix.is_none();
     if request
-        .headers()
+        .headers
         .get(header::CONTENT_LENGTH)
         .is_some_and(|value| value.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(size))
     {
@@ -268,10 +284,9 @@ async fn receive_status(
     .map_err(|_| Status::INTERNAL_SERVER_ERROR)??;
 
     let mut file = tokio::fs::File::from_std(file);
-    let mut body = request.into_body();
     let mut digest = Sha256::new();
     let mut received = 0;
-    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await {
         if let Ok(bytes) = frame.map_err(|_| Status::BAD_REQUEST)?.into_data() {
             received += bytes.len() as u64;
             if received > size {

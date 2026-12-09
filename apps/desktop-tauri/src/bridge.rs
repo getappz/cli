@@ -11,10 +11,19 @@ fn store_path(state: &DesktopState) -> PathBuf {
 }
 
 fn read_store(state: &DesktopState) -> Value {
-    fs::read_to_string(store_path(state))
+    if let Ok(guard) = state.store_cache.lock() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+    let parsed = fs::read_to_string(store_path(state))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(|| json!({}));
+    if let Ok(mut guard) = state.store_cache.lock() {
+        *guard = Some(parsed.clone());
+    }
+    parsed
 }
 
 fn write_store(state: &DesktopState, value: &Value) -> Result<(), String> {
@@ -23,7 +32,11 @@ fn write_store(state: &DesktopState, value: &Value) -> Result<(), String> {
         store_path(state),
         serde_json::to_string_pretty(value).map_err(|e| e.to_string())?,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.store_cache.lock() {
+        *guard = Some(value.clone());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -80,10 +93,15 @@ pub fn get_local_environment_bearer_token(
             return Ok(token.clone());
         }
     }
+    if let Ok(guard) = state.bearer_cache.lock() {
+        if let Some(token) = guard.as_ref() {
+            return Ok(token.clone());
+        }
+    }
     let entry =
         Entry::new("t3code-desktop", "local-environment-bearer").map_err(|e| e.to_string())?;
-    match entry.get_password() {
-        Ok(token) => Ok(token),
+    let token = match entry.get_password() {
+        Ok(token) => token,
         Err(keyring::Error::NoEntry) => {
             let token = read_store(&state)
                 .get("localBearerToken")
@@ -91,13 +109,18 @@ pub fn get_local_environment_bearer_token(
                 .unwrap_or_default()
                 .to_owned();
             if token.is_empty() {
-                Err("no local bearer token".into())
-            } else {
-                Ok(token)
+                return Err("no local bearer token".into());
             }
+            token
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !token.is_empty() {
+        if let Ok(mut guard) = state.bearer_cache.lock() {
+            *guard = Some(token.clone());
+        }
     }
+    Ok(token)
 }
 
 #[tauri::command]
@@ -367,7 +390,32 @@ pub fn bridge_preview_noop() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::external_url;
+    use super::{external_url, read_store, write_store};
+    use crate::DesktopState;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    fn test_state(home: std::path::PathBuf) -> DesktopState {
+        DesktopState {
+            home,
+            sidecar: Mutex::new(None),
+            server: Mutex::new(None),
+            store_cache: Mutex::new(None),
+            bearer_cache: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn store_cache_serves_reads_without_rereading_disk() {
+        let dir = std::env::temp_dir().join(format!("t3-bridge-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = test_state(dir.clone());
+        write_store(&state, &json!({ "clientSettings": { "theme": "dark" } })).expect("write");
+        std::fs::remove_file(dir.join("tauri-client-settings.json")).expect("remove");
+        let cached = read_store(&state);
+        assert_eq!(cached["clientSettings"]["theme"], "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn external_url_accepts_browser_and_mail_links() {

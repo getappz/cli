@@ -166,3 +166,21 @@ NodeTest.test("the combined bridge scopes delivered files to its local Rust gate
     /local environment/,
   );
 });
+
+NodeTest.test("bearer token calls are cached and deduplicated across bridge methods", async () => {
+  const { bridge, calls } = install("Win32", {
+    window: { __T3_NATIVE_SERVER__: "http://127.0.0.1:3000/" },
+    fetch: async () => ({ ok: true, json: async () => ({ files: [] }) }),
+  });
+  const [t1, t2] = await Promise.all([
+    bridge.getLocalEnvironmentBearerToken(),
+    bridge.getLocalEnvironmentBearerToken(),
+  ]);
+  await bridge.getDeliveredFiles("http://127.0.0.1:3000", "thread-1");
+  NodeAssert.equal(t1, "fixture-token");
+  NodeAssert.equal(t2, "fixture-token");
+  NodeAssert.equal(
+    calls.filter(([command]) => command === "get_local_environment_bearer_token").length,
+    1,
+  );
+});

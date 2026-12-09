@@ -640,6 +640,40 @@ fn restart_cancels_runs_left_running_by_another_server(){
     assert_eq!(events,1,"subscribers learn the run ended");
 }
 
+#[test]
+fn quiet_codex_turn_recovers_its_answer_and_original_completion_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&project).unwrap();
+    compiler::copy_fixture("provider", &bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX)));
+    let path = project.to_str().unwrap();
+    command(home, &bin, &["project", "add", path]);
+    let _server = server(home, &bin);
+    let start: Value = serde_json::from_str(&command(home, &bin,
+        &["thread", "start", path, "fixture missing completion", "--json"])).unwrap();
+    let rid = start["runId"].as_str().unwrap();
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(95);
+    let completed_at = loop {
+        let (status, at): (String, Option<String>) = db.query_row(
+            "SELECT status,completed_at FROM orchestration_v2_projection_runs WHERE run_id=?1",
+            [rid], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        if status == "completed" { break at.unwrap(); }
+        assert!(Instant::now() < deadline, "turn remained {status}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    let seconds: i64 = fs::read_to_string(home.join("fixture-completed-at")).unwrap().parse().unwrap();
+    assert_eq!(chrono::DateTime::parse_from_rfc3339(&completed_at).unwrap().timestamp(), seconds);
+    let answers: Vec<String> = db.prepare("SELECT json_extract(payload_json,'$.text')
+        FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='assistant' AND streaming=0")
+        .unwrap().query_map([rid], |row| row.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(answers, ["Recovered answer"]);
+}
+
 /// The Node server projects each Codex item as it arrives, on a provider turn of the run's active
 /// attempt; without that turn the web client keeps showing "Starting Codex".
 #[test]

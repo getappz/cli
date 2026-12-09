@@ -116,6 +116,7 @@ pub(super) fn run(
         session_id: session,
         cursor: None,
         text: state.messages.last().cloned().unwrap_or_default(),
+        completed_at: None,
         context_tokens: None,
     })
 }

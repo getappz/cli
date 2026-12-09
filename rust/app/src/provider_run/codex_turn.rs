@@ -228,6 +228,9 @@ fn run_on(
     let mut messages = Vec::<(String, String, bool)>::new();
     let mut commands = std::collections::HashMap::<String, Value>::new();
     let end = Instant::now() + Duration::from_secs(3600);
+    let quiet_interval = Duration::from_secs(30);
+    let mut next_read = Instant::now() + quiet_interval;
+    let mut read_id = None;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
     loop {
@@ -245,12 +248,34 @@ fn run_on(
         } else if now >= end || (turn_id.is_none() && now >= startup) {
             return Err("Provider turn timed out".into());
         }
-        let frame = match server.receive() {
+        if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
+            let id = server.next_id();
+            server.send(json!({"id":id,"method":"thread/read","params":{"threadId":session,"includeTurns":true}}))?;
+            read_id = Some(id);
+            // Allow a slow history read to finish before retrying a lost request.
+            next_read = now + Duration::from_secs(120);
+        }
+        let mut frame = match server.receive() {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return Err(error),
         };
+        if read_id.is_some() && read_id == frame["id"].as_u64() && frame["method"].is_null() {
+            read_id = None;
+            next_read = now + quiet_interval;
+            let Some(snapshot) = frame.pointer_mut("/result/thread") else { continue };
+            if cancel_deadline.is_some() || snapshot["id"] != session {
+                continue;
+            }
+            let Some(turn) = snapshot["turns"].as_array_mut().and_then(|turns| {
+                turns.iter_mut().find(|turn| turn["id"].as_str() == turn_id.as_deref())
+            }) else { continue };
+            if !matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted")) {
+                continue;
+            }
+            frame = json!({"method":"turn/completed","params":{"threadId":session,"turn":turn.take()}});
+        }
         if frame["id"] == start_id && frame["method"].is_null() {
             let result = AppServer::result(frame)?;
             let id = result["turn"]["id"]
@@ -297,6 +322,9 @@ fn run_on(
         if event_turn != Some(id) {
             continue;
         }
+        if read_id.is_none() {
+            next_read = Instant::now() + quiet_interval;
+        }
         if method == "turn/completed" {
             if cancel_deadline.is_some() || params["turn"]["status"] == "interrupted" {
                 return Err("Provider turn canceled".into());
@@ -307,7 +335,19 @@ fn run_on(
                     .unwrap_or("Codex reported a failed turn")
                     .into());
             }
+            let turn = &params["turn"];
+            for item in turn["items"].as_array().into_iter().flatten() {
+                if item["type"] == "agentMessage"
+                    && let (Some(id), Some(text)) = (item["id"].as_str(), item["text"].as_str())
+                {
+                    assistant(&mut messages, id, text, false, &mut emit)?;
+                }
+            }
+            let completed_at = turn["completedAt"].as_i64()
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             return Ok(Completed {
+                completed_at,
                 session_id: session,
                 cursor: uuid::Uuid::parse_str(id).is_ok().then(|| id.to_owned()),
                 text: messages

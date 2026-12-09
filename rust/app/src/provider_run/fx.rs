@@ -113,6 +113,7 @@ pub(super) fn run(
         session_id: session_id.clone(),
         cursor: None,
         text: turn_state.state.messages.last().cloned().unwrap_or_default(),
+        completed_at: None,
         context_tokens: None,
     })
 }

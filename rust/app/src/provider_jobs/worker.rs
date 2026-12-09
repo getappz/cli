@@ -761,14 +761,15 @@ fn end(
     rebase: Option<&RebaseWait>,
 ) -> Result<()> {
     let at = now();
-    let current: Option<String> = tx
+    let run: Option<(String, Option<String>)> = tx
         .query_row(
-            "SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1",
+            "SELECT status,json_extract(payload_json,'$.startedAt') FROM orchestration_v2_projection_runs WHERE run_id=?1",
             [rid],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (status, error) = if current.as_deref() == Some("interrupted") {
+    let current = run.as_ref().map(|(status, _)| status.as_str());
+    let (status, error) = if current == Some("interrupted") {
         ("interrupted", None)
     } else {
         (status, error)
@@ -788,9 +789,17 @@ fn end(
     for (tid, mid, text) in open_messages {
         projection::update_assistant(tx, &tid, rid, &mid, &text, false, &at)?;
     }
+    let started_at = run.as_ref().and_then(|(_, start)| start.as_deref());
+    let completed_at = execution.filter(|_| status == "completed")
+        .and_then(|execution| execution.result.completed_at.as_deref())
+        .zip(started_at)
+        // Codex reports whole seconds, so a quick turn can round down before its start.
+        .filter(|(end, start)| end.get(..19) >= start.get(..19) && *end <= at.as_str())
+        .map(|(end, start)| end.max(start))
+        .unwrap_or(&at);
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
-    provider_turn::end(tx, rid, status, &at)?;
-    if current.as_deref() != Some("running") {
+    provider_turn::end(tx, rid, status, completed_at)?;
+    if current != Some("running") {
         return Ok(());
     }
     if status == "queued" && let Some(rebase) = rebase {
@@ -835,7 +844,7 @@ fn end(
     if let Some(capture) = capture.filter(|_| status == "completed") {
         checkpoint::record(tx, rid, capture, &at)?;
     }
-    projection::status(tx, rid, status, &at)?;
+    projection::status(tx, rid, status, completed_at)?;
     if let Some(error) = error {
         notice(tx, rid, error, &at)?;
     }

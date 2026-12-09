@@ -309,7 +309,7 @@ pub fn run() {
             }
             init_script.push_str(include_str!("bridge/init.js"));
             let window = WebviewWindowBuilder::new(app, "main", webview_url)
-                .title("T3 Code")
+                .title("Appz Studio")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(720.0, 480.0)
                 .center()

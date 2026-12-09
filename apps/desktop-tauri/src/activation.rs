@@ -255,7 +255,7 @@ where
         Ok(Err(_)) => Activation::failure(
             &id,
             "renderer-unavailable",
-            "The T3 Code window closed before it opened the project.",
+            "The Appz Studio window closed before it opened the project.",
         ),
         Err(_) => {
             activation

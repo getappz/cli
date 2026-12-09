@@ -84,7 +84,7 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
     }
     let url = Url::parse("t3-projects://localhost/").expect("project view URL");
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::CustomProtocol(url))
-        .title("Projects · T3 Code")
+        .title("Projects · Appz Studio")
         .inner_size(1100.0, 800.0)
         .min_inner_size(570.0, 420.0)
         .center()
@@ -323,7 +323,7 @@ fn open_preview(app: &AppHandle, url: Url) -> Result<()> {
     close_preview(app);
     let origin = url.clone();
     WebviewWindowBuilder::new(app, PREVIEW, WebviewUrl::External(url))
-        .title("Design Preview · T3 Code")
+        .title("Design Preview · Appz Studio")
         .inner_size(1024.0, 760.0)
         .incognito(true)
         .on_navigation(move |target| preview_navigation(&origin, target))

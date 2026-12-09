@@ -251,7 +251,7 @@ fn exchange_bearer(port: u16, credential: &str) -> Option<String> {
         url_encode(credential),
         url_encode("urn:t3:params:oauth:token-type:environment-bootstrap"),
         url_encode("urn:ietf:params:oauth:token-type:access_token"),
-        url_encode("T3 Code Desktop"),
+        url_encode("Appz Studio Desktop"),
     );
     let (status, payload) = http_request(
         port,
@@ -450,9 +450,9 @@ fn home_owned_message(runtime: &std::path::Path) -> String {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     match owner.as_ref().and_then(|o| Some((o["pid"].as_u64()?, o["port"].as_u64()?))) {
         Some((pid, port)) => format!(
-            "Another T3 Code server is using this T3 home (PID {pid}, port {port}). Stop that server, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
+            "Another Appz Studio server is using this T3 home (PID {pid}, port {port}). Stop that server, and reopen Appz Studio. You can also set a separate T3CODE_HOME and pair with the running server."
         ),
-        None => "Another T3 Code server is using this data directory. Stop that server, and reopen T3 Code. You can also set a separate T3CODE_HOME and pair with the running server.".into(),
+        None => "Another Appz Studio server is using this data directory. Stop that server, and reopen Appz Studio. You can also set a separate T3CODE_HOME and pair with the running server.".into(),
     }
 }
 
@@ -557,7 +557,7 @@ fn start_native(
                 "session",
                 "issue",
                 "--label",
-                "T3 Code Desktop",
+                "Appz Studio Desktop",
                 "--token-only",
             ])
             .stderr(Stdio::null())
@@ -683,7 +683,7 @@ fn start_rust(app: &AppHandle, home: &PathBuf, executable: PathBuf) -> Option<Se
                     "session",
                     "issue",
                     "--label",
-                    "T3 Code Desktop",
+                    "Appz Studio Desktop",
                     "--subject",
                     "tauri-desktop",
                     "--token-only",

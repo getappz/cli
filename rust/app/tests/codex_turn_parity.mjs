@@ -353,71 +353,112 @@ try {
   );
   try {
     await NodeEvents.once(control, "open", { signal: AbortSignal.timeout(5000) });
-    const dispatch = async (payload, tag = "orchestration.dispatchCommand", expected = "Success") => {
+    const dispatch = async (
+      payload,
+      tag = "orchestration.dispatchCommand",
+      expected = "Success",
+    ) => {
       const reply = NodeEvents.once(control, "message", { signal: AbortSignal.timeout(10_000) });
-      control.send(JSON.stringify({
-        _tag: "Request",
-        id: payload.commandId,
-        tag,
-        headers: [],
-        payload: { threadId: fresh.threadId, ...payload },
-      }));
+      control.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: payload.commandId,
+          tag,
+          headers: [],
+          payload: { threadId: fresh.threadId, ...payload },
+        }),
+      );
       const [event] = await reply;
       NodeAssert.default.equal(JSON.parse(event.data).exit._tag, expected, event.data);
     };
-    const pending = (run, kind) => db.prepare(
-      `SELECT q.runtime_request_id FROM orchestration_v2_projection_runtime_requests q
+    const pending = (run, kind) =>
+      db
+        .prepare(
+          `SELECT q.runtime_request_id FROM orchestration_v2_projection_runtime_requests q
         JOIN orchestration_v2_projection_nodes n USING(node_id)
         WHERE n.run_id=? AND q.status='pending' AND q.kind=?`,
-    ).get(run, kind)?.runtime_request_id;
+        )
+        .get(run, kind)?.runtime_request_id;
     const projectId = db.prepare("SELECT project_id FROM projection_projects").get().project_id;
     const automaticAcceptance = { action: "accept", content: { persist: "once" } };
     for (const [runtimeMode, scenario, decision, expected] of [
-      ["approval-required", "form", "acceptAlways",
-        { action: "accept", content: { persist: "always" }, _meta: { persist: "always" } }],
+      [
+        "approval-required",
+        "form",
+        "acceptAlways",
+        { action: "accept", content: { persist: "always" }, _meta: { persist: "always" } },
+      ],
       ["full-access", "form", null, automaticAcceptance],
       ["full-access", "invalid", null, { action: "cancel" }],
       ["full-access", "url", null, { action: "cancel" }],
       // Node has no registered T3-owned request with this prompt. Rust reserves the name.
-      ["full-access", "t3", build ? "decline" : null, build ? { action: "decline" } : automaticAcceptance],
+      [
+        "full-access",
+        "t3",
+        build ? "decline" : null,
+        build ? { action: "decline" } : automaticAcceptance,
+      ],
     ]) {
       const threadId = `fixture-mcp-${runtimeMode}-${scenario}`;
-      await dispatch({
-        commandId: threadId,
-        threadId,
-        projectId,
-        title: "MCP elicitation",
-        modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
-        runtimeMode,
-        interactionMode: "default",
-        workspaceStrategy: { type: "root" },
-        initialMessage: { text: `parity elicitation ${scenario}`, attachments: [] },
-      }, "orchestration.launchThread");
-      const { run_id: runId } = await waitFor(() => db.prepare(
-        "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?",
-      ).get(threadId), `${threadId} did not create a run`);
+      await dispatch(
+        {
+          commandId: threadId,
+          threadId,
+          projectId,
+          title: "MCP elicitation",
+          modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+          runtimeMode,
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: { text: `parity elicitation ${scenario}`, attachments: [] },
+        },
+        "orchestration.launchThread",
+      );
+      const { run_id: runId } = await waitFor(
+        () =>
+          db
+            .prepare("SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?")
+            .get(threadId),
+        `${threadId} did not create a run`,
+      );
       if (decision !== null) {
         const reply = {
           type: "runtime-request.respond",
           threadId,
           commandId: `${threadId}-reply`,
-          requestId: await waitFor(() => pending(runId, "mcp-elicitation"), `${threadId} did not ask for approval`),
+          requestId: await waitFor(
+            () => pending(runId, "mcp-elicitation"),
+            `${threadId} did not ask for approval`,
+          ),
           decision,
         };
         if (build && decision === "decline") {
-          await dispatch({ ...reply, commandId: `${threadId}-feedback`, feedback: "Try again." },
-            "orchestration.dispatchCommand", "Failure");
+          await dispatch(
+            { ...reply, commandId: `${threadId}-feedback`, feedback: "Try again." },
+            "orchestration.dispatchCommand",
+            "Failure",
+          );
           NodeAssert.default.equal(pending(runId, "mcp-elicitation"), reply.requestId);
         }
         await dispatch(reply);
       }
       await waitFor(() => status(runId) === "completed", `${threadId} did not settle`);
-      NodeAssert.default.deepEqual(requests().filter((call) => call.method === "request-reply").at(-1),
-        { method: "request-reply", ...expected });
-      NodeAssert.default.equal(db.prepare(
-        `SELECT count(*) AS requests FROM orchestration_v2_projection_runtime_requests
+      NodeAssert.default.deepEqual(
+        requests()
+          .filter((call) => call.method === "request-reply")
+          .at(-1),
+        { method: "request-reply", ...expected },
+      );
+      NodeAssert.default.equal(
+        db
+          .prepare(
+            `SELECT count(*) AS requests FROM orchestration_v2_projection_runtime_requests
          JOIN orchestration_v2_projection_nodes USING(node_id) WHERE run_id=?`,
-      ).get(runId).requests, decision === null ? 0 : 1, threadId);
+          )
+          .get(runId).requests,
+        decision === null ? 0 : 1,
+        threadId,
+      );
     }
     console.log("MCP elicitation policy checks passed");
 
@@ -426,7 +467,10 @@ try {
       await dispatch({
         type: "runtime-request.respond",
         commandId: `fixture-${decision}`,
-        requestId: await waitFor(() => pending(approval.runId, "file-change"), "Approval was not projected"),
+        requestId: await waitFor(
+          () => pending(approval.runId, "file-change"),
+          "Approval was not projected",
+        ),
         decision,
       });
       await waitFor(() => status(approval.runId) === "completed", "Approval reply did not settle");
@@ -435,9 +479,14 @@ try {
     if (build) {
       const approval = cli("thread", "send", fresh.threadId, "parity decline");
       const requestId = await waitFor(() => pending(approval.runId, "file-change"));
-      const readRequest = () => JSON.parse(db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
-      ).get(requestId).payload_json);
+      const readRequest = () =>
+        JSON.parse(
+          db
+            .prepare(
+              "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
+            )
+            .get(requestId).payload_json,
+        );
       const decline = {
         type: "runtime-request.respond",
         commandId: "fixture-approval-feedback",
@@ -452,8 +501,11 @@ try {
         ["blank", { feedback: "  " }],
         ["null", { feedback: null }],
       ]) {
-        await dispatch({ ...decline, ...overrides, commandId: `fixture-feedback-${label}` },
-          "orchestration.dispatchCommand", "Failure");
+        await dispatch(
+          { ...decline, ...overrides, commandId: `fixture-feedback-${label}` },
+          "orchestration.dispatchCommand",
+          "Failure",
+        );
         NodeAssert.default.equal(readRequest().status, "pending");
       }
       await dispatch(decline);
@@ -464,67 +516,110 @@ try {
       NodeAssert.default.equal(request.status, "resolved");
       NodeAssert.default.equal(request.feedback, decline.feedback);
       const messageId = `approval-feedback:${requestId}`;
-      const message = JSON.parse(db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?",
-      ).get(messageId).payload_json);
+      const message = JSON.parse(
+        db
+          .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?",
+          )
+          .get(messageId).payload_json,
+      );
       NodeAssert.default.equal(message.nodeId, request.nodeId);
       NodeAssert.default.equal(message.role, "user");
       NodeAssert.default.equal(message.text, decline.feedback);
-      const item = JSON.parse(db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?",
-      ).get(`item:${messageId}`).payload_json);
+      const item = JSON.parse(
+        db
+          .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?",
+          )
+          .get(`item:${messageId}`).payload_json,
+      );
       NodeAssert.default.equal(item.inputIntent, "steer");
       NodeAssert.default.equal(item.providerTurnId, request.providerTurnId);
       NodeAssert.default.equal(item.text, decline.feedback);
-      NodeAssert.default.deepEqual(requests().filter((call) => call.method === "request-reply").slice(replyCount),
-        [{ method: "request-reply", decision: "decline" }]);
-      NodeAssert.default.ok(!requests().some((call) => JSON.stringify(call).includes(decline.feedback)));
+      NodeAssert.default.deepEqual(
+        requests()
+          .filter((call) => call.method === "request-reply")
+          .slice(replyCount),
+        [{ method: "request-reply", decision: "decline" }],
+      );
+      NodeAssert.default.ok(
+        !requests().some((call) => JSON.stringify(call).includes(decline.feedback)),
+      );
       console.log("Composer approval feedback checks passed");
     }
     const permission = cli("thread", "send", fresh.threadId, "parity permission");
     await dispatch({
       type: "runtime-request.respond",
       commandId: "fixture-permission",
-      requestId: await waitFor(() => pending(permission.runId, "command"), "Permission request was not projected"),
+      requestId: await waitFor(
+        () => pending(permission.runId, "command"),
+        "Permission request was not projected",
+      ),
       decision: "decline",
     });
-    await waitFor(() => status(permission.runId) === "completed", "Permission reply did not settle");
+    await waitFor(
+      () => status(permission.runId) === "completed",
+      "Permission reply did not settle",
+    );
     NodeAssert.default.deepEqual(
       requests().find((call) => call.permissions !== undefined)?.permissions,
       {},
     );
     for (const answer of ["yes", null]) {
       const question = cli("thread", "send", fresh.threadId, `parity input ${answer}`);
-      const requestId = await waitFor(() => pending(question.runId, "user_input"), "Question was not projected");
-      const request = db.prepare(
-        "SELECT node_id FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
-      ).get(requestId);
-      const item = JSON.parse(db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE node_id=?",
-      ).get(request.node_id).payload_json);
-      await dispatch(answer === null ? {
-        type: "runtime-request.respond",
-        ...(build ? { decision: "cancel" } : { decision: "cancel", answers: {} }),
-        commandId: "fixture-input-dismiss",
-        requestId,
-      } : {
-        type: "runtime-request.respond",
-        commandId: "fixture-input-answer",
-        requestId,
-        answers: { [item.questions[0].id]: [answer] },
-      });
-      await waitFor(() => status(question.runId) === "completed", `Question answer ${answer} did not settle`);
-      NodeAssert.default.ok(requests().some((call) => JSON.stringify(call.answers) ===
-        JSON.stringify(answer === null ? {} : { choice: { answers: [answer] } })));
+      const requestId = await waitFor(
+        () => pending(question.runId, "user_input"),
+        "Question was not projected",
+      );
+      const request = db
+        .prepare(
+          "SELECT node_id FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
+        )
+        .get(requestId);
+      const item = JSON.parse(
+        db
+          .prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE node_id=?",
+          )
+          .get(request.node_id).payload_json,
+      );
+      await dispatch(
+        answer === null
+          ? {
+              type: "runtime-request.respond",
+              ...(build ? { decision: "cancel" } : { decision: "cancel", answers: {} }),
+              commandId: "fixture-input-dismiss",
+              requestId,
+            }
+          : {
+              type: "runtime-request.respond",
+              commandId: "fixture-input-answer",
+              requestId,
+              answers: { [item.questions[0].id]: [answer] },
+            },
+      );
+      await waitFor(
+        () => status(question.runId) === "completed",
+        `Question answer ${answer} did not settle`,
+      );
+      NodeAssert.default.ok(
+        requests().some(
+          (call) =>
+            JSON.stringify(call.answers) ===
+            JSON.stringify(answer === null ? {} : { choice: { answers: [answer] } }),
+        ),
+      );
     }
     const attachmentRun = cli("thread", "send", fresh.threadId, "parity input attachment");
     const attachmentRequest = await waitFor(() => pending(attachmentRun.runId, "user_input"));
-    const { questionId } = db.prepare(
-      `SELECT json_extract(i.payload_json, '$.questions[0].id') AS questionId
+    const { questionId } = db
+      .prepare(
+        `SELECT json_extract(i.payload_json, '$.questions[0].id') AS questionId
        FROM orchestration_v2_projection_turn_items i
        JOIN orchestration_v2_projection_runtime_requests q USING(node_id)
        WHERE q.runtime_request_id=?`,
-    ).get(attachmentRequest);
+      )
+      .get(attachmentRequest);
     const attachmentId = "pending-12345678-1234-4abc-8123-123456789abc-txt";
     const attachmentDir = NodePath.join(home, "userdata", "attachments");
     NodeFS.mkdirSync(attachmentDir, { recursive: true });
@@ -533,37 +628,63 @@ try {
       type: "runtime-request.respond",
       commandId: "fixture-input-attachment",
       requestId: attachmentRequest,
-      attachmentsByQuestionId: { [questionId]: [
-        { type: "file", id: attachmentId, name: "fixture.txt", mimeType: "text/plain", sizeBytes: 7 },
-      ] },
+      attachmentsByQuestionId: {
+        [questionId]: [
+          {
+            type: "file",
+            id: attachmentId,
+            name: "fixture.txt",
+            mimeType: "text/plain",
+            sizeBytes: 7,
+          },
+        ],
+      },
     });
     await waitFor(() => status(attachmentRun.runId) === "completed");
-    const answered = JSON.parse(db.prepare(
-      `SELECT i.payload_json FROM orchestration_v2_projection_turn_items i
+    const answered = JSON.parse(
+      db
+        .prepare(
+          `SELECT i.payload_json FROM orchestration_v2_projection_turn_items i
        JOIN orchestration_v2_projection_runtime_requests q USING(node_id) WHERE q.runtime_request_id=?`,
-    ).get(attachmentRequest).payload_json).questionAnswer;
+        )
+        .get(attachmentRequest).payload_json,
+    ).questionAnswer;
     const storedAttachment = answered.attachmentsByQuestionId[questionId][0];
     NodeAssert.default.notEqual(storedAttachment.id, attachmentId);
     const reference = NodePath.join(attachmentDir, `${storedAttachment.id}.txt`);
     NodeAssert.default.equal(NodeFS.readFileSync(reference, "utf8"), "fixture");
-    NodeAssert.default.match(requests().filter((call) => call.method === "request-reply").at(-1)
-      .answers.choice.answers[0], /^Attached file "fixture\.txt": /);
+    NodeAssert.default.match(
+      requests()
+        .filter((call) => call.method === "request-reply")
+        .at(-1).answers.choice.answers[0],
+      /^Attached file "fixture\.txt": /,
+    );
     for (const [scenario, kind, decision, expected] of [
-      ["legacy", "command", "decline", { decision: { denied: { rejection: "User declined the request." } } }],
+      [
+        "legacy",
+        "command",
+        "decline",
+        { decision: { denied: { rejection: "User declined the request." } } },
+      ],
       ["patch", "file-change", "accept", { decision: "approved" }],
       ["legacy session", "command", "acceptForSession", { decision: "approved_for_session" }],
       ["legacy reused", "command", null, { decision: "approved_for_session" }],
     ]) {
       const run = cli("thread", "send", fresh.threadId, `parity ${scenario}`);
       if (decision !== null) {
-        const requestId = await waitFor(() => pending(run.runId, kind), `${scenario} request was not projected`);
+        const requestId = await waitFor(
+          () => pending(run.runId, kind),
+          `${scenario} request was not projected`,
+        );
         if (scenario === "patch") {
-          const { prompt } = db.prepare(
-            `SELECT json_extract(i.payload_json,'$.prompt') AS prompt
+          const { prompt } = db
+            .prepare(
+              `SELECT json_extract(i.payload_json,'$.prompt') AS prompt
              FROM orchestration_v2_projection_turn_items i
              JOIN orchestration_v2_projection_runtime_requests q USING(node_id)
              WHERE q.runtime_request_id=?`,
-          ).get(requestId);
+            )
+            .get(requestId);
           NodeAssert.default.equal(prompt, "delete fixture.txt");
         }
         await dispatch({
@@ -574,23 +695,32 @@ try {
         });
       }
       await waitFor(() => status(run.runId) === "completed");
-      NodeAssert.default.deepEqual(requests().filter((call) => call.method === "request-reply").at(-1),
-        { method: "request-reply", ...expected });
+      NodeAssert.default.deepEqual(
+        requests()
+          .filter((call) => call.method === "request-reply")
+          .at(-1),
+        { method: "request-reply", ...expected },
+      );
     }
     const rejected = cli("thread", "send", fresh.threadId, "parity steer rejected");
-    await waitFor(() => db.prepare(
-      "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-    ).get(rejected.runId));
-    const queue = async (position) => dispatch({
-      type: "message.dispatch",
-      commandId: `fixture-steer-${position}`,
-      messageId: `fixture-steer-${position}-message`,
-      createdBy: "user",
-      creationSource: "web",
-      text: `parity steer queue ${position}`,
-      attachments: [],
-      dispatchMode: { type: "queue_after_active" },
-    });
+    await waitFor(() =>
+      db
+        .prepare(
+          "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+        )
+        .get(rejected.runId),
+    );
+    const queue = async (position) =>
+      dispatch({
+        type: "message.dispatch",
+        commandId: `fixture-steer-${position}`,
+        messageId: `fixture-steer-${position}-message`,
+        createdBy: "user",
+        creationSource: "web",
+        text: `parity steer queue ${position}`,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+      });
     await queue("before");
     await dispatch({
       type: "message.dispatch",
@@ -604,19 +734,37 @@ try {
     });
     await queue("after");
     NodeFS.writeFileSync(steerGate, "");
-    await waitFor(() => requests().some(({ prompt }) => prompt === "parity steer followup"),
-      "Rejected steering was not run as a follow-up");
-    await waitFor(() => db.prepare(
-      "SELECT status FROM orchestration_v2_projection_runs WHERE json_extract(payload_json,'$.userMessageId')=?",
-    ).get("fixture-steer-followup")?.status === "completed");
+    await waitFor(
+      () => requests().some(({ prompt }) => prompt === "parity steer followup"),
+      "Rejected steering was not run as a follow-up",
+    );
+    await waitFor(
+      () =>
+        db
+          .prepare(
+            "SELECT status FROM orchestration_v2_projection_runs WHERE json_extract(payload_json,'$.userMessageId')=?",
+          )
+          .get("fixture-steer-followup")?.status === "completed",
+    );
     await waitFor(() => requests().some(({ prompt }) => prompt === "parity steer queue after"));
-    NodeAssert.default.deepEqual(requests().map(({ prompt }) => prompt)
-      .filter((text) => text === "parity steer followup" || text?.startsWith("parity steer queue ")),
-      ["parity steer queue before", "parity steer followup", "parity steer queue after"]);
+    NodeAssert.default.deepEqual(
+      requests()
+        .map(({ prompt }) => prompt)
+        .filter(
+          (text) => text === "parity steer followup" || text?.startsWith("parity steer queue "),
+        ),
+      ["parity steer queue before", "parity steer followup", "parity steer queue after"],
+    );
     const steered = cli("thread", "send", fresh.threadId, "parity steer target");
-    await waitFor(() => db.prepare(
-      "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-    ).get(steered.runId), "Steer target was not projected");
+    await waitFor(
+      () =>
+        db
+          .prepare(
+            "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+          )
+          .get(steered.runId),
+      "Steer target was not projected",
+    );
     await dispatch({
       type: "message.dispatch",
       commandId: "fixture-steer",
@@ -628,25 +776,37 @@ try {
       dispatchMode: { type: "steer_active", targetRunId: steered.runId },
     });
     await waitFor(
-      () => requests().find(({ method, input }) => method === "turn/steer" && input[0].text === "parity steering input"),
+      () =>
+        requests().find(
+          ({ method, input }) =>
+            method === "turn/steer" && input[0].text === "parity steering input",
+        ),
       "Steering did not reach the in-flight Codex turn",
     );
     await waitFor(() => status(steered.runId) === "completed", "Steered run did not settle");
-    NodeAssert.default.equal(db.prepare(
-      "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
-    ).get("fixture-steer-message").run_id, steered.runId);
+    NodeAssert.default.equal(
+      db
+        .prepare("SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?")
+        .get("fixture-steer-message").run_id,
+      steered.runId,
+    );
     for (const mode of ["steer_active", "restart_active"]) {
       const messageId = `fixture-late-${mode}`;
-      const send = (targetRunId, suffix = "", expected = "Success") => dispatch({
-        type: "message.dispatch",
-        commandId: `${messageId}${suffix}`,
-        messageId: `${messageId}${suffix}`,
-        createdBy: "user",
-        creationSource: "web",
-        text: "parity resumed",
-        attachments: [],
-        dispatchMode: { type: mode, targetRunId },
-      }, "orchestration.dispatchCommand", expected);
+      const send = (targetRunId, suffix = "", expected = "Success") =>
+        dispatch(
+          {
+            type: "message.dispatch",
+            commandId: `${messageId}${suffix}`,
+            messageId: `${messageId}${suffix}`,
+            createdBy: "user",
+            creationSource: "web",
+            text: "parity resumed",
+            attachments: [],
+            dispatchMode: { type: mode, targetRunId },
+          },
+          "orchestration.dispatchCommand",
+          expected,
+        );
       const runForMessage = db.prepare(
         "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
       );
@@ -656,15 +816,26 @@ try {
       await send(steered.runId);
       const { run_id: followupId } = runForMessage.get(messageId);
       NodeAssert.default.notEqual(followupId, steered.runId);
-      await waitFor(() => status(followupId) === "completed", "Late active delivery did not settle");
+      await waitFor(
+        () => status(followupId) === "completed",
+        "Late active delivery did not settle",
+      );
       const trace = requests().slice(before);
-      NodeAssert.default.ok(trace.some(({ method, prompt }) => method === "turn/start" && prompt === "parity resumed"));
-      NodeAssert.default.ok(!trace.some(({ method }) => method === "turn/steer" || method === "turn/interrupt"));
+      NodeAssert.default.ok(
+        trace.some(({ method, prompt }) => method === "turn/start" && prompt === "parity resumed"),
+      );
+      NodeAssert.default.ok(
+        !trace.some(({ method }) => method === "turn/steer" || method === "turn/interrupt"),
+      );
     }
     const unread = cli("thread", "send", fresh.threadId, "parity steer stop");
-    await waitFor(() => db.prepare(
-      "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-    ).get(unread.runId));
+    await waitFor(() =>
+      db
+        .prepare(
+          "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+        )
+        .get(unread.runId),
+    );
     await dispatch({
       type: "message.dispatch",
       commandId: "fixture-steer-unread",
@@ -675,23 +846,35 @@ try {
       attachments: [],
       dispatchMode: { type: "steer_active", targetRunId: unread.runId },
     });
-    await waitFor(() => requests().some(({ method, input }) =>
-      method === "turn/steer" && input[0].text === "parity steer unread"));
+    await waitFor(() =>
+      requests().some(
+        ({ method, input }) => method === "turn/steer" && input[0].text === "parity steer unread",
+      ),
+    );
     await dispatch({
       type: "run.interrupt",
       commandId: "fixture-steer-stop",
       runId: unread.runId,
     });
-    await waitFor(() => db.prepare(
-      `SELECT status FROM orchestration_v2_projection_turn_items
+    await waitFor(
+      () =>
+        db
+          .prepare(
+            `SELECT status FROM orchestration_v2_projection_turn_items
        WHERE thread_id=? AND json_extract(payload_json,'$.messageId')=?`,
-    ).get(fresh.threadId, "fixture-steer-unread-message")?.status === "cancelled",
-    "Stop did not cancel the unread steering item");
-    NodeAssert.default.ok(db.prepare(
-      `SELECT 1 FROM orchestration_v2_projection_turn_items
+          )
+          .get(fresh.threadId, "fixture-steer-unread-message")?.status === "cancelled",
+      "Stop did not cancel the unread steering item",
+    );
+    NodeAssert.default.ok(
+      db
+        .prepare(
+          `SELECT 1 FROM orchestration_v2_projection_turn_items
        WHERE run_id=? AND type='system_notice'
        AND json_extract(payload_json,'$.message') LIKE '%before Stop%'`,
-    ).get(unread.runId));
+        )
+        .get(unread.runId),
+    );
     NodeAssert.default.ok(!requests().some(({ prompt }) => prompt === "parity steer unread"));
     await dispatch({
       type: "message.dispatch",
@@ -703,16 +886,25 @@ try {
       attachments: [],
       dispatchMode: { type: "restart_active", targetRunId: unread.runId },
     });
-    const resumedAfterStop = db.prepare(
-      "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
-    ).get("fixture-restart-stopped-turn").run_id;
+    const resumedAfterStop = db
+      .prepare("SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?")
+      .get("fixture-restart-stopped-turn").run_id;
     NodeAssert.default.notEqual(resumedAfterStop, unread.runId);
-    await waitFor(() => status(resumedAfterStop) === "completed", "Restart after Stop did not settle");
+    await waitFor(
+      () => status(resumedAfterStop) === "completed",
+      "Restart after Stop did not settle",
+    );
     const stopped = cli("thread", "send", fresh.threadId, "parity cancel");
     await waitFor(() => requests().filter(({ prompt }) => prompt === "parity cancel").length === 2);
-    await waitFor(() => db.prepare(
-      "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
-    ).get(stopped.runId), "Active attempt was not projected");
+    await waitFor(
+      () =>
+        db
+          .prepare(
+            "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
+          )
+          .get(stopped.runId),
+      "Active attempt was not projected",
+    );
     await dispatch({
       type: "message.dispatch",
       commandId: "fixture-restart",
@@ -729,16 +921,30 @@ try {
       "Restart did not interrupt the active turn",
     );
     await waitFor(
-      () => requests().find(({ prompt }) => prompt === "parity replacement")?.threadId === interrupt.threadId,
+      () =>
+        requests().find(({ prompt }) => prompt === "parity replacement")?.threadId ===
+        interrupt.threadId,
       "Restart did not send the replacement in the existing Codex session",
     );
-    await waitFor(() => status(stopped.runId) === "completed", "Replacement did not complete the original run");
-    NodeAssert.default.equal(db.prepare(
-      "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
-    ).get("fixture-restart-message").run_id, stopped.runId);
-    NodeAssert.default.deepEqual(db.prepare(
-      "SELECT status FROM orchestration_v2_projection_run_attempts WHERE run_id=? ORDER BY attempt_ordinal",
-    ).all(stopped.runId).map(({ status }) => status), ["superseded", "completed"]);
+    await waitFor(
+      () => status(stopped.runId) === "completed",
+      "Replacement did not complete the original run",
+    );
+    NodeAssert.default.equal(
+      db
+        .prepare("SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?")
+        .get("fixture-restart-message").run_id,
+      stopped.runId,
+    );
+    NodeAssert.default.deepEqual(
+      db
+        .prepare(
+          "SELECT status FROM orchestration_v2_projection_run_attempts WHERE run_id=? ORDER BY attempt_ordinal",
+        )
+        .all(stopped.runId)
+        .map(({ status }) => status),
+      ["superseded", "completed"],
+    );
     const waiting = cli("thread", "send", fresh.threadId, "parity input stop");
     const waitingRequest = await waitFor(
       () => pending(waiting.runId, "user_input"),
@@ -749,23 +955,32 @@ try {
       commandId: "fixture-interrupt-pending-input",
       runId: waiting.runId,
     });
-    await waitFor(() => db.prepare(
-      "SELECT status FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
-    ).get(waitingRequest).status === "cancelled", "Stopping did not cancel the outstanding input");
+    await waitFor(
+      () =>
+        db
+          .prepare(
+            "SELECT status FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=?",
+          )
+          .get(waitingRequest).status === "cancelled",
+      "Stopping did not cancel the outstanding input",
+    );
     const titleThread = "fixture-auto-title";
 
-    await dispatch({
-      commandId: "fixture-title-launch",
-      threadId: titleThread,
-      projectId,
-      title: "Title seed",
-      generateTitle: true,
-      modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
-      runtimeMode: "approval-required",
-      interactionMode: "default",
-      workspaceStrategy: { type: "root" },
-      initialMessage: { text: "parity title held", attachments: [] },
-    }, "orchestration.launchThread");
+    await dispatch(
+      {
+        commandId: "fixture-title-launch",
+        threadId: titleThread,
+        projectId,
+        title: "Title seed",
+        generateTitle: true,
+        modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: { text: "parity title held", attachments: [] },
+      },
+      "orchestration.launchThread",
+    );
     const titleState = db.prepare(
       `SELECT t.title, r.run_id, r.status, json_extract(t.payload_json, '$.titleRegeneration') AS pending,
         json_extract(t.payload_json, '$.lastTitleRegeneration') AS outcome
@@ -806,26 +1021,33 @@ try {
       settings.textGenerationModelSelection = { instanceId, model };
       NodeFS.writeFileSync(settingsPath, JSON.stringify(settings));
       const threadId = `fixture-${instanceId}-title-thread`;
-      await dispatch({
-        commandId: `fixture-${instanceId}-title`,
-        threadId,
-        projectId,
-        title: "Title seed",
-        generateTitle: true,
-        modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        workspaceStrategy: { type: "root" },
-        initialMessage: { text: "parity title", attachments: [] },
-      }, "orchestration.launchThread");
+      await dispatch(
+        {
+          commandId: `fixture-${instanceId}-title`,
+          threadId,
+          projectId,
+          title: "Title seed",
+          generateTitle: true,
+          modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: { text: "parity title", attachments: [] },
+        },
+        "orchestration.launchThread",
+      );
       const title = await waitFor(() => {
         observation = titleState.get(threadId);
         return observation?.outcome && observation;
       }, `${instanceId} title generation did not settle`);
-      NodeAssert.default.equal(title.title, expected, JSON.stringify({
-        outcome: JSON.parse(title.outcome),
-        errors: requests().filter((request) => request.method === "fixture-acp-error"),
-      }));
+      NodeAssert.default.equal(
+        title.title,
+        expected,
+        JSON.stringify({
+          outcome: JSON.parse(title.outcome),
+          errors: requests().filter((request) => request.method === "fixture-acp-error"),
+        }),
+      );
     }
   } finally {
     control.close();
@@ -836,16 +1058,21 @@ try {
       WHERE a.run_id=? AND t.status='running'`);
     const mcpSend = (runId, args) => {
       const output = NodeChildProcess.execFileSync(
-        executable, ["__agent-mcp", NodePath.join(home, "userdata"), runId], {
+        executable,
+        ["__agent-mcp", NodePath.join(home, "userdata"), runId],
+        {
           env,
           cwd,
           encoding: "utf8",
           timeout: 45_000,
           windowsHide: true,
-          input: JSON.stringify({
-            jsonrpc: "2.0", id: 1, method: "tools/call",
-            params: { name: "t3_thread_send", arguments: { threadId: fresh.threadId, ...args } },
-          }) + "\n",
+          input:
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "t3_thread_send", arguments: { threadId: fresh.threadId, ...args } },
+            }) + "\n",
         },
       );
       const { result } = JSON.parse(output);
@@ -853,14 +1080,18 @@ try {
       return result.structuredContent;
     };
     for (const [entry, mode] of [
-      ["mcp", undefined], ["mcp", "auto"], ["mcp", "steer"], ["mcp", "restart"],
-      ["cli", "auto"], ["cli", "steer"], ["cli", "restart"],
+      ["mcp", undefined],
+      ["mcp", "auto"],
+      ["mcp", "steer"],
+      ["mcp", "restart"],
+      ["cli", "auto"],
+      ["cli", "steer"],
+      ["cli", "restart"],
     ]) {
       const target = cli("thread", "send", fresh.threadId, "parity steer target");
       await waitFor(() => liveTurn.get(target.runId), "Native control target did not start");
-      const queued = mode === undefined
-        ? cli("thread", "send", fresh.threadId, "parity resumed")
-        : null;
+      const queued =
+        mode === undefined ? cli("thread", "send", fresh.threadId, "parity resumed") : null;
       if (queued) {
         NodeAssert.default.equal(queued.delivery, "queued");
         NodeAssert.default.notEqual(queued.runId, target.runId);
@@ -868,31 +1099,44 @@ try {
       const before = requests().length;
       const restart = mode === "restart";
       const message = restart ? "parity replacement" : "parity steering input";
-      const sent = entry === "mcp"
-        ? mcpSend(target.runId, { message, ...(mode === undefined ? {} : { mode }) })
-        : cli("thread", "send", fresh.threadId, message, "--mode", mode);
+      const sent =
+        entry === "mcp"
+          ? mcpSend(target.runId, { message, ...(mode === undefined ? {} : { mode }) })
+          : cli("thread", "send", fresh.threadId, message, "--mode", mode);
       NodeAssert.default.equal(sent.runId, target.runId);
       NodeAssert.default.equal(sent.delivery, restart ? "restarted" : "steered");
-      await waitFor(() => status(target.runId) === "completed", "Native active delivery did not settle");
+      await waitFor(
+        () => status(target.runId) === "completed",
+        "Native active delivery did not settle",
+      );
       const trace = requests().slice(before);
       if (restart) {
         NodeAssert.default.ok(trace.some(({ method }) => method === "turn/interrupt"));
-        NodeAssert.default.ok(trace.some(({ prompt, threadId }) =>
-          prompt === message && threadId === native[0].threadId));
+        NodeAssert.default.ok(
+          trace.some(
+            ({ prompt, threadId }) => prompt === message && threadId === native[0].threadId,
+          ),
+        );
       } else {
-        NodeAssert.default.ok(trace.some(({ method, input }) =>
-          method === "turn/steer" && input[0].text === message));
+        NodeAssert.default.ok(
+          trace.some(({ method, input }) => method === "turn/steer" && input[0].text === message),
+        );
         NodeAssert.default.ok(!trace.some(({ prompt }) => prompt === message));
       }
-      if (queued) await waitFor(() => status(queued.runId) === "completed", "Queued CLI send did not run");
+      if (queued)
+        await waitFor(() => status(queued.runId) === "completed", "Queued CLI send did not run");
     }
     for (const mode of ["steer", "restart"]) {
       const refused = NodeChildProcess.spawnSync(
-        executable, [...prefix, "thread", "send", fresh.threadId, "parity resumed", "--mode", mode],
+        executable,
+        [...prefix, "thread", "send", fresh.threadId, "parity resumed", "--mode", mode],
         { env, cwd, encoding: "utf8", timeout: 45_000, windowsHide: true },
       );
       NodeAssert.default.equal(refused.status, 1);
-      NodeAssert.default.match(refused.stderr, new RegExp(`No active provider turn available for ${mode}`));
+      NodeAssert.default.match(
+        refused.stderr,
+        new RegExp(`No active provider turn available for ${mode}`),
+      );
     }
     console.log("Native CLI and MCP active delivery checks passed");
   }

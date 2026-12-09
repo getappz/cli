@@ -48,14 +48,15 @@ pub fn run(args: &[String]) {
                         json!({"itemId":"answer","delta":"Recovered"}));
                     continue;
                 }
-                let sandbox = match params["sandboxPolicy"]["type"].as_str() {
-                    Some("readOnly") => "read-only",
-                    Some("workspaceWrite") => "workspace-write",
-                    Some("dangerFullAccess") => "danger-full-access",
+                let (sandbox, approval_policy) = match params["sandboxPolicy"]["type"].as_str() {
+                    Some("readOnly") => ("read-only", "untrusted"),
+                    Some("workspaceWrite") => ("workspace-write", "on-request"),
+                    Some("dangerFullAccess") => ("danger-full-access", "never"),
                     _ => panic!("missing sandbox"),
                 };
-                assert_eq!(params["approvalPolicy"], "never");
+                assert_eq!(params["approvalPolicy"], approval_policy);
                 let mut child = Command::new(std::env::current_exe().unwrap());
+                // The legacy exec fixture still expects non-interactive execution.
                 child.args([
                     "exec",
                     "--sandbox",

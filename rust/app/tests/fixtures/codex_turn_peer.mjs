@@ -14,8 +14,10 @@ const { responses, rootThreadId } = JSON.parse(
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 if (process.argv.at(-1) === "acp") {
   process.on("uncaughtExceptionMonitor", (error) => {
-    NodeFS.appendFileSync(process.env.T3_CODEX_TURN_TRACE,
-      JSON.stringify({ method: "fixture-acp-error", message: error.message }) + "\n");
+    NodeFS.appendFileSync(
+      process.env.T3_CODEX_TURN_TRACE,
+      JSON.stringify({ method: "fixture-acp-error", message: error.message }) + "\n",
+    );
   });
   for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
     const { id, method, params } = JSON.parse(line);
@@ -25,18 +27,30 @@ if (process.argv.at(-1) === "acp") {
     } else if (method === "session/new") {
       const claimed = NodeFS.statSync(params.cwd, { bigint: true });
       const actual = NodeFS.statSync(process.cwd(), { bigint: true });
-      if (claimed.dev !== actual.dev || claimed.ino !== actual.ino || params.mcpServers.length !== 0) {
+      if (
+        claimed.dev !== actual.dev ||
+        claimed.ino !== actual.ino ||
+        params.mcpServers.length !== 0
+      ) {
         throw Error("Invalid title workspace");
       }
       result = { sessionId: rootThreadId, modes: { currentModeId: "default" } };
     } else if (method === "session/prompt") {
       if (!params.prompt[0].text.includes("parity title")) throw Error("Invalid title prompt");
-      write({ jsonrpc: "2.0", method: "session/update", params: {
-        sessionId: rootThreadId,
-        update: { sessionUpdate: "agent_message_chunk", content: {
-          type: "text", text: JSON.stringify({ title: "Antigravity fixture title" }),
-        } },
-      } });
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: rootThreadId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: JSON.stringify({ title: "Antigravity fixture title" }),
+            },
+          },
+        },
+      });
       result = { stopReason: "end_turn" };
     }
     if (id !== undefined) write({ jsonrpc: "2.0", id, result });
@@ -53,13 +67,33 @@ async function waitForFile(path) {
   }
 }
 const testPrompts = [
-  "parity first", "parity resumed", "parity cancel", "parity replacement",
-  "parity accept", "parity decline", "parity input yes", "parity input null",
-  "parity steer target", "parity title", "parity title held", "parity input stop", "parity permission",
-  "parity legacy", "parity elicitation form", "parity steer rejected", "parity steer followup",
-  "parity input attachment", "parity patch", "parity legacy session", "parity legacy reused",
-  "parity elicitation url", "parity steer queue before", "parity steer queue after",
-  "parity steer stop", "parity elicitation invalid", "parity elicitation t3",
+  "parity first",
+  "parity resumed",
+  "parity cancel",
+  "parity replacement",
+  "parity accept",
+  "parity decline",
+  "parity input yes",
+  "parity input null",
+  "parity steer target",
+  "parity title",
+  "parity title held",
+  "parity input stop",
+  "parity permission",
+  "parity legacy",
+  "parity elicitation form",
+  "parity steer rejected",
+  "parity steer followup",
+  "parity input attachment",
+  "parity patch",
+  "parity legacy session",
+  "parity legacy reused",
+  "parity elicitation url",
+  "parity steer queue before",
+  "parity steer queue after",
+  "parity steer stop",
+  "parity elicitation invalid",
+  "parity elicitation t3",
 ];
 let active;
 let preview;
@@ -129,29 +163,53 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     notify("turn/started", { turn: active });
     if (["parity cancel", "parity steer target", "parity title held"].includes(prompt)) continue;
     if (prompt === "parity steer rejected" || prompt === "parity steer stop") continue;
-    if (prompt.startsWith("parity legacy") || prompt === "parity patch" || prompt.startsWith("parity elicitation")) {
+    if (
+      prompt.startsWith("parity legacy") ||
+      prompt === "parity patch" ||
+      prompt.startsWith("parity elicitation")
+    ) {
       const legacy = prompt.startsWith("parity legacy");
       const patch = prompt === "parity patch";
       const url = prompt === "parity elicitation url";
       write({
         id: `fixture-request:${active.id}`,
-        method: legacy ? "execCommandApproval" : patch ? "applyPatchApproval" : "mcpServer/elicitation/request",
-        params: legacy || patch ? {
-          conversationId: rootThreadId, callId: "legacy", cwd: process.cwd(),
-          ...(legacy ? { command: ["echo", "fixture"], parsedCmd: [] } :
-            { fileChanges: { "fixture.txt": { type: "delete", content: "fixture" } } }),
-        } : {
-          threadId: rootThreadId,
-          serverName: prompt === "parity elicitation t3" ? "t3-code-direct" : "fixture",
-          message: "Allow access?",
-          ...(url ? { mode: "url", url: "https://example.invalid/confirm", elicitationId: "fixture-url" } :
-            { mode: "form", requestedSchema: {
-              type: "object", properties: {
-                persist: { type: "string", enum: ["once", "always"] },
-                answer: { type: "string" },
-              }, required: [prompt === "parity elicitation invalid" ? "answer" : "persist"],
-            } }),
-        },
+        method: legacy
+          ? "execCommandApproval"
+          : patch
+            ? "applyPatchApproval"
+            : "mcpServer/elicitation/request",
+        params:
+          legacy || patch
+            ? {
+                conversationId: rootThreadId,
+                callId: "legacy",
+                cwd: process.cwd(),
+                ...(legacy
+                  ? { command: ["echo", "fixture"], parsedCmd: [] }
+                  : { fileChanges: { "fixture.txt": { type: "delete", content: "fixture" } } }),
+              }
+            : {
+                threadId: rootThreadId,
+                serverName: prompt === "parity elicitation t3" ? "t3-code-direct" : "fixture",
+                message: "Allow access?",
+                ...(url
+                  ? {
+                      mode: "url",
+                      url: "https://example.invalid/confirm",
+                      elicitationId: "fixture-url",
+                    }
+                  : {
+                      mode: "form",
+                      requestedSchema: {
+                        type: "object",
+                        properties: {
+                          persist: { type: "string", enum: ["once", "always"] },
+                          answer: { type: "string" },
+                        },
+                        required: [prompt === "parity elicitation invalid" ? "answer" : "persist"],
+                      },
+                    }),
+              },
       });
       continue;
     }
@@ -160,17 +218,36 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     if (question || permission || prompt === "parity accept" || prompt === "parity decline") {
       write({
         id: `fixture-request:${active.id}`,
-        method: question ? "item/tool/requestUserInput"
-          : permission ? "item/permissions/requestApproval" : "item/fileChange/requestApproval",
+        method: question
+          ? "item/tool/requestUserInput"
+          : permission
+            ? "item/permissions/requestApproval"
+            : "item/fileChange/requestApproval",
         params: {
           threadId: rootThreadId,
           turnId: active.id,
           itemId: "fixture-item",
-          ...(question ? { isBlocking: true, questions: [{
-            id: "choice", header: "Choice", question: "Continue?",
-            isOther: false, isSecret: false, options: [{ label: "yes", description: "Continue" }],
-          }] } : permission ? { cwd: process.cwd(), startedAtMs: 1785898342000, permissions: { network: { enabled: true } } }
-            : { reason: "Allow fixture edit?", grantRoot: null, startedAtMs: 1785898342000 }),
+          ...(question
+            ? {
+                isBlocking: true,
+                questions: [
+                  {
+                    id: "choice",
+                    header: "Choice",
+                    question: "Continue?",
+                    isOther: false,
+                    isSecret: false,
+                    options: [{ label: "yes", description: "Continue" }],
+                  },
+                ],
+              }
+            : permission
+              ? {
+                  cwd: process.cwd(),
+                  startedAtMs: 1785898342000,
+                  permissions: { network: { enabled: true } },
+                }
+              : { reason: "Allow fixture edit?", grantRoot: null, startedAtMs: 1785898342000 }),
         },
       });
       continue;

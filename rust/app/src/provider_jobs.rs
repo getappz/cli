@@ -1050,11 +1050,9 @@ fn submit_tx(
         let rid = id();
         let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);
         claimed.publish()?;
-        let generate_title = if let Some(seed) = browser.and_then(|b| b.title_seed).filter(|_| title.is_none()) {
-            projection::seed_title(tx, &tid, seed, &at)?
-        } else {
-            title.is_some() && browser.is_some_and(|browser| browser.input["generateTitle"] == true)
-        };
+        if let Some(seed) = browser.and_then(|b| b.title_seed).filter(|_| title.is_none()) {
+            projection::seed_title(tx, &tid, &rid, seed, &at)?;
+        }
         let context = browser.map(|b| message_context(b, &claimed.metadata)).transpose()?.flatten();
         let prompt = context::provider_text(text, records(context.as_ref()));
         if provider == "claudeAgent" && image_sizes(&claimed.metadata).next().is_some()
@@ -1108,7 +1106,7 @@ fn submit_tx(
         } else {
             projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
             projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
-            if generate_title {
+            if title.is_some() && browser.is_some_and(|browser| browser.input["generateTitle"] == true) {
                 title::begin(tx, &tid, &rid, &at)?;
             }
             tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;

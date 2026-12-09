@@ -208,6 +208,7 @@ pub(super) fn run(
             .last()
             .cloned()
             .unwrap_or_default(),
+        completed_at: None,
         context_tokens: None,
     })
 }

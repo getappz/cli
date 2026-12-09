@@ -10,6 +10,8 @@ pub fn run(args: &[String]) {
     let mut session = SESSION.to_owned();
     let mut resumed = false;
     let mut config = Value::Null;
+    let mut missing_completion = false;
+    let mut snapshot_reads = 0;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let params = &request["params"];
@@ -22,7 +24,30 @@ pub fn run(args: &[String]) {
                 config = params["config"].clone();
                 println!("{}", json!({"id":id,"result":{"thread":{"id":session}}}));
             }
+            Some("thread/read") if missing_completion => {
+                assert_eq!(params["threadId"], session);
+                assert_eq!(params["includeTurns"], true);
+                snapshot_reads += 1;
+                let mut turn = json!({"id":TURN,"status":"inProgress","items":[]});
+                if snapshot_reads > 1 {
+                    let seconds = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 15;
+                    turn = json!({"id":TURN,"status":"completed","completedAt":seconds,
+                        "items":[{"type":"agentMessage","id":"answer","text":"Recovered answer"}]});
+                    std::fs::write(std::path::Path::new(&std::env::var_os("T3CODE_HOME").unwrap())
+                        .join("fixture-completed-at"), seconds.to_string()).unwrap();
+                }
+                println!("{}", json!({"id":id,"result":{"thread":{"id":session,"turns":[
+                    {"id":"older","status":"completed","items":[]},turn]}}}));
+            }
             Some("turn/start") => {
+                if params["input"][0]["text"] == "fixture missing completion" {
+                    missing_completion = true;
+                    println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
+                    notification("item/agentMessage/delta", &session,
+                        json!({"itemId":"answer","delta":"Recovered"}));
+                    continue;
+                }
                 let sandbox = match params["sandboxPolicy"]["type"].as_str() {
                     Some("readOnly") => "read-only",
                     Some("workspaceWrite") => "workspace-write",

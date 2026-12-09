@@ -98,6 +98,7 @@ pub(crate) struct Completed {
     pub session_id: String,
     pub cursor: Option<String>,
     pub text: String,
+    pub completed_at: Option<String>,
     pub context_tokens: Option<u64>,
 }
 /// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
@@ -767,6 +768,7 @@ fn run_turn(
         session_id,
         cursor,
         text,
+        completed_at: None,
         context_tokens: state.context_tokens,
     })
 }

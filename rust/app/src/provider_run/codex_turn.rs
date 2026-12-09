@@ -393,8 +393,11 @@ fn run_on(
                 }
                 let mut projection = params.clone();
                 if protocol == "elicitation" {
-                    if elicitation::result(params, "accept")["action"] != "accept" {
-                        server.send(json!({"id":frame["id"],"result":{"action":"cancel"}}))?;
+                    let acceptance = elicitation::result(params, "accept");
+                    // Keep requests under T3's own MCP names interactive without an ownership lookup.
+                    let t3_server = matches!(params["serverName"].as_str(), Some("t3-code" | "t3-code-direct"));
+                    if acceptance["action"] != "accept" || (turn.runtime_mode == "full-access" && !t3_server) {
+                        server.send(json!({"id":frame["id"],"result":acceptance}))?;
                         continue;
                     }
                     elicitation::describe(params, &mut projection);
@@ -404,8 +407,23 @@ fn run_on(
                         projection["command"] = command.iter().filter_map(Value::as_str)
                             .collect::<Vec<_>>().join(" ").into();
                     }
-                    if kind == "file-change" && let Some(changes) = params["changes"].as_object() {
-                        projection["command"] = changes.keys().cloned().collect::<Vec<_>>().join("\n").into();
+                    if kind == "file-change" {
+                        let changes = params["fileChanges"].as_object()
+                            .or_else(|| params["changes"].as_object());
+                        let mut operations: Vec<_> = changes.into_iter().flatten().map(|(path, change)| {
+                            let mut operation = change["type"].as_str()
+                                .map_or_else(|| path.clone(), |kind| format!("{kind} {path}"));
+                            if change["type"] == "update"
+                                && let Some(destination) = change["move_path"].as_str().filter(|path| !path.is_empty())
+                            {
+                                operation.push_str(&format!(" -> {destination}"));
+                            }
+                            operation
+                        }).collect();
+                        if let Some(root) = params["grantRoot"].as_str().map(str::trim).filter(|root| !root.is_empty()) {
+                            operations.push(format!("write {root}"));
+                        }
+                        projection["command"] = operations.join("\n").into();
                     }
                 }
                 let id = uuid::Uuid::new_v4().to_string();

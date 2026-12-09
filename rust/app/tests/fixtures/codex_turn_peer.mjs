@@ -55,11 +55,11 @@ async function waitForFile(path) {
 const testPrompts = [
   "parity first", "parity resumed", "parity cancel", "parity replacement",
   "parity accept", "parity decline", "parity input yes", "parity input null",
-  "parity steer target", "parity title", "parity input stop", "parity permission",
+  "parity steer target", "parity title", "parity title held", "parity input stop", "parity permission",
   "parity legacy", "parity elicitation", "parity steer rejected", "parity steer followup",
   "parity input attachment", "parity patch", "parity legacy session", "parity legacy reused",
   "parity elicitation url", "parity steer queue before", "parity steer queue after",
-  "parity steer stop",
+  "parity steer stop", "parity elicitation full access", "parity elicitation t3",
 ];
 let active;
 let preview;
@@ -127,7 +127,7 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     };
     reply({ ...responses.turnStart, turn: active });
     notify("turn/started", { turn: active });
-    if (prompt === "parity cancel" || prompt === "parity steer target") continue;
+    if (["parity cancel", "parity steer target", "parity title held"].includes(prompt)) continue;
     if (prompt === "parity steer rejected" || prompt === "parity steer stop") continue;
     if (prompt.startsWith("parity legacy") || prompt === "parity patch" || prompt.startsWith("parity elicitation")) {
       const legacy = prompt.startsWith("parity legacy");
@@ -138,12 +138,15 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
         method: legacy ? "execCommandApproval" : patch ? "applyPatchApproval" : "mcpServer/elicitation/request",
         params: legacy || patch ? {
           conversationId: rootThreadId, callId: "legacy", cwd: process.cwd(),
-          ...(legacy ? { command: ["echo", "fixture"] } : { changes: { "fixture.txt": { type: "delete" } } }),
+          ...(legacy ? { command: ["echo", "fixture"], parsedCmd: [] } :
+            { fileChanges: { "fixture.txt": { type: "delete", content: "fixture" } } }),
         } : {
-          threadId: rootThreadId, serverName: "fixture", message: "Allow access?",
+          threadId: rootThreadId,
+          serverName: prompt === "parity elicitation t3" ? "t3-code-direct" : "fixture",
+          message: "Allow access?",
           ...(url ? { mode: "url", url: "https://example.invalid/confirm", elicitationId: "fixture-url" } :
             { mode: "form", requestedSchema: {
-              properties: { persist: { type: "string", enum: ["once", "always"] } }, required: ["persist"],
+              type: "object", properties: { persist: { type: "string", enum: ["once", "always"] } }, required: ["persist"],
             } }),
         },
       });
@@ -160,11 +163,11 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
           threadId: rootThreadId,
           turnId: active.id,
           itemId: "fixture-item",
-          ...(question ? { questions: [{
+          ...(question ? { isBlocking: true, questions: [{
             id: "choice", header: "Choice", question: "Continue?",
             isOther: false, isSecret: false, options: [{ label: "yes", description: "Continue" }],
-          }] } : permission ? { permissions: { network: { enabled: true } } }
-            : { reason: "Allow fixture edit?" }),
+          }] } : permission ? { cwd: process.cwd(), startedAtMs: 1785898342000, permissions: { network: { enabled: true } } }
+            : { reason: "Allow fixture edit?", grantRoot: null, startedAtMs: 1785898342000 }),
         },
       });
       continue;

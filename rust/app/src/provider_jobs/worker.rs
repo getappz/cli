@@ -196,12 +196,24 @@ pub(crate) fn prepare(
                     }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
-                        Ok(Some((rid, tid))) => {
+                        Ok(Some((rid, tid, generate_title))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
                             let codex = codex.clone();
                             let spawned = thread::Builder::new()
                                 .name("t3-provider-turn".into())
-                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex));
+                                .spawn(move || thread::scope(|scope| {
+                                    let title = generate_title.then(|| scope.spawn(|| {
+                                        if !stop.load(Ordering::Acquire)
+                                            && let Err(error) = title::run(&dir, &tid, &rid, &stop)
+                                        {
+                                            eprintln!("Could not update the title for {tid}: {error}");
+                                        }
+                                    }));
+                                    run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex);
+                                    if let Some(title) = title {
+                                        let _ = title.join();
+                                    }
+                                }));
                             match spawned {
                                 Ok(turn) => turns.push(turn),
                                 // The claimed job stays running; the next start marks it interrupted.
@@ -264,10 +276,6 @@ fn run_turn(
             if saved.is_ok() {
                 notify();
                 notify_settled();
-                // shortcut: generate after the first run settles, move to an independent effect for live updates.
-                if !stop.load(Ordering::Acquire) && let Err(error) = title::run(dir, tid, rid, stop) {
-                    eprintln!("Could not update the title for {tid}: {error}");
-                }
             }
             break;
         }
@@ -328,7 +336,7 @@ fn check_rebases(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn take(dir: &Path) -> Result<Option<(String, String)>> {
+fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
     let mut db = open(dir)?;
     const NEXT_THREAD:&str="SELECT j.thread_id FROM native_provider_jobs j
         JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
@@ -344,11 +352,13 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     let Some(tid) = tx.query_row(NEXT_THREAD, [], |row| row.get::<_, String>(0)).optional()? else {
         return Ok(None);
     };
-    let rid: String = tx.query_row(
-        "SELECT j.run_id FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
+    let (rid, generate_title): (String, bool) = tx.query_row(
+        "SELECT j.run_id,coalesce(json_extract(t.payload_json,'$.titleRegeneration.requestId')=j.run_id,0)
+         FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
          WHERE j.thread_id=?1 AND j.state='queued' AND coalesce(json_extract(r.payload_json,'$.queueHeld'),0)=0
          ORDER BY (r.status='preparing') DESC, coalesce(json_extract(r.payload_json,'$.queuePosition'),r.ordinal),r.ordinal LIMIT 1",
-        [&tid], |row| row.get(0),
+        [&tid], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.execute(
         "UPDATE native_provider_jobs SET state='running',error=NULL WHERE run_id=?1",
@@ -359,7 +369,7 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     projection::status(&tx, &rid, "running", &at)?;
     tx.commit()?;
     publish_projection(&tid);
-    Ok(Some((rid, tid)))
+    Ok(Some((rid, tid, generate_title)))
 }
 struct Execution {
     result: provider_run::Completed,

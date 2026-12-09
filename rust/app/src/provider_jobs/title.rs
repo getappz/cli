@@ -36,7 +36,6 @@ pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result
          )
          WHERE t.thread_id=?1 AND r.run_id=?2
            AND json_extract(t.payload_json,'$.titleRegeneration.requestId')=?2
-           AND r.status IN ('completed','failed','interrupted')
            AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL",
         params![tid, rid], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
     ).optional()?;

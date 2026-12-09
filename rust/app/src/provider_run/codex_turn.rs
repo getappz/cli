@@ -360,6 +360,7 @@ fn run_on(
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 context_tokens: tokens,
+                prompt_cache_expires_at: None,
             });
         }
         if cancel_deadline.is_some() {

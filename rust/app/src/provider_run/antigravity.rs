@@ -219,6 +219,7 @@ pub(super) fn run(
             .unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 

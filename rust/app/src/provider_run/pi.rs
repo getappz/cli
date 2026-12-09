@@ -224,6 +224,7 @@ pub(super) fn run(
         text: answer,
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 

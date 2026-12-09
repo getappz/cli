@@ -146,6 +146,7 @@ pub(super) fn run(
         text: state.messages.last().cloned().unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 

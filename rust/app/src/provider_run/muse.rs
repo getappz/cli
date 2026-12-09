@@ -264,6 +264,7 @@ pub(super) fn run(
                 .unwrap_or_default(),
             completed_at: None,
             context_tokens,
+            prompt_cache_expires_at: None,
         }),
         Some("cancelled") => Err(super::CANCELED.into()),
         _ => Err("Muse turn failed".into()),

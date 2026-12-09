@@ -208,7 +208,7 @@ fn main() {
         else if switching || compact || handoff_progress || prompt == "fixture compact continuation" { replacement }
         else { SESSION };
     let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
-    assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt.is_empty());
+    assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt == "/compact" || prompt.is_empty());
     assert!(std::path::Path::new("workspace").is_file());
     assert!(prompt.is_empty() || !args.iter().any(|a| a == &prompt));
     if prompt == "fixture cancellation" {
@@ -310,10 +310,13 @@ fn main() {
             args.windows(2)
                 .any(|a| a == ["--permission-mode", "manual"])
         );
-        if prompt == "fixture continuation" {
+        if prompt == "fixture continuation" || prompt == "/compact" {
             assert!(args.windows(2).any(|a| a == ["--resume", SESSION]));
         }
         println!(r#"{{"type":"system","subtype":"init","session_id":"{session}"}}"#);
+        if prompt == "/compact" {
+            println!(r#"{{"type":"system","subtype":"compact_boundary","session_id":"{session}","compact_metadata":{{"trigger":"manual","pre_tokens":240000}}}}"#);
+        }
         println!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Claude response"}}]}}}}"#
         );

@@ -139,6 +139,7 @@ pub(crate) struct Completed {
     pub text: String,
     pub completed_at: Option<String>,
     pub context_tokens: Option<u64>,
+    pub prompt_cache_expires_at: Option<SystemTime>,
 }
 /// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
@@ -626,6 +627,8 @@ struct Transcript {
     final_text: Option<String>,
     complete: bool,
     context_tokens: Option<u64>,
+    claude_request_at: SystemTime,
+    prompt_cache_expires_at: Option<SystemTime>,
 }
 impl Transcript {
     fn record(
@@ -637,21 +640,41 @@ impl Transcript {
         let kind = row["type"]
             .as_str()
             .ok_or("Provider returned an invalid event")?;
+        let claude_root = provider == Provider::Claude
+            && row["parent_tool_use_id"].is_null()
+            && self.session.as_deref().is_some_and(|session| row["session_id"] == session);
+        if claude_root && kind == "stream_event" && row["event"]["type"] == "message_start" {
+            self.claude_request_at = SystemTime::now();
+        }
         let usage = match (provider, kind) {
             (Provider::Codex, "turn.completed") => &row["usage"],
-            (Provider::Claude, "assistant") => &row["message"]["usage"],
+            (Provider::Claude, "assistant") if row["parent_tool_use_id"].is_null() => &row["message"]["usage"],
             (Provider::Claude, "result") if self.context_tokens.is_none() => &row["usage"],
             _ => &Value::Null,
         };
-        if let Some(input) = usage["input_tokens"].as_u64() {
+        if claude_root && kind == "assistant" && usage.is_object() {
+            let cache = &usage["cache_creation"];
+            let ttl = if cache["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0 {
+                Some(Duration::from_secs(3600))
+            } else if cache["ephemeral_5m_input_tokens"].as_u64().unwrap_or(0) > 0 {
+                Some(Duration::from_secs(300))
+            } else {
+                None
+            };
+            self.prompt_cache_expires_at = ttl.and_then(|ttl| self.claude_request_at.checked_add(ttl));
+        }
+        let sample = usage["iterations"].as_array()
+            .and_then(|rows| rows.iter().rfind(|row| row["type"] == "message"))
+            .unwrap_or(usage);
+        if let Some(input) = sample["input_tokens"].as_u64() {
             let cache = if provider == Provider::Claude {
-                usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
-                    .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))
+                sample["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                    .saturating_add(sample["cache_creation_input_tokens"].as_u64().unwrap_or(0))
             } else {
                 0
             };
             self.context_tokens = Some(input.saturating_add(cache)
-                .saturating_add(usage["output_tokens"].as_u64().unwrap_or(0)));
+                .saturating_add(sample["output_tokens"].as_u64().unwrap_or(0)));
         }
         let id = match (provider, kind) {
             (Provider::Codex, "thread.started") => Some(&row["thread_id"]),
@@ -823,6 +846,7 @@ fn run_turn(
     }
     let epoch_seconds = || SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs());
     let started_at = epoch_seconds();
+    let claude_request_at = SystemTime::now();
     let mut tree = Tree::new(&mut cmd).map_err(|e| format!("Could not start provider: {e}"))?;
     let mut stdin = tree.child.stdin.take().unwrap();
     let stdout = tree.child.stdout.take().unwrap();
@@ -883,6 +907,8 @@ fn run_turn(
         final_text: None,
         complete: false,
         context_tokens: None,
+        claude_request_at,
+        prompt_cache_expires_at: None,
     };
     let end = Instant::now() + Duration::from_secs(60 * 60);
     let mut closed = false;
@@ -956,6 +982,7 @@ fn run_turn(
         text,
         completed_at: None,
         context_tokens: state.context_tokens,
+        prompt_cache_expires_at: state.prompt_cache_expires_at,
     })
 }
 
@@ -1101,6 +1128,8 @@ mod tests {
             final_text: None,
             complete: false,
             context_tokens: None,
+            claude_request_at: SystemTime::now(),
+            prompt_cache_expires_at: None,
         };
         for (uuid, parent_tool) in [
             ("757295f0-9a23-4d4a-85f1-f12587f5ae0e", None),
@@ -1114,6 +1143,39 @@ mod tests {
             state.record(Provider::Claude, row, &mut |_| Ok(())).unwrap();
         }
         assert_eq!(state.cursor.as_deref(), Some(cursor));
+    }
+
+    #[test]
+    fn claude_cache_window_uses_root_usage_and_the_reported_ttl() {
+        let session = "8d0dafab-45d3-45eb-abef-41b9e55d5ff9";
+        let requested = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut state = Transcript {
+            session: Some(session.into()),
+            started: true,
+            cursor: None,
+            messages: Vec::new(),
+            final_text: None,
+            complete: false,
+            context_tokens: None,
+            claude_request_at: requested,
+            prompt_cache_expires_at: None,
+        };
+        for (parent, hour, five_minutes, expected) in [
+            (None, 0, 240_000, Some(300)),
+            (Some("child-tool"), 240_000, 0, Some(300)),
+            (None, 240_000, 1, Some(3600)),
+            (None, 0, 0, None),
+        ] {
+            state.record(Provider::Claude, json!({
+                "type":"assistant","session_id":session,"parent_tool_use_id":parent,
+                "message":{"usage":{
+                    "input_tokens":1,"cache_read_input_tokens":240000,
+                    "cache_creation":{"ephemeral_1h_input_tokens":hour,"ephemeral_5m_input_tokens":five_minutes}
+                }}
+            }), &mut |_| Ok(())).unwrap();
+            assert_eq!(state.context_tokens, Some(240_001));
+            assert_eq!(state.prompt_cache_expires_at, expected.map(|ttl| requested + Duration::from_secs(ttl)));
+        }
     }
 
     #[test]

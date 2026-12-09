@@ -373,6 +373,7 @@ pub(super) fn run(
         text,
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 

@@ -167,6 +167,8 @@ pub(crate) fn prepare(
             .spawn(move || {
                 activation.wait();
                 let codex = Arc::new(provider_run::CodexPool::default());
+                let (completed, completion_events) = std::sync::mpsc::channel();
+                let mut compactions = idle_compaction::Timers::default();
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
                 let mut check_rebases_at = Instant::now();
                 let mut seen_epoch;
@@ -174,20 +176,25 @@ pub(crate) fn prepare(
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
                         codex.prune();
+                        compactions.dispatch_due(&dir);
                         check_rebases_at = Instant::now() + Duration::from_secs(1);
                     }
                     {
                         let (lock, _) = work_signal();
                         seen_epoch = *lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
+                    for timer in completion_events.try_iter() {
+                        compactions.insert(timer);
+                    }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
                         Ok(Some((rid, tid))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
                             let codex = codex.clone();
+                            let completed = completed.clone();
                             let spawned = thread::Builder::new()
                                 .name("t3-provider-turn".into())
-                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex));
+                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex, &completed));
                             match spawned {
                                 Ok(turn) => turns.push(turn),
                                 // The claimed job stays running; the next start marks it interrupted.
@@ -213,6 +220,7 @@ fn run_turn(
     stop: &AtomicBool,
     preview: Option<&Arc<crate::serve::preview::Preview>>,
     codex: &provider_run::CodexPool,
+    completed: &std::sync::mpsc::Sender<idle_compaction::Timer>,
 ) {
     let result = execute(dir, rid, tid, stop, preview, codex);
     let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
@@ -237,16 +245,21 @@ fn run_turn(
     }).flatten();
     // Never rerun a provider to repair a failed final database write.
     loop {
-        let saved = (|| -> Result<()> {
+        let saved = (|| -> Result<Option<idle_compaction::Timer>> {
             let mut db = open(dir)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase)?;
+            let timer = execution.filter(|_| status == "completed")
+                .and_then(|execution| idle_compaction::Timer::for_completion(&tx, tid, rid, &execution.result));
             tx.commit()?;
             publish_projection(tid);
-            Ok(())
+            Ok(timer)
         })();
         if saved.is_ok() || stop.load(Ordering::Acquire) {
-            if saved.is_ok() {
+            if let Ok(timer) = saved {
+                if let Some(timer) = timer {
+                    let _ = completed.send(timer);
+                }
                 notify();
                 notify_settled();
             }
@@ -424,18 +437,24 @@ fn execute(
           provider_instance_id) FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [tid], |row| row.get(0))?;
     let switching = owner != instance;
-    let raw_attachments: Option<String> = db.query_row(
-        "SELECT json_extract(message.payload_json,'$.attachments')
+    let input: Option<(Option<String>, bool)> = db.query_row(
+        "SELECT json_extract(message.payload_json,'$.attachments'),
+                json_extract(message.payload_json,'$.idleCompaction') IS 'beforeCacheExpires'
          FROM orchestration_v2_projection_runs AS run
          JOIN orchestration_v2_projection_messages AS message
            ON message.message_id=json_extract(run.payload_json,'$.userMessageId')
          WHERE run.run_id=?1 AND message.run_id=run.run_id AND message.role='user'",
-        [rid], |row| row.get(0),
-    ).optional()?.flatten();
+        [rid], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let (raw_attachments, timed_compaction) = input.unwrap_or_default();
     let attachments = raw_attachments.as_deref().map(serde_json::from_str::<Vec<Value>>)
         .transpose()?.unwrap_or_default();
     let design = design.filter(|_| !prompt.trim_start().starts_with('/'));
     let compact = attachments.is_empty() && prompt.trim().eq_ignore_ascii_case("/compact");
+    if timed_compaction && (provider != Provider::Claude || switching || resume.is_none()) {
+        return Err("The Claude session has changed since idle compaction was scheduled.".into());
+    }
+    let portable_compact = compact && !timed_compaction;
     let merge = merge_back::pending(&db, tid)?.map(|transfer| {
         let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
@@ -448,9 +467,7 @@ fn execute(
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(100_000);
-    let idle_compaction = cfg["providerInstances"][instance]["config"]["idleCompaction"]
-        .as_str().filter(|mode| *mode != "default")
-        .unwrap_or_else(|| crate::serve::idle_compaction_mode(&cfg));
+    let idle_compaction = idle_compaction::mode(&cfg, instance);
     let automatic = !compact
         && (provider != Provider::Claude || idle_compaction != "off")
         && !prompt.trim_start().starts_with('/')
@@ -481,7 +498,7 @@ fn execute(
     } else {
         None
     };
-    let (prompt, images) = if compact {
+    let (prompt, images) = if portable_compact {
         (handoff::prepare(&db, tid, rid)?, Vec::new())
     } else if attachments.is_empty() {
         (prompt, Vec::new())
@@ -541,6 +558,11 @@ fn execute(
         let selected: crate::design::DesignSelection = serde_json::from_str(&snapshot)?;
         let context = selected.context(&turn.cwd)?;
         turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
+    }
+    if provider == Provider::Claude && !compact && idle_compaction == "beforeCacheExpires"
+        && !turn.launch_args.iter().any(|arg| arg == "--include-partial-messages")
+    {
+        turn.launch_args.push("--include-partial-messages".into());
     }
     let mut transfers = Vec::new();
     if let Some(excerpt) = excerpt {
@@ -625,9 +647,9 @@ fn execute(
         }
     }
     turn.fork_session = native_fork.is_some() && provider == Provider::Claude;
-    if turn.resume.is_none() && !(compact || automatic || switching || !transfers.is_empty()) {
+    if turn.resume.is_none() && !(portable_compact || automatic || switching || !transfers.is_empty()) {
         turn.resume = resume.clone();
-        if provider == Provider::Claude && turn.resume.is_some() {
+        if provider == Provider::Claude && turn.resume.is_some() && !timed_compaction {
             turn.resume_cursor = db.query_row(
                 "SELECT cursor FROM native_provider_resume_cursors WHERE thread_id=?1 AND session=?2",
                 params![tid, turn.resume],
@@ -635,7 +657,7 @@ fn execute(
             ).optional()?;
         }
     }
-    if compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
+    if portable_compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
         // Keep the original session until the replacement and its run commit together.
         // Show the work while it runs; the session and the reply commit with the run.
         let mut native: Option<provider_turn::Native> = None;
@@ -720,7 +742,7 @@ fn execute(
                             projection::update_assistant(&tx, tid, rid, mid, text, *streaming, &at)?;
                         } else if !text.is_empty() {
                             let mid = id();
-                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming)?;
+                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming, None)?;
                             if let Some(native) = &native {
                                 provider_turn::claim(&tx, native, &mid, &at)?;
                             }
@@ -845,7 +867,14 @@ fn end(
         .map(|(end, start)| end.max(start))
         .unwrap_or(&at);
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
-    provider_turn::end(tx, rid, status, completed_at)?;
+    let cache_usage = execution.filter(|_| status == "completed").and_then(|execution| {
+        let result = &execution.result;
+        let tokens = result.context_tokens?;
+        let expires = chrono::DateTime::<chrono::Utc>::from(result.prompt_cache_expires_at?)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Some(json!({"usedTokens":tokens,"maxTokens":null,"promptCacheExpiresAt":expires,"updatedAt":completed_at}))
+    });
+    provider_turn::end(tx, rid, status, completed_at, cache_usage.as_ref())?;
     if current != Some("running") {
         return Ok(());
     }

@@ -25,6 +25,7 @@ mod context;
 mod edit;
 mod fork;
 mod handoff;
+mod idle_compaction;
 mod lean_ctx;
 mod merge_back;
 mod projection;

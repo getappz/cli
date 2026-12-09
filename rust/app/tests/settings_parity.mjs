@@ -373,7 +373,7 @@ try {
     };
     const saved = await update({ textGenerators: { fixture: generator } });
     const apiKey = saved.textGenerators?.fixture?.apiKey;
-    NodeAssert.equal(apiKey, "â€¢â€¢â€¢â€¢â€¢â€¢");
+    NodeAssert.equal(apiKey, "\u2022\u2022\u2022\u2022\u2022\u2022");
     NodeAssert.ok(!(await NodeFSP.readFile(settingsPath, "utf8")).includes(key));
     NodeAssert.deepEqual(await read(["textGenerators"]), saved);
     const echoed = await update({ textGenerators: { fixture: { ...generator, apiKey } } });

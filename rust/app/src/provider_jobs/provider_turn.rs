@@ -205,7 +205,9 @@ pub(super) fn approval_item(tx: &Transaction, rid: &str, native: &Native, reques
 }
 
 /// Ends the run's active attempt and its provider turn with the run, and idles the provider thread.
-pub(super) fn end(tx: &Transaction, rid: &str, status: &str, at: &str) -> Result<()> {
+pub(super) fn end(
+    tx: &Transaction, rid: &str, status: &str, at: &str, cache_usage: Option<&Value>,
+) -> Result<()> {
     // Work the provider never finished (a stop, a crash) ends with the run instead of spinning.
     let open: Vec<(String, String, String)> = tx.prepare(
         "SELECT 'node',node_id,payload_json FROM orchestration_v2_projection_nodes
@@ -244,6 +246,9 @@ pub(super) fn end(tx: &Transaction, rid: &str, status: &str, at: &str) -> Result
             let mut payload: Value = serde_json::from_str(&raw)?;
             payload["status"] = status.into();
             payload["completedAt"] = at.into();
+            if kind == "provider-turn.updated" && let Some(usage) = cache_usage {
+                payload["tokenUsage"] = usage.clone();
+            }
             tx.execute(update, params![id, status, payload.to_string(), at])?;
             projection::event(tx, &tid, Some(rid), kind, &payload, at)?;
             threads.extend(payload["providerThreadId"].as_str().map(str::to_owned));

@@ -117,19 +117,20 @@ fn configured_url(raw: &str) -> Option<url::Url> {
 }
 
 fn discover(urls: &[url::Url]) -> Vec<Value> {
-    let listeners = listeners::discover(urls);
+    discover_with_listeners(urls, &listeners::discover(urls))
+}
+
+fn discover_with_listeners(
+    urls: &[url::Url],
+    listeners: &BTreeMap<u16, listeners::Listener>,
+) -> Vec<Value> {
     let client = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_millis(150))
         .build();
     let mut servers = BTreeMap::new();
-    let owned = listeners.iter().filter_map(|(port, listener)| {
-        listener.agent.as_ref()?;
-        url::Url::parse(&format!("http://localhost:{port}")).ok()
-    });
-    for url in urls.iter().cloned().chain(owned) {
+    for url in urls {
         let port = url.port_or_known_default().unwrap_or_default();
-        let host = url.host_str().unwrap_or_default();
         if servers.contains_key(&port) {
             continue;
         }
@@ -150,21 +151,42 @@ fn discover(urls: &[url::Url]) -> Vec<Value> {
                     || media_type.eq_ignore_ascii_case("application/xhtml+xml")
             });
         if navigation_redirect || html {
-            let listener = listeners.get(&port);
             servers.insert(
                 port,
-                json!({
-                    "host": if listener.is_some() { "localhost" } else { host },
-                    "port":port, "url":url.as_str(), "terminal":null,
-                    "pid": listener.and_then(|listener| listener.pid),
-                    "agent": listener.and_then(|listener| listener.agent.as_ref())
-                        .map(|thread| json!({"threadId": thread})),
-                    "processName": listener.and_then(|listener| listener.name.as_deref()),
-                }),
+                server_entry(
+                    port,
+                    url.as_str(),
+                    url.host_str().unwrap_or_default(),
+                    listeners.get(&port),
+                ),
             );
         }
     }
+    for (&port, listener) in listeners {
+        if listener.agent.is_none() || servers.contains_key(&port) {
+            continue;
+        }
+        let fallback = format!("http://localhost:{port}");
+        let url = urls
+            .iter()
+            .find(|url| url.port_or_known_default() == Some(port))
+            .map_or(fallback.as_str(), url::Url::as_str);
+        servers.insert(port, server_entry(port, url, "localhost", Some(listener)));
+    }
     servers.into_values().collect()
+}
+
+fn server_entry(port: u16, url: &str, host: &str, listener: Option<&listeners::Listener>) -> Value {
+    json!({
+        "host": if listener.is_some() { "localhost" } else { host },
+        "port": port,
+        "url": url,
+        "terminal": null,
+        "pid": listener.and_then(|listener| listener.pid),
+        "agent": listener.and_then(|listener| listener.agent.as_ref())
+            .map(|thread| json!({"threadId": thread})),
+        "processName": listener.and_then(|listener| listener.name.as_deref()),
+    })
 }
 
 pub(super) async fn update(
@@ -262,6 +284,30 @@ mod discovery_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn lists_owned_unconfigured_listeners_without_sending_http() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let listeners = BTreeMap::from([(
+            port,
+            listeners::Listener {
+                pid: Some(std::process::id()),
+                name: None,
+                agent: Some("agent-thread".into()),
+            },
+        )]);
+
+        let visible = discover_with_listeners(&[], &listeners);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["url"], format!("http://localhost:{port}"));
+        assert_eq!(visible[0]["agent"]["threadId"], "agent-thread");
+    }
 
     #[test]
     fn configured_loopback_aliases_share_listener_metadata() {

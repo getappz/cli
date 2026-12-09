@@ -635,6 +635,32 @@ try {
     NodeAssert.default.equal(db.prepare(
       "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
     ).get("fixture-steer-message").run_id, steered.runId);
+    for (const mode of ["steer_active", "restart_active"]) {
+      const messageId = `fixture-late-${mode}`;
+      const send = (targetRunId, suffix = "", expected = "Success") => dispatch({
+        type: "message.dispatch",
+        commandId: `${messageId}${suffix}`,
+        messageId: `${messageId}${suffix}`,
+        createdBy: "user",
+        creationSource: "web",
+        text: "parity resumed",
+        attachments: [],
+        dispatchMode: { type: mode, targetRunId },
+      }, "orchestration.dispatchCommand", expected);
+      const runForMessage = db.prepare(
+        "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
+      );
+      await send("unknown-run", "-unknown", "Failure");
+      NodeAssert.default.equal(runForMessage.get(`${messageId}-unknown`), undefined);
+      const before = requests().length;
+      await send(steered.runId);
+      const { run_id: followupId } = runForMessage.get(messageId);
+      NodeAssert.default.notEqual(followupId, steered.runId);
+      await waitFor(() => status(followupId) === "completed", "Late active delivery did not settle");
+      const trace = requests().slice(before);
+      NodeAssert.default.ok(trace.some(({ method, prompt }) => method === "turn/start" && prompt === "parity resumed"));
+      NodeAssert.default.ok(!trace.some(({ method }) => method === "turn/steer" || method === "turn/interrupt"));
+    }
     const unread = cli("thread", "send", fresh.threadId, "parity steer stop");
     await waitFor(() => db.prepare(
       "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id=? AND status='running'",
@@ -667,6 +693,21 @@ try {
        AND json_extract(payload_json,'$.message') LIKE '%before Stop%'`,
     ).get(unread.runId));
     NodeAssert.default.ok(!requests().some(({ prompt }) => prompt === "parity steer unread"));
+    await dispatch({
+      type: "message.dispatch",
+      commandId: "fixture-restart-stopped-turn",
+      messageId: "fixture-restart-stopped-turn",
+      createdBy: "user",
+      creationSource: "web",
+      text: "parity resumed",
+      attachments: [],
+      dispatchMode: { type: "restart_active", targetRunId: unread.runId },
+    });
+    const resumedAfterStop = db.prepare(
+      "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id=?",
+    ).get("fixture-restart-stopped-turn").run_id;
+    NodeAssert.default.notEqual(resumedAfterStop, unread.runId);
+    await waitFor(() => status(resumedAfterStop) === "completed", "Restart after Stop did not settle");
     const stopped = cli("thread", "send", fresh.threadId, "parity cancel");
     await waitFor(() => requests().filter(({ prompt }) => prompt === "parity cancel").length === 2);
     await waitFor(() => db.prepare(

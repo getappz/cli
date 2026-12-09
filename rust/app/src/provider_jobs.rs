@@ -1078,9 +1078,16 @@ fn submit_tx(
             return Err(format!("No active provider turn available for {send_mode}").into());
         }
         let delivery = target.filter(|_| restart || !text.trim_start().starts_with('/'));
+        // A browser command can arrive after its target has settled.
         if let Some(target) = browser.filter(|browser| browser.input["deliveryIntent"].is_null())
             .and_then(|browser| browser.input["dispatchMode"]["targetRunId"].as_str())
             && delivery.as_ref().is_none_or(|(rid, _)| rid != target)
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+                 WHERE thread_id=?1 AND run_id=?2 AND
+                   (status='completed' OR (?3 AND status NOT IN ('preparing','starting','running','waiting'))))",
+                params![tid, target, restart], |row| row.get::<_, bool>(0),
+            )?
         {
             return Err("The requested run is no longer available for active delivery".into());
         }

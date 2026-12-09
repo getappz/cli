@@ -95,7 +95,7 @@ async function capture(native, casesToRun) {
     }
 
     const results = [];
-    for (const { method, path, body, headers } of casesToRun) {
+    for (const { method, path, body, headers, metadataUrls } of casesToRun) {
       const response = await fetch(origin + path, {
         method,
         headers: {
@@ -119,11 +119,22 @@ async function capture(native, casesToRun) {
         NodeAssert.match(data.traceId, /^[a-f0-9]{32}$/);
         data.traceId = "<trace-id>";
       }
+      const publicOrigin =
+        headers?.["X-Forwarded-Proto"] === "https" ? "https://127.0.0.1:" + port : origin;
+      if (metadataUrls && response.ok && type === "application/json") {
+        for (const [key, suffix] of Object.entries(metadataUrls)) {
+          const atOrigin = (base) =>
+            Array.isArray(suffix) ? suffix.map((path) => base + path) : base + suffix;
+          NodeAssert.deepEqual(data[key], atOrigin(publicOrigin), key);
+          data[key] = atOrigin("<origin>");
+        }
+      }
       results.push({
         status: response.status,
         type,
         ...(path === "/mcp" ? { cacheControl: response.headers.get("cache-control") } : {}),
-        challenge: response.headers.get("www-authenticate")?.replaceAll(origin, "<origin>") ?? null,
+        challenge:
+          response.headers.get("www-authenticate")?.replaceAll(publicOrigin, "<origin>") ?? null,
         body: data,
       });
     }
@@ -149,10 +160,18 @@ NodeAssert.ok(selectedCases.length, "Unknown case " + selected);
 NodeTest.test("anonymous HTTP requests match the Node wire contract", async (t) => {
   const expected = await capture(null, selectedCases);
   const actual = await capture(NodePath.resolve(binary), selectedCases);
-  for (const [index, { name }] of selectedCases.entries()) {
+  for (const [index, { name, metadataUrls }] of selectedCases.entries()) {
     await t.test(name, () => {
-      NodeAssert.ok(expected[index].status >= 400, "Node accepted an anonymous protected request");
-      if (name === "MCP tool list") {
+      if (metadataUrls) {
+        NodeAssert.equal(expected[index].status, 200);
+        NodeAssert.equal(expected[index].type, "application/json");
+      } else {
+        NodeAssert.ok(
+          expected[index].status >= 400,
+          "Node accepted an anonymous protected request",
+        );
+      }
+      if (name.startsWith("MCP tool list")) {
         NodeAssert.deepEqual(expected[index], {
           status: 401,
           type: "application/json",

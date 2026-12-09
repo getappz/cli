@@ -50,6 +50,7 @@ pub(crate) mod usage;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OPERATE_SCOPE: &str = "orchestration:operate";
 const READ_SCOPE: &str = "orchestration:read";
+const MCP_RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 
 struct Config {
     state_dir: PathBuf,
@@ -230,11 +231,64 @@ fn rejection(request: &Request) -> Response {
     response
 }
 
+fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    if host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c)) {
+        return None;
+    }
+    let scheme = if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|v| v == "https")
+    {
+        "https"
+    } else {
+        "http"
+    };
+    let url = url::Url::parse(&format!("{scheme}://{host}")).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
+fn mcp_discovery(path: &str, headers: &HeaderMap) -> Option<Response> {
+    let issuer = || mcp_public_origin(headers).unwrap_or_else(|| "http://localhost".into());
+    let scopes = [READ_SCOPE, OPERATE_SCOPE];
+    let metadata = match path {
+        MCP_RESOURCE_METADATA | "/.well-known/oauth-protected-resource" => {
+            let issuer = issuer();
+            json!({
+                "resource": format!("{issuer}/mcp"),
+                "authorization_servers": [issuer],
+                "scopes_supported": scopes,
+                "bearer_methods_supported": ["header"],
+                "resource_name": "T3 Code",
+            })
+        }
+        "/.well-known/oauth-authorization-server" => {
+            let issuer = issuer();
+            // shortcut: discovery matches Node's metadata, browser authorization still needs its own handler.
+            json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/oauth/mcp/authorize"),
+                "token_endpoint": format!("{issuer}/oauth/mcp/token"),
+                "registration_endpoint": format!("{issuer}/oauth/mcp/register"),
+                "revocation_endpoint": format!("{issuer}/oauth/mcp/revoke"),
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": scopes,
+                "authorization_response_iss_parameter_supported": true,
+            })
+        }
+        _ => return None,
+    };
+    Some(Json(metadata).into_response())
+}
+
 fn mcp_rejection(oauth_origin: Option<&str>, invalid_token: bool) -> Response {
     let mut challenge = String::from("Bearer");
     if let Some(origin) = oauth_origin {
         challenge.push_str(&format!(
-            " resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\""
+            " resource_metadata=\"{origin}{MCP_RESOURCE_METADATA}\""
         ));
     }
     if invalid_token {
@@ -369,6 +423,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
     if read && path == "/.well-known/t3/environment" {
         return Json(&ready.descriptor).into_response();
     }
+    if request.method() == Method::GET
+        && let Some(response) = mcp_discovery(path, request.headers())
+    {
+        return response;
+    }
     if let Some(authority) = &ready.authority {
         // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
         // asks for one, are what let a request in.
@@ -399,7 +458,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 .filter(|token| !token.is_empty())
                 .map(str::to_owned)
             else {
-                return mcp_rejection(Some(&authority.origin), false);
+                return mcp_rejection(mcp_public_origin(headers).as_deref(), false);
             };
             if token.starts_with(preview::TOKEN_PREFIX) {
                 if !headers.contains_key(header::ORIGIN) && let Some(preview) = &ready.preview {
@@ -408,12 +467,13 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 return rejection(&request);
             }
             // Node omits the OAuth prompt for launched agents, whose tokens have no dot.
-            let oauth_origin = token.contains('.').then_some(authority.origin.as_str());
+            let offer_oauth = token.contains('.');
             let a = authority.clone();
             let Ok(Some(mut principal)) =
                 tokio::task::spawn_blocking(move || a.mcp_principal(&token).ok()).await
             else {
-                return mcp_rejection(oauth_origin, true);
+                let oauth_origin = offer_oauth.then(|| mcp_public_origin(headers)).flatten();
+                return mcp_rejection(oauth_origin.as_deref(), true);
             };
             if let Some(header) = headers.get("t3-mode-limit") {
                 let modes = [

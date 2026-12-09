@@ -33,6 +33,14 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
   NodeAssert.deepEqual(withoutMappedCases.mcp, node.mcp);
   NodeAssert.deepEqual(withoutMappedCases.rpc, node.rpc);
   NodeAssert.ok(withoutMappedCases.http.some(({ value }) => value === "GET /oauth/mcp/authorize"));
+  NodeAssert.deepEqual(anonymousHttpComparisons["GET /.well-known/oauth-protected-resource/mcp"], [
+    "MCP protected resource metadata",
+    "MCP protected resource metadata over forwarded HTTPS",
+  ]);
+  NodeAssert.deepEqual(anonymousHttpComparisons["GET /.well-known/oauth-authorization-server"], [
+    "MCP authorization server metadata",
+    "MCP authorization server metadata over forwarded HTTPS",
+  ]);
   NodeAssert.ok(!withoutMappedCases.http.some(({ value }) => value === "MCP /mcp"));
   for (const declaration of Object.keys(anonymousHttpComparisons)) {
     NodeAssert.ok(
@@ -45,6 +53,7 @@ NodeTest.test("tracks declarations without a mapped case and names the HTTP comp
     "MCP unsupported authorization scheme",
     "MCP invalid client credential",
     "MCP invalid agent credential",
+    "MCP tool list over forwarded HTTPS",
   ]);
   NodeAssert.deepEqual(anonymousHttpComparisons["POST /api/auth/websocket-ticket/:use"], [
     "RPC WebSocket ticket",

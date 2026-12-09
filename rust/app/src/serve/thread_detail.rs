@@ -5,6 +5,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod cohort;
 mod compact;
 mod replay;
 pub(super) use compact::{BodyDeduper, Encoding};
@@ -225,7 +226,7 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
             (!conversation || conversation_item(&row["item"])).then_some(row)
         })
         .collect();
-    let subagents = subagent_records(&tx, id, &items, false).map_err(|_| internal)?;
+    let subagents = subagent_records(&tx, id, &items).map_err(|_| internal)?;
     tx.commit().map_err(|_| internal)?;
     let mut response = json!({
         "snapshotSequence": sequence,
@@ -702,14 +703,30 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
     }
 
     let sequence = sequence(db, id)?;
-    let runs = records(db, [id],
-        "SELECT json_set(payload_json, '$.id', run_id, '$.threadId', thread_id, '$.ordinal', ordinal,
+    let mut entries = history::visible(db, id)?;
+    if bounded && deferred && entries.iter().any(|entry| entry.starts_turn) {
+        let end = entries.len();
+        entries = fold_history(db, entries, end, 150, None)?;
+    }
+    let cohort = bounded
+        .then(|| cohort::Cohort::load(db, id, &entries))
+        .transpose()?;
+    let runs_sql = "SELECT json_set(payload_json, '$.id', run_id, '$.threadId', thread_id, '$.ordinal', ordinal,
           '$.status', status, '$.providerThreadId', provider_thread_id, '$.requestedAt', requested_at,
           '$.providerInstanceId', coalesce(provider_instance_id, json_extract(payload_json,'$.modelSelection.instanceId')),
           '$.completedAt', completed_at, '$.startedAt', json_extract(payload_json,'$.startedAt'),
           '$.rootNodeId', json_extract(payload_json,'$.rootNodeId'), '$.activeAttemptId', json_extract(payload_json,'$.activeAttemptId'),
           '$.checkpointId', json_extract(payload_json,'$.checkpointId'), '$.contextHandoffId', json_extract(payload_json,'$.contextHandoffId'))
-         FROM orchestration_v2_projection_runs WHERE thread_id=?1 ORDER BY ordinal")?;
+         FROM orchestration_v2_projection_runs WHERE thread_id=?1";
+    let runs = if let Some(cohort) = &cohort {
+        records(
+            db,
+            cohort.run_params(id),
+            &format!("{runs_sql} {} ORDER BY ordinal", cohort.run_filter()),
+        )?
+    } else {
+        records(db, [id], &format!("{runs_sql} ORDER BY ordinal"))?
+    };
     let mut projection = json!({
         "updatedAt":thread["updatedAt"],"thread":thread,"runs":runs,"messages":[],
         "turnItems":[],"visibleTurnItems":[],
@@ -751,10 +768,17 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
         ),
         ("checkpoints", "checkpoints", "captured_at, checkpoint_id"),
     ] {
-        let sql = format!(
-            "SELECT payload_json FROM orchestration_v2_projection_{table} WHERE thread_id=?1 ORDER BY {order}"
-        );
-        let mut rows = records(db, [id], &sql)?;
+        let mut rows = if let Some(cohort) = &cohort {
+            cohort.controls(db, id, table)?
+        } else {
+            records(
+                db,
+                [id],
+                &format!(
+                    "SELECT payload_json FROM orchestration_v2_projection_{table} WHERE thread_id=?1 ORDER BY {order}"
+                ),
+            )?
+        };
         match field {
             "checkpoints" => rows.iter_mut().for_each(wire::cap_checkpoint),
             "contextHandoffs" => rows.iter_mut().for_each(wire::cap_handoff),
@@ -764,45 +788,16 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
         }
         projection[field] = rows.into();
     }
-    projection["contextTransfers"] = records(
-        db,
-        [id],
-        "SELECT payload_json FROM orchestration_v2_projection_context_transfers
-         WHERE target_thread_id=?1 OR source_thread_id=?1 ORDER BY updated_at,context_transfer_id",
-    )?
-    .into();
-    let mut entries = history::visible(db, id)?;
-    if bounded && deferred && entries.iter().any(|entry| entry.starts_turn) {
-        let end = entries.len();
-        entries = fold_history(db, entries, end, 150, None)?;
-    }
-    let (items, visible_items, messages, cursor) = if bounded {
-        let pending: BTreeSet<_> = projection["runtimeRequests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|request| request["status"] == "pending")
-            .filter_map(|request| request["id"].as_str())
-            .collect();
-        let mut retained = Vec::new();
-        for entry in entries.iter().filter(|entry| {
-            entry.visibility == "local"
-                && matches!(
-                    entry.kind.as_str(),
-                    "run_interrupt_request" | "user_input_request" | "approval_request"
-                )
-        }) {
-            let item = entry.item(db)?;
-            if entry.kind == "run_interrupt_request"
-                || item["requestId"]
-                    .as_str()
-                    .is_some_and(|request| pending.contains(request))
-            {
-                retained.push(wire::item(item));
-            }
-        }
-        projection["subagents"] = json!(subagent_records(db, id, &[], true)?);
-        let bytes = bounded_control_bytes(&projection)?;
+    projection["contextTransfers"] = if let Some(cohort) = &cohort {
+        cohort.controls(db, id, "context_transfers")?
+    } else {
+        records(db, [id], "SELECT payload_json FROM orchestration_v2_projection_context_transfers
+             WHERE target_thread_id=?1 OR source_thread_id=?1 ORDER BY updated_at,context_transfer_id")?
+    }.into();
+    let (items, visible_items, messages, cursor) = if let Some(cohort) = &cohort {
+        let retained = wire_items(cohort.dependencies(db, id)?);
+        projection["subagents"] = cohort.controls(db, id, "subagents")?.into();
+        let bytes = bounded_control_bytes(&projection);
         let reserved = retained.iter().map(|item| item.to_string().len()).sum();
         let budget = snapshot_window_budget(bytes, reserved);
         let (window, cursor) = page(
@@ -827,7 +822,7 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
                 .into_iter()
                 .filter(|item| item["id"].as_str().is_none_or(|id| !present.contains(id))),
         );
-        let messages = window_messages(db, id, &items, &runs)?;
+        let messages = window_messages(db, id, &items, &runs, &cohort.message_ordinals()?)?;
         (items, window, messages, cursor)
     } else {
         let items = wire_items(records(
@@ -862,20 +857,18 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
         )?;
         (items, visible, messages, None)
     };
-    let subagents = if bounded {
-        subagent_records(db, id, &visible_items, true)?
-    } else {
-        records(
+    if !bounded {
+        projection["subagents"] = records(
             db,
             [id],
             "SELECT payload_json FROM orchestration_v2_projection_subagents
             WHERE thread_id=?1 ORDER BY coalesce(started_at,''),subagent_id",
         )?
-    };
+        .into();
+    }
     projection["messages"] = messages.into();
     projection["turnItems"] = items.into();
     projection["visibleTurnItems"] = visible_items.into();
-    projection["subagents"] = subagents.into();
     if bounded {
         retain_history_controls(&mut projection);
     }
@@ -920,21 +913,36 @@ fn snapshot_window_budget(control: usize, dependencies: usize) -> usize {
     )
 }
 
-fn bounded_control_bytes(projection: &Value) -> Result<usize> {
-    // Only active control records compete with the history window for space.
-    let mut bytes = projection.to_string().len();
+fn bounded_control_bytes(projection: &Value) -> usize {
+    let control = projection
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(field, _)| !matches!(field.as_str(), "plans" | "contextHandoffs"))
+        .map(|(field, value)| (field.as_str(), value))
+        .collect::<BTreeMap<_, _>>();
+    let bytes = serde_json::to_vec(&control).unwrap().len();
     let latest_todo = latest_todo_list(projection);
-    for plan in projection["plans"].as_array().unwrap() {
-        if plan["status"] != "active" && plan["id"].as_str() != latest_todo {
-            bytes -= serde_json::to_vec(plan)?.len();
-        }
-    }
-    for handoff in projection["contextHandoffs"].as_array().unwrap() {
-        if !matches!(handoff["status"].as_str(), Some("pending" | "ready")) {
-            bytes -= serde_json::to_vec(handoff)?.len();
-        }
-    }
-    Ok(bytes)
+    let plans: Vec<_> = projection["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|plan| {
+            plan["status"] == "active"
+                || (latest_todo.is_some() && plan["id"].as_str() == latest_todo)
+        })
+        .collect();
+    let handoffs: Vec<_> = projection["contextHandoffs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|handoff| matches!(handoff["status"].as_str(), Some("pending" | "ready")))
+        .collect();
+    bytes
+        + ",\"plans\":".len()
+        + serde_json::to_vec(&plans).unwrap().len()
+        + ",\"contextHandoffs\":".len()
+        + serde_json::to_vec(&handoffs).unwrap().len()
 }
 
 fn retain_history_controls(projection: &mut Value) {
@@ -944,12 +952,14 @@ fn retain_history_controls(projection: &mut Value) {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|item| matches!(item["type"].as_str(), Some("proposed_plan" | "todo_list")))
         .filter_map(|item| item["planId"].as_str().map(str::to_owned))
         .collect();
     let handoff_ids: BTreeSet<_> = fields["turnItems"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|item| item["type"] == "handoff")
         .filter_map(|item| item["contextHandoffId"].as_str().map(str::to_owned))
         .collect();
     fields
@@ -1029,13 +1039,61 @@ mod tests {
     fn reserves_bytes_for_controls_without_starving_the_history_window() {
         assert_eq!(snapshot_window_budget(100_000, 200), PAGE_BYTES - 101_224);
         assert_eq!(snapshot_window_budget(800_000, 200), PAGE_BYTES / 2 - 200);
+        assert_eq!(snapshot_window_budget(800_000, PAGE_BYTES), 0);
+    }
+
+    #[test]
+    fn charges_exact_json_bytes_for_retained_controls() {
+        let projection = json!({
+            "runs":[], "plans":[{"id":"old","status":"completed"},{"id":"active","status":"active"}],
+            "contextHandoffs":[{"id":"old","status":"used"},{"id":"ready","status":"ready"}],
+        });
+        let retained = json!({
+            "runs":[], "plans":[{"id":"active","status":"active"}],
+            "contextHandoffs":[{"id":"ready","status":"ready"}],
+        });
+        assert_eq!(
+            bounded_control_bytes(&projection),
+            retained.to_string().len()
+        );
+    }
+
+    #[test]
+    fn bounded_messages_keep_latest_and_active_run_messages_outside_the_timeline() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_messages
+                (thread_id, message_id, run_id, created_at, payload_json);
+             INSERT INTO orchestration_v2_projection_messages VALUES
+                ('thread','latest-answer','latest',2,'{\"id\":\"latest-answer\"}'),
+                ('thread','active-answer','active',1,'{\"id\":\"active-answer\"}'),
+                ('thread','old-answer','old',3,'{\"id\":\"old-answer\"}'),
+                ('other','foreign-answer','latest',4,'{\"id\":\"foreign-answer\"}');",
+        )
+        .unwrap();
+        let runs = [
+            json!({"id":"old","status":"completed"}),
+            json!({"id":"active","status":"running"}),
+            json!({"id":"latest","status":"completed"}),
+        ];
+        assert_eq!(
+            window_messages(
+                &db,
+                "thread",
+                &[],
+                &runs,
+                &BTreeMap::from([("latest-answer".into(), 1), ("old-answer".into(), 2)])
+            )
+            .unwrap(),
+            [json!({"id":"latest-answer"}), json!({"id":"active-answer"})],
+        );
     }
 
     #[test]
     fn bounded_controls_include_active_and_visible_plan_and_handoff_records() {
         let mut projection = json!({
             "runs":[{"id":"run","ordinal":3}],
-            "turnItems":[{"planId":"visible"},{"contextHandoffId":"handoff"}],
+            "turnItems":[{"type":"proposed_plan","planId":"visible"},{"type":"handoff","contextHandoffId":"handoff"}],
             "plans":[
                 {"id":"old","status":"completed"},
                 {"id":"todo","runId":"run","kind":"todo_list","status":"completed"},
@@ -1059,34 +1117,22 @@ mod tests {
     }
 }
 
-fn subagent_records(
-    db: &Connection,
-    id: &str,
-    items: &[Value],
-    active: bool,
-) -> Result<Vec<Value>> {
+fn subagent_records(db: &Connection, id: &str, items: &[Value]) -> Result<Vec<Value>> {
     let ids: BTreeSet<_> = items
         .iter()
         .filter(|row| row["sourceThreadId"] == id && row["item"]["type"] == "subagent")
         .filter_map(|row| row["item"]["subagentId"].as_str())
         .collect();
-    if ids.is_empty() && !active {
+    if ids.is_empty() {
         return Ok(Vec::new());
     }
-    records(db, rusqlite::params![id, serde_json::to_string(&ids)?, active],
+    records(
+        db,
+        rusqlite::params![id, serde_json::to_string(&ids)?],
         "SELECT payload_json FROM orchestration_v2_projection_subagents
-         WHERE thread_id=?1 AND (
-            subagent_id IN (SELECT value FROM json_each(?2))
-            OR (?3 AND status IN ('pending','starting','running','waiting') AND (
-                origin='provider_native' OR run_id IN (
-                    SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1
-                    AND status IN ('queued','preparing','starting','running','waiting'))
-                OR subagent_id IN (
-                    SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.subagentId') END
-                    FROM orchestration_v2_projection_turn_items
-                    WHERE thread_id=?1 AND type='subagent' AND status IN ('pending','running','waiting'))
-            ))
-         ) ORDER BY coalesce(started_at,''),subagent_id")
+          WHERE thread_id=?1 AND subagent_id IN (SELECT value FROM json_each(?2))
+          ORDER BY coalesce(started_at,''),subagent_id",
+    )
 }
 
 fn window_messages(
@@ -1094,12 +1140,14 @@ fn window_messages(
     id: &str,
     items: &[Value],
     runs: &[Value],
+    cohort_messages: &BTreeMap<String, i64>,
 ) -> Result<Vec<Value>> {
     let mut ids: BTreeSet<_> = items
         .iter()
         .filter_map(|item| item["messageId"].as_str())
         .collect();
     let mut retained_runs = BTreeSet::new();
+    let mut live_runs = BTreeSet::new();
     for (index, run) in runs.iter().enumerate() {
         let live = matches!(
             run["status"].as_str(),
@@ -1107,9 +1155,10 @@ fn window_messages(
         );
         if index + 1 == runs.len() || live {
             ids.extend(run["userMessageId"].as_str());
+            retained_runs.extend(run["id"].as_str());
         }
         if live {
-            retained_runs.extend(run["id"].as_str());
+            live_runs.extend(run["id"].as_str());
         }
     }
     records(
@@ -1117,18 +1166,23 @@ fn window_messages(
         rusqlite::params![
             id,
             serde_json::to_string(&ids)?,
-            serde_json::to_string(&retained_runs)?
+            serde_json::to_string(&retained_runs)?,
+            serde_json::to_string(cohort_messages)?,
+            serde_json::to_string(&live_runs)?,
         ],
-        &format!(
-            "{MESSAGES} AND (
+        "SELECT message.payload_json FROM orchestration_v2_projection_messages message
+         LEFT JOIN json_each(?4) AS cohort ON cohort.key=message.message_id
+         WHERE message.thread_id=?1 AND (
+            cohort.key IS NOT NULL
+            OR run_id IN (SELECT value FROM json_each(?5))
+        ) AND (
             message_id IN (SELECT value FROM json_each(?2))
             OR run_id IN (SELECT value FROM json_each(?3))
             OR CASE WHEN json_valid(payload_json) THEN
                 json_type(payload_json,'$.workflowScript')='true'
                 OR json_type(payload_json,'$.delegatedCompletion') IS NOT NULL
             END
-        ) ORDER BY created_at, message_id"
-        ),
+        ) ORDER BY cohort.value NULLS LAST, julianday(created_at), message_id",
     )
 }
 

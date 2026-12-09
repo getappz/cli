@@ -460,6 +460,73 @@ mod tests {
             Some("command_execution\nNeeds confirmation")
         );
     }
+
+    #[test]
+    fn renders_request_activity_and_keeps_attachment_bodies_out_of_answers() {
+        let questions = json!([{"id":"q","question":"Which file?"}]);
+        let answer = json!({
+            "questions": questions,
+            "questionAnswer": {
+                "answers":{"q":["Report"]},
+                "attachmentsByQuestionId":{
+                    "q":[{"type":"file","id":"file","name":"report.txt","mimeType":"text/plain",
+                        "sizeBytes":5,"source":{"type":"pasted-text"}}],
+                    "empty":[],
+                },
+            },
+        });
+        assert_eq!(
+            activity_text("user_input_request", &json!({"questions":questions})).unwrap(),
+            Some(serde_json::to_string_pretty(&questions).unwrap()),
+        );
+        let body = activity_text("user_input_request", &answer)
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "answers":{"q":["Report"]},
+                "attachmentsByQuestionId":{
+                    "q":[{"type":"file","id":"file","name":"report.txt","mimeType":"text/plain","sizeBytes":5}],
+                },
+                "questions":questions,
+            })
+        );
+        for (kind, payload, expected) in [
+            (
+                "handoff",
+                json!({"strategy":"fresh_context","toProviderInstanceId":"codex"}),
+                "fresh_context handoff to codex",
+            ),
+            (
+                "secret_request",
+                json!({"label":"API key","secretStatus":"pending"}),
+                "Asked the user for API key: pending.",
+            ),
+            (
+                "feedback_request",
+                json!({"preview":{"kind":"bug","subject":"a crash"},"feedbackStatus":"denied"}),
+                "Asked the user to approve a bug report about a crash for the T3 team: denied.",
+            ),
+            (
+                "handoff_request",
+                json!({"label":"Laptop","handoffStatus":"pending"}),
+                "Asked the user to move this thread to Laptop: pending.",
+            ),
+            (
+                "link_request",
+                json!({"linkStatus":"linked","linkedLabel":"Laptop","linkedAccess":"read"}),
+                "Linked Laptop (read).",
+            ),
+        ] {
+            assert_eq!(
+                activity_text(kind, &payload).unwrap().as_deref(),
+                Some(expected),
+                "{kind}"
+            );
+        }
+    }
 }
 
 pub(super) fn wait(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value> {

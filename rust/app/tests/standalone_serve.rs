@@ -819,14 +819,21 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
            (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
          SELECT 'message-'||n,thread_id,run_id,role,streaming,created_at,updated_at,
            json_set(payload_json,'$.id','message-'||n)
-         FROM orchestration_v2_projection_messages, ord WHERE message_id='message-1';"
+         FROM orchestration_v2_projection_messages, ord WHERE message_id='message-1';
+         INSERT INTO orchestration_v2_projection_runtime_requests
+           (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+         VALUES ('unrelated-closed-request','shell-thread','old-node','auth_refresh','resolved',
+           '2026-12-05T01:02:03.000Z','{\"id\":\"unrelated-closed-request\"}');"
     ).unwrap();
     let path = "/api/orchestration/threads/shell-thread";
     let (status, _, bounded) = auth_request(port, &format!("{path}/bounded"), "GET", &header, "");
     assert_eq!(status, 200);
     assert_eq!(bounded["latestLocalTurnOrdinal"], 152);
     assert_eq!(bounded["projection"]["turnItems"].as_array().unwrap().len(), 10);
-    assert_eq!(bounded["projection"]["messages"].as_array().unwrap().len(), 11);
+    let retained_messages: Vec<_> = bounded["projection"]["messages"].as_array().unwrap()
+        .iter().map(|message| message["id"].as_str().unwrap()).collect();
+    assert_eq!(retained_messages, (141..=152).map(|ordinal| format!("message-{ordinal}")).collect::<Vec<_>>());
+    assert_eq!(bounded["projection"]["runtimeRequests"], serde_json::json!([]));
     assert_eq!(bounded["projection"]["visibleTurnItems"][0]["sourceItemId"], "item-143");
     let compact_query = "compactTurnItems=1&dedupeBodies=1&compactIds=1";
     let (status, _, compact) = auth_request(

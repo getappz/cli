@@ -73,6 +73,7 @@ pub(crate) struct Turn {
     pub fork_session: bool,
     pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
+    pub preview_thread_id: Option<String>,
     pub delivery_scope: Option<(PathBuf, String)>,
     pub preview: Option<crate::serve::preview::Credential>,
     pub skill_state_dir: Option<PathBuf>,
@@ -187,6 +188,15 @@ pub(crate) fn valid_model(model: &str) -> bool {
 }
 
 impl Turn {
+    fn mark_preview_owner(&self, cmd: &mut Command) {
+        const OWNER: &str = "T3CODE_THREAD_ID";
+        if let Some(thread) = &self.preview_thread_id {
+            cmd.env(OWNER, thread);
+        } else {
+            cmd.env_remove(OWNER);
+        }
+    }
+
     fn mcp_servers(&self) -> Result<Map<String, Value>, String> {
         let mut mcp_servers = Map::new();
         if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
@@ -234,6 +244,7 @@ impl Turn {
             cmd.env_remove(key);
         }
         cmd.env_remove(crate::serve::preview::TOKEN_ENV);
+        self.mark_preview_owner(&mut cmd);
         if let Some(model) = &self.model
             && !valid_model(model)
         {
@@ -848,6 +859,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
@@ -936,6 +948,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
@@ -1052,6 +1065,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,

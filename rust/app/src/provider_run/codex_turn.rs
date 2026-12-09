@@ -10,6 +10,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(PartialEq)]
 struct Key {
     instance: String,
+    preview_thread_id: Option<String>,
     cwd: PathBuf,
     executable: PathBuf,
 }
@@ -109,6 +110,7 @@ pub(super) fn run(
     let (command, _) = turn.command(true)?;
     let key = Key {
         instance: instance.into(),
+        preview_thread_id: turn.preview_thread_id.clone(),
         cwd: command.get_current_dir().unwrap_or(&turn.cwd).to_owned(),
         executable: command.get_program().into(),
     };

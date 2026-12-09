@@ -50,6 +50,13 @@ pub(crate) fn schema(name: &str) -> Value {
     }
     json!({"type":"object","properties":properties,"required":if name=="delete_scheduled_task"{vec!["scheduledTaskId"]}else{vec![]}})
 }
+fn first_line_title(title: &str) -> Option<&str> {
+    title
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+}
+
 fn summary(t: &Value) -> Value {
     json!({"scheduledTaskId":t["id"],"title":t["title"],"prompt":t["prompt"],"enabled":t["enabled"],"projectId":t["projectId"],"boundThreadId":t["threadId"],"freshSession":t["threadMode"]=="fresh_session","schedule":t["schedule"],"nextRunAt":t["nextRunAt"],"lastRunStatus":t["lastRunStatus"]})
 }
@@ -105,9 +112,10 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
             return Err(format!("Invalid {key}"));
         }
     }
-    let project = input["projectId"]
-        .as_str()
-        .or(existing.as_ref().and_then(|v| v["projectId"].as_str()))
+    let project = existing
+        .as_ref()
+        .and_then(|v| v["projectId"].as_str())
+        .or(input["projectId"].as_str())
         .or(caller.as_ref().and_then(|v| v["projectId"].as_str()))
         .ok_or("Specify projectId when calling outside a thread.")?;
     let bound = input["bindToCurrentThread"].as_bool().unwrap_or_else(|| {
@@ -142,22 +150,26 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
             }
         }
     }
-    for key in ["prompt", "title", "enabled", "schedule"] {
+    for key in ["prompt", "enabled", "schedule"] {
         if let Some(v) = input.get(key) {
             task[key] = v.clone()
         }
     }
-    if task["title"].is_null() {
+    let title = input
+        .get("title")
+        .map(|value| value.as_str().ok_or("Invalid title"))
+        .transpose()?;
+    if let Some(title) = title.and_then(first_line_title) {
+        task["title"] = title.into();
+    } else if task["title"].is_null() {
         task["title"] = task["prompt"]
             .as_str()
-            .unwrap_or("Scheduled task")
-            .lines()
-            .next()
+            .and_then(first_line_title)
             .unwrap_or("Scheduled task")
             .chars()
             .take(80)
             .collect::<String>()
-            .into()
+            .into();
     }
     if input["bindToCurrentThread"] == true || (existing.is_none() && bound) {
         task["threadId"] = caller.as_ref().unwrap()["threadId"].clone()
@@ -166,17 +178,26 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
         task["threadId"] = Value::Null;
         task["unbindThread"] = true.into()
     }
-    let fresh = input["freshSession"]
-        .as_bool()
-        .unwrap_or(task["threadMode"] == "fresh_session" && input["bindToCurrentThread"] != false);
-    task["threadMode"] = if fresh {
-        "fresh_session"
-    } else if bound {
-        "continue"
-    } else {
-        "new_thread"
+    if existing.is_none()
+        || input.get("freshSession").is_some()
+        || input.get("bindToCurrentThread").is_some()
+    {
+        let fresh = input["freshSession"].as_bool().unwrap_or(
+            task["threadMode"] == "fresh_session" && input["bindToCurrentThread"] != false,
+        );
+        task["threadMode"] = if fresh {
+            "fresh_session"
+        } else if task["threadId"].is_null()
+            && (existing.is_none()
+                || input["bindToCurrentThread"] == false
+                || task["threadMode"] == "new_thread")
+        {
+            "new_thread"
+        } else {
+            "continue"
+        }
+        .into();
     }
-    .into();
     if existing
         .as_ref()
         .is_none_or(|previous| previous["threadId"].is_null() != task["threadId"].is_null())
@@ -191,10 +212,20 @@ pub(crate) fn call(dir: &Path, user: &McpPrincipal, name: &str, input: &Value) -
             json!({"type":"root"})
         };
     }
-    if let Some(key) = input["clientRequestId"].as_str() {
+    if let Some(key) = input["clientRequestId"]
+        .as_str()
+        .filter(|_| existing.is_none())
+    {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(format!("{}:schedule-task:{key}", user.session_id).as_bytes());
-        task["commandId"] = format!("mcp:{digest:x}").into();
+        let command = format!("mcp:{digest:x}");
+        let id = format!("scheduled-task:{command}");
+        for replayed in read_tasks(&tx, false, webhook_policy_block().as_deref(), Some(&id))
+            .map_err(|error| error.to_string())?
+        {
+            within_limits(&tx, &replayed, &user.runtime_mode_ceiling)?;
+        }
+        task["commandId"] = command.into();
     }
     task["creationSource"] = "mcp".into();
     task["requireExisting"] = existing.is_some().into();
@@ -271,6 +302,164 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    #[test]
+    fn launch_selected_repositories_in_one_isolated_folder() {
+        let dir = fixture();
+        let project = dir.path().join("workspace");
+        let repositories = [("api", "main"), ("web", "master")];
+        for (name, branch) in repositories {
+            let repo = project.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q", "-b", branch]);
+            std::fs::write(repo.join("tracked.txt"), name).unwrap();
+            git(&repo, &["add", "."]);
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "-qm",
+                    "Base",
+                ],
+            );
+            std::fs::write(repo.join("tracked.txt"), "dirty").unwrap();
+        }
+        std::fs::write(dir.path().join("environment-id"), "local").unwrap();
+        let db = open(dir.path()).unwrap();
+        let tracked: Vec<_> = repositories
+            .iter()
+            .map(|(name, _)| json!({"name":name,"path":project.join(name)}))
+            .collect();
+        db.execute("UPDATE projection_projects SET workspace_root=?1,tracked_folders_json=?2 WHERE project_id='project'",
+            rusqlite::params![project.to_str().unwrap(), json!(tracked).to_string()]).unwrap();
+        let _workers = crate::provider_jobs::prepare(dir.path(), None).unwrap();
+        let mut launch = json!({
+            "commandId":"multi-repository", "projectId":"project", "title":"Isolated task",
+            "modelSelection":{"instanceId":"codex","model":"gpt-6-luna"},
+            "runtimeMode":"full-access", "interactionMode":"default",
+            "workspaceStrategy":{"type":"worktree","baseRef":"HEAD","branch":"isolated",
+                "repositories":[{"path":project.join("api")},{"path":project.join("web")}]}
+        });
+        let launched = crate::provider_jobs::launch_browser(dir.path(), &launch, || true).unwrap();
+        let (checkout, repos): (String, String) = db.query_row(
+            "SELECT project_path, repositories_json FROM task_folders WHERE project_id='project'",
+            [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        let metadata: Value = serde_json::from_str(&repos).unwrap();
+        assert_eq!(metadata.as_array().unwrap().len(), 2);
+        let checkout = Path::new(&checkout);
+        assert_ne!(checkout, project);
+        for (name, starting_branch) in repositories {
+            let isolated = checkout.join(name);
+            assert_eq!(git(&isolated, &["branch", "--show-current"]), "isolated");
+            assert_eq!(
+                std::fs::read_to_string(isolated.join("tracked.txt")).unwrap(),
+                name
+            );
+            assert_eq!(
+                git(&project.join(name), &["branch", "--show-current"]),
+                starting_branch
+            );
+            assert_eq!(
+                std::fs::read_to_string(project.join(name).join("tracked.txt")).unwrap(),
+                "dirty"
+            );
+        }
+        let replay = crate::provider_jobs::launch_browser(dir.path(), &launch, || true).unwrap();
+        assert_eq!(replay, launched);
+        let mut rollback = launch.clone();
+        rollback["commandId"] = "rollback-task-folder".into();
+        rollback["workspaceStrategy"]["branch"] = "rolled-back".into();
+        std::fs::rename(
+            dir.path().join("environment-id"),
+            dir.path().join("environment-id-held"),
+        )
+        .unwrap();
+        assert!(crate::provider_jobs::launch_browser(dir.path(), &rollback, || true).is_err());
+        for (name, _) in repositories {
+            assert!(git(&project.join(name), &["branch", "--list", "rolled-back"]).is_empty());
+        }
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM task_folders", [], |row| row
+                .get::<_, u32>(0))
+                .unwrap(),
+            1,
+        );
+        std::fs::rename(
+            dir.path().join("environment-id-held"),
+            dir.path().join("environment-id"),
+        )
+        .unwrap();
+        launch["commandId"] = "untracked-repository".into();
+        launch["workspaceStrategy"]["repositories"][1]["path"] = json!(project);
+        assert!(crate::provider_jobs::launch_browser(dir.path(), &launch, || true).is_err());
+    }
+
+    #[test]
+    fn edits_preserve_unbound_continue_mode_and_normalize_title() {
+        let dir = fixture();
+        let user = principal("full-access");
+        let created = call(
+            dir.path(),
+            &user,
+            "schedule_task",
+            &json!({"projectId":"project","title":"Original","prompt":"Check status",
+                "schedule":{"type":"interval","everyMs":3600000}}),
+        )
+        .unwrap();
+        let id = created["scheduledTaskId"].as_str().unwrap();
+        let db = open(dir.path()).unwrap();
+        db.execute(
+            "UPDATE scheduled_tasks SET thread_mode='continue' WHERE task_id=?1",
+            [id],
+        )
+        .unwrap();
+        call(
+            dir.path(),
+            &user,
+            "schedule_task",
+            &json!({"scheduledTaskId":id,"title":"  New title  \nExtra", "enabled":false}),
+        )
+        .unwrap();
+        let task = load(&db, id).unwrap();
+        assert_eq!(task["threadMode"], "continue");
+        assert_eq!(task["title"], "New title");
+        assert!(
+            call(
+                dir.path(),
+                &user,
+                "schedule_task",
+                &json!({"scheduledTaskId":id,"title":42}),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn replayed_mcp_create_respects_edited_task_ceiling() {
+        let dir = fixture();
+        let restricted = principal("approval-required");
+        let full = principal("full-access");
+        let input = json!({"projectId":"project","clientRequestId":"retry","prompt":"Check status",
+            "schedule":{"type":"interval","everyMs":3600000}});
+        let created = call(dir.path(), &restricted, "schedule_task", &input).unwrap();
+        let id = created["scheduledTaskId"].as_str().unwrap();
+        let db = open(dir.path()).unwrap();
+        db.execute(
+            "UPDATE scheduled_tasks SET runtime_mode='full-access' WHERE task_id=?1",
+            [id],
+        )
+        .unwrap();
+        assert!(call(dir.path(), &restricted, "schedule_task", &input).is_err());
+        let replay = call(dir.path(), &full, "schedule_task", &input).unwrap();
+        assert_eq!(replay["scheduledTaskId"], id);
     }
 
     #[test]
@@ -353,6 +542,36 @@ mod tests {
         let replay =
             crate::provider_jobs::submit(dir.path(), "t3_thread_launch", &launch, &user).unwrap();
         assert_eq!(first, replay);
+        let existing = json!({
+            "commandId":"existing-worktree", "projectId":"project", "title":"Reuse checkout",
+            "modelSelection":{"instanceId":"codex","model":"gpt-6-luna"},
+            "runtimeMode":"full-access", "interactionMode":"default",
+            "workspaceStrategy":{"type":"existing_worktree","worktreePath":worktree}
+        });
+        let launched = crate::provider_jobs::launch_browser(dir.path(), &existing, || true)
+            .expect("launch into an existing project worktree");
+        let metadata: String = db
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [launched["threadId"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let metadata: Value = serde_json::from_str(&metadata).unwrap();
+        assert_eq!(metadata["worktreePath"], worktree.to_str().unwrap());
+        assert_eq!(
+            metadata["branch"],
+            git(worktree, &["branch", "--show-current"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "task changes"
+        );
+        let mut unrelated = existing;
+        unrelated["commandId"] = "invalid-existing-worktree".into();
+        unrelated["workspaceStrategy"]["worktreePath"] = dir.path().to_str().unwrap().into();
+        assert!(crate::provider_jobs::launch_browser(dir.path(), &unrelated, || true).is_err());
+
         std::fs::rename(
             dir.path().join("environment-id"),
             dir.path().join("environment-id-held"),

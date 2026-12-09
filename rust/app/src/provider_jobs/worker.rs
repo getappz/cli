@@ -483,6 +483,7 @@ fn execute(
         fork_session: false,
         resume_cursor: None,
         images,
+        preview_thread_id: (cfg!(unix) && !compact).then(|| tid.to_owned()),
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
         preview: preview.filter(|_| !compact).map(|service| service.authorize()),

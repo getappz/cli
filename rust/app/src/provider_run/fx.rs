@@ -51,6 +51,7 @@ pub(super) fn run(
     let emit: &mut dyn FnMut(&Event) -> Result<(), String> = &mut emit;
     let mut command = Command::new(&turn.executable);
     command.args(ARGS).current_dir(&turn.cwd);
+    turn.mark_preview_owner(&mut command);
     let agent = Connection::start(&mut command)
         .map_err(|error| format!("fx could not start: {error}"))?;
     let mut session = Session {

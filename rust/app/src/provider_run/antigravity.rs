@@ -125,6 +125,7 @@ pub(super) fn run(
             &browser,
             ca_bundle(&inherited),
         ));
+    turn.mark_preview_owner(&mut command);
     let agent = Connection::start_with(&mut command, true)
         .map_err(|error| format!("Antigravity could not start: {error}"))?;
     let mut session = Session {
@@ -1079,6 +1080,7 @@ mod tests {
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: Some(AntigravityLaunch {

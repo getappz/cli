@@ -117,13 +117,17 @@ fn configured_url(raw: &str) -> Option<url::Url> {
 }
 
 fn discover(urls: &[url::Url]) -> Vec<Value> {
-    let listeners = listeners::configured(urls);
+    let listeners = listeners::discover(urls);
     let client = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_millis(150))
         .build();
     let mut servers = BTreeMap::new();
-    for url in urls {
+    let owned = listeners.iter().filter_map(|(port, listener)| {
+        listener.agent.as_ref()?;
+        url::Url::parse(&format!("http://localhost:{port}")).ok()
+    });
+    for url in urls.iter().cloned().chain(owned) {
         let port = url.port_or_known_default().unwrap_or_default();
         let host = url.host_str().unwrap_or_default();
         if servers.contains_key(&port) {
@@ -153,6 +157,8 @@ fn discover(urls: &[url::Url]) -> Vec<Value> {
                     "host": if listener.is_some() { "localhost" } else { host },
                     "port":port, "url":url.as_str(), "terminal":null,
                     "pid": listener.and_then(|listener| listener.pid),
+                    "agent": listener.and_then(|listener| listener.agent.as_ref())
+                        .map(|thread| json!({"threadId": thread})),
                     "processName": listener.and_then(|listener| listener.name.as_deref()),
                 }),
             );

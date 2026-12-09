@@ -471,14 +471,23 @@ pub(crate) fn is_worktree_without_repositories(strategy: &Value) -> bool {
 /// Node's `resolveWorkspaceStrategy`: a worktree strategy on a folder that is not a Git
 /// repository (a scratch folder included) runs in the folder, so it becomes `root`.
 pub(crate) fn resolve_workspace_strategy(strategy: &Value, workspace_root: &str) -> Value {
-    if is_worktree_without_repositories(strategy)
-        && checkpoint::git(Path::new(workspace_root))
-            .env("LC_ALL", "C")
-            .args(["rev-parse", "--git-dir"])
-            .output()
-            .is_ok_and(|output| !output.status.success()
-                && String::from_utf8_lossy(&output.stderr).contains("not a git repository"))
-    {
+    if !is_worktree_without_repositories(strategy) {
+        return strategy.clone();
+    }
+    let root = Path::new(workspace_root);
+    let plain = match checkpoint::git(root).env("LC_ALL", "C").args(["rev-parse", "--git-dir"]).output() {
+        Ok(output) => !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("not a git repository"),
+        // Preserve explicit isolation for a checkout even when Git is temporarily unavailable.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::canonicalize(root).is_ok_and(|root| root.is_dir() && root.ancestors().all(|parent| {
+                fs::symlink_metadata(parent.join(".git"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            }))
+        }
+        Err(_) => false,
+    };
+    if plain {
         return json!({"type":"root"});
     }
     strategy.clone()
@@ -1037,25 +1046,40 @@ fn submit_tx(
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     if let Some(title) = &title {
+        let root: String = tx.query_row(
+            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [&project], |row| row.get(0),
+        )?;
+        let root = Path::new(&root);
+        let strategy = &args["workspaceStrategy"];
         let existing = browser.and_then(|b| b.worktree);
-        if existing.is_none() && args["workspaceStrategy"]["type"] == "worktree" {
-            let root: String = tx.query_row(
-                "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
-                [&project], |row| row.get(0),
-            )?;
+        if existing.is_none() && strategy["type"] == "worktree" {
             let checkout = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
             *checkout = Some(launch_worktree::Checkout::create(
-                dir, Path::new(&root), &args["workspaceStrategy"],
+                tx, dir, &project, root, strategy,
                 browser.is_some_and(|b| b.scheduled.is_some()), authorized,
             )?);
         }
+        let (worktree, branch) = existing.or_else(|| workspace.as_deref().and_then(Option::as_ref)
+            .map(launch_worktree::Checkout::location)).unzip();
+        let worktree = match strategy["worktreePath"].as_str() {
+            Some(path) if strategy["type"] == "existing_worktree" && worktree.is_none() => {
+                let path = Path::new(path);
+                launch_worktree::existing(root, path)?;
+                Some(path)
+            }
+            _ => worktree,
+        };
+        let branch = branch.or_else(|| strategy["branch"].as_str());
+        let current_branch = branch.is_none().then(|| {
+            git_project_value(worktree.unwrap_or(root), &["symbolic-ref", "--short", "HEAD"]).ok()
+        }).flatten();
         if !authorized() {
             return Err("Missing orchestration permission".into());
         }
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.scheduled).map(|task| task.created_by),
-            existing.or_else(|| workspace.as_deref().and_then(Option::as_ref)
-                .map(launch_worktree::Checkout::location)), &at)?;
+            worktree, branch.or(current_branch.as_deref()), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);

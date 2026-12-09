@@ -4,10 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Listener {
     pub(super) pid: Option<u32>,
     pub(super) name: Option<String>,
+    pub(super) agent: Option<String>,
 }
 
-pub(super) fn configured(urls: &[url::Url]) -> BTreeMap<u16, Listener> {
-    if urls.is_empty() || std::env::var("T3CODE_PORT_DISCOVERY").as_deref() == Ok("0") {
+pub(super) fn discover(urls: &[url::Url]) -> BTreeMap<u16, Listener> {
+    if (cfg!(windows) && urls.is_empty())
+        || std::env::var("T3CODE_PORT_DISCOVERY").as_deref() == Ok("0")
+    {
         return BTreeMap::new();
     }
     let ports = urls
@@ -59,6 +62,7 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
         listeners.entry(port).or_insert_with(|| Listener {
             pid,
             name: pid.and_then(windows_name),
+            agent: None,
         });
     }
     listeners
@@ -116,9 +120,7 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             let Ok(port) = u16::from_str_radix(port, 16) else {
                 continue;
             };
-            if ports.contains(&port)
-                && let Some(inode) = fields.nth(5)
-            {
+            if let Some(inode) = fields.nth(5) {
                 sockets.insert(format!("socket:[{inode}]"), port);
                 listeners.entry(port).or_insert_with(Listener::default);
             }
@@ -128,6 +130,7 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
         return listeners;
     };
     let mut remaining = 50_000;
+    let mut ambiguous = BTreeSet::new();
     for process in processes.flatten() {
         if sockets.is_empty() || remaining == 0 {
             break;
@@ -150,8 +153,12 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             };
             if let Some(port) = link.to_str().and_then(|link| sockets.remove(link)) {
                 let listener = listeners.get_mut(&port).unwrap();
+                if listener.pid.is_some_and(|known| known != pid) {
+                    ambiguous.insert(port);
+                }
                 if listener.pid.is_none() {
                     listener.pid = Some(pid);
+                    listener.agent = linux_agent(&path);
                     listener.name = fs::read_to_string(path.join("comm"))
                         .ok()
                         .map(|name| name.trim().to_owned())
@@ -160,7 +167,43 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             }
         }
     }
+    ambiguous.extend(sockets.into_values());
+    for port in ambiguous {
+        listeners.get_mut(&port).unwrap().agent = None;
+    }
+    listeners.retain(|port, listener| ports.contains(port) || listener.agent.is_some());
     listeners
+}
+
+#[cfg(target_os = "linux")]
+fn linux_agent(path: &std::path::Path) -> Option<String> {
+    let stat = std::fs::read_to_string(path.join("stat")).ok()?;
+    let parent: u32 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    let cmdline = std::fs::read(path.join("cmdline")).ok()?;
+    let environ = std::fs::read(path.join("environ")).ok()?;
+    if parent == std::process::id()
+        || cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg.starts_with(b"--remote-debugging-port="))
+    {
+        return None;
+    }
+    environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"T3CODE_THREAD_ID="))
+        .and_then(|owner| agent_id(std::str::from_utf8(owner).ok()?))
+}
+
+#[cfg(unix)]
+fn agent_id(owner: &str) -> Option<String> {
+    let owner = owner.trim();
+    (!owner.is_empty() && !owner.chars().any(char::is_control)).then(|| owner.to_owned())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -183,18 +226,65 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             name = None;
         } else if let Some(value) = line.strip_prefix('c') {
             name = Some(value.to_owned());
-        } else if let Some(port) = line
-            .strip_prefix('n')
-            .and_then(local_port)
-            .filter(|port| ports.contains(port))
-        {
+        } else if let Some(port) = line.strip_prefix('n').and_then(local_port) {
             listeners.entry(port).or_insert_with(|| Listener {
                 pid,
                 name: name.clone(),
+                agent: None,
             });
         }
     }
+    #[cfg(target_os = "macos")]
+    if !listeners.is_empty() {
+        let pids: BTreeSet<_> = listeners
+            .values()
+            .filter_map(|listener| listener.pid)
+            .collect();
+        let pids = pids
+            .into_iter()
+            .map(|pid| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let owners = command_output(std::process::Command::new("/bin/ps").args([
+            "-E",
+            "-ww",
+            "-o",
+            "pid=,ppid=,command=",
+            "-p",
+            &pids,
+        ]))
+        .map(|output| macos_agents(&output, std::process::id()))
+        .unwrap_or_default();
+        for listener in listeners.values_mut() {
+            listener.agent = listener.pid.and_then(|pid| owners.get(&pid)).cloned();
+        }
+    }
+    listeners.retain(|port, listener| ports.contains(port) || listener.agent.is_some());
     listeners
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_agents(output: &str, server_pid: u32) -> BTreeMap<u32, String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent: u32 = fields.next()?.parse().ok()?;
+            let args: Vec<_> = fields.collect();
+            if parent == server_pid
+                || args
+                    .iter()
+                    .any(|arg| arg.starts_with("--remote-debugging-port="))
+            {
+                return None;
+            }
+            let thread = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("T3CODE_THREAD_ID="))?;
+            Some((pid, agent_id(thread)?))
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -1121,10 +1121,35 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         serde_json::json!([{"id":"a","name":"Model A"},{"id":"z","name":"z"}])
     );
     db.execute(
+        "INSERT INTO workflow_runs
+         (run_id, workflow, idempotency_key, version, engine_tag, title, status, started_at, updated_at)
+         VALUES ('socket-cancel', 'review', 'socket-cancel', 1, 'review/1', 'Socket run', 'paused',
+                 '2026-12-05', '2026-12-05')",
+        [],
+    ).unwrap();
+    let cancel_request = |id: &str, run_id: &str| {
+        rpc(serde_json::json!({"_tag":"Request","id":id,"tag":"workflows.cancel",
+            "payload":{"runId":run_id,"reason":"superseded"},"headers":[]}))
+    };
+    ws.send(cancel_request("cancel", "socket-cancel")).unwrap();
+    let cancelled: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(cancelled, serde_json::json!({
+        "_tag":"Exit","requestId":"cancel","exit":{"_tag":"Success","value":null}
+    }));
+    let outcome: (String, String) = db.query_row(
+        "SELECT status, detail FROM workflow_runs WHERE run_id = 'socket-cancel'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(outcome, ("cancelled".into(), "superseded".into()));
+    db.execute(
         "UPDATE auth_sessions SET scopes='[\"orchestration:read\"]' WHERE session_id=?1",
         [session["sessionId"].as_str().unwrap()],
     )
     .unwrap();
+    ws.send(cancel_request("cancel-denied", "socket-cancel")).unwrap();
+    let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(denied["exit"]["cause"][0]["error"]["requiredScope"], "orchestration:operate");
     ws.send(Message::Text(model_request.into())).unwrap();
     let denied: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(denied["exit"]["_tag"], "Failure");

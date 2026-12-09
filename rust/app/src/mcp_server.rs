@@ -6,7 +6,7 @@ use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 mod threads;
@@ -240,7 +240,7 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
-    let db = workflow_db(dir, flags)?;
+    let mut db = workflow_db(dir, flags)?;
     if action == "list" {
         return list_workflow_runs(&db, args);
     }
@@ -255,6 +255,19 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
             r.get(0)
         })
         .map_err(|e| e.to_string())?;
+    if kept && action == "cancel" {
+        let id = args["runId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or("This action needs `runId`.")?;
+        let reason = args
+            .get("reason")
+            .map(|value| value.as_str().ok_or("Invalid workflow reason"))
+            .transpose()?;
+        cancel_workflow_tree(&mut db, id, reason)?;
+        return workflow_run_detail(dir, id);
+    }
     if !kept {
         let definitions = dir.parent().unwrap_or(dir).join("workflows");
         let has_files = match fs::read_dir(definitions) {
@@ -313,6 +326,68 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok(json!({"entries":entries}))
+}
+
+pub(crate) fn workflow_cancel(dir: &Path, id: &str, reason: Option<&str>) -> Result<(), String> {
+    let mut db = workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    cancel_workflow_tree(&mut db, id, reason)
+}
+
+fn cancel_workflow_tree(db: &mut Connection, id: &str, reason: Option<&str>) -> Result<(), String> {
+    // Take the write lock before reading the tree so concurrent calls cannot cancel it twice.
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let exists: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id = ?1)", [id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Err(format!("Workflow run {id} was not found."));
+    }
+    let runs = {
+        let mut statement = tx.prepare(
+            "WITH RECURSIVE tree(run_id) AS (
+                SELECT run_id FROM workflow_runs WHERE run_id = ?1 AND ended_at IS NULL
+                UNION
+                SELECT child.run_id FROM workflow_runs child
+                JOIN tree ON child.parent_run_id = tree.run_id WHERE child.ended_at IS NULL
+             )
+             SELECT run_id, EXISTS(
+                SELECT 1 FROM workflow_steps s WHERE s.run_id = tree.run_id
+                AND s.status = 'running' AND s.thread_id IS NOT NULL
+             ) FROM tree",
+        ).map_err(|e| e.to_string())?;
+        statement
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+    if runs.iter().any(|(_, has_agent)| *has_agent) {
+        return Err("Workflow cancellation needs the workflow engine to stop an active agent turn.".into());
+    }
+    let at: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    for (run, _) in runs {
+        tx.execute(
+            "UPDATE workflow_runs SET status = 'cancelled', detail = ?2, result_json = NULL,
+             pauses = 0, updated_at = ?3, ended_at = ?3 WHERE run_id = ?1",
+            params![run, reason, at],
+        ).map_err(|e| e.to_string())?;
+        // Leave the original input and onEnd checkpoint for a compatible executor's cleanup.
+        tx.execute(
+            "UPDATE workflow_steps SET status = 'failed', detail = 'cancelled', ended_at = ?2
+             WHERE run_id = ?1 AND status = 'running' AND name != 'onEnd'",
+            params![run, at],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM workflow_waits WHERE run_id = ?1", [&run])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM workflow_pool_places WHERE run_id = ?1", [&run])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM workflow_run_result_previews WHERE run_id = ?1", [&run])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn workflows_enabled(dir: &Path) -> bool {
@@ -798,6 +873,84 @@ mod workflow_tests {
             params![id, status, parent, started],
         )
         .unwrap();
+    }
+
+    fn operator() -> McpPrincipal {
+        McpPrincipal {
+            peer_link: false,
+            link_expires_at: None,
+            session_id: "test".into(),
+            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
+            runtime_mode_ceiling: "full-access".into(),
+        }
+    }
+
+    #[test]
+    fn cancellation_closes_unfinished_descendants_waits_and_pool_places() {
+        let (dir, db) = state();
+        add(&db, "parent", "paused", None, "2026-01-01");
+        add(&db, "child", "running", Some("parent"), "2026-01-01");
+        add(&db, "unrelated", "running", None, "2026-01-01");
+        db.execute_batch(
+            "INSERT INTO workflow_waits (run_id, name, workflow, token, schema_json, request_json, opened_at)
+             VALUES ('child', 'ask', 'review', 'token', '{}', '{}', '2026-01-01');
+             INSERT INTO workflow_pool_places (pool, size, run_id, name, state)
+             VALUES ('review', 1, 'child', 'slot', 'held');
+             INSERT INTO workflow_steps (run_id, name, kind, status, started_at)
+             VALUES ('child', 'ask', 'wait', 'running', '2026-01-01');",
+        ).unwrap();
+        let request = json!({"action":"cancel","runId":"parent","reason":"obsolete"});
+        let result = workflow(dir.path(), &operator(), &request).unwrap();
+        assert_eq!(result["run"]["status"], "cancelled");
+        assert_eq!(result["run"]["detail"], "obsolete");
+        let child = workflow_run_detail(dir.path(), "child").unwrap();
+        assert_eq!(child["run"]["status"], "cancelled");
+        assert_eq!(child["steps"][0]["status"], "failed");
+        assert_eq!(workflow_run_detail(dir.path(), "unrelated").unwrap()["run"]["status"], "running");
+        for table in ["workflow_waits", "workflow_pool_places"] {
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+        assert_eq!(workflow(dir.path(), &operator(), &request).unwrap(), result);
+    }
+
+    #[test]
+    fn cancellation_refuses_a_live_agent_target_before_touching_the_tree() {
+        let (dir, db) = state();
+        add(&db, "parent", "paused", None, "2026-01-01");
+        add(&db, "child", "running", Some("parent"), "2026-01-01");
+        db.execute_batch(
+            "INSERT INTO workflow_steps (run_id, name, kind, status, thread_id, turn_id, started_at)
+             VALUES ('child', 'agent', 'agent', 'running', 'thread', 'turn', '2026-01-01');",
+        ).unwrap();
+        let request = json!({"action":"cancel","runId":"parent"});
+        let mut user = operator();
+        user.scopes.pop();
+        assert_eq!(workflow(dir.path(), &user, &request).unwrap_err(), "Access denied.");
+        assert!(workflow(dir.path(), &operator(), &request).unwrap_err().contains("active agent"));
+        assert_eq!(workflow_run_detail(dir.path(), "parent").unwrap()["run"]["status"], "paused");
+    }
+
+    #[tokio::test]
+    async fn mcp_cancellation_reports_the_persisted_outcome() {
+        let (dir, db) = state();
+        add(&db, "run", "paused", None, "2026-01-01");
+        let body = json!({
+            "id": 1, "jsonrpc": "2.0", "method": "tools/call",
+            "params": {"name": "t3_workflow", "arguments": {
+                "action": "cancel", "runId": " run ", "reason": "superseded"
+            }}
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = handle(dir.path(), operator(), request).await;
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");
+        assert_eq!(workflow_run_detail(dir.path(), "run").unwrap()["run"]["detail"], "superseded");
     }
 
     fn ids(value: &Value) -> Vec<&str> {

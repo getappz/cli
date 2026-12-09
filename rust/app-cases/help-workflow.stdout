@@ -1,0 +1,24 @@
+DESCRIPTION
+  Start, inspect and steer durable workflow runs on the running server.
+
+USAGE
+  t3 workflow <subcommand> [flags]
+
+GLOBAL FLAGS
+  --help, -h                                                          Show help information
+  --version, -v                                                       Show version information
+  --wizard                                                            Start wizard mode for a command
+  --completions <bash|zsh|fish|powershell|sh|pwsh>                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)
+  --log-level <all|trace|debug|info|warn|warning|error|fatal|none>    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)
+
+SUBCOMMANDS
+  start        Start a workflow run and print it.
+  list         List workflow runs, newest first.
+  show         Show a run and its steps.
+  resume       Run a paused run's failed step again.
+  cancel       Cancel a run.
+  signal       Wake a waiting run, or answer its question.
+  withdraw     End a run's open question unanswered. The run goes on as if the question timed out.
+  questions    List the questions runs are waiting on a person to answer.
+  hooks        List the URL paths that start runs. Each holds its hook's secret; add the server's origin.
+  store        See and change what workflows keep between runs.

@@ -1,0 +1,3 @@
+
+ERROR
+  Invalid value for flag --port: "65536". Expected: Schema validation failed: Expected a value between 1 and 65535

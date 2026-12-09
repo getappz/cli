@@ -1,0 +1,4 @@
+bin.name = "t3"
+args = ["serve", "--port", "12.5"]
+status.code = 1
+fs.sandbox = true

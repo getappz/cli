@@ -1,0 +1,23 @@
+DESCRIPTION
+  Send feedback about T3 Code to the T3 team. Needs Agent feedback set to Automatic in Settings > Labs; to approve a report first, ask your agent in a thread.
+
+USAGE
+  t3 feedback <subcommand> [flags]
+
+FLAGS
+  --base-dir string      Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
+  --kind choice          What went wrong. (choices: bug, confusing, missing_capability, wrong_docs, other)
+  --subject string       The T3 tool name, t3 command such as `t3 thread send`, or `general`.
+  --expected string      What you expected.
+  --actual string        What happened instead.
+  --workaround string    What you did instead.
+
+GLOBAL FLAGS
+  --help, -h                                                          Show help information
+  --version, -v                                                       Show version information
+  --wizard                                                            Start wizard mode for a command
+  --completions <bash|zsh|fish|powershell|sh|pwsh>                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)
+  --log-level <all|trace|debug|info|warn|warning|error|fatal|none>    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)
+
+SUBCOMMANDS
+  list    List recent feedback reports saved on this machine, newest first.

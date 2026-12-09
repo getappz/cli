@@ -356,7 +356,7 @@ mod tests {
             "content":[{"type":"text","text":"duplicated transcript"}],
         });
         let projected = item(
-            json!({"type":"dynamic_tool","toolName":"t3_thread_read","input":{},"output":output}),
+            json!({"type":"dynamic_tool","toolName":"t3-code-direct \u{b7} t3_thread_read","input":{},"output":output}),
         );
         assert_eq!(
             projected["output"],

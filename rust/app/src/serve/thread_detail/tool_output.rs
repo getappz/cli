@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
 static DIRECT_THREAD_READ: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?i:mcp__(?:t3-code|t3_code|t3code|t3-code-direct|t3_code_direct)__|(?:t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*Â·\s*)|(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ]))?t3_thread_read$").unwrap()
+    Regex::new(r"^(?i:mcp__(?:t3-code|t3_code|t3code|t3-code-direct|t3_code_direct)__|(?:t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*\u{c2}?\u{b7}\s*)|(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ]))?t3_thread_read$").unwrap()
 });
 
 fn reads_thread(name: &str) -> bool {

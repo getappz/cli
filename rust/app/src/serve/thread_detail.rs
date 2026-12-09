@@ -520,7 +520,7 @@ pub(super) fn turn_item(dir: &Path, thread: &str, item: &str) -> Result<Value> {
 fn restore_command_notice(db: &Connection, thread: &str, item: &mut Value) -> Result<()> {
     static SUMMARY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"^Command "(.+)â€¦" (?:finished|failed|was stopped|updated)(?: \(exit -?[0-9]+\))?$"#,
+            r#"^Command "(.+)(?:\u{2026}|\u{e2}\u{20ac}\u{a6})" (?:finished|failed|was stopped|updated)(?: \(exit -?[0-9]+\))?$"#,
         )
         .unwrap()
     });
@@ -1021,7 +1021,7 @@ mod tests {
         )
         .unwrap();
         let notice = json!({"type":"notification","source":{"kind":"command"},"runId":"r","ordinal":3,
-            "summary":"Command \"appâ€¦\" finished"});
+            "summary":"Command \"app\u{2026}\" finished"});
         let mut restored = notice.clone();
         restore_command_notice(&db, "t", &mut restored).unwrap();
         assert_eq!(restored["detail"], "app first");

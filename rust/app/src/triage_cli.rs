@@ -212,7 +212,7 @@ fn run(args: &[OsString]) -> Result<u8, Box<dyn std::error::Error>> {
     };
     let (agent, exe) = choice;
     let prompt = format!(
-        "Read the file \"{}\" and follow its instructions exactly: it is your T3 Code triage playbook, and it starts with asking the user what went wrong.",
+        "Read the file \"{}\" and follow its instructions exactly: it is your Appz Studio triage playbook, and it starts with asking the user what went wrong.",
         playbook.display()
     );
     let mut cmd = Command::new(exe);

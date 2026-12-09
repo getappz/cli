@@ -60,7 +60,7 @@ fn submit(flags: &[OsString]) -> Result<(), String> {
     let mut client = crate::mcp_client::Client::local(base, "t3 feedback cli")?;
     let result = client.tool("t3_feedback", input).map_err(|e| {
         if e.contains("Tool 't3_feedback' not found") {
-            "Agent feedback is off. Turn it on in T3 Code under Settings > Labs, then try again."
+            "Agent feedback is off. Turn it on in Appz Studio under Settings > Labs, then try again."
                 .into()
         } else {
             e
@@ -137,7 +137,7 @@ fn list(flags: &[OsString]) -> Result<(), String> {
     }
     if !matches!(mode, "auto" | "on-request") {
         return Err(
-            "Agent feedback is off. Turn it on in T3 Code under Settings > Labs, then try again."
+            "Agent feedback is off. Turn it on in Appz Studio under Settings > Labs, then try again."
                 .into(),
         );
     }

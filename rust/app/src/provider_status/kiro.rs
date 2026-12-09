@@ -70,7 +70,7 @@ impl Status {
         Self::new(enabled, None, "warning", json!({"status":"unknown"})).message(if enabled {
             "Checking Kiro CLI availability..."
         } else {
-            "Kiro is disabled in T3 Code settings."
+            "Kiro is disabled in Appz Studio settings."
         })
     }
 

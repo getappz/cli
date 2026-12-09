@@ -29,8 +29,8 @@ static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn command_failed(item: &Map<String, Value>, output: Option<&Value>) -> bool {
-    if let Some(code) = item.get("exitCode").and_then(Value::as_i64) {
-        return code != 0;
+    if let Some(code) = item.get("exitCode").and_then(Value::as_f64) {
+        return code != 0.0;
     }
     item.get("outputIndicatesFailure")
         .is_some_and(|value| value == true)
@@ -264,10 +264,10 @@ pub(super) fn compact(output: Value, tool: Option<&str>) -> Option<Value> {
         }
         for key in ["linkedCount", "unlinkedCount"] {
             if let Some(value) = data[key]
-                .as_i64()
-                .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_991)
+                .as_f64()
+                .filter(|value| value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0)
             {
-                output.insert(key.into(), value.into());
+                output.insert(key.into(), (value as i64).into());
             }
         }
         if data["created"].is_boolean() {

@@ -1067,12 +1067,15 @@ mod tests {
              INSERT INTO orchestration_v2_projection_messages VALUES
                 ('thread','latest-answer','latest',2,'{\"id\":\"latest-answer\"}'),
                 ('thread','active-answer','active',1,'{\"id\":\"active-answer\"}'),
+                ('thread','latest-extra','latest',3,'{\"id\":\"latest-extra\"}'),
+                ('thread','queued-answer','queued',4,'{\"id\":\"queued-answer\"}'),
                 ('thread','old-answer','old',3,'{\"id\":\"old-answer\"}'),
                 ('other','foreign-answer','latest',4,'{\"id\":\"foreign-answer\"}');",
         )
         .unwrap();
         let runs = [
             json!({"id":"old","status":"completed"}),
+            json!({"id":"queued","status":"queued"}),
             json!({"id":"active","status":"running"}),
             json!({"id":"latest","status":"completed"}),
         ];
@@ -1085,7 +1088,12 @@ mod tests {
                 &BTreeMap::from([("latest-answer".into(), 1), ("old-answer".into(), 2)])
             )
             .unwrap(),
-            [json!({"id":"latest-answer"}), json!({"id":"active-answer"})],
+            [
+                json!({"id":"latest-answer"}),
+                json!({"id":"active-answer"}),
+                json!({"id":"latest-extra"}),
+                json!({"id":"queued-answer"}),
+            ],
         );
     }
 
@@ -1147,7 +1155,6 @@ fn window_messages(
         .filter_map(|item| item["messageId"].as_str())
         .collect();
     let mut retained_runs = BTreeSet::new();
-    let mut live_runs = BTreeSet::new();
     for (index, run) in runs.iter().enumerate() {
         let live = matches!(
             run["status"].as_str(),
@@ -1157,9 +1164,6 @@ fn window_messages(
             ids.extend(run["userMessageId"].as_str());
             retained_runs.extend(run["id"].as_str());
         }
-        if live {
-            live_runs.extend(run["id"].as_str());
-        }
     }
     records(
         db,
@@ -1168,17 +1172,14 @@ fn window_messages(
             serde_json::to_string(&ids)?,
             serde_json::to_string(&retained_runs)?,
             serde_json::to_string(cohort_messages)?,
-            serde_json::to_string(&live_runs)?,
         ],
         "SELECT message.payload_json FROM orchestration_v2_projection_messages message
          LEFT JOIN json_each(?4) AS cohort ON cohort.key=message.message_id
          WHERE message.thread_id=?1 AND (
-            cohort.key IS NOT NULL
-            OR run_id IN (SELECT value FROM json_each(?5))
-        ) AND (
             message_id IN (SELECT value FROM json_each(?2))
-            OR run_id IN (SELECT value FROM json_each(?3))
-            OR CASE WHEN json_valid(payload_json) THEN
+            OR (run_id IN (SELECT value FROM json_each(?3))
+                AND (cohort.key IS NOT NULL OR json_valid(payload_json)))
+            OR CASE WHEN cohort.key IS NOT NULL AND json_valid(payload_json) THEN
                 json_type(payload_json,'$.workflowScript')='true'
                 OR json_type(payload_json,'$.delegatedCompletion') IS NOT NULL
             END

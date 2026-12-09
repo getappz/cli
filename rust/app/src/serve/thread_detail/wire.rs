@@ -377,9 +377,14 @@ mod tests {
     fn detects_failure_text_when_command_exit_code_is_unavailable() {
         let command =
             json!({"type":"command_execution","input":"missing","output":"Command not found"});
-        assert_eq!(item(command.clone())["outputIndicatesFailure"], true);
-        let mut succeeded = command;
-        succeeded["exitCode"] = json!(0);
-        assert!(item(succeeded).get("outputIndicatesFailure").is_none());
+        let projected = item(command.clone());
+        assert_eq!(projected["outputIndicatesFailure"], true);
+        assert_eq!(projected["outputOmitted"], true);
+        assert!(projected.get("output").is_none());
+        for exit_code in [json!(0), json!(0.0)] {
+            let mut succeeded = command.clone();
+            succeeded["exitCode"] = exit_code;
+            assert!(item(succeeded).get("outputIndicatesFailure").is_none());
+        }
     }
 }

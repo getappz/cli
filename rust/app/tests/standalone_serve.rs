@@ -820,6 +820,11 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
          SELECT 'message-'||n,thread_id,run_id,role,streaming,created_at,updated_at,
            json_set(payload_json,'$.id','message-'||n)
          FROM orchestration_v2_projection_messages, ord WHERE message_id='message-1';
+         INSERT INTO orchestration_v2_projection_messages
+           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+         SELECT 'detached-answer',thread_id,run_id,'assistant',0,created_at,updated_at,
+           json_set(payload_json,'$.id','detached-answer','$.role','assistant','$.text','Saved answer')
+         FROM orchestration_v2_projection_messages WHERE message_id='message-1';
          INSERT INTO orchestration_v2_projection_runtime_requests
            (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
          VALUES ('unrelated-closed-request','shell-thread','old-node','auth_refresh','resolved',
@@ -830,9 +835,11 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(status, 200);
     assert_eq!(bounded["latestLocalTurnOrdinal"], 152);
     assert_eq!(bounded["projection"]["turnItems"].as_array().unwrap().len(), 10);
-    let retained_messages: Vec<_> = bounded["projection"]["messages"].as_array().unwrap()
-        .iter().map(|message| message["id"].as_str().unwrap()).collect();
-    assert_eq!(retained_messages, (141..=152).map(|ordinal| format!("message-{ordinal}")).collect::<Vec<_>>());
+    let retained_messages: std::collections::BTreeSet<_> = bounded["projection"]["messages"].as_array().unwrap()
+        .iter().map(|message| message["id"].as_str().unwrap().to_owned()).collect();
+    let expected_messages = (1..=152).map(|ordinal| format!("message-{ordinal}"))
+        .chain(["detached-answer".to_owned()]).collect();
+    assert_eq!(retained_messages, expected_messages);
     assert_eq!(bounded["projection"]["runtimeRequests"], serde_json::json!([]));
     assert_eq!(bounded["projection"]["visibleTurnItems"][0]["sourceItemId"], "item-143");
     let compact_query = "compactTurnItems=1&dedupeBodies=1&compactIds=1";
@@ -888,7 +895,13 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
            json_set(json_remove(payload_json,'$.inputIntent','$.messageId','$.text','$.attachments'),
              '$.id','parent-tool','$.ordinal',153,'$.type','dynamic_tool',
              '$.toolName','lookup','$.input',json_object('query','needle'),
-             '$.output',json_object('body','result','content',json_array(
+              '$.output',json_object('body','result','structuredContent',json_object(
+                'thread',json_object('threadId','target-thread','title','Private title'),
+                'taskId','target-task',
+                'htmlRender',json_object('attachmentId','html-id','title','Report','height',120),
+                't3McpApp',json_object('attachmentId','app-id','server','example',
+                  'tool','lookup','resourceUri','ui://example/report')),
+                'content',json_array(
                json_object('type','image','mimeType','image/png','data','AA=='))))
          FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-1';
          INSERT INTO orchestration_v2_projection_turn_items
@@ -919,6 +932,14 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(tool["sourceItemId"], "parent-tool");
     assert_eq!(tool["item"]["input"]["query"], "needle");
     assert_eq!(tool["item"]["outputOmitted"], true);
+    let compact_output = serde_json::json!({
+        "thread":{"threadId":"target-thread"},
+        "taskId":"target-task",
+        "htmlRender":{"attachmentId":"html-id","title":"Report","height":120},
+        "t3McpApp":{"attachmentId":"app-id","server":"example","tool":"lookup",
+            "resourceUri":"ui://example/report"},
+    });
+    assert_eq!(tool["item"]["output"], compact_output);
     assert_eq!(page["projection"]["turnItems"].as_array().unwrap().len(), 1);
     let detail = rpc(&mut ws, "290", "orchestration.getTurnItem",
         serde_json::json!({"threadId":"shell-thread","itemId":"parent-tool"}));
@@ -939,6 +960,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(status, 200);
     assert_eq!(work["items"].as_array().unwrap().len(), 1);
     assert_eq!(work["items"][0]["sourceItemId"], "parent-tool");
+    assert_eq!(work["items"][0]["item"]["output"], compact_output);
+    assert_eq!(work["items"][0]["item"]["outputOmitted"], true);
     let hidden = rpc(&mut ws, "291", "orchestration.getTurnItem",
         serde_json::json!({"threadId":"archive-thread","itemId":"later-tool"}));
     assert!(hidden["exit"]["value"]["item"].is_null());
@@ -1155,7 +1178,9 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
          SELECT 'shell-test-tool','thread',thread_id,6,'turn-item.updated',?1,'server',
            json_set(json_remove(payload_json,'$.inputIntent','$.messageId','$.text','$.attachments'),
              '$.id','replayed-tool','$.ordinal',153,'$.type','dynamic_tool',
-             '$.toolName','lookup','$.input',json_object('query','needle'),'$.output','full body'),
+              '$.toolName','send_to_user','$.input',json_object('message','hello'),
+              '$.output',json_object('content',json_array(json_object('type','text','text',
+                json_object('text',printf('%s',json_object('is_error',json('true'),'sentMessage','hello','body','full body'))))))),
            '{}',2 FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-1'",
         [at],
     ).unwrap();
@@ -1219,9 +1244,13 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         assert_eq!(events[index]["event"]["payload"]["attachments"][0]["id"], "attachment-id");
     }
     assert_eq!(events[2]["event"]["type"], "turn-item.updated");
-    assert_eq!(events[2]["event"]["payload"]["input"]["query"], "needle");
+    assert_eq!(events[2]["event"]["payload"]["toolName"], "send_to_user");
+    assert_eq!(events[2]["event"]["payload"]["input"]["message"], "hello");
     assert_eq!(events[2]["event"]["payload"]["outputOmitted"], true);
-    assert!(events[2]["event"]["payload"].get("output").is_none());
+    assert_eq!(
+        events[2]["event"]["payload"]["output"],
+        serde_json::json!({"isError":true,"sentMessage":"hello"})
+    );
     assert_eq!(events[3]["event"]["payload"]["type"], "reasoning");
     assert_eq!(events[3]["event"]["payload"]["text"], "Checking the result");
     assert_eq!(events[4]["event"]["payload"]["text"], "First edit");
@@ -1262,6 +1291,13 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(pruned["values"].as_array().unwrap().len(), 2);
     assert_eq!(pruned["values"][0]["kind"], "snapshot");
     assert_eq!(pruned["values"][0]["snapshotSequence"], latest_sequence + 7);
+    let sent_message = pruned["values"][0]["projection"]["visibleTurnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sourceItemId"] == "replayed-tool")
+        .unwrap();
+    assert_eq!(sent_message["item"]["output"], serde_json::json!({"isError":true,"sentMessage":"hello"}));
     assert_eq!(pruned["values"][1]["kind"], "synchronized");
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"113"}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();

@@ -5,13 +5,14 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
-// node rust/app/tests/workflow_restart_parity.mjs [--compare|--native <appz-code>]
+// node rust/app/tests/workflow_restart_parity.mjs [--compare|--native|--cutover <appz-code>]
 const [mode, binary] = process.argv.slice(2);
-NodeAssert.ok(!mode || (["--native", "--compare"].includes(mode) && binary));
+NodeAssert.ok(!mode || (["--native", "--compare", "--cutover"].includes(mode) && binary));
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 if (mode === "--compare") {
   const script = NodeURL.fileURLToPath(import.meta.url);
@@ -23,17 +24,17 @@ if (mode === "--compare") {
   process.exit(0);
 }
 
-const native = binary && NodePath.resolve(binary);
+let native = mode === "--native" ? NodePath.resolve(binary) : undefined;
 const entry = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-workflow-restart-"));
-const definitions = NodePath.join(home, "workflows");
+const definitions = NodePath.join(home, mode === "--native" ? "probe-definitions" : "workflows");
 const fallbackLog = NodePath.join(home, "fallback.log");
 const env = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !/^T3CODE_/i.test(key)),
 );
 Object.assign(env, {
   T3CODE_HOME: home,
-  T3CODE_WORKFLOWS: definitions,
+  T3CODE_WORKFLOWS: mode === "--native" ? NodePath.join(definitions, "restart.ts") : definitions,
   T3CODE_DEV_AUTH_TOKEN: "workflow-restart-parity-dev-credential",
   T3CODE_TELEMETRY_ENABLED: "false",
   RUST_ANYTHING_FALLBACK_LOG: fallbackLog,
@@ -41,14 +42,14 @@ Object.assign(env, {
   NO_COLOR: "1",
 });
 const options = { env, cwd: home, windowsHide: true };
-const command = native || process.execPath;
-const prefix = native ? [] : [entry];
 const location = ["--base-dir", home];
 let stopServer;
 let socket;
 let frames;
 
 async function cli(...args) {
+  const command = native || process.execPath;
+  const prefix = native ? [] : [entry];
   const { stdout } = await run(command, [...prefix, ...args, ...location], {
     ...options,
     timeout: 60_000,
@@ -57,6 +58,8 @@ async function cli(...args) {
 }
 
 async function start() {
+  const command = native || process.execPath;
+  const prefix = native ? [] : [entry];
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
@@ -104,7 +107,7 @@ async function start() {
     if (response?.ok) break;
     NodeAssert.ok(
       child.exitCode === null && child.signalCode === null && Date.now() < deadline,
-      logs,
+      `${native ? "Rust" : "Node"} server failed to become ready on ${origin} (exit ${child.exitCode}, signal ${child.signalCode})\n${logs}`,
     );
     await NodeTimersPromises.setTimeout(100);
   }
@@ -226,11 +229,32 @@ export default T3.workflow("restart-probe", {
   await ready(runId);
   result["definition-executes"] = true;
   await stopServer();
+  if (mode === "--cutover") {
+    const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const journal = db
+        .prepare(`
+        SELECT count(DISTINCT m.id) AS messages, count(r.id) AS replies
+        FROM cluster_messages m LEFT JOIN cluster_replies r ON r.request_id = m.id
+        WHERE m.entity_id = ? AND m.entity_type = ?
+      `)
+        .get(runId, "Workflow/restart-probe@1");
+      NodeAssert.ok(journal.messages > 0 && journal.replies > 0, JSON.stringify(journal));
+      console.error(`Node journal for the waiting run: ${JSON.stringify(journal)}`);
+    } finally {
+      db.close();
+    }
+    native = NodePath.resolve(binary);
+  }
   await start();
   await ready(runId);
-  NodeAssert.equal(await launch("continue"), runId, "restart must preserve the idempotency key");
+  if (mode !== "--cutover") {
+    NodeAssert.equal(await launch("continue"), runId, "restart must preserve the idempotency key");
+  }
   await workflow(
-    "restart-withdraw",
+    mode === "--cutover" ? "cutover-withdraw" : "restart-withdraw",
     "withdraw",
     "--run",
     runId,
@@ -248,6 +272,9 @@ export default T3.workflow("restart-probe", {
   NodeAssert.equal(ended.steps.find((step) => step.name === "prepare")?.attempts, 1);
   NodeAssert.equal(ended.steps.find((step) => step.name === "onEnd")?.status, "completed");
   result["restart-withdraw"] = ended.run.result;
+  if (mode === "--cutover") {
+    NodeAssert.equal(await launch("continue"), runId, "cutover must preserve the idempotency key");
+  }
 
   const cancelId = await launch("cancel");
   await ready(cancelId);

@@ -298,18 +298,10 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
         return workflow_run_detail(dir, id);
     }
     if !kept {
-        let definitions = dir.parent().unwrap_or(dir).join("workflows");
-        let has_files = match fs::read_dir(definitions) {
-            Ok(entries) => entries.filter_map(Result::ok).any(|e| {
-                e.file_name().to_str().is_some_and(|s| {
-                    !s.starts_with('.')
-                        && matches!(s.rsplit('.').next(), Some("ts" | "mts" | "js" | "mjs"))
-                })
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.to_string()),
-        };
-        if !has_files {
+        let definitions = std::env::var_os("T3CODE_WORKFLOWS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.parent().unwrap_or(dir).join("workflows"));
+        if !has_workflow_definitions(&definitions).map_err(|e| e.to_string())? {
             return match action {
             "store"=>Ok(json!({"entries":[]})), "hooks"=>Ok(json!({"hooks":[]})),
             _=>Err("This server defines no workflows yet. Add a file to the workflows folder of its T3 home.".into())
@@ -355,6 +347,28 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok(json!({"entries":entries}))
+}
+
+fn has_workflow_definitions(path: &Path) -> std::io::Result<bool> {
+    let is_definition = |path: &Path| {
+        static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(ts|mts|js|mjs)$").unwrap()
+        });
+        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| NAME.is_match(name))
+    };
+    let entries = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(path)?,
+        Ok(metadata) => return Ok(metadata.is_file() && is_definition(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if is_definition(&path) && path.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn workflow_cancel(dir: &Path, id: &str, reason: Option<&str>) -> Result<(), String> {
@@ -923,6 +937,20 @@ mod workflow_tests {
         fs::write(dir.path().join("settings.json"), r#"{"workflowsEnabled":true}"#).unwrap();
         let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn workflow_definition_probe_accepts_a_file_or_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let definition = dir.path().join("release-v2.mts");
+        fs::write(dir.path().join(".draft.ts"), "").unwrap();
+        fs::write(dir.path().join("draft copy.js"), "").unwrap();
+        fs::create_dir(dir.path().join("folder.ts")).unwrap();
+        assert!(!has_workflow_definitions(dir.path()).unwrap());
+        assert!(!has_workflow_definitions(&definition).unwrap());
+        fs::write(&definition, "").unwrap();
+        assert!(has_workflow_definitions(dir.path()).unwrap());
+        assert!(has_workflow_definitions(&definition).unwrap());
     }
 
     fn add(db: &Connection, id: &str, status: &str, parent: Option<&str>, started: &str) {

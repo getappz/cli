@@ -103,6 +103,15 @@ fn check(db: &Connection, force: bool) -> rusqlite::Result<bool> {
     }
     db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
     let (log, after) = frames(db)?;
+    if force && log <= after {
+        let auto_vacuum: i64 = db.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if auto_vacuum == 2 {
+            let freelist: i64 = db.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+            if freelist > 256 {
+                db.execute_batch("PRAGMA incremental_vacuum(256)")?;
+            }
+        }
+    }
     // A reader holding the WAL open gets one retry on the next write.
     Ok(log > after && (!force || after > before))
 }

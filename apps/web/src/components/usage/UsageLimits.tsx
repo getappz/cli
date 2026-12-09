@@ -385,6 +385,9 @@ export function UsageLimitsSection({
   readonly now: number;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
+  if (selectedEnvironmentIds === null && hiddenProviders.size === 0) {
+    return <UsageLimitsPooled presentations={presentations} now={now} />;
+  }
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
     [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
   );

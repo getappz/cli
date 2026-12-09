@@ -11,13 +11,15 @@ import * as NodeURL from "node:url";
 
 import { desktopDiscoveryCases } from "./desktop_discovery_cases.mjs";
 import { scheduledMcpIsolationCases } from "./scheduled_mcp_isolation_cases.mjs";
+import { terminalLifecycleCases } from "./terminal_lifecycle_cases.mjs";
 
 // Real Node and Rust servers, disposable profiles, identical authenticated RPC requests.
 const args = process.argv.slice(2);
 const modes = args.filter((arg) =>
-  ["--workspace", "--desktop", "--no-listener-scan", "--mcp-isolation"].includes(arg),
+  ["--workspace", "--desktop", "--no-listener-scan", "--mcp-isolation", "--terminal"].includes(arg),
 );
 const compareWorkspace = modes.includes("--workspace");
+const terminal = modes.includes("--terminal");
 const desktop = modes.includes("--desktop");
 const mcpIsolation = modes.includes("--mcp-isolation");
 if (args[0] === "--compare") {
@@ -33,11 +35,13 @@ if (args[0] === "--compare") {
     );
   const expected = capture();
   NodeAssert.deepEqual(capture("--native", args[1]), expected);
-  const suite = desktop
-    ? "desktop"
-    : mcpIsolation
-      ? "MCP schedule isolation"
-      : "scheduled-task lifecycle";
+  const suite = terminal
+    ? "terminal lifecycle"
+    : desktop
+      ? "desktop"
+      : mcpIsolation
+        ? "MCP schedule isolation"
+        : "scheduled-task lifecycle";
   console.log(`Node and Rust match ${expected.length} ${suite} checks.`);
   process.exit(0);
 }
@@ -56,7 +60,13 @@ const env = {
   RUST_ANYTHING_FALLBACK_LOG: fallback,
 };
 for (const key of Object.keys(env)) if (key.startsWith("T3CODE_RUST_")) delete env[key];
-if (desktop) env.T3CODE_PORT_DISCOVERY = modes.includes("--no-listener-scan") ? "0" : "1";
+if (terminal) {
+  env.T3CODE_TERMINAL_SHELL = process.execPath;
+  env.HOME = base;
+  env.USERPROFILE = base;
+}
+if (desktop || terminal)
+  env.T3CODE_PORT_DISCOVERY = modes.includes("--no-listener-scan") ? "0" : "1";
 let child;
 let socket;
 let origin;
@@ -141,7 +151,8 @@ async function start() {
         "orchestration:read",
         "--scope",
         "orchestration:operate",
-        ...(desktop ? ["--scope", "terminal:read"] : []),
+        ...(desktop || terminal ? ["--scope", "terminal:read"] : []),
+        ...(terminal ? ["--scope", "terminal:operate"] : []),
         "--base-dir",
         base,
       ],
@@ -174,15 +185,23 @@ async function rpc(tag, payload, stream = false) {
   const id = String(++sequence);
   const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(20_000) });
   socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
-  for await (const [event] of replies) {
-    const frame = JSON.parse(event.data);
-    if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-    if (frame.requestId !== id) continue;
-    if (stream && frame._tag === "Chunk") {
-      socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
-      return frame.values[0];
+  try {
+    for await (const [event] of replies) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame.requestId !== id) continue;
+      if (stream && frame._tag === "Chunk") {
+        const match = typeof stream === "function" ? frame.values.find(stream) : frame.values[0];
+        if (match !== undefined) {
+          socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+          return match;
+        }
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      }
+      if (frame._tag === "Exit") return frame.exit;
     }
-    if (frame._tag === "Exit") return frame.exit;
+  } catch (error) {
+    throw new Error("Waiting for " + tag, { cause: error });
   }
   throw new Error(`No response for ${tag}`);
 }
@@ -474,7 +493,7 @@ async function scheduledTaskCases() {
 
 try {
   await NodeFSP.mkdir(workspace);
-  if (mcpIsolation) {
+  if (mcpIsolation || terminal) {
     await NodeFSP.mkdir(NodePath.join(base, "userdata"));
     await NodeFSP.writeFile(
       NodePath.join(base, "userdata", "settings.json"),
@@ -487,7 +506,9 @@ try {
     );
   }
   await start();
-  if (desktop) {
+  if (terminal) {
+    output.push(...(await terminalLifecycleCases({ rpc, success, workspace })));
+  } else if (desktop) {
     output.push(...(await desktopDiscoveryCases(rpc, env.T3CODE_PORT_DISCOVERY === "0")));
   } else if (mcpIsolation) {
     output.push(

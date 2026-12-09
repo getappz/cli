@@ -44,6 +44,7 @@ mod rpc_config;
 pub(crate) mod scheduled_tasks;
 mod shell;
 mod socket;
+mod terminal;
 mod thread_detail;
 pub(crate) mod usage;
 
@@ -1104,14 +1105,19 @@ async fn run(config: Config) -> Result<()> {
         };
         open_browser(&target);
     }
-    tokio::select! {
-        result = server => result??,
-        () = crate::project_coordination::schedule::run(&dir), if local_pairing => {}
-        () = scheduled_tasks::run(&dir), if local_pairing => {}
-        () = limit_sources::poll(&dir, authority.as_ref()) => {}
-        () = gc::run(dir.clone()), if local_pairing => {}
+    let outcome = tokio::select! {
+        result = server => result.map_err(|error| error.into()).and_then(|result| result.map_err(|error| error.into())),
+        _ = &mut stop_requested => Ok(()),
+        () = crate::project_coordination::schedule::run(&dir), if local_pairing => Ok(()),
+        () = scheduled_tasks::run(&dir), if local_pairing => Ok(()),
+        () = limit_sources::poll(&dir, authority.as_ref()) => Ok(()),
+        () = gc::run(dir.clone()), if local_pairing => Ok(()),
+        () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
+    };
+    if let Some(authority) = authority {
+        tokio::task::spawn_blocking(move || authority.terminals.shutdown()).await?;
     }
-    Ok(())
+    outcome
 }
 
 fn open_browser(origin: &str) {

@@ -293,7 +293,7 @@ pub(crate) struct Authority {
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
-    pub(super) terminal_manager_id: String,
+    pub(super) terminals: super::terminal::Manager,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
     key: [u8; 32],
@@ -359,7 +359,7 @@ impl Authority {
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),
-            terminal_manager_id: Uuid::new_v4().to_string(),
+            terminals: super::terminal::Manager::default(),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {

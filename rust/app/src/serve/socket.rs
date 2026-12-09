@@ -421,6 +421,37 @@ async fn process(
                             None => exit(id, None),
                         }
                     }
+                } else if let Some(method @ ("terminal.open" | "terminal.close" | "terminal.write" | "terminal.resize" | "terminal.clear" | "terminal.observe" | "terminal.attach")) = input["tag"].as_str() {
+                    let scope = if method == "terminal.observe" { "terminal:read" } else { "terminal:operate" };
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    let result = tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return Err(scope_denied(&request_id, scope));
+                        }
+                        let result = if matches!(method.as_str(), "terminal.observe" | "terminal.attach") {
+                            a.terminals.subscribe(&method, &payload).map(Ok)
+                        } else {
+                            a.terminals.rpc(&method, &payload).map(Err)
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return Err(scope_denied(&request_id, scope));
+                        }
+                        result.map_err(|error| if error.is_null() { exit(&request_id, None) } else { failure(&request_id, error) })
+                    }).await;
+                    match result {
+                        Ok(Ok(Ok(stream))) => {
+                            streams.start_terminal(id, stream, scope);
+                            rpc.finish(Exit::Success);
+                            continue;
+                        }
+                        Ok(Ok(Err(value))) => exit(id, Some(value)),
+                        Ok(Err(reply)) => reply,
+                        Err(_) => exit(id, None),
+                    }
                 } else if let Some(method @ ("filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders" | "server.getProviderRuntimeModeLimits" | "server.discoverSourceControl")) = input["tag"].as_str() {
                     let scope = if matches!(method, "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders") { "filesystem:read" } else { READ_SCOPE };
                     let a = authority.clone();

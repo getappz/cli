@@ -13,6 +13,7 @@ node rust/app/tests/scheduled_tasks_parity.mjs --compare $native
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --workspace
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --desktop
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --desktop --no-listener-scan
+node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --terminal
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --mcp-isolation
 rust-anything app replay rust/scheduled-tasks-parity --build "node $((Resolve-Path rust/app/tests/scheduled_tasks_parity.mjs).Path) --native $native" --json
 ```
@@ -45,8 +46,10 @@ The desktop comparison checks the initial terminal metadata subscription and
 configured discovery over authenticated WebSocket RPC. Its loopback fixtures cover
 HTML, a redirect that must stay unfollowed, JSON, duplicate URLs, and an
 unconfigured listener that must receive no request. The second command disables
-OS discovery to verify that configured probing remains active. A populated
-terminal snapshot and terminal-owned discovery require the Rust terminal manager.
+OS discovery to verify that configured probing remains active. The terminal
+comparison opens a disposable shell, observes its output and metadata, discovers
+an unconfigured loopback listener belonging to a descendant, then closes the
+terminal and verifies that both metadata and the listener disappear.
 
 The MCP isolation comparison creates an unbound task through authenticated
 `/mcp`. Node uses an OAuth client bearer token and Rust uses its stdio bridge

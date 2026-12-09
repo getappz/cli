@@ -2,6 +2,7 @@ use super::super::{
     Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, failure, json, reply_frame, scope_denied,
 };
 mod listeners;
+use crate::serve::terminal;
 
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,7 @@ enum Kind {
     Discovery(Vec<url::Url>),
     Preview,
     Terminal,
+    TerminalOutput(&'static str),
 }
 
 impl Kind {
@@ -23,6 +25,7 @@ impl Kind {
         match self {
             Self::Auth => "access:read",
             Self::Terminal => "terminal:read",
+            Self::TerminalOutput(scope) => scope,
             _ => READ_SCOPE,
         }
     }
@@ -38,11 +41,14 @@ impl Kind {
                 "sessions":[], "onboardingCompleted":false, "agentAccessEnabled":false,
                 "hubBasePath":"/api/device-hub", "revision":0
             })),
-            Self::Discovery(urls) => Some(json!(discover(urls))),
+            Self::Discovery(urls) => {
+                let owners = authority.terminals.owners();
+                Some(json!(discover(urls, &owners)))
+            }
             Self::Terminal => Some(json!({
-                "type":"snapshot", "terminals":[], "managerId":authority.terminal_manager_id
+                "type":"snapshot", "terminals":authority.terminals.summaries(), "managerId":authority.terminals.id
             })),
-            Self::Preview => None,
+            Self::Preview | Self::TerminalOutput(_) => None,
         })
     }
 }
@@ -53,6 +59,7 @@ pub(super) struct Subscription {
     revision: u64,
     waiting_for_ack: bool,
     next_scan: Instant,
+    output: Option<terminal::Output>,
 }
 
 impl Subscription {
@@ -85,7 +92,19 @@ impl Subscription {
             revision: 0,
             waiting_for_ack: false,
             next_scan: Instant::now(),
+            output: None,
         })
+    }
+
+    pub(super) fn terminal(output: terminal::Output, scope: &'static str) -> Self {
+        Self {
+            kind: Kind::TerminalOutput(scope),
+            previous: None,
+            revision: 0,
+            waiting_for_ack: false,
+            next_scan: Instant::now(),
+            output: Some(output),
+        }
     }
 
     pub(super) fn ack(&mut self) {
@@ -116,8 +135,8 @@ fn configured_url(raw: &str) -> Option<url::Url> {
     (url.as_str().len() <= 2048).then_some(url)
 }
 
-fn discover(urls: &[url::Url]) -> Vec<Value> {
-    discover_with_listeners(urls, &listeners::discover(urls))
+fn discover(urls: &[url::Url], owners: &BTreeMap<u32, terminal::Key>) -> Vec<Value> {
+    discover_with_listeners(urls, &listeners::discover(urls, owners))
 }
 
 fn discover_with_listeners(
@@ -163,7 +182,8 @@ fn discover_with_listeners(
         }
     }
     for (&port, listener) in listeners {
-        if listener.agent.is_none() || servers.contains_key(&port) {
+        if (listener.agent.is_none() && listener.terminal.is_none()) || servers.contains_key(&port)
+        {
             continue;
         }
         let fallback = format!("http://localhost:{port}");
@@ -181,7 +201,7 @@ fn server_entry(port: u16, url: &str, host: &str, listener: Option<&listeners::L
         "host": if listener.is_some() { "localhost" } else { host },
         "port": port,
         "url": url,
-        "terminal": null,
+        "terminal": listener.and_then(|listener| listener.terminal.as_ref()).map(terminal::Key::owner),
         "pid": listener.and_then(|listener| listener.pid),
         "agent": listener.and_then(|listener| listener.agent.as_ref())
             .map(|thread| json!({"threadId": thread})),
@@ -210,7 +230,11 @@ pub(super) async fn update(
             stream.kind.clone(),
             ready
                 && (stream.previous.is_none()
-                    || matches!(stream.kind, Kind::Auth | Kind::Discovery(_))),
+                    || matches!(
+                        stream.kind,
+                        Kind::Auth | Kind::Discovery(_) | Kind::Terminal
+                    )),
+            if ready { stream.output.take() } else { None },
         ));
     }
     let authority = authority.clone();
@@ -219,13 +243,16 @@ pub(super) async fn update(
         let mut scopes = BTreeMap::new();
         requests
             .into_iter()
-            .map(|(id, kind, ready)| {
+            .map(|(id, kind, ready, mut output)| {
                 let scope = kind.scope();
                 let allowed = *scopes
                     .entry(scope)
                     .or_insert_with(|| authority.has_scope(&sid, scope));
                 let mut result = if !allowed {
                     Err(scope_denied(&id, scope))
+                } else if let Some(stream) = output.as_mut() {
+                    let values = authority.terminals.output(stream);
+                    Ok((!values.is_empty()).then(|| json!(values)))
                 } else if ready {
                     kind.snapshot(&authority, &sid)
                         .map_err(|error| failure(&id, error))
@@ -235,7 +262,7 @@ pub(super) async fn update(
                 if matches!(result, Ok(Some(_))) && !authority.has_scope(&sid, scope) {
                     result = Err(scope_denied(&id, scope));
                 }
-                (id, result)
+                (id, result, output)
             })
             .collect::<Vec<_>>()
     })
@@ -243,7 +270,10 @@ pub(super) async fn update(
     else {
         return false;
     };
-    for (id, result) in updates {
+    for (id, result, output) in updates {
+        if let Some(output) = output {
+            streams.get_mut(&id).unwrap().output = Some(output);
+        }
         let frame = match result {
             Err(frame) => {
                 streams.remove(&id);
@@ -254,21 +284,35 @@ pub(super) async fn update(
                 if stream.previous.as_ref() == Some(&value) {
                     continue;
                 }
-                stream.previous = Some(value.clone());
-                stream.waiting_for_ack = true;
-                let item = match stream.kind {
+                let before = stream.previous.replace(value.clone());
+                let items = match stream.kind {
                     Kind::Auth => {
                         stream.revision += 1;
-                        json!({"version":1,"revision":stream.revision,"type":"snapshot","payload":value})
+                        vec![
+                            json!({"version":1,"revision":stream.revision,"type":"snapshot","payload":value}),
+                        ]
                     }
                     Kind::Discovery(_) => {
                         let now =
                             chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
-                        json!({"servers":value,"scannedAt":now.to_rfc3339(),"configuredUrlProbing":true})
+                        vec![
+                            json!({"servers":value,"scannedAt":now.to_rfc3339(),"configuredUrlProbing":true}),
+                        ]
                     }
-                    _ => value,
+                    Kind::TerminalOutput(_) => {
+                        stream.previous = None;
+                        value.as_array().cloned().unwrap_or_default()
+                    }
+                    Kind::Terminal if before.is_some() => {
+                        terminal_changes(&before.unwrap(), &value)
+                    }
+                    _ => vec![value],
                 };
-                json!({"_tag":"Chunk","requestId":id,"values":[item]})
+                if items.is_empty() {
+                    continue;
+                }
+                stream.waiting_for_ack = true;
+                json!({"_tag":"Chunk","requestId":id,"values":items})
             }
             Ok(None) => continue,
         };
@@ -277,6 +321,36 @@ pub(super) async fn update(
         }
     }
     true
+}
+
+fn terminal_changes(before: &Value, after: &Value) -> Vec<Value> {
+    fn by_key(value: &Value) -> BTreeMap<(&str, &str), &Value> {
+        value["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|terminal| {
+                Some((
+                    (
+                        terminal["threadId"].as_str()?,
+                        terminal["terminalId"].as_str()?,
+                    ),
+                    terminal,
+                ))
+            })
+            .collect()
+    }
+    let before = by_key(before);
+    let after = by_key(after);
+    let removals = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .map(|(thread, terminal)| json!({"type":"remove","threadId":thread,"terminalId":terminal}));
+    let upserts = after
+        .iter()
+        .filter(|(key, value)| before.get(*key) != Some(*value))
+        .map(|(_, terminal)| json!({"type":"upsert","terminal":terminal}));
+    removals.chain(upserts).collect()
 }
 
 #[cfg(test)]
@@ -296,6 +370,7 @@ mod discovery_tests {
                 pid: Some(std::process::id()),
                 name: None,
                 agent: Some("agent-thread".into()),
+                terminal: None,
             },
         )]);
 
@@ -326,7 +401,7 @@ mod discovery_tests {
                 assert!(stream.read(&mut request).unwrap() > 0);
                 stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             });
-            discover(&urls)
+            discover(&urls, &BTreeMap::new())
         });
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0]["url"], urls[0].as_str());

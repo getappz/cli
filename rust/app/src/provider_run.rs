@@ -23,7 +23,7 @@ pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_li
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 pub(crate) use codex_turn::Pool as CodexPool;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(unix)]
 mod unix;
 

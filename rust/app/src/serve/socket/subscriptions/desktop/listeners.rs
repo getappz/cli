@@ -1,3 +1,4 @@
+use crate::serve::terminal;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -5,10 +6,14 @@ pub(super) struct Listener {
     pub(super) pid: Option<u32>,
     pub(super) name: Option<String>,
     pub(super) agent: Option<String>,
+    pub(super) terminal: Option<terminal::Key>,
 }
 
-pub(super) fn discover(urls: &[url::Url]) -> BTreeMap<u16, Listener> {
-    if (cfg!(windows) && urls.is_empty())
+pub(super) fn discover(
+    urls: &[url::Url],
+    owners: &BTreeMap<u32, terminal::Key>,
+) -> BTreeMap<u16, Listener> {
+    if (cfg!(windows) && urls.is_empty() && owners.is_empty())
         || std::env::var("T3CODE_PORT_DISCOVERY").as_deref() == Ok("0")
     {
         return BTreeMap::new();
@@ -17,11 +22,18 @@ pub(super) fn discover(urls: &[url::Url]) -> BTreeMap<u16, Listener> {
         .iter()
         .filter_map(url::Url::port_or_known_default)
         .collect();
-    scan(&ports)
+    let mut listeners = scan(&ports, owners);
+    for listener in listeners.values_mut() {
+        listener.terminal = listener.pid.and_then(|pid| owners.get(&pid)).cloned();
+        if listener.terminal.is_some() {
+            listener.agent = None;
+        }
+    }
+    listeners
 }
 
 #[cfg(windows)]
-fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
+fn scan(ports: &BTreeSet<u16>, owners: &BTreeMap<u32, terminal::Key>) -> BTreeMap<u16, Listener> {
     use std::os::windows::process::CommandExt;
     let Some(root) = std::env::var_os("SystemRoot") else {
         return BTreeMap::new();
@@ -41,11 +53,7 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
         {
             continue;
         }
-        let Some(port) = fields
-            .next()
-            .and_then(local_port)
-            .filter(|port| ports.contains(port))
-        else {
+        let Some(port) = fields.next().and_then(local_port) else {
             continue;
         };
         // The foreign port is zero for listeners independent of Windows' language.
@@ -59,11 +67,13 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             .last()
             .and_then(|value| value.parse().ok())
             .filter(|pid| *pid != 0);
-        listeners.entry(port).or_insert_with(|| Listener {
-            pid,
-            name: pid.and_then(windows_name),
-            agent: None,
-        });
+        if ports.contains(&port) || pid.is_some_and(|pid| owners.contains_key(&pid)) {
+            listeners.entry(port).or_insert_with(|| Listener {
+                pid,
+                name: pid.and_then(windows_name),
+                ..Listener::default()
+            });
+        }
     }
     listeners
 }
@@ -100,7 +110,7 @@ fn windows_name(pid: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
+fn scan(ports: &BTreeSet<u16>, owners: &BTreeMap<u32, terminal::Key>) -> BTreeMap<u16, Listener> {
     use std::fs;
 
     let mut sockets = BTreeMap::new();
@@ -179,7 +189,11 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
     for port in ambiguous {
         listeners.get_mut(&port).unwrap().agent = None;
     }
-    listeners.retain(|port, listener| ports.contains(port) || listener.agent.is_some());
+    listeners.retain(|port, listener| {
+        ports.contains(port)
+            || listener.agent.is_some()
+            || listener.pid.is_some_and(|pid| owners.contains_key(&pid))
+    });
     listeners
 }
 
@@ -215,7 +229,7 @@ fn agent_id(owner: &str) -> Option<String> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
+fn scan(ports: &BTreeSet<u16>, owners: &BTreeMap<u32, terminal::Key>) -> BTreeMap<u16, Listener> {
     let Some(raw) = command_output(std::process::Command::new("lsof").args([
         "-iTCP",
         "-sTCP:LISTEN",
@@ -238,7 +252,7 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             listeners.entry(port).or_insert_with(|| Listener {
                 pid,
                 name: name.clone(),
-                agent: None,
+                ..Listener::default()
             });
         }
     }
@@ -267,7 +281,11 @@ fn scan(ports: &BTreeSet<u16>) -> BTreeMap<u16, Listener> {
             listener.agent = listener.pid.and_then(|pid| owners.get(&pid)).cloned();
         }
     }
-    listeners.retain(|port, listener| ports.contains(port) || listener.agent.is_some());
+    listeners.retain(|port, listener| {
+        ports.contains(port)
+            || listener.agent.is_some()
+            || listener.pid.is_some_and(|pid| owners.contains_key(&pid))
+    });
     listeners
 }
 

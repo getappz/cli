@@ -24,7 +24,7 @@ import type { ProviderAuthController } from "@t3tools/provider-core/server/auth"
 const AUTH_TIMEOUT_MS = 300_000;
 
 // The SDK has no code distinguishing these failures, so classify by its fixed message prefixes.
-const loginFailureDetail = (cause: unknown) => {
+export const loginFailureDetail = (cause: unknown) => {
   if (isCursorSdkError(cause, "CursorSdkError")) {
     if (cause.message.startsWith("Login succeeded, but creating an SDK API key failed")) {
       return "Grok Build signed you in but could not create an API key. Your team's settings may restrict API keys: ask a team admin, or add CURSOR_API_KEY in provider settings.";

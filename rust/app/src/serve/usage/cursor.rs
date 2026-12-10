@@ -648,7 +648,7 @@ fn persist(dir: &Path, store: &Store) {
     }
 }
 
-fn stored_key(dir: &Path, instance: &str) -> Option<String> {
+pub(crate) fn stored_key(dir: &Path, instance: &str) -> Option<String> {
     let hash = digest(&format!("6:cursor{instance}"));
     let path = dir
         .join("secrets")

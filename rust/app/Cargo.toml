@@ -10,6 +10,10 @@ name = "appz-code"
 path = "src/main.rs"
 
 [dependencies]
+bzip2 = "0.6"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 anydoc = "0.2.5"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
@@ -55,7 +59,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
 tempfile = "3"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 url = "2"
@@ -69,6 +73,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",

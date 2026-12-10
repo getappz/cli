@@ -82,7 +82,7 @@ fn texts(value: &Value) -> impl Iterator<Item = &str> {
 }
 
 /// `mapCodexModelCapabilities`.
-fn capabilities(model: &Value) -> Value {
+pub(super) fn capabilities(model: &Value) -> Value {
     let slug = model["model"].as_str().unwrap_or_default();
     let default_effort = if family(slug) == "gpt-6-astra" {
         Some("medium")

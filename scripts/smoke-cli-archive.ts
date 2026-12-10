@@ -8,6 +8,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -79,6 +80,7 @@ const runExecutable = Effect.fn("runExecutable")(function* (
   executable: string,
   args: ReadonlyArray<string>,
   cwd: string,
+  input?: string,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const child = yield* spawner.spawn(
@@ -87,6 +89,9 @@ const runExecutable = Effect.fn("runExecutable")(function* (
       // Isolate system Node and inherited launcher context from the archive smoke check.
       env: { PATH: "", HOME: cwd, USERPROFILE: cwd, TMPDIR: cwd, TEMP: cwd },
       extendEnv: false,
+      ...(input === undefined
+        ? {}
+        : { stdin: { stream: Stream.encodeText(Stream.make(input)), endOnDone: false } }),
     }),
   );
   const [stdout, stderr, exitCode] = yield* Effect.all(
@@ -192,6 +197,30 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
       step: "running --version",
       detail: `exit ${String(version.exitCode)}\n${version.stdout}${version.stderr}`,
     });
+  }
+
+  if (fullRuntime) {
+    const request = '{"type":"close","id":1}\n';
+    const response = '{"type":"response","id":1,"ok":true,"result":null}';
+    const worker = yield* runExecutable(
+      executable,
+      ["__cursor-sdk-worker"],
+      contentDir,
+      request,
+    ).pipe(Effect.scoped, Effect.timeoutOption("15 seconds"));
+    if (
+      Option.isNone(worker) ||
+      worker.value.exitCode !== 0 ||
+      worker.value.stdout.trim() !== response
+    ) {
+      return yield* new CliArchiveSmokeError({
+        step: "starting the bundled Cursor SDK worker",
+        detail: Option.match(worker, {
+          onNone: () => "the worker did not close after the protocol request",
+          onSome: ({ exitCode, stdout, stderr }) => `exit ${String(exitCode)}\n${stdout}${stderr}`,
+        }),
+      });
+    }
   }
 
   // The service launcher loads outside the embedded CLI; without T3CODE_HOME it exits right away.

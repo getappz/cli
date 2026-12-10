@@ -3,6 +3,7 @@ use axum::extract::{
     FromRequestParts, WebSocketUpgrade,
     ws::{Message, WebSocket},
 };
+mod provider_install;
 mod subscriptions;
 mod update;
 
@@ -412,7 +413,16 @@ async fn process(
                     });
                     continue;
                 }
-                if input["tag"] == "server.reportClientActivity" {
+                if let Some(method @ ("provider.install.start" | "provider.install.cancel")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let start = method == "provider.install.start";
+                    tokio::task::spawn_blocking(move || {
+                        provider_install::mutate(&a, &session, &request_id, &payload, start)
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.reportClientActivity" {
                     if !authority.has_scope(&sid, READ_SCOPE) {
                         read_denied(id)
                     } else {

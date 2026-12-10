@@ -10,7 +10,7 @@ mod codex;
 mod codex_models;
 mod fx;
 mod kiro;
-mod semver;
+pub(crate) mod semver;
 
 use crate::provider_run::Provider;
 use serde_json::Value;
@@ -76,6 +76,17 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Changes whenever a probe stores a result.
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn managed_codex_install_changed(dir: &Path) {
+    let instances = crate::provider_jobs::instances(dir);
+    STATUSES.lock().unwrap_or_else(|error| error.into_inner()).retain(|(path, id), _| {
+        path != dir || !instances.iter().any(|instance| {
+            instance.id == *id && instance.provider == Provider::Codex
+                && crate::codex_managed::managed(&instance.settings)
+        })
+    });
+    changed();
 }
 
 /// Tells config subscribers to look again: what an instance reports changed outside a probe.

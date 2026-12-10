@@ -13,6 +13,7 @@ use std::{
 };
 
 mod registry;
+pub(crate) use registry::extract_release_archive;
 
 pub(crate) struct Options {
     registry: Option<(std::path::PathBuf, Value)>,

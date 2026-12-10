@@ -179,7 +179,7 @@ fn invalid() -> io::Error {
     )
 }
 
-fn extract(
+pub(crate) fn extract(
     download: &Path,
     archive_path: &str,
     root: &Path,

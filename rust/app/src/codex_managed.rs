@@ -6,7 +6,6 @@ mod tests;
 use crate::provider_run;
 use serde_json::{Value, json};
 use std::{
-    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
@@ -20,7 +19,6 @@ use tokio::{
 
 const IPC_ERROR: &str =
     "Could not prepare the private managed Codex token listener. Restart T3 and retry.";
-const INSTALL_ERROR: &str = "Set up managed Codex before starting a session.";
 const MODEL_PROVIDER: &str = "model_provider=\"openai_token_sharing\"";
 const PRIVATE_ENV: &[&str] = &[
     "ACCESS_TOKEN",
@@ -245,61 +243,7 @@ impl Broker {
 }
 
 pub(crate) fn installed(dir: &Path) -> Result<(PathBuf, String), String> {
-    fn record(path: &Path) -> Option<Value> {
-        if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= 8192) {
-            return None;
-        }
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
-    }
-
-    fn resolve(dir: &Path) -> Option<(PathBuf, String)> {
-        let directory = dir.parent()?.join("tools").join("codex");
-        let active = record(&directory.join("active.json"))?;
-        let version = active["version"].as_str()?;
-        if !regex::Regex::new(r"^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$")
-            .ok()?
-            .is_match(version)
-            || !crate::provider_status::supports_managed_codex(version)
-        {
-            return None;
-        }
-        let directory = directory.join(version);
-        let complete = record(&directory.join(".install-complete.json"))?;
-        let package = record(&directory.join("codex-package.json"))?;
-        let suffix = std::env::consts::EXE_SUFFIX;
-        let entrypoint = format!("bin/codex{suffix}");
-        if complete["version"] != version
-            || !complete["sha256"].is_string()
-            || !complete["target"].is_string()
-            || package["layoutVersion"] != 1
-            || package["version"] != version
-            || package["target"] != complete["target"]
-            || package["entrypoint"] != entrypoint
-        {
-            return None;
-        }
-        for name in [
-            &entrypoint,
-            &format!("bin/codex-code-mode-host{suffix}"),
-            &format!("codex-path/rg{suffix}"),
-        ] {
-            let meta = fs::metadata(directory.join(name)).ok()?;
-            if !meta.is_file() || meta.len() == 0 {
-                return None;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return None;
-                }
-            }
-        }
-        let executable = provider_run::binary(&directory.join(entrypoint)).ok()?;
-        Some((executable, version.to_owned()))
-    }
-
-    resolve(dir).ok_or_else(|| INSTALL_ERROR.to_owned())
+    crate::codex_install::managed::resolve(dir)
 }
 
 pub(crate) fn auth(dir: &Path, instance: &str) -> Result<(Value, String), &'static str> {

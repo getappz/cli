@@ -18,6 +18,18 @@ fn main() {
         std::process::exit(status.code().unwrap_or(1));
     }
     let args: Vec<String> = env::args().skip(1).collect();
+    let fixture_version = env::var("T3_FIXTURE_CODEX_VERSION").ok().or_else(|| {
+        fs::read_to_string(env::current_exe().ok()?.with_extension("fixture-version")).ok()
+    });
+    if let Some(version) = fixture_version {
+        if args == ["--version"] {
+            println!("codex-cli {version}");
+            return;
+        }
+        if args == ["app-server", "--help"] {
+            return;
+        }
+    }
     if args.starts_with(&["call".into(), "ctx_compose".into()]) {
         assert_eq!(args.len(), 6);
         assert_eq!(args[2], "--project-root");

@@ -138,11 +138,20 @@ fn managed_codex_turn_uses_private_broker_and_node_account_store() {
         fs::hard_link(release.join(&entrypoint), release.join(path)).unwrap();
     }
     fs::write(tools.join("active.json"), json!({"version":version}).to_string()).unwrap();
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        _ => return,
+    };
     fs::write(release.join(".install-complete.json"), json!({
-        "version":version, "target":"fixture", "sha256":"fixture"
+        "version":version, "target":target, "sha256":"a".repeat(64)
     }).to_string()).unwrap();
     fs::write(release.join("codex-package.json"), json!({
-        "version":version, "target":"fixture", "layoutVersion":1, "entrypoint":entrypoint
+        "version":version, "target":target, "layoutVersion":1, "entrypoint":entrypoint
     }).to_string()).unwrap();
 
     let state = home.join("userdata");
@@ -1046,7 +1055,21 @@ fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
 }
 
 fn scoped_rpc(home:&Path,bin:&Path,scopes:&[&str])->impl FnMut(&str,&Value)->Value + use<>{
-    use tungstenite::{Message,connect,stream::MaybeTlsStream};
+    use tungstenite::Message;
+    let mut ws = scoped_socket(home, bin, scopes);
+    let mut next=0;
+    move|tag,input|{
+        next+=1;
+        ws.send(Message::Text(json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]}).to_string().into())).unwrap();
+        let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        response["exit"].clone()
+    }
+}
+
+fn scoped_socket(home: &Path, bin: &Path, scopes: &[&str])
+    -> tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>
+{
+    use tungstenite::{connect, stream::MaybeTlsStream};
     let runtime:Value=serde_json::from_slice(&fs::read(home.join("userdata/server-runtime.json")).unwrap()).unwrap();
     let origin=format!("http://127.0.0.1:{}",runtime["port"]);
     let mut args = vec!["pair"];
@@ -1062,13 +1085,7 @@ fn scoped_rpc(home:&Path,bin:&Path,scopes:&[&str])->impl FnMut(&str,&Value)->Val
     let ticket:Value=serde_json::from_str(&agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc")).set("Cookie",&cookie).call().unwrap().into_string().unwrap()).unwrap();
     let (mut ws,_)=connect(format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2&wsTicket={}",runtime["port"],ticket["ticket"].as_str().unwrap())).unwrap();
     if let MaybeTlsStream::Plain(stream)=ws.get_mut(){stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();}
-    let mut next=0;
-    move|tag,input|{
-        next+=1;
-        ws.send(Message::Text(json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]}).to_string().into())).unwrap();
-        let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-        response["exit"].clone()
-    }
+    ws
 }
 
 #[test]
@@ -2274,4 +2291,44 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     coord(&target, &target_project, revoke, None);
     coord(&home, &source_project, reconcile, Some("403"));
     coord(&home, &source_project, open_thread, Some("403"));
+}
+
+#[test]
+fn managed_codex_install_start_reuses_supported_local_codex() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let executable = bin.join(format!("codex{suffix}"));
+    compiler::copy_fixture("provider", &executable);
+    fs::hard_link(&executable, bin.join(format!("codex-code-mode-host{suffix}"))).unwrap();
+    let state = home.join("userdata");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("settings.json"), json!({
+        "enableProviderUpdateChecks":false,
+        "providerInstances":{"codex":{"driver":"codex","enabled":false,"config":{"setupMode":"managed"}}}
+    }).to_string()).unwrap();
+    let mut server_command = cli(home, &bin);
+    server_command.env("T3_FIXTURE_CODEX_VERSION", "0.166.0");
+    let _server = server_with_command(home, server_command);
+    let input = json!({"instanceId":"codex"});
+    let denied = read_rpc(home, &bin, "orchestration:read")("provider.install.start", &input);
+    assert_eq!(denied["cause"][0]["error"]["requiredPermission"], "providers:manage", "{denied}");
+    let config = read_rpc(home, &bin, "orchestration:read")("server.getConfig", &json!({}));
+    let codex = config["value"]["providers"].as_array().unwrap().iter()
+        .find(|provider| provider["instanceId"] == "codex").unwrap();
+    assert_eq!(codex["setup"], json!({"canAuthenticate":false,"canInstall":true}));
+    let result = read_rpc(home, &bin, "providers:manage")("provider.install.start", &input);
+    assert_eq!(result["value"]["phase"], "succeeded", "{result}");
+    assert_eq!(result["value"]["source"], "local");
+    assert_eq!(result["value"]["installedVersion"], "0.166.0");
+    let mut ws = scoped_socket(home, &bin, &["orchestration:read"]);
+    ws.send(tungstenite::Message::Text(json!({
+        "_tag":"Request","id":"install","tag":"provider.install.subscribe","payload":input,"headers":[],
+    }).to_string().into())).unwrap();
+    let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(frame["values"][0], result["value"]);
+    assert!(!home.join("tools/codex").exists());
 }

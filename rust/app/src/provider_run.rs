@@ -25,7 +25,7 @@ mod opencode_remote;
 pub(crate) use opencode_remote::server_url as open_code_url;
 mod muse;
 mod pi;
-pub(crate) use local_acp::Options as LocalAcpOptions;
+pub(crate) use local_acp::{Options as LocalAcpOptions, extract_release_archive};
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 pub(crate) use codex_turn::Pool as CodexPool;

@@ -371,6 +371,10 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             "slashCommands":[],"skills":[],"showInteractionModeToggle":true,
             "reportsContextWindow":true,"setup":{"canAuthenticate":false,"canInstall":false}
         });
+        if provider == Provider::Codex && crate::codex_managed::managed(item) {
+            entry["setup"]["canInstall"] = json!(crate::codex_install::managed::default_binary(item)
+                && matches!(crate::policy_cli::installed_policy(), Ok(None)));
+        }
         let status = match provider {
             // Rust has not probed the instance yet; `provider_status::overlay` adds what it finds.
             Provider::Codex => Status::pending(enabled).fields(enabled, checked_at),

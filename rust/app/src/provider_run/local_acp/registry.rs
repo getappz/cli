@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{fs::File, io::Read, path::Path, process::Command, sync::LazyLock, time::Duration};
 
 mod install;
+pub(crate) use install::extract as extract_release_archive;
 
 const INDEX_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const MAX_INDEX: u64 = 8 * 1024 * 1024;

@@ -136,7 +136,9 @@ fn exclusive(lock: &File) -> bool {
 
 fn install_lock(dir: &Path) -> Result<File, &'static str> {
     let lock = lifecycle_lock(dir, ".codex-install.lock")?;
-    lock.try_lock().map_err(|_| "Another Codex installation is already running.")?;
+    if !exclusive(&lock) {
+        return Err("Another Codex installation is already running.");
+    }
     Ok(lock)
 }
 

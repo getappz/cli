@@ -1254,8 +1254,8 @@ async fn run(config: Config) -> Result<()> {
                 match startup.await {
                     Ok(Ok(started)) => {
                         connector = started;
-                        if let Some(child) = &connector
-                            && let Err(error) = child.run(&dir, &shared.get().expect("server ready").connector).await
+                        if let Some(child) = &mut connector
+                            && let Err(error) = child.run(&dir, &shared.get().expect("server ready").connector, &id).await
                         {
                             eprintln!("T3 Connect connector failed: {error}");
                         }

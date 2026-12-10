@@ -14,10 +14,15 @@ import * as NodeURL from "node:url";
 
 const native = NodePath.resolve(process.argv[2]);
 const supervisorOnly = process.argv.includes("--supervisor");
+const recoveryOnly = process.argv.includes("--runtime-recovery");
 const upgradeOnly = process.argv.includes("--managed-upgrade");
 const reachabilityOnly = process.argv.includes("--reachability-only");
 const exerciseManaged =
-  supervisorOnly || upgradeOnly || reachabilityOnly || process.argv.includes("--managed");
+  supervisorOnly ||
+  recoveryOnly ||
+  upgradeOnly ||
+  reachabilityOnly ||
+  process.argv.includes("--managed");
 const node = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-relay-parity-"));
 const ca = NodePath.join(scratch.path, "ca.pem");
@@ -109,7 +114,8 @@ fn main() {
     }
     assert_eq!(args.first().map(String::as_str), Some("tunnel"));
     assert_eq!(args.last().map(String::as_str), Some("run"));
-    assert_eq!(std::env::var("TUNNEL_TOKEN").unwrap(), "fixture-connector-token");
+    let token = std::env::var("TUNNEL_TOKEN").unwrap();
+    assert!(["fixture-connector-token", "fixture-replacement-token"].contains(&token.as_str()));
     assert_eq!(std::env::var("TUNNEL_POST_QUANTUM").unwrap(), "true");
     let metrics = std::env::var("CONNECT_FIXTURE_METRICS").unwrap();
     eprintln!("INF Starting metrics server on {metrics}/metrics");
@@ -131,9 +137,22 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
+    let folder = std::path::Path::new(&marker).parent().unwrap();
+    if token == "fixture-connector-token" && folder.join("invalidate-token").exists() { return; }
     eprintln!("INF Registered tunnel connection protocol=quic");
     std::fs::write(&marker, std::process::id().to_string()).unwrap();
+    if token == "fixture-replacement-token" {
+        std::fs::write(folder.join("replacement-active"), std::process::id().to_string()).unwrap();
+    }
     while std::path::Path::new(&marker).exists() {
+        if folder.join("stop-recovery-fixture").exists() { return; }
+        if token == "fixture-connector-token" && folder.join("reject-registration").exists() {
+            if std::fs::remove_file(folder.join("reject-registration")).is_ok() {
+                for _ in 0..4 {
+                    eprintln!(r#"ERR Register tunnel error from server side error="Unauthorized: Invalid tunnel secret""#);
+                }
+            }
+        }
         if upgrade.as_ref().is_some_and(|root| root.join("stop-connectors").exists()) { return; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -149,6 +168,9 @@ const tunnelConfig = {
   connectorToken: "fixture-connector-token",
   tunnelId: "fixture-tunnel",
 };
+const replacementTunnel = { ...tunnelConfig, connectorToken: "fixture-replacement-token" };
+let onRuntimeRecovery;
+let onProvision;
 let managed = false;
 let recoverStoredTunnel = false;
 let recovered = false;
@@ -213,7 +235,7 @@ const relay = NodeHttps.createServer(
         const unlink = `/v1/client/environment-links/${provisioned.environmentId}`;
         NodeAssert.default.equal(
           request.url,
-          supervisorOnly && request.url === unlink ? unlink : `${unlink}/tunnel`,
+          (supervisorOnly || recoveryOnly) && request.url === unlink ? unlink : `${unlink}/tunnel`,
         );
         requests.push(request.url === unlink ? "unlink" : "release");
         response.setHeader("content-type", "application/json");
@@ -271,12 +293,16 @@ const relay = NodeHttps.createServer(
         requests.push(registering ? "register" : "recover");
         provisioned = { ...provisioned, origin: payload.origin };
         recovered = !registering;
+        if (recoveryOnly && recovered) await onRuntimeRecovery?.();
         response.setHeader("content-type", "application/json");
         response.end(
           JSON.stringify(
             registering
               ? { status: recoverStoredTunnel ? "recovery_required" : "ready" }
-              : { endpoint: provisioned.endpoint, endpointRuntime: tunnelConfig },
+              : {
+                  endpoint: provisioned.endpoint,
+                  endpointRuntime: recoveryOnly ? replacementTunnel : tunnelConfig,
+                },
           ),
         );
         return;
@@ -307,6 +333,7 @@ const relay = NodeHttps.createServer(
           managed ? "cloudflare_tunnel" : "manual",
         );
         NodeAssert.default.equal(provisioned.origin.localHttpHost, "127.0.0.1");
+        onProvision?.();
         response.setHeader("content-type", "application/json");
         response.end(
           JSON.stringify({
@@ -383,7 +410,8 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
     NO_PROXY: "127.0.0.1",
   };
   for (const variable of Object.keys(env)) {
-    if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(variable)) delete env[variable];
+    if (/^(?:T3CODE_RUST_|RUST_ANYTHING_|T3CODE_LAUNCHER_PID$)/i.test(variable))
+      delete env[variable];
   }
   const marker = NodePath.join(home, "mock-connector.pid");
   const journal = NodePath.join(home, "mock-connector-journal");
@@ -397,9 +425,19 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
   const launcherExited = launcher ? NodeEvents.once(launcher, "exit") : undefined;
   if (managed) {
     if (launcher) env.T3CODE_LAUNCHER_PID = String(launcher.pid);
-    env.T3CODE_CLOUDFLARED_PATH = connectorPath;
+    const executable = recoveryOnly
+      ? NodePath.join(home, NodePath.basename(connectorPath))
+      : connectorPath;
+    if (recoveryOnly) {
+      NodeFS.copyFileSync(connectorPath, executable);
+      if (name.endsWith("-spawn")) {
+        onProvision = () => NodeFS.rmSync(executable);
+        onRuntimeRecovery = () => NodeFS.copyFileSync(connectorPath, executable);
+      }
+    }
+    env.T3CODE_CLOUDFLARED_PATH = executable;
     env.CONNECT_FIXTURE_MARKER = marker;
-    if (supervisorOnly || upgradeOnly) env.CONNECT_FIXTURE_JOURNAL = journal;
+    if (supervisorOnly || recoveryOnly || upgradeOnly) env.CONNECT_FIXTURE_JOURNAL = journal;
     env.CONNECT_FIXTURE_METRICS = `127.0.0.1:${metrics.address().port}`;
     env.TUNNEL_POST_QUANTUM = "";
     if (upgradeOnly) {
@@ -458,7 +496,7 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         readFileIfReady(NodePath.join(secrets, "cloud-linked-user-id.bin")) === user &&
         readFileIfReady(NodePath.join(secrets, "cloud-mint-ed25519-public-key.bin"))?.trim() ===
           relayPublicKey.trim() &&
-        (!managed || readFileIfReady(marker)) &&
+        (!managed || name.endsWith("-spawn") || readFileIfReady(marker)) &&
         (!recover || recovered)
       )
         break;
@@ -469,6 +507,100 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
       await NodeTimersPromises.setTimeout(100);
     }
     NodeAssert.default.equal(provisioned.origin.localHttpPort, port);
+    if (recoveryOnly) {
+      const scenario = name.split("-").at(-1);
+      const original = Number(readFileIfReady(marker));
+      const configPath = NodePath.join(secrets, "cloud-endpoint-runtime-config.bin");
+      const readConfig = () => JSON.parse(readFileIfReady(configPath) ?? "null");
+      let allowRecovery;
+      try {
+        if (scenario === "logout" || scenario === "shutdown") {
+          onRuntimeRecovery = () =>
+            new Promise((resolve) => {
+              allowRecovery = resolve;
+            });
+        }
+        if (scenario === "reject") {
+          NodeFS.writeFileSync(NodePath.join(home, "reject-registration"), "");
+        } else if (scenario !== "spawn") {
+          NodeFS.writeFileSync(NodePath.join(home, "invalidate-token"), "");
+          NodeFS.rmSync(marker);
+        }
+        try {
+          await waitFor(
+            () => requests.includes("recover") || failure,
+            12_000,
+            name + " did not request signed recovery",
+          );
+        } catch (error) {
+          const log = readFileIfReady(
+            NodePath.join(home, "userdata", "logs", "relay-client.ndjson"),
+          );
+          throw new Error([error.message, output, log?.slice(-6_000)].filter(Boolean).join("\n"), {
+            cause: error,
+          });
+        }
+        if (failure) throw failure;
+        if (scenario === "logout") {
+          const logout = NodeChildProcess.spawn(
+            program,
+            ["connect", "logout", "--base-dir", home],
+            {
+              env,
+              windowsHide: true,
+            },
+          );
+          NodeAssert.default.deepEqual(await NodeEvents.once(logout, "close"), [0, null]);
+        } else if (scenario === "shutdown") {
+          launcher.stdin.end();
+          await exited;
+          NodeAssert.default.equal(child.exitCode, 0, output);
+        }
+        if (allowRecovery) {
+          const starts = connectorStarts(journal);
+          allowRecovery();
+          await waitFor(
+            () => starts.every((pid) => !pidAlive(pid)),
+            5_000,
+            "connector survived cancellation",
+          );
+          await NodeTimersPromises.setTimeout(1_250);
+          NodeAssert.default.equal(readConfig(), null);
+          NodeAssert.default.deepEqual(connectorStarts(journal), starts);
+          NodeAssert.default.equal(requests.at(-1), scenario === "logout" ? "unlink" : "release");
+        } else {
+          await waitFor(
+            () =>
+              readFileIfReady(NodePath.join(home, "replacement-active")) &&
+              readConfig()?.connectorToken === replacementTunnel.connectorToken,
+            12_000,
+            "recovered connector token was never activated",
+          );
+          if (original) {
+            await waitFor(
+              () => !pidAlive(original),
+              5_000,
+              "superseded connector is still running",
+            );
+          }
+          if (scenario === "spawn")
+            NodeAssert.default.match(output, /could not start cloudflared/u);
+          if (launcher) {
+            launcher.stdin.end();
+            await exited;
+            NodeAssert.default.equal(child.exitCode, 0, output);
+            NodeAssert.default.equal(requests.at(-1), "release");
+          }
+        }
+        if (failure) throw failure;
+        NodeAssert.default.equal(requests.filter((request) => request === "recover").length, 1);
+        return;
+      } finally {
+        allowRecovery?.();
+        onRuntimeRecovery = undefined;
+        onProvision = undefined;
+      }
+    }
     const call = (route, proof) =>
       fetch(`http://127.0.0.1:${port}/api/t3-connect/${route}`, {
         method: "POST",
@@ -659,9 +791,11 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
     await launcherExited;
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
+    if (recoveryOnly) NodeFS.writeFileSync(NodePath.join(home, "stop-recovery-fixture"), "");
     const connectorPid = Number(readFileIfReady(marker));
     NodeFS.rmSync(marker, { force: true });
-    const owned = upgradeOnly || supervisorOnly ? connectorStarts(journal) : [connectorPid];
+    const owned =
+      upgradeOnly || supervisorOnly || recoveryOnly ? connectorStarts(journal) : [connectorPid];
     await waitFor(
       () => owned.every((pid) => !(pid > 0 && pidAlive(pid))),
       5_000,
@@ -1263,10 +1397,28 @@ async function checkReachability(program, prefix, env, home) {
 }
 
 try {
-  if (supervisorOnly || upgradeOnly) {
+  if (supervisorOnly || recoveryOnly || upgradeOnly) {
     metrics.listen(0, "127.0.0.1");
     await NodeEvents.once(metrics, "listening");
-    if (upgradeOnly) {
+    if (recoveryOnly) {
+      const only = process.env.CONNECT_FIXTURE_ONLY;
+      const implementations = only === "node" ? "Node" : only === "rust" ? "Rust" : "Node and Rust";
+      for (const scenario of ["exit", "reject"]) {
+        if (only !== "node") await run(native, [], "rust-recovery-" + scenario, true);
+        if (only !== "rust") await run(process.execPath, [node], "node-recovery-" + scenario, true);
+        console.log(
+          `${implementations} replaced invalidated connector credentials after ${scenario}`,
+        );
+      }
+      if (only !== "node") {
+        for (const scenario of ["spawn", "logout", "shutdown"]) {
+          await run(native, [], "rust-recovery-" + scenario, true);
+        }
+        console.log(
+          "Rust recovered from spawn failure and discarded late replies after logout and shutdown",
+        );
+      }
+    } else if (upgradeOnly) {
       await run(native, [], "rust-upgrade", true);
       console.log("Rust older managed connector handed over to the pinned connector");
     } else {
@@ -1286,7 +1438,7 @@ try {
     NodeAssert.default.deepEqual(actualPending, pending);
     console.log("Rust approval", actualPending.redemption);
   }
-  if (exerciseManaged && !supervisorOnly && !upgradeOnly) {
+  if (exerciseManaged && !supervisorOnly && !recoveryOnly && !upgradeOnly) {
     metrics.listen(0, "127.0.0.1");
     await NodeEvents.once(metrics, "listening");
     const expectedManaged = await run(process.execPath, [node], "node-managed", true);

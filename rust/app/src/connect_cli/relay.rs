@@ -346,7 +346,17 @@ pub(crate) fn start(
         return Err("Invalid Connect provisioning response.".into());
     }
     let connector = match executable {
-        Some(executable) => Some(Connector::new(executable, link["endpointRuntime"].clone())?),
+        Some(executable) => Some(Connector::new(
+            executable,
+            link["endpointRuntime"].clone(),
+            origin.clone(),
+            RecoveryLink {
+                relay: config.relay.clone(),
+                user: cloud_user.into(),
+                credential: credential.into(),
+                issuer: relay_issuer.into(),
+            },
+        )?),
         None if link.get("endpointRuntime").is_some_and(Value::is_null) => None,
         None => return Err("Invalid publish-only Connect provisioning response.".into()),
     };
@@ -368,7 +378,7 @@ pub(crate) fn start(
     secrets.set(MINT_KEY, mint_key.as_bytes())?;
     secrets.set(LINKED, cloud_user.as_bytes())?;
     if let Some(connector) = &connector {
-        connector.save(&secrets, &origin)?;
+        connector.save(&secrets)?;
     }
     Ok(connector)
 }
@@ -396,9 +406,12 @@ fn available_executable(dir: &Path) -> Result<RelayExecutable> {
     })
 }
 
+#[derive(Clone)]
 pub(crate) struct Connector {
     executable: RelayExecutable,
     config: Value,
+    origin: Value,
+    link: RecoveryLink,
 }
 
 struct ChildConnector {
@@ -409,19 +422,30 @@ struct ChildConnector {
 }
 
 impl Connector {
-    fn new(executable: RelayExecutable, config: Value) -> Result<Self> {
+    fn new(
+        executable: RelayExecutable,
+        config: Value,
+        origin: Value,
+        link: RecoveryLink,
+    ) -> Result<Self> {
         if config["providerKind"] != "cloudflare_tunnel" {
             return Err("Unsupported Connect tunnel provider.".into());
         }
         field(&config, "connectorToken")?;
-        Ok(Self { executable, config })
+        Ok(Self {
+            executable,
+            config,
+            origin,
+            link,
+        })
     }
 
-    fn save(&self, secrets: &Secrets, origin: &Value) -> Result<()> {
-        secrets.set(
-            ORIGIN,
-            &serde_json::to_vec(&json!({"config":self.config,"origin":origin}))?,
-        )?;
+    fn confirmed_origin(&self) -> Value {
+        json!({"config":self.config,"origin":self.origin})
+    }
+
+    fn save(&self, secrets: &Secrets) -> Result<()> {
+        secrets.set(ORIGIN, &serde_json::to_vec(&self.confirmed_origin())?)?;
         secrets.set(TUNNEL, &serde_json::to_vec(&self.config)?)?;
         Ok(())
     }
@@ -435,7 +459,13 @@ impl Connector {
                 .get(TUNNEL)?
                 .and_then(|config| serde_json::from_str::<Value>(&config).ok())
                 .as_ref()
-                == Some(&self.config))
+                == Some(&self.config)
+            && secrets
+                .get(ORIGIN)?
+                .and_then(|origin| serde_json::from_str::<Value>(&origin).ok())
+                .as_ref()
+                == Some(&self.confirmed_origin())
+            && RecoveryLink::load(secrets, &self.link.relay).ok().as_ref() == Some(&self.link))
     }
 
     fn spawn(&self, path: &Path, secrets: &Secrets) -> Result<Option<ChildConnector>> {
@@ -522,11 +552,17 @@ impl Connector {
         }
     }
 
-    pub(crate) async fn run(&self, dir: &Path, state: &reachability::ConnectorState) -> Result<()> {
+    pub(crate) async fn run(
+        &mut self,
+        dir: &Path,
+        state: &reachability::ConnectorState,
+        id: &str,
+    ) -> Result<()> {
         const BASE_DELAY: Duration = Duration::from_secs(1);
         const MAX_DELAY: Duration = Duration::from_secs(60);
         const STABLE_UPTIME: Duration = Duration::from_secs(30);
         let secrets = Secrets(dir.join("secrets"));
+        let mut recovery = RuntimeRecovery::default();
         let mut executable = self.executable.clone();
         let mut replacement = None;
         let mut next_upgrade = tokio::time::Instant::now();
@@ -534,7 +570,8 @@ impl Connector {
         let mut readiness_threshold = reachability::INITIAL_READINESS_THRESHOLD;
         let mut check = tokio::time::interval(Duration::from_secs(1));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
+        'supervise: loop {
+            recovery.advance(self, &secrets, id)?;
             let child = match replacement.take() {
                 Some(candidate) => Ok(Some(candidate)),
                 None => self.spawn(&executable.path, &secrets),
@@ -548,27 +585,52 @@ impl Connector {
                 })) => {
                     let facts = state.started(facts);
                     let mut output_open = true;
+                    let mut rejected_registrations = 0;
                     let health = facts.wait_until_unready(&mut readiness_threshold);
                     tokio::pin!(health);
-                    let upgrade = self.upgrade(dir, &secrets, &mut next_upgrade);
+                    let upgrade_config = self.clone();
+                    let upgrade = upgrade_config.upgrade(dir, &secrets, &mut next_upgrade);
                     tokio::pin!(upgrade);
                     loop {
                         tokio::select! {
                             result = process.wait() => {
-                                eprintln!("T3 Connect cloudflared exited with {}.", result?);
+                                match result {
+                                    Ok(status) => eprintln!("T3 Connect cloudflared exited with {status}."),
+                                    Err(error) => eprintln!("Could not wait for T3 Connect cloudflared: {error}"),
+                                }
+                                recovery.requested = true;
                                 break;
                             }
                             line = output.next_line(), if output_open => match line {
-                                Ok(Some(line)) => facts.observe(&line),
+                                Ok(Some(line)) => {
+                                    facts.observe(&line);
+                                    if REGISTERED.is_match(&line) {
+                                        rejected_registrations = 0;
+                                    } else if REJECTED_REGISTRATION.is_match(&line) {
+                                        rejected_registrations += 1;
+                                        if rejected_registrations == 4 {
+                                            recovery.requested = true;
+                                            rejected_registrations = 0;
+                                        }
+                                    }
+                                }
                                 Ok(None) | Err(_) => output_open = false,
                             },
-                            _ = check.tick() => if !self.unchanged(&secrets)? {
-                                process.kill().await?;
-                                return Ok(());
+                            _ = check.tick() => {
+                                if !self.unchanged(&secrets)? {
+                                    process.kill().await?;
+                                    return Ok(());
+                                }
+                                if recovery.advance(self, &secrets, id)? {
+                                    process.kill().await?;
+                                    restart_delay = Duration::ZERO;
+                                    continue 'supervise;
+                                }
                             },
                             () = &mut health => {
                                 eprintln!("T3 Connect cloudflared has no live tunnel connection; restarting it.");
                                 process.kill().await?;
+                                recovery.requested = true;
                                 break;
                             }
                             candidate = &mut upgrade, if executable.outdated_managed => {
@@ -589,9 +651,14 @@ impl Connector {
                 Ok(None) => return Ok(()),
                 Err(error) => {
                     eprintln!("T3 Connect could not start cloudflared: {error}");
+                    recovery.requested = true;
                     false
                 }
             };
+            // Like Node's applyConfig, a replaced tunnel credential restarts without backoff.
+            if replacement.is_none() && recovery.advance(self, &secrets, id)? {
+                restart_delay = Duration::ZERO;
+            }
             if stable || restart_delay.is_zero() {
                 restart_delay = BASE_DELAY;
             } else {
@@ -604,7 +671,15 @@ impl Connector {
                 loop {
                     tokio::select! {
                         () = &mut delay => break,
-                        _ = check.tick() => if !self.unchanged(&secrets)? { return Ok(()); },
+                        _ = check.tick() => {
+                            if !self.unchanged(&secrets)? {
+                                return Ok(());
+                            }
+                            if recovery.advance(self, &secrets, id)? {
+                                restart_delay = Duration::ZERO;
+                                break;
+                            }
+                        },
                     }
                 }
                 restart_delay = (restart_delay * 2).min(MAX_DELAY);
@@ -662,37 +737,53 @@ impl Connector {
     }
 }
 
-fn resume(
-    config: &Config,
-    secrets: &Secrets,
-    signer: &SigningKey,
-    id: &str,
-    origin: &Value,
-    executable: RelayExecutable,
-    stored: &str,
-) -> Result<Option<Connector>> {
-    let relay = secrets
-        .get(RELAY_URL)?
-        .as_deref()
-        .and_then(secure_origin)
-        .filter(|url| url == &config.relay)
-        .ok_or("Stored Connect link belongs to a different relay.")?;
-    let user = secrets
-        .get(LINKED)?
-        .ok_or("Missing linked Connect account.")?;
-    let credential = secrets
-        .get(RELAY_CREDENTIAL)?
-        .ok_or("Missing Connect environment credential.")?;
-    let issuer = secrets
-        .get(ISSUER)?
-        .unwrap_or_else(|| relay.origin().ascii_serialization());
-    let connector = Connector::new(executable.clone(), serde_json::from_str(stored)?)?;
-    let request = |action: &str, tunnel_id: Option<&str>| -> Result<Value> {
+#[derive(Clone, PartialEq, Eq)]
+struct RecoveryLink {
+    relay: Url,
+    user: String,
+    credential: String,
+    issuer: String,
+}
+
+impl RecoveryLink {
+    fn load(secrets: &Secrets, expected_relay: &Url) -> Result<Self> {
+        let relay = secrets
+            .get(RELAY_URL)?
+            .as_deref()
+            .and_then(secure_origin)
+            .filter(|url| url == expected_relay)
+            .ok_or("Stored Connect link belongs to a different relay.")?;
+        let user = secrets
+            .get(LINKED)?
+            .ok_or("Missing linked Connect account.")?;
+        let credential = secrets
+            .get(RELAY_CREDENTIAL)?
+            .ok_or("Missing Connect environment credential.")?;
+        let issuer = secrets
+            .get(ISSUER)?
+            .unwrap_or_else(|| relay.origin().ascii_serialization());
+        Ok(Self {
+            relay,
+            user,
+            credential,
+            issuer,
+        })
+    }
+
+    fn request(
+        &self,
+        signer: &SigningKey,
+        id: &str,
+        origin: &Value,
+        action: &str,
+        tunnel_id: Option<&str>,
+    ) -> Result<Value> {
         let now = now();
+        let user = &self.user;
         let mut payload = json!({"cloudUserId":user,"origin":origin});
         let mut proof = claims(
             &format!("t3-env:{id}"),
-            issuer.trim().trim_end_matches('/'),
+            self.issuer.trim().trim_end_matches('/'),
             id,
             now,
             now + 60,
@@ -713,30 +804,164 @@ fn resume(
             ("", 120)
         };
         relay_post(
-            &relay,
+            &self.relay,
             &format!("/v1/environments/{id}/tunnel{suffix}"),
-            &credential,
+            &self.credential,
             &payload,
             timeout,
         )
-    };
+    }
+}
+
+static REGISTERED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\bRegistered tunnel connection\b").unwrap()
+});
+static REJECTED_REGISTRATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)\bRegister tunnel error from server side\b.*error="(?:Unauthorized:[^"]*|Failed to get tunnel|Tunnel not found|Record for tunnel not found|Invalid tunnel secret)""#,
+    ).unwrap()
+});
+
+type RecoveryReply = std::result::Result<Connector, (bool, String)>;
+
+#[derive(Default)]
+struct RuntimeRecovery {
+    requested: bool,
+    reply: Option<tokio::sync::oneshot::Receiver<RecoveryReply>>,
+    last_finished: Option<tokio::time::Instant>,
+    cooldown: Duration,
+}
+
+impl RuntimeRecovery {
+    fn advance(&mut self, connector: &mut Connector, secrets: &Secrets, id: &str) -> Result<bool> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        const BASE: Duration = Duration::from_secs(2 * 60);
+        const MAX: Duration = Duration::from_secs(30 * 60);
+        const SETTLED: Duration = Duration::from_secs(10 * 60);
+
+        if let Some(reply) = &mut self.reply {
+            let outcome = match reply.try_recv() {
+                Ok(outcome) => outcome,
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Closed) => {
+                    Err((false, "Connect recovery worker stopped.".into()))
+                }
+            };
+            self.reply = None;
+            self.last_finished = Some(tokio::time::Instant::now());
+            let _guard = lock(secrets)?;
+            if !connector.unchanged(secrets)? {
+                return Ok(false);
+            }
+            match outcome {
+                Ok(replacement) if connector.config != replacement.config => {
+                    replacement.save(secrets)?;
+                    connector.config = replacement.config;
+                    self.requested = false;
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                Err((true, _)) => secrets.set(REVOKED, b"true")?,
+                Err((false, error)) => eprintln!("T3 Connect tunnel recovery failed: {error}"),
+            }
+            return Ok(false);
+        }
+
+        if !self.requested {
+            return Ok(false);
+        }
+        let cooldown = match self.last_finished.map(|finished| finished.elapsed()) {
+            Some(elapsed) if elapsed < self.cooldown + SETTLED => {
+                let next = (self.cooldown * 2).min(MAX);
+                if elapsed < next {
+                    return Ok(false);
+                }
+                next
+            }
+            _ => BASE,
+        };
+
+        let _guard = lock(secrets)?;
+        if !connector.unchanged(secrets)? {
+            return Ok(false);
+        }
+        let signer = SigningKey::load(secrets, false)?;
+        let connector = connector.clone();
+        let id = id.to_owned();
+        let (complete, reply) = tokio::sync::oneshot::channel();
+        // Bound the blocking HTTP request without tying it to the server's shutdown.
+        // Only the supervisor can apply a reply, and it rechecks link ownership.
+        std::thread::Builder::new()
+            .name("connect-tunnel-recovery".into())
+            .spawn(move || {
+                let result = connector
+                    .link
+                    .request(&signer, &id, &connector.origin, "recover", None)
+                    .and_then(|response| {
+                        Connector::new(
+                            connector.executable,
+                            response["endpointRuntime"].clone(),
+                            connector.origin,
+                            connector.link,
+                        )
+                    })
+                    .map_err(|error| {
+                        (
+                            error
+                                .downcast_ref::<RelayStatus>()
+                                .is_some_and(|status| status.0 == 401),
+                            error.to_string(),
+                        )
+                    });
+                let _ = complete.send(result);
+            })?;
+        self.cooldown = cooldown;
+        self.requested = false;
+        self.reply = Some(reply);
+        Ok(false)
+    }
+}
+
+fn resume(
+    config: &Config,
+    secrets: &Secrets,
+    signer: &SigningKey,
+    id: &str,
+    origin: &Value,
+    executable: RelayExecutable,
+    stored: &str,
+) -> Result<Option<Connector>> {
+    let link = RecoveryLink::load(secrets, &config.relay)?;
+    let connector = Connector::new(
+        executable.clone(),
+        serde_json::from_str(stored)?,
+        origin.clone(),
+        link.clone(),
+    )?;
     let outcome = (|| {
         if let Ok(tunnel_id) = field(&connector.config, "tunnelId") {
-            match request("register", Some(tunnel_id))?["status"].as_str() {
+            match link.request(signer, id, origin, "register", Some(tunnel_id))?["status"].as_str()
+            {
                 Some("ready") => return Ok(connector),
                 Some("recovery_required") => {}
                 _ => return Err("Invalid Connect tunnel registration response.".into()),
             }
         }
-        let response = request("recover", None)?;
-        Connector::new(executable, response["endpointRuntime"].clone())
+        let response = link.request(signer, id, origin, "recover", None)?;
+        Connector::new(
+            executable,
+            response["endpointRuntime"].clone(),
+            origin.clone(),
+            link.clone(),
+        )
     })();
     let _guard = lock(secrets)?;
     if secrets
         .get(DESIRED)?
         .is_none_or(|mode| mode == "publish_only")
         || secrets.get(TUNNEL)?.as_deref() != Some(stored)
-        || secrets.get(RELAY_CREDENTIAL)?.as_deref() != Some(&credential)
+        || secrets.get(REVOKED)?.is_some()
+        || RecoveryLink::load(secrets, &config.relay).ok().as_ref() != Some(&link)
     {
         return Ok(None);
     }
@@ -750,7 +975,7 @@ fn resume(
             Ok(None)
         }
         Ok(connector) => {
-            connector.save(secrets, origin)?;
+            connector.save(secrets)?;
             Ok(Some(connector))
         }
         Err(error) => Err(error),

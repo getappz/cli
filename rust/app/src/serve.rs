@@ -34,6 +34,7 @@ pub(crate) mod editors;
 mod gc;
 pub(crate) mod git_vcs;
 mod keybindings;
+mod lifecycle;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
@@ -202,7 +203,7 @@ struct Ready {
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
-    lifecycle: Arc<Value>,
+    lifecycle: lifecycle::Lifecycle,
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
@@ -828,6 +829,14 @@ pub(crate) fn bootstrap_with_report(
     dir: &Path,
     report: impl Fn(serde_json::Value) -> std::io::Result<()>,
 ) -> Result<(String, i64)> {
+    bootstrap_before_reconcile(dir, report, |_| Ok(()))
+}
+
+fn bootstrap_before_reconcile(
+    dir: &Path,
+    report: impl Fn(serde_json::Value) -> std::io::Result<()>,
+    before_reconcile: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(String, i64)> {
     let db = dir.join("statev2.sqlite");
     let legacy = dir.join("state.sqlite");
     if !db.try_exists()? && legacy.try_exists()? {
@@ -839,6 +848,7 @@ pub(crate) fn bootstrap_with_report(
         fs::rename(snapshot, &db)?;
     }
     let head = crate::migrations::startup::standalone(&db, report)?;
+    before_reconcile(&db)?;
     crate::legacy_history::reconcile_shells(&db).map_err(|error| error.to_string())?;
     Ok((
         crate::environment_id::load(&dir.join("environment-id"))?,
@@ -967,10 +977,23 @@ async fn run(config: Config) -> Result<()> {
             .await
     });
     let data = dir.clone();
-    let (id, head) =
+    let lifecycle = lifecycle::Lifecycle::default();
+    let startup_lifecycle = lifecycle.clone();
+    let (id, head, legacy_thread_count) =
         tokio::task::spawn_blocking(move || {
             crate::migrations::replace_stale(&data);
-            bootstrap(&data).map_err(|e| e.to_string())
+            let mut count = 0;
+            let (id, head) = bootstrap_before_reconcile(&data, |_| Ok(()), |db| {
+                count = crate::legacy_history::pending_thread_count(db).map_err(|e| e.to_string())?;
+                if count != 0 {
+                    startup_lifecycle.publish("legacyThreadMigration", json!({
+                        "status": "running",
+                        "totalThreadCount": count,
+                    }));
+                }
+                Ok(())
+            }).map_err(|e| e.to_string())?;
+            Ok::<_, String>((id, head, count))
         })
         .await??;
     let remote = !address.ip().is_loopback();
@@ -1056,17 +1079,15 @@ async fn run(config: Config) -> Result<()> {
     let project = cwd
         .file_name()
         .map_or_else(|| "project".into(), |name| name.to_string_lossy());
-    let lifecycle = Arc::new(json!([
-        {"version": 1, "sequence": 1, "type": "welcome", "payload": {
-            "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
-        }},
-        {"version": 1, "sequence": 2, "type": "ready", "payload": ready_payload},
-    ]));
+    lifecycle.publish("welcome", json!({
+        "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
+    }));
+    lifecycle.publish("ready", ready_payload);
     let ready = Ready {
         descriptor,
         session,
         rpc_config,
-        lifecycle,
+        lifecycle: lifecycle.clone(),
         client,
         development,
         authority: authority.clone(),
@@ -1118,6 +1139,12 @@ async fn run(config: Config) -> Result<()> {
                     println!("Legacy v1 transcript background import finished ({attempted} attempted)");
                 }
                 Err(error) => eprintln!("Legacy v1 transcript background import stopped: {error}"),
+            }
+            if legacy_thread_count != 0 {
+                lifecycle.publish("legacyThreadMigration", json!({
+                    "status": "complete",
+                    "totalThreadCount": legacy_thread_count,
+                }));
             }
             std::future::pending::<()>().await;
         } => {}

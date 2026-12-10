@@ -246,6 +246,23 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+pub(crate) fn pending_thread_count(path: &Path) -> Result<i64> {
+    Ok(writer(path)?.query_row(
+        "SELECT count(*) FROM (
+            SELECT t.thread_id FROM projection_threads t
+            WHERE NOT EXISTS (
+                SELECT 1 FROM orchestration_events e INDEXED BY orchestration_events_v2_created_threads_idx
+                WHERE e.application_event_version=2 AND e.aggregate_kind='thread'
+                  AND e.event_type='thread.created' AND e.stream_id=t.thread_id
+            )
+            UNION
+            SELECT thread_id FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NULL
+        )",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn reconcile_shells(path: &Path) -> Result<()> {
     let mut db = writer(path)?;
     let ids = db.prepare(

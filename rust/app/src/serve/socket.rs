@@ -29,7 +29,7 @@ impl RpcId {
 pub(super) async fn upgrade(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
-    lifecycle: Arc<Value>,
+    lifecycle: lifecycle::Lifecycle,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -249,7 +249,7 @@ fn reply_frame(reply: Value) -> Message {
 async fn process(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
-    lifecycle: Arc<Value>,
+    lifecycle: lifecycle::Lifecycle,
     sid: String,
     mut socket: WebSocket,
     connection: &Span,
@@ -269,6 +269,10 @@ async fn process(
             }
         }
         let message = tokio::select! {
+            changed = streams.lifecycle_changed() => {
+                if !changed { break; }
+                continue;
+            }
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),

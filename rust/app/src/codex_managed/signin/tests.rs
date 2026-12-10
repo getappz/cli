@@ -112,7 +112,7 @@ fn logout_revokes_then_remembers_the_account() {
         "sessions":[session("oaiapp_a", Some("refresh-a")), session("oaiapp_b", Some("refresh-b"))]}));
     let sign_in = SignIn::with_discovery(format!("{base}/discovery"));
     assert_eq!(sign_in.watch(dir, "codex", "client")["methods"][2]["canRemove"], false);
-    let state = sign_in.logout(dir, "codex").unwrap();
+    let state = sign_in.logout(dir, "codex", || Ok(())).unwrap();
     assert_eq!(state["phase"], "idle");
     assert_eq!(state["message"], "Signed out.");
     assert!(requests.recv().unwrap().starts_with("GET /discovery"));
@@ -133,11 +133,26 @@ fn logout_reports_unconfirmed_revocation_after_retries() {
     let (base, requests) = server(vec![discovery(), (503, "{}".into()), discovery(),
         (503, "{}".into()), discovery(), (503, "{}".into())]);
     write(&account::slot(dir, "codex"), json!({"activeClientId":"oaiapp_a","sessions":[session("oaiapp_a", Some("refresh"))]}));
-    let state = SignIn::with_discovery(format!("{base}/discovery")).logout(dir, "codex").unwrap();
+    let state = SignIn::with_discovery(format!("{base}/discovery")).logout(dir, "codex", || Ok(())).unwrap();
     assert_eq!(state["message"],
         "Signed out locally. Remote revocation could not be confirmed. Disconnect the app in ChatGPT Settings.");
     assert_eq!(requests.iter().filter(|request| request.starts_with("POST /revoke")).count(), 3);
     assert!(!account::slot(dir, "codex").exists());
+}
+
+#[test]
+fn logout_keeps_the_connection_when_sessions_cannot_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let stored = json!({"activeClientId":"oaiapp_a","sessions":[session("oaiapp_a", Some("refresh"))]});
+    write(&account::slot(dir, "codex"), stored);
+    let sign_in = SignIn::default();
+    let failed = ("stopSessions", "Could not stop all sessions for this provider. Try again.");
+    assert_eq!(sign_in.logout(dir, "codex", || Err(failed)).unwrap_err(), failed);
+    let (active, sessions) = account::sessions(&account::slot(dir, "codex")).unwrap();
+    assert_eq!((active.as_deref(), sessions.len()), (Some("oaiapp_a"), 1));
+    assert_eq!(sign_in.watch(dir, "codex", "client")["phase"], "idle");
+    assert_ne!(sign_in.remove_method(dir, "codex", "chatgpt").err().map(|(_, detail)| detail), Some(BUSY));
 }
 
 #[test]
@@ -162,7 +177,7 @@ fn another_clients_flow_is_hidden() {
     assert_eq!(sign_in.cancel("codex", "b", "flow").unwrap_err(), INACTIVE);
     assert_eq!(sign_in.remove_method(home.path(), "codex", "chatgpt").unwrap_err().1, BUSY);
     // Signing out ends the other client's sign-in, as in Node.
-    assert_eq!(sign_in.logout(home.path(), "codex").unwrap()["message"], "Signed out.");
+    assert_eq!(sign_in.logout(home.path(), "codex", || Ok(())).unwrap()["message"], "Signed out.");
     assert_eq!(sign_in.watch(home.path(), "codex", "b")["message"], "Signed out.");
 }
 
@@ -301,12 +316,12 @@ fn browser_sign_in_verifies_and_saves_a_new_connection() {
     let token = Arc::new(Mutex::new(None));
     let (base, requests) = openid(issuer.clone(), token.clone(), 3);
     let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
-    let started = sign_in.start(dir, "codex", "client", None, Some("http://localhost:3000/settings/providers"), false).unwrap();
+    let started = sign_in.start(dir, "codex", "client", None, Some("http://localhost:3000/settings/providers"), false, || Ok(())).unwrap();
     assert_eq!(started["phase"], "starting");
     let flow = started["flowId"].as_str().unwrap().to_owned();
     // The same client restarting gets the running flow back.
-    assert_eq!(sign_in.start(dir, "codex", "client", None, None, false).unwrap()["flowId"], flow.as_str());
-    assert_eq!(sign_in.start(dir, "codex", "other", None, None, false).unwrap_err().1, "Provider setup is already in progress.");
+    assert_eq!(sign_in.start(dir, "codex", "client", None, None, false, || Ok(())).unwrap()["flowId"], flow.as_str());
+    assert_eq!(sign_in.start(dir, "codex", "other", None, None, false, || Ok(())).unwrap_err().1, "Provider setup is already in progress.");
     let waiting = wait_for(&sign_in, dir, "client", "waiting");
     let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
     let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();
@@ -353,7 +368,7 @@ fn a_pasted_redirect_completes_and_cancel_ends_the_flow() {
     let token = Arc::new(Mutex::new(Some(json!({"error":"unused"}))));
     let (base, _requests) = openid(issuer, token, 2);
     let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
-    let flow = sign_in.start(dir, "codex", "client", None, None, true).unwrap()["flowId"].as_str().unwrap().to_owned();
+    let flow = sign_in.start(dir, "codex", "client", None, None, true, || Ok(())).unwrap()["flowId"].as_str().unwrap().to_owned();
     let waiting = wait_for(&sign_in, dir, "client", "waiting");
     let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
     let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();
@@ -364,7 +379,7 @@ fn a_pasted_redirect_completes_and_cancel_ends_the_flow() {
     sign_in.complete(dir, "codex", "client", &flow, &format!("{redirect}?error=access_denied&state={}", param("state"))).unwrap();
     let failed = wait_for(&sign_in, dir, "client", "failed");
     assert_eq!(failed["message"], "ChatGPT sign-in was declined. Sign in again when you are ready.");
-    let flow = sign_in.start(dir, "codex", "client", None, None, true).unwrap()["flowId"].as_str().unwrap().to_owned();
+    let flow = sign_in.start(dir, "codex", "client", None, None, true, || Ok(())).unwrap()["flowId"].as_str().unwrap().to_owned();
     wait_for(&sign_in, dir, "client", "waiting");
     let cancelled = sign_in.cancel("codex", "client", &flow).unwrap();
     assert_eq!((cancelled["phase"].as_str(), cancelled["message"].as_str()), (Some("cancelled"), Some("Sign-in cancelled.")));
@@ -374,7 +389,7 @@ fn a_pasted_redirect_completes_and_cancel_ends_the_flow() {
 
 /// Starts a loopback sign-in and returns its redirect URI and state once it is waiting.
 fn redirect_for(sign_in: &Arc<SignIn>, dir: &Path) -> (String, String) {
-    sign_in.start(dir, "codex", "client", None, None, false).unwrap();
+    sign_in.start(dir, "codex", "client", None, None, false, || Ok(())).unwrap();
     let waiting = wait_for(sign_in, dir, "client", "waiting");
     let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
     let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();

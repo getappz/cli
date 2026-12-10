@@ -563,8 +563,9 @@ async fn process(
                     let request_id = id.clone();
                     let payload = input["payload"].clone();
                     let method = method.to_owned();
+                    let codex = codex.clone();
                     tokio::task::spawn_blocking(move || {
-                        provider_auth::mutate(&a, &session, &request_id, &payload, &method)
+                        provider_auth::mutate(&a, &session, &request_id, &payload, &method, &codex)
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
                     let a = authority.clone();

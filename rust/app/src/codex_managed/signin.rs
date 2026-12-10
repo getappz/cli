@@ -361,7 +361,12 @@ impl SignIn {
         state
     }
 
-    pub(crate) fn logout(&self, dir: &Path, instance: &str) -> Result<Value, Failure> {
+    pub(crate) fn logout(
+        &self,
+        dir: &Path,
+        instance: &str,
+        stop_sessions: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<Value, Failure> {
         // Signing out ends an in-progress sign-in, as Node's logout interrupts its flow.
         if let Some(slot) = self.slots.lock().unwrap().get_mut(instance)
             && let Some(flow) = slot.flow.take()
@@ -370,6 +375,10 @@ impl SignIn {
             slot.busy = false;
         }
         let previous = self.claim(dir, instance).map_err(|detail| ("logout", detail))?;
+        if let Err(error) = stop_sessions() {
+            self.settle(instance, previous);
+            return Err(error);
+        }
         let result = logout(dir, instance, self.discovery());
         let mut state = empty(instance);
         match result {
@@ -408,6 +417,7 @@ impl SignIn {
         method: Option<&str>,
         return_url: Option<&str>,
         client_callback: bool,
+        stop_sessions: impl FnOnce() -> Result<(), Failure> + Send + 'static,
     ) -> Result<Value, Failure> {
         let mut slots = self.slots.lock().unwrap();
         let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot::new(dir, instance));
@@ -441,6 +451,7 @@ impl SignIn {
                 if !methods.iter().any(|entry| entry["id"] == method.as_str()) {
                     return Err(("start", "The provider did not advertise this sign-in method."));
                 }
+                stop_sessions()?;
                 browser::authenticate(&dir, &instance, &method, browser::Context {
                     flow: &flow,
                     return_url,

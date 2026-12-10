@@ -179,7 +179,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
-pub(crate) use control::force_stop;
+pub(crate) use control::{force_stop, stop_instance_sessions};
 pub(crate) use worker::{prepare, settled_epoch, wait_settled};
 
 static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =

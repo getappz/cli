@@ -460,14 +460,14 @@ async fn process(
                     });
                     continue;
                 }
-                if let Some(method @ ("provider.auth.logout" | "provider.auth.removeMethod")) = input["tag"].as_str() {
+                if let Some(method @ ("provider.auth.logout" | "provider.auth.removeMethod" | "provider.auth.start" | "provider.auth.complete" | "provider.auth.cancel")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
                     let payload = input["payload"].clone();
-                    let logout = method == "provider.auth.logout";
+                    let method = method.to_owned();
                     tokio::task::spawn_blocking(move || {
-                        provider_auth::mutate(&a, &session, &request_id, &payload, logout)
+                        provider_auth::mutate(&a, &session, &request_id, &payload, &method)
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
                     let a = authority.clone();

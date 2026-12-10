@@ -104,6 +104,22 @@ pub(super) fn sessions(path: &Path) -> Result<(Option<String>, Vec<Account>), &'
     }
 }
 
+/// Node's `save`: replaces this client's session and makes it active when asked.
+pub(super) fn store_session(path: &Path, lease: &Lease, record: Value, activate: bool) -> Result<(), &'static str> {
+    let account: Account = serde_json::from_value(record).map_err(|_| SAVE_ERROR)?;
+    let mut saved = match read(path) {
+        Err(SIGN_IN) => Sessions { active_client_id: None, sessions: Vec::new() },
+        saved => saved?,
+    };
+    if activate {
+        saved.active_client_id = Some(account.client_id.clone());
+    }
+    saved.sessions.retain(|session| session.client_id != account.client_id);
+    saved.sessions.push(account);
+    lease.check()?;
+    saved.save(path)
+}
+
 /// Node's `clearTokens`: drops the active session and keeps the others inactive.
 pub(super) fn clear_active(path: &Path, lease: &Lease) -> Result<Option<Account>, &'static str> {
     let mut saved = match read(path) {

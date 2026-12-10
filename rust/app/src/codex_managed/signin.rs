@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,6 +20,10 @@ const INVALID_REGISTRATION: &str = "The saved ChatGPT sign-in registration is in
 const READ_REGISTRATION: &str = "Could not read the ChatGPT sign-in registration. Try again.";
 const SAVE_REGISTRATION: &str = "Could not save the ChatGPT sign-in registration. Try again.";
 const BUSY: &str = "Finish or cancel the existing sign-in first.";
+const TIMEOUT: Duration = Duration::from_secs(300);
+
+#[path = "signin/browser.rs"]
+mod browser;
 
 pub(super) type Failure = (&'static str, &'static str);
 
@@ -271,6 +275,17 @@ struct Slot {
     owner: Option<String>,
     state: Value,
     busy: bool,
+    flow: Option<Arc<browser::Flow>>,
+}
+
+impl Slot {
+    fn new(dir: &Path, instance: &str) -> Self {
+        Self { owner: None, state: with_methods(dir, instance, empty(instance), &Value::Null), busy: false, flow: None }
+    }
+
+    fn current(&self, flow: &Arc<browser::Flow>) -> bool {
+        self.flow.as_ref().is_some_and(|current| Arc::ptr_eq(current, flow))
+    }
 }
 
 /// Per-instance sign-in state, shared by every client of this server.
@@ -278,6 +293,7 @@ struct Slot {
 pub(crate) struct SignIn {
     slots: Mutex<HashMap<String, Slot>>,
     discovery: Option<String>,
+    keys: Mutex<Option<(Value, std::time::Instant)>>,
 }
 
 fn empty(instance: &str) -> Value {
@@ -296,6 +312,8 @@ fn with_methods(dir: &Path, instance: &str, mut state: Value, previous: &Value) 
     state
 }
 
+const INACTIVE: Failure = ("respond", "This sign-in is no longer active in this client.");
+
 impl SignIn {
     #[cfg(test)]
     pub(super) fn with_discovery(url: String) -> Self {
@@ -309,17 +327,13 @@ impl SignIn {
     /// The state this client may see; another client's flow is hidden.
     pub(crate) fn watch(&self, dir: &Path, instance: &str, owner: &str) -> Value {
         let mut slots = self.slots.lock().unwrap();
-        let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot {
-            owner: None,
-            state: with_methods(dir, instance, empty(instance), &Value::Null),
-            busy: false,
-        });
+        let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot::new(dir, instance));
         let mut state = slot.state.clone();
         if slot.owner.as_deref().is_some_and(|current| current != owner) {
             for key in ["flowId", "authorizationUrl", "interaction", "expiresAt"] {
                 state[key] = Value::Null;
             }
-            if slot.busy {
+            if slot.flow.is_some() {
                 state["message"] = json!("Sign-in is in progress in another client.");
             }
         }
@@ -329,11 +343,7 @@ impl SignIn {
     /// Claims the instance for a credential change, as Node's `operation` guard does.
     fn claim(&self, dir: &Path, instance: &str) -> Result<Value, &'static str> {
         let mut slots = self.slots.lock().unwrap();
-        let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot {
-            owner: None,
-            state: with_methods(dir, instance, empty(instance), &Value::Null),
-            busy: false,
-        });
+        let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot::new(dir, instance));
         if slot.busy {
             return Err(BUSY);
         }
@@ -352,6 +362,13 @@ impl SignIn {
     }
 
     pub(crate) fn logout(&self, dir: &Path, instance: &str) -> Result<Value, Failure> {
+        // Signing out ends an in-progress sign-in, as Node's logout interrupts its flow.
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(instance)
+            && let Some(flow) = slot.flow.take()
+        {
+            flow.stopped.store(true, std::sync::atomic::Ordering::Release);
+            slot.busy = false;
+        }
         let previous = self.claim(dir, instance).map_err(|detail| ("logout", detail))?;
         let result = logout(dir, instance, self.discovery());
         let mut state = empty(instance);
@@ -380,6 +397,131 @@ impl SignIn {
                 Err(error)
             }
         }
+    }
+
+    /// Node's `ProviderAuthFlow.start`: one browser sign-in per instance, owned by its client.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        dir: &Path,
+        instance: &str,
+        owner: &str,
+        method: Option<&str>,
+        return_url: Option<&str>,
+        client_callback: bool,
+    ) -> Result<Value, Failure> {
+        let mut slots = self.slots.lock().unwrap();
+        let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot::new(dir, instance));
+        if slot.flow.as_ref().is_some_and(|flow| flow.owner == owner) {
+            return Ok(slot.state.clone());
+        }
+        if slot.busy {
+            return Err(("start", "Provider setup is already in progress."));
+        }
+        let environment_id = crate::environment_id::load(&dir.join("environment-id"))
+            .map_err(|_| ("start", "Could not start sign-in. Try again."))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let flow = Arc::new(browser::Flow::new(id.clone(), owner.to_owned(), std::time::Instant::now() + TIMEOUT));
+        let expires = chrono::Utc::now() + TIMEOUT;
+        let mut state = empty(instance);
+        state["methods"] = slot.state.get("methods").cloned().unwrap_or_else(|| json!([]));
+        state["phase"] = json!("starting");
+        state["flowId"] = json!(id);
+        state["expiresAt"] = json!(expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        state["message"] = json!("Starting sign-in.");
+        *slot = Slot { owner: Some(owner.to_owned()), state: state.clone(), busy: true, flow: Some(flow.clone()) };
+        drop(slots);
+        let (sign_in, dir, instance) = (self.clone(), dir.to_owned(), instance.to_owned());
+        let (method, return_url) = (method.map(str::to_owned), return_url.map(str::to_owned));
+        // fire-and-forget: the flow ends on success, failure, cancellation or expiry.
+        std::thread::spawn(move || {
+            let publish = |patch: Value| sign_in.patch(&instance, &flow, patch);
+            let result = methods(&dir, &instance).and_then(|methods| {
+                publish(json!({"methods":methods}));
+                let method = method.unwrap_or_else(|| "chatgpt".into());
+                if !methods.iter().any(|entry| entry["id"] == method.as_str()) {
+                    return Err(("start", "The provider did not advertise this sign-in method."));
+                }
+                browser::authenticate(&dir, &instance, &method, browser::Context {
+                    flow: &flow,
+                    return_url,
+                    client_callback,
+                    environment_id,
+                    discovery: sign_in.discovery(),
+                    keys: &sign_in.keys,
+                    publish: &publish,
+                })
+            });
+            flow.stopped.store(true, std::sync::atomic::Ordering::Release);
+            sign_in.finish(&dir, &instance, &flow, result);
+        });
+        Ok(state)
+    }
+
+    fn patch(&self, instance: &str, flow: &Arc<browser::Flow>, patch: Value) {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.get_mut(instance).filter(|slot| slot.current(flow))
+            && let Value::Object(patch) = patch
+        {
+            for (key, value) in patch {
+                slot.state[key] = value;
+            }
+        }
+    }
+
+    fn finish(&self, dir: &Path, instance: &str, flow: &Arc<browser::Flow>, result: Result<bool, Failure>) {
+        let mut slots = self.slots.lock().unwrap();
+        let Some(slot) = slots.get_mut(instance).filter(|slot| slot.current(flow)) else {
+            return;
+        };
+        let (phase, message) = match result {
+            Ok(true) => ("succeeded", "Sign-in complete."),
+            Ok(false) => ("failed", "Sign-in expired. Start again."),
+            Err((_, detail)) => ("failed", detail),
+        };
+        let mut state = with_methods(dir, instance, slot.state.clone(), &slot.state);
+        for (key, value) in [("phase", json!(phase)), ("interaction", Value::Null),
+            ("authorizationUrl", Value::Null), ("expiresAt", Value::Null), ("message", json!(message))]
+        {
+            state[key] = value;
+        }
+        slot.state = state;
+        slot.busy = false;
+        slot.flow = None;
+    }
+
+    fn require(&self, instance: &str, owner: &str, flow_id: &str) -> Result<Arc<browser::Flow>, Failure> {
+        let slots = self.slots.lock().unwrap();
+        slots
+            .get(instance)
+            .and_then(|slot| slot.flow.clone())
+            .filter(|flow| flow.owner == owner && flow.id == flow_id && std::time::Instant::now() < flow.expires_at)
+            .ok_or(INACTIVE)
+    }
+
+    /// Accepts the redirect URL a person pasted from their browser.
+    pub(crate) fn complete(&self, dir: &Path, instance: &str, owner: &str, flow_id: &str, callback: &str) -> Result<Value, Failure> {
+        let flow = self.require(instance, owner, flow_id)?;
+        let state = self.watch(dir, instance, owner);
+        if state["phase"] != "waiting" || state["interaction"]["type"] != "browser" || state["interaction"]["acceptsCallback"] != true {
+            return Err(("complete", "This sign-in does not accept a redirect URL."));
+        }
+        flow.complete(callback)?;
+        Ok(self.watch(dir, instance, owner))
+    }
+
+    pub(crate) fn cancel(&self, instance: &str, owner: &str, flow_id: &str) -> Result<Value, Failure> {
+        let flow = self.require(instance, owner, flow_id)?;
+        let mut slots = self.slots.lock().unwrap();
+        let slot = slots.get_mut(instance).filter(|slot| slot.current(&flow)).ok_or(INACTIVE)?;
+        for (key, value) in [("phase", json!("cancelled")), ("interaction", Value::Null), ("authorizationUrl", Value::Null),
+            ("expiresAt", Value::Null), ("message", json!("Sign-in cancelled."))]
+        {
+            slot.state[key] = value;
+        }
+        slot.flow = None;
+        slot.busy = false;
+        flow.stopped.store(true, std::sync::atomic::Ordering::Release);
+        Ok(slot.state.clone())
     }
 }
 

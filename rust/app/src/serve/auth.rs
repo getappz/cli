@@ -329,7 +329,7 @@ fn local_session(
 pub(crate) struct Authority {
     pub(super) activity: super::activity::Activity,
     pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
-    pub(super) codex_signin: crate::codex_managed::signin::SignIn,
+    pub(super) codex_signin: Arc<crate::codex_managed::signin::SignIn>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,

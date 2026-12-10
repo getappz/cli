@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     sync::mpsc,
     thread,
@@ -150,6 +150,8 @@ fn another_clients_flow_is_hidden() {
         let slot = slots.get_mut("codex").unwrap();
         slot.owner = Some("a".into());
         slot.busy = true;
+        slot.flow = Some(Arc::new(browser::Flow::new("flow".into(), "a".into(),
+            std::time::Instant::now() + TIMEOUT)));
         slot.state["flowId"] = json!("flow");
         slot.state["phase"] = json!("waiting");
     }
@@ -157,5 +159,214 @@ fn another_clients_flow_is_hidden() {
     let other = sign_in.watch(home.path(), "codex", "b");
     assert_eq!(other["flowId"], Value::Null);
     assert_eq!(other["message"], "Sign-in is in progress in another client.");
-    assert_eq!(sign_in.logout(home.path(), "codex").unwrap_err().1, BUSY);
+    assert_eq!(sign_in.cancel("codex", "b", "flow").unwrap_err(), INACTIVE);
+    assert_eq!(sign_in.remove_method(home.path(), "codex", "chatgpt").unwrap_err().1, BUSY);
+    // Signing out ends the other client's sign-in, as in Node.
+    assert_eq!(sign_in.logout(home.path(), "codex").unwrap()["message"], "Signed out.");
+    assert_eq!(sign_in.watch(home.path(), "codex", "b")["message"], "Signed out.");
+}
+
+#[test]
+fn callback_urls_must_answer_this_sign_in() {
+    let redirect = "http://127.0.0.1:4100/auth/callback";
+    let ok = browser::codex_callback_url("127.0.0.1:4100/auth/callback?code=c&state=s&client_id=oaiapp_x", redirect, "s");
+    assert_eq!(ok.unwrap().query(), Some("code=c&state=s&client_id=oaiapp_x"));
+    for value in [
+        "http://127.0.0.1:4100/auth/callback?code=c&state=t",
+        "http://127.0.0.1:4101/auth/callback?code=c&state=s",
+        "http://127.0.0.1:4100/auth/callback?code=c&code=d&state=s",
+        "http://127.0.0.1:4100/auth/callback?code=c&error=x&state=s",
+        "http://127.0.0.1:4100/auth/callback?code=c&state=s#frag",
+        "http://127.0.0.1:4100/auth/callback?code=c&state=s&client_id=other",
+    ] {
+        assert!(browser::codex_callback_url(value, redirect, "s").is_err(), "{value}");
+    }
+    assert_eq!(browser::return_url(Some("http://localhost:3000/settings/providers?instanceId=codex&x=1#top")).as_deref(),
+        Some("http://localhost:3000/settings/providers?instanceId=codex"));
+    assert_eq!(browser::return_url(Some("http://127.0.0.1:5733/welcome?a=b#agents:codex")).as_deref(),
+        Some("http://127.0.0.1:5733/welcome#agents:codex"));
+    assert!(browser::return_url(Some("https://evil.example/settings")).is_none());
+    assert!(browser::return_url(Some("javascript:alert(1)")).is_none());
+}
+
+/// A P-256 issuer that signs ID tokens for the loopback OpenID server.
+struct Issuer {
+    key: ring::signature::EcdsaKeyPair,
+    rng: ring::rand::SystemRandom,
+}
+
+impl Issuer {
+    fn new() -> Self {
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING as ALG, EcdsaKeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ALG, &rng).unwrap();
+        Self { key: EcdsaKeyPair::from_pkcs8(&ALG, pkcs8.as_ref(), &rng).unwrap(), rng }
+    }
+
+    fn jwks(&self) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        use ring::signature::KeyPair;
+        let point = self.key.public_key().as_ref();
+        json!({"keys":[{"kty":"EC","crv":"P-256","kid":"k1","use":"sig",
+            "x":B64.encode(&point[1..33]),"y":B64.encode(&point[33..])}]}).to_string()
+    }
+
+    fn token(&self, claims: Value) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        let message = format!("{}.{}", B64.encode(r#"{"alg":"ES256","kid":"k1"}"#), B64.encode(claims.to_string()));
+        let signature = self.key.sign(&self.rng, message.as_bytes()).unwrap();
+        format!("{message}.{}", B64.encode(signature.as_ref()))
+    }
+}
+
+fn seconds() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+}
+
+#[test]
+fn id_tokens_need_the_issuers_key_audience_and_lifetime() {
+    let issuer = Issuer::new();
+    let (base, requests) = server(vec![(200, issuer.jwks())]);
+    let keys = Mutex::new(None);
+    let claims = |aud: &str, exp: f64| json!({"iss":"https://issuer","aud":aud,"sub":"user","exp":exp,"nonce":"n"});
+    let token = issuer.token(claims("oaiapp_a", seconds() + 60.0));
+    let verified = browser::id_claims(&token, "oaiapp_a", "https://issuer", &format!("{base}/jwks"), &keys).unwrap();
+    assert_eq!(verified["sub"], "user");
+    assert!(requests.recv().unwrap().starts_with("GET /jwks"));
+    // The cached key set answers the rest without another request.
+    let jwks = format!("{base}/jwks");
+    assert!(browser::id_claims(&issuer.token(claims("oaiapp_b", seconds() + 60.0)), "oaiapp_a", "https://issuer", &jwks, &keys).is_err());
+    assert!(browser::id_claims(&issuer.token(claims("oaiapp_a", seconds() - 60.0)), "oaiapp_a", "https://issuer", &jwks, &keys).is_err());
+    assert!(browser::id_claims(&token, "oaiapp_a", "https://other", &jwks, &keys).is_err());
+    let forged = format!("{}x", &token[..token.len() - 1]);
+    assert!(browser::id_claims(&forged, "oaiapp_a", "https://issuer", &jwks, &keys).is_err());
+}
+
+/// Serves discovery, token and JWKS requests, answering the token request from `token`.
+fn openid(issuer: Arc<Issuer>, token: Arc<Mutex<Option<Value>>>, requests: usize) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, received) = mpsc::channel();
+    let origin = base.clone();
+    thread::spawn(move || {
+        for _ in 0..requests {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut content = vec![0; length];
+            reader.read_exact(&mut content).unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_owned();
+            let body = match path.as_str() {
+                "/discovery" => json!({"issuer":origin,"authorization_endpoint":format!("{origin}/authorize"),
+                    "token_endpoint":format!("{origin}/token"),"jwks_uri":format!("{origin}/jwks")}).to_string(),
+                "/jwks" => issuer.jwks(),
+                _ => token.lock().unwrap().clone().unwrap().to_string(),
+            };
+            sender.send(format!("{path} {}", String::from_utf8(content).unwrap())).unwrap();
+            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    (base, received)
+}
+
+fn wait_for(sign_in: &SignIn, dir: &Path, owner: &str, phase: &str) -> Value {
+    for _ in 0..200 {
+        let state = sign_in.watch(dir, "codex", owner);
+        if state["phase"] == phase {
+            return state;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("sign-in never reached {phase}: {}", sign_in.watch(dir, "codex", owner));
+}
+
+#[test]
+fn browser_sign_in_verifies_and_saves_a_new_connection() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let token = Arc::new(Mutex::new(None));
+    let (base, requests) = openid(issuer.clone(), token.clone(), 3);
+    let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
+    let started = sign_in.start(dir, "codex", "client", None, Some("http://localhost:3000/settings/providers"), false).unwrap();
+    assert_eq!(started["phase"], "starting");
+    let flow = started["flowId"].as_str().unwrap().to_owned();
+    // The same client restarting gets the running flow back.
+    assert_eq!(sign_in.start(dir, "codex", "client", None, None, false).unwrap()["flowId"], flow.as_str());
+    assert_eq!(sign_in.start(dir, "codex", "other", None, None, false).unwrap_err().1, "Provider setup is already in progress.");
+    let waiting = wait_for(&sign_in, dir, "client", "waiting");
+    let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
+    let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();
+    assert_eq!(param("client_id"), "dynamic_agent_client");
+    assert_eq!(param("agent_name_hint"), "Appz Studio");
+    assert_eq!(param("code_challenge_method"), "S256");
+    assert!(param("ext_agent_host_id").starts_with("urn:uuid:"));
+    assert_eq!(waiting["interaction"]["acceptsCallback"], true);
+    *token.lock().unwrap() = Some(json!({
+        "access_token":"access","refresh_token":"refresh","token_type":"Bearer","expires_in":3600,
+        "scope":"openid chatgpt.tokens.use.direct",
+        "id_token":issuer.token(json!({"iss":base,"aud":"oaiapp_new","sub":"user-1","email":"me@example.com",
+            "exp":seconds() + 600.0,"nonce":param("nonce")}))
+    }));
+    // A stray request leaves the sign-in waiting for the real redirect.
+    let redirect = param("redirect_uri");
+    let stray = ureq::get(&format!("{redirect}?code=x&state=wrong")).call();
+    assert!(matches!(stray, Err(ureq::Error::Status(400, _))));
+    let page = ureq::get(&format!("{redirect}?code=the-code&state={}&client_id=oaiapp_new", param("state")))
+        .call()
+        .unwrap();
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    let html = page.into_string().unwrap();
+    assert!(html.contains("You're signed in") && html.contains("http://localhost:3000/settings/providers"));
+    let done = wait_for(&sign_in, dir, "client", "succeeded");
+    assert_eq!(done["message"], "Sign-in complete.");
+    assert_eq!(done["methods"][0]["accountEmail"], "me@example.com");
+    assert!(requests.recv().unwrap().starts_with("/discovery"));
+    let exchanged = requests.recv().unwrap();
+    assert!(exchanged.starts_with("/token grant_type=authorization_code&client_id=oaiapp_new&code=the-code&code_verifier="));
+    let account = account::inspect(&account::slot(dir, "codex")).unwrap();
+    assert_eq!((account.client_id(), account.subject(), account.sharing()), ("oaiapp_new", "user-1", true));
+    let saved = registrations(dir, "codex").unwrap();
+    assert_eq!(saved.profiles[0]["redirectUri"], redirect.as_str());
+    assert_eq!(saved.profiles[0]["sharingEnabled"], true);
+    assert_eq!(saved.profiles[0]["connectionLabel"], "Connection 1");
+}
+
+#[test]
+fn a_pasted_redirect_completes_and_cancel_ends_the_flow() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let token = Arc::new(Mutex::new(Some(json!({"error":"unused"}))));
+    let (base, _requests) = openid(issuer, token, 2);
+    let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
+    let flow = sign_in.start(dir, "codex", "client", None, None, true).unwrap()["flowId"].as_str().unwrap().to_owned();
+    let waiting = wait_for(&sign_in, dir, "client", "waiting");
+    let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
+    let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();
+    let redirect = param("redirect_uri");
+    assert_eq!(sign_in.complete(dir, "codex", "client", &flow, "http://127.0.0.1:1/auth/callback?code=c&state=s").unwrap_err().0, "complete");
+    assert_eq!(sign_in.complete(dir, "codex", "other", &flow, &redirect).unwrap_err(), INACTIVE);
+    // A declined consent travels in the pasted redirect and fails the flow without a token request.
+    sign_in.complete(dir, "codex", "client", &flow, &format!("{redirect}?error=access_denied&state={}", param("state"))).unwrap();
+    let failed = wait_for(&sign_in, dir, "client", "failed");
+    assert_eq!(failed["message"], "ChatGPT sign-in was declined. Sign in again when you are ready.");
+    let flow = sign_in.start(dir, "codex", "client", None, None, true).unwrap()["flowId"].as_str().unwrap().to_owned();
+    wait_for(&sign_in, dir, "client", "waiting");
+    let cancelled = sign_in.cancel("codex", "client", &flow).unwrap();
+    assert_eq!((cancelled["phase"].as_str(), cancelled["message"].as_str()), (Some("cancelled"), Some("Sign-in cancelled.")));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(sign_in.watch(dir, "codex", "client")["phase"], "cancelled");
 }

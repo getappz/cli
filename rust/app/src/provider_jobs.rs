@@ -1202,13 +1202,6 @@ fn submit_tx(
                 tx, dir, &project, root, strategy,
                 browser.is_some_and(|b| b.scheduled.is_some()), authorized,
             )?);
-            // A fetched base can bring submodules the project checkout doesn't have.
-            if workflow
-                && let Some(checkout) = checkout.as_ref()
-                && checkout.location().0.join(".gitmodules").try_exists()?
-            {
-                return Err("Workflow worktrees with submodules require server workspace preparation".into());
-            }
         }
         let (worktree, branch) = existing.or_else(|| workspace.as_deref().and_then(Option::as_ref)
             .map(launch_worktree::Checkout::location)).unzip();

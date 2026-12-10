@@ -172,8 +172,8 @@ pub(super) fn prepare_workspace(
         return Ok(Some((Some(path.to_owned()), branch)));
     }
     // A new worktree is the project launch's own; only what that launch can't prepare is refused.
-    if !project_file["worktreeLayout"].is_null() || local_setup || root.join(".gitmodules").try_exists()? {
-        return Err("Workflow worktrees with a layout, setup scripts or submodules require server workspace preparation".into());
+    if !project_file["worktreeLayout"].is_null() || local_setup {
+        return Err("Workflow worktrees with a layout or setup scripts require server workspace preparation".into());
     }
     super::launch_worktree::validate(strategy)?;
     Ok(None)

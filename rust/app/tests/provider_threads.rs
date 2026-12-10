@@ -367,6 +367,10 @@ export default T3.workflow("launch-options", {
     let _host = server_with_command(home, {
         let mut host = cli(home, &bin);
         host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
+        // Git refuses local-path submodule clones unless allowed; the server doesn't allow them itself.
+        host.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+            .env("GIT_CONFIG_VALUE_0", "always");
         host
     });
     let launch = |key: &str, workspace: Value, mode: &str| {
@@ -434,11 +438,28 @@ export default T3.workflow("launch-options", {
     assert_eq!(after, before + 1);
     assert_eq!(thread_of(&repositories).2, "default");
 
-    // What neither launch prepares yet is refused before any turn.
-    fs::write(project.join(".gitmodules"), "").unwrap();
+    // Submodules are filled, recursively unless settings or t3.json say otherwise.
+    let library = home.join("library");
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("lib.txt"), "Library").unwrap();
+    git(&library, &["init", "-b", "main"]);
+    git(&library, &["add", "lib.txt"]);
+    git(&library, &["commit", "-m", "Library"]);
+    git(&project, &["-c", "protocol.file.allow=always", "submodule", "add", library.to_str().unwrap(), "lib"]);
+    git(&project, &["commit", "-m", "Submodule"]);
     let submodules = launch("submodules", json!({"type": "worktree", "baseRef": "main"}), "default");
-    assert!(settle(&submodules).contains("submodules require server workspace preparation"));
-    fs::remove_file(project.join(".gitmodules")).unwrap();
+    assert_eq!(settle(&submodules), "completed: ");
+    let filled = thread_of(&submodules).0;
+    assert_eq!(fs::read_to_string(Path::new(&filled).join("lib/lib.txt")).unwrap(), "Library");
+    let settings_path = home.join("userdata/settings.json");
+    let mut settings: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    settings["worktreeSubmodules"] = json!("none");
+    fs::write(&settings_path, settings.to_string()).unwrap();
+    let skipped = launch("no-submodules", json!({"type": "worktree", "baseRef": "main"}), "default");
+    assert_eq!(settle(&skipped), "completed: ");
+    let skipped = Path::new(&thread_of(&skipped).0).to_path_buf();
+    assert!(skipped.join("lib").is_dir());
+    assert!(!skipped.join("lib/lib.txt").exists());
     let missing = launch(
         "missing-origin-base",
         json!({"type": "worktree", "baseRef": "no-such-branch", "startFromOrigin": true}),
@@ -448,7 +469,7 @@ export default T3.workflow("launch-options", {
     let turns: i64 = db
         .query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(turns, 2);
+    assert_eq!(turns, 4);
 }
 
 #[test]

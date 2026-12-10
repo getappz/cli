@@ -157,6 +157,9 @@ fn diagnostics_rpcs_return_structured_data_over_websocket() {
             .arg(&base)
             .args(["--host", "127.0.0.1", "--no-browser"])
             .env("T3CODE_DESKTOP_CLIENT_DIR", &client)
+            // The server appends its own spans to the seeded trace file. Keep them buffered so
+            // a slow runner cannot flush them before the counts below are read.
+            .env("T3CODE_TRACE_BATCH_WINDOW_MS", "600000")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

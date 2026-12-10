@@ -51,7 +51,7 @@ import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.
 import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
 import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
-import * as WorkflowEngine from "./WorkflowEngine.ts";
+import * as WorkflowEngine from "./WorkflowEngineLive.ts";
 import {
   Issue,
   PullRequest,

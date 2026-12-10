@@ -1343,6 +1343,9 @@ async fn run(config: Config) -> Result<()> {
         // The catalog lists each Codex instance as pending until its probe has answered.
         crate::provider_status::start(dir.clone());
     }
+    if let Some(authority) = &authority {
+        authority.workflows.warm(&dir);
+    }
     let connect_startup = local_address.ip().is_loopback().then(|| {
         let dir = dir.clone();
         let descriptor = shared.get().expect("server ready").descriptor.clone();

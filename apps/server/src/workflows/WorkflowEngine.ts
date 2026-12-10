@@ -29,14 +29,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 import {
-  DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   type PullRequestListCursors,
   type WorkflowRunsUpdate,
   workflowQuestionKey,
 } from "@t3tools/contracts";
 
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import {
   currentFixedTimeSlot,
   isMissedFixedTimeRun,
@@ -81,7 +79,7 @@ import {
   Workflows,
 } from "./Workflows.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
-import { routineSpan, withoutRoutineSpans } from "@t3tools/shared/observability";
+import { routineSpan, withoutRoutineSpans } from "@t3tools/shared/routineSpans";
 
 const SWEEP_EVERY = Duration.seconds(15);
 const STOP_RETRY_EVERY = Duration.seconds(30);
@@ -126,6 +124,7 @@ const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
 const make = Effect.fn("WorkflowEngine.make")(function* (
   registered: ReadonlyArray<readonly [WorkflowDefinition, EngineWorkflow]>,
+  skippedRunsKept: Effect.Effect<number>,
 ) {
   const store = yield* WorkflowStore.WorkflowStore;
   const keyValues = yield* KeyValues;
@@ -133,7 +132,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const trackers = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
   const messages = yield* Effect.serviceOption(MessageStorage.MessageStorage);
   const sharding = yield* Effect.serviceOption(Sharding.Sharding);
-  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   // The engine reads its own tables as BigInts. The rest of the server's queries must not.
   const plain =
     <Args extends ReadonlyArray<unknown>, A, E>(call: (...args: Args) => Effect.Effect<A, E>) =>
@@ -420,6 +418,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const unrepresentableSchedules = new Set<string>();
   /** Start what each schedule is due for, once, however long ago that was. */
   const fireSchedules = Effect.gen(function* () {
+    if (
+      !latestDefinitions.some((definition) =>
+        definition.triggers.some((trigger) => trigger.kind === "schedule"),
+      )
+    )
+      return;
     const now = yield* localNow;
     for (const definition of latestDefinitions) {
       for (const trigger of definition.triggers) {
@@ -865,14 +869,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         ),
       );
     }
-    const kept = yield* Option.match(settings, {
-      onNone: () => Effect.succeed(DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT),
-      onSome: (service) =>
-        service.getSettings.pipe(
-          Effect.map((current) => current.workflowSkippedRunsKept),
-          Effect.orElseSucceed(() => DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT),
-        ),
-    });
+    const kept = yield* skippedRunsKept;
     yield* store.pruneSkipped(kept, SKIPPED_PRUNE_BATCH);
   });
 
@@ -1507,7 +1504,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
  */
 export const layer = (
   definitions: ReadonlyArray<WorkflowDefinition>,
-  store: typeof WorkflowStore.layer = WorkflowStore.layer,
+  store: typeof WorkflowStore.layer,
+  skippedRunsKept: Effect.Effect<number>,
 ) => {
   const registered = definitions.map(
     (definition) => [definition, engineWorkflow(definition)] as const,
@@ -1516,7 +1514,7 @@ export const layer = (
     Layer.empty,
     ...registered.map(([definition, engine]) => layerDefinition(definition, engine)),
   );
-  return Layer.effect(Workflows, make(registered)).pipe(
+  return Layer.effect(Workflows, make(registered, skippedRunsKept)).pipe(
     Layer.provide(layerDefinitions),
     Layer.provide(store),
     Layer.provide(Layer.merge(layerKeyValues, layerEngineLink)),

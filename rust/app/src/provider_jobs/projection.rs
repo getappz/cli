@@ -30,10 +30,15 @@ pub(super) fn create_thread(
     created_by: Option<&str>,
     path: Option<&Path>,
     branch: Option<&str>,
+    workflow_origin: Option<&Value>,
     at: &str,
 ) -> Result<()> {
     let created_by = created_by.unwrap_or(if source == "mcp" { "agent" } else { "user" });
-    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":interaction,"createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let mut thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":interaction,"createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    if let Some(origin) = workflow_origin {
+        thread["workflowRun"] = origin.clone();
+        thread["titleRenamed"] = true.into();
+    }
     insert_thread(tx, &thread, driver, at)
 }
 
@@ -152,11 +157,15 @@ pub(super) fn create_run(
     selection: &Value,
     driver: &str,
     status: &str,
+    output_schema: Option<&Value>,
     at: &str,
 ) -> Result<()> {
     let ordinal:i64=tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_runs WHERE thread_id=?1",[tid],|r|r.get(0))?;
     let root = format!("node:{rid}");
     let mut run = json!({"id":rid,"threadId":tid,"ordinal":ordinal,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"providerThreadId":null,"userMessageId":msg,"rootNodeId":root,"activeAttemptId":null,"status":status,"requestedAt":at,"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null});
+    if let Some(schema) = output_schema {
+        run["outputSchema"] = schema.clone();
+    }
     if status == "queued" && tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
          JOIN native_provider_jobs j USING(run_id)
@@ -340,7 +349,10 @@ pub(super) fn message_state(
     let root = format!("node:{rid}");
     let item = format!("item:{mid}");
     let user = role == "user";
-    let created_by = scheduled.map_or(if user && idle_compaction.is_none() { "user" } else { "agent" }, |task| task.created_by);
+    let created_by = scheduled.map_or(
+        if !user || idle_compaction.is_some() { "agent" } else if source == "server" { "system" } else { "user" },
+        |task| task.created_by,
+    );
 
     let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":streaming,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
     if let Some(mode) = idle_compaction {

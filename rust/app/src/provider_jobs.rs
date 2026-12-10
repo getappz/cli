@@ -30,12 +30,15 @@ mod lean_ctx;
 mod managed;
 mod merge_back;
 mod projection;
+mod run_output;
+pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
 mod provider_turn;
 mod queue_steer;
 pub(crate) mod settlement;
 mod visit;
 mod worker;
+pub(crate) mod workflow;
 use managed::ExecutionPolicy;
 
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
@@ -223,6 +226,7 @@ struct BrowserIds<'a> {
     title_seed: Option<&'a str>,
     worktree: Option<(&'a Path, &'a str)>,
     scheduled: Option<&'a ScheduledDispatch<'a>>,
+    workflow_origin: Option<&'a Value>,
 }
 
 /// An automation firing: the thread and its message record the task they came from.
@@ -263,6 +267,7 @@ pub(crate) fn dispatch_scheduled(dir: &Path, args: &Value, task: &ScheduledDispa
         title_seed: None,
         worktree: None,
         scheduled: Some(task),
+        workflow_origin: None,
     };
     submit_browser(dir, if launch { "t3_thread_launch" } else { "t3_thread_send" }, &args, &browser, || true)
         .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
@@ -326,6 +331,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         title_seed: None,
         worktree: None,
         scheduled: None,
+        workflow_origin: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
         .into_iter()
@@ -444,6 +450,7 @@ pub(crate) fn dispatch_browser_command(
         title_seed: command.title_seed.as_deref().map(str::trim).filter(|seed| !seed.is_empty()),
         worktree: None,
         scheduled: None,
+        workflow_origin: None,
     };
     let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode,"design":command.design});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
@@ -465,6 +472,7 @@ pub(crate) fn project_submission(
         title_seed: None,
         worktree: workspace.map(|(path, branch, _)| (path, branch)),
         scheduled: None,
+        workflow_origin: None,
     };
     let scopes = ["orchestration:operate".into()];
     match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser), false)? {
@@ -820,7 +828,7 @@ fn prepare_submission(
         if v.is_null() {
             continue;
         }
-        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId")
+        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId" | "outputSchema")
             || (launch
                 && matches!(
                     k.as_str(),
@@ -848,7 +856,11 @@ fn prepare_submission(
     }) {
         return Err("Remote provider submission unavailable".into());
     }
-    launch_worktree::validate(&args["workspaceStrategy"])?;
+    let workflow = browser.is_some_and(|browser| browser.workflow_origin.is_some());
+    // Workflow agents validate their workspace when it is prepared.
+    if !workflow {
+        launch_worktree::validate(&args["workspaceStrategy"])?;
+    }
     let interaction = match args.get("interactionMode").filter(|value| !value.is_null()) {
         None => "default",
         Some(value) => value.as_str().filter(|mode| matches!(*mode, "default" | "plan"))
@@ -869,6 +881,10 @@ fn prepare_submission(
         .is_some_and(|s| !matches!(s, "auto" | "queue"))
     {
         return Err("This provider supports queue and idle auto send".into());
+    }
+    if let Some(schema) = args.get("outputSchema") {
+        let message = prompt.ok_or("An output schema needs a message")?;
+        run_output::validate_request(schema, message, attachments.is_empty())?;
     }
     let policy = ExecutionPolicy::read(dir)?;
     let settings = &policy.settings;
@@ -892,6 +908,15 @@ fn prepare_submission(
     {
         return Ok(PreparedSubmission::Replay(result));
     }
+    if let Some(browser) = browser.filter(|_| workflow)
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id=?1)",
+            [browser.message],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err("This workflow turn was submitted outside the native provider queue".into());
+    }
     let (thread, project, title, selection, mode, provider) = if launch {
         let title = args["title"]
             .as_str()
@@ -902,16 +927,20 @@ fn prepare_submission(
             return Err("Project workspace is unavailable".into());
         }
         let overrides = &settings["projectSettingsOverrides"][target];
-        let mut sel = args
-            .get("modelSelection")
-            .filter(|value| !value.is_null())
-            .cloned()
-            .or(project_selection
-                .map(|s| serde_json::from_str(&s))
-                .transpose()?)
-            .or_else(|| overrides.get("defaultModelSelection").cloned())
-            .or_else(|| settings.get("defaultModelSelection").cloned())
-            .filter(|v| !v.is_null())
+        let legacy_selection = project_selection.map(|s| serde_json::from_str(&s)).transpose()?;
+        let override_selection = overrides.get("defaultModelSelection");
+        let project_default = if workflow {
+            override_selection.or(legacy_selection.as_ref().filter(|_| settings["projectSettingsFolded"] != true))
+        } else {
+            legacy_selection.as_ref().or(override_selection)
+        };
+        let selected = args.get("modelSelection").filter(|v| !v.is_null())
+            .or(project_default).or_else(|| settings.get("defaultModelSelection"))
+            .filter(|v| !v.is_null());
+        if workflow && selected.is_none() {
+            return Err("This project has no default model. Give the workflow agent step a model.".into());
+        }
+        let mut sel = selected.cloned()
             .unwrap_or_else(|| json!({"instanceId":"codex","model":"gpt-6-astra"}));
         let instance = sel["instanceId"]
             .as_str()
@@ -986,6 +1015,12 @@ fn prepare_submission(
             provider.driver(),
         )
     };
+    if workflow
+        && let Some(instance) = selection["instanceId"].as_str()
+        && settings["projectSettingsOverrides"][&project]["providerInstances"][instance]["enabled"] == false
+    {
+        return Err(format!("Provider {instance} is disabled for this project.").into());
+    }
     let mut active = false;
     if let Some(text) = prompt {
         active=db.query_row("SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE thread_id=?1 AND state IN ('queued','running'))",[&thread],|r|r.get(0))?;
@@ -1108,12 +1143,18 @@ fn submit_tx(
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     if let Some(title) = &title {
+        let workflow_workspace = if browser.is_some_and(|browser| browser.workflow_origin.is_some()) {
+            Some(workflow::prepare_workspace(tx, dir, &project, &tid, &args["workspaceStrategy"])?)
+        } else {
+            None
+        };
+        let no_strategy = Value::Null;
         let root: String = tx.query_row(
             "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
             [&project], |row| row.get(0),
         )?;
         let root = Path::new(&root);
-        let strategy = &args["workspaceStrategy"];
+        let strategy = if workflow_workspace.is_some() { &no_strategy } else { &args["workspaceStrategy"] };
         let existing = browser.and_then(|b| b.worktree);
         if existing.is_none() && strategy["type"] == "worktree" {
             let checkout = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
@@ -1133,17 +1174,22 @@ fn submit_tx(
             _ => worktree,
         };
         let branch = branch.or_else(|| strategy["branch"].as_str());
-        let current_branch = branch.is_none().then(|| {
+        let current_branch = (branch.is_none() && workflow_workspace.is_none()).then(|| {
             git_project_value(worktree.unwrap_or(root), &["symbolic-ref", "--short", "HEAD"]).ok()
         }).flatten();
         if !authorized() {
             return Err("Missing orchestration permission".into());
         }
+        let (worktree, branch) = match &workflow_workspace {
+            Some((path, branch)) => (path.as_deref(), branch.as_deref()),
+            None => (worktree, branch.or(current_branch.as_deref())),
+        };
         let interaction = args["interactionMode"].as_str().unwrap_or("default");
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             interaction,
-            browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.scheduled).map(|task| task.created_by),
-            worktree, branch.or(current_branch.as_deref()), &at)?;
+            browser.map_or("mcp", |b| b.source),
+            browser.and_then(|b| b.scheduled.map(|task| task.created_by).or(b.workflow_origin.map(|_| "system"))),
+            worktree, branch, browser.and_then(|b| b.workflow_origin), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);
@@ -1165,7 +1211,7 @@ fn submit_tx(
             let (prompt, _) = provider_inputs(dir, &tid, prompt.clone(), &claimed.metadata, None)?;
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
-        projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
+        projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, args.get("outputSchema"), &at)?;
         projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
         if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {

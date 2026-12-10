@@ -6,6 +6,408 @@ use serde_json::{Value,json};
 use std::{fs,io::Write,net::TcpListener,path::Path,process::{Child,Command,Stdio},thread,time::{Duration,Instant}};
 struct Server(Child);
 impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+
+#[test]
+fn workflow_agents_use_native_jobs_across_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&project, &["init"]);
+    git(&project, &["add", "workspace"]);
+    git(&project, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Workspace"]);
+    let base = git(&project, &["rev-parse", "HEAD"]);
+    let attached = home.join("existing checkout");
+    git(&project, &["worktree", "add", "-b", "workflow-attached", attached.to_str().unwrap()]);
+    fs::write(attached.join("already-here"), "user data").unwrap();
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({
+            "workflowsEnabled": true,
+            "providerInstances": {"codex": {"config": {"binaryPath": provider}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        definitions.join("agents.ts"),
+        r#"
+export default T3.workflow("agent-restart", {
+  version: 1,
+  payload: Schema.Struct({ project: Schema.String, gate: Schema.Boolean, useDefault: Schema.Boolean, workspace: Schema.Json }),
+  returns: Schema.String,
+}, Effect.fn(function* ({ project, gate, useDefault, workspace }) {
+  const first = yield* T3.agent("launch", {
+    project, brief: workspace ? "fixture workflow checkout launch" : "fixture first",
+    runtimeMode: "approval-required", workspace: workspace ?? undefined,
+    model: useDefault ? undefined : { instanceId: "codex", model: "fixture-model" },
+  });
+  const next = yield* T3.agent.try("continue", {
+    thread: first.thread, brief: gate ? "fixture design gate"
+      : workspace ? "fixture workflow checkout continue" : "fixture continuation",
+  });
+  return next.outcome === "done" ? first.value + "/" + next.value : next.reason;
+}));
+"#,
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let start = || {
+        server_with_command(home, {
+            let mut host = cli(home, &bin);
+            host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
+            host
+        })
+    };
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let launch = |key: &str, gate| {
+        let workspace = match key {
+            "complete" => json!({"type":"worktree", "baseRef":base, "branch":"workflow-test"}),
+            "bad-base" => json!({"type":"worktree", "baseRef":"missing-workflow-base", "branch":"invalid-workflow-test"}),
+            "recover" => json!({"type":"worktree", "baseRef":base}),
+            "attached" | "attached-recover" => json!({"type":"existing_worktree", "worktreePath":attached}),
+            "missing-checkout" => json!({"type":"existing_worktree", "worktreePath":home.join("missing checkout")}),
+            "wrong-branch" => json!({"type":"existing_worktree", "worktreePath":attached, "branch":"different-branch"}),
+            _ => Value::Null,
+        };
+        let request = json!({"project": project, "gate": gate, "useDefault": key == "missing-model", "workspace": workspace}).to_string();
+        let out = command(
+            home,
+            &bin,
+            &[
+                "workflow",
+                "start",
+                "agent-restart",
+                "--key",
+                key,
+                "--input",
+                &request,
+                "--json",
+            ],
+        );
+        let out: Value = serde_json::from_str(&out).unwrap();
+        out["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    let until = |check: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !check() {
+            assert!(Instant::now() < end, "workflow agent state did not settle");
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let show = |run: &str| -> Value {
+        serde_json::from_str(&command(home, &bin, &["workflow", "show", run, "--json"])).unwrap()
+    };
+    let status = |run: &str| {
+        db.query_row(
+            "SELECT status FROM workflow_runs WHERE run_id=?1",
+            [run],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let complete = |run: &str| {
+        until(&mut || {
+            let current = status(run);
+            assert_ne!(current, "paused", "{}", show(run));
+            current == "completed"
+        });
+    };
+    let active_turn = |run: &str| {
+        let mut turn = None;
+        until(&mut || {
+            if home.join("design-gate-ready").exists() {
+                turn = db.query_row(
+                    "SELECT s.thread_id, s.turn_id
+                     FROM workflow_steps s JOIN native_provider_jobs j ON j.run_id=s.turn_id
+                     JOIN workflow_waits w ON w.run_id=s.run_id AND w.signalled_at IS NULL
+                     WHERE s.run_id=?1 AND s.name='continue' AND j.state='running' AND w.watch_json IS NOT NULL",
+                    [run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                ).ok();
+            }
+            turn.is_some()
+        });
+        turn.unwrap()
+    };
+    let host = start();
+    let completed = launch("complete", false);
+    complete(&completed);
+    assert_eq!(
+        show(&completed)["run"]["result"],
+        "Codex response/Codex response"
+    );
+
+    let workspace_for = |run: &str| -> (String, String) {
+        db.query_row(
+            "SELECT t.thread_id, json_extract(t.payload_json, '$.worktreePath')
+             FROM workflow_steps s JOIN orchestration_v2_projection_threads t USING(thread_id)
+             WHERE s.run_id=?1 AND s.name='launch'",
+            [run], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap()
+    };
+    let (worktree_thread, worktree) = workspace_for(&completed);
+    let worktree = Path::new(&worktree);
+    assert_eq!(git(worktree, &["symbolic-ref", "--short", "HEAD"]), "workflow-test");
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), base);
+    assert_eq!(fs::read_to_string(worktree.join("workspace")).unwrap(), "Workflow");
+    assert_ne!(worktree.canonicalize().unwrap(), project.canonicalize().unwrap());
+    assert_eq!(launch("complete", false), completed);
+    assert_eq!(workspace_for(&completed).0, worktree_thread);
+
+    for turn in ["launch", "continue"] {
+        assert!(worktree.join(format!("fixture-{turn}")).is_file());
+        assert!(!project.join(format!("fixture-{turn}")).exists());
+    }
+
+    let borrowed = launch("attached", false);
+    complete(&borrowed);
+    assert_eq!(show(&borrowed)["run"]["result"], "Codex response/Codex response");
+    assert_eq!(Path::new(&workspace_for(&borrowed).1), attached);
+    assert!(attached.join("fixture-launch").is_file() && attached.join("fixture-continue").is_file());
+
+    for (key, error) in [
+        ("missing-checkout", "existing workflow worktree"),
+        ("wrong-branch", "different-branch"),
+    ] {
+        let invalid = launch(key, false);
+        until(&mut || status(&invalid) == "paused");
+        assert!(show(&invalid)["run"]["detail"].as_str().unwrap().contains(error));
+    }
+
+    let bad_base = launch("bad-base", false);
+    until(&mut || status(&bad_base) == "paused");
+    assert!(!git(&project, &["branch", "--list", "invalid-workflow-test"]).contains("invalid-workflow-test"));
+
+    let missing_model = launch("missing-model", false);
+    until(&mut || status(&missing_model) == "paused");
+    assert!(show(&missing_model)["run"]["detail"].as_str().unwrap().contains("no default model"));
+
+    let cancelled = launch("cancel", true);
+    let (thread, turn) = active_turn(&cancelled);
+    let sibling: Value = serde_json::from_str(&command(
+        home,
+        &bin,
+        &["thread", "send", &thread, "fixture continuation", "--json"],
+    ))
+    .unwrap();
+    command(
+        home,
+        &bin,
+        &["workflow", "cancel", &cancelled, "--json"],
+    );
+    wait(&db, &turn, "interrupted");
+    wait(&db, sibling["runId"].as_str().unwrap(), "completed");
+    assert_eq!(status(&cancelled), "cancelled");
+
+    fs::remove_file(home.join("design-gate-ready")).unwrap();
+    let recovering = launch("recover", true);
+    let (_, turn) = active_turn(&recovering);
+    let recovering_workspace = workspace_for(&recovering);
+    fs::remove_file(home.join("design-gate-ready")).unwrap();
+    let attached_recovering = launch("attached-recover", true);
+    let (attached_thread, attached_turn) = active_turn(&attached_recovering);
+    drop(host);
+    fs::write(home.join("design-gate-open"), "").unwrap();
+
+    // A turn owned by another executor must still block replay and mutating actions.
+    let update_turn = |turn: &str| {
+        db.execute(
+            "UPDATE workflow_steps SET turn_id=?2 WHERE run_id=?1 AND name='continue'",
+            params![recovering, turn],
+        )
+        .unwrap();
+    };
+    update_turn("foreign-turn");
+    let host = start();
+    let refused = cli(home, &bin)
+        .args(["workflow", "cancel", &recovering, "--json"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("active agent turns outside the native provider queue")
+    );
+    assert_eq!(status(&recovering), "waiting");
+    assert_eq!(show(&recovering)["run"]["status"], "waiting");
+    drop(host);
+    update_turn(&turn);
+
+    let _host = start();
+    until(&mut || status(&recovering) == "completed");
+    assert_eq!(workspace_for(&recovering), recovering_workspace);
+    assert!(
+        show(&recovering)["run"]["result"]
+            .as_str()
+            .unwrap()
+            .contains("was stopped")
+    );
+    complete(&attached_recovering);
+    wait(&db, &attached_turn, "interrupted");
+    assert_eq!(launch("attached-recover", true), attached_recovering);
+    assert!(show(&attached_recovering)["run"]["result"].as_str().unwrap().contains("was stopped"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM native_provider_jobs WHERE thread_id=?1",
+            [&attached_thread],
+            |row| row.get::<_, i64>(0),
+        ).unwrap(),
+        2,
+    );
+    assert_eq!(workspace_for(&attached_recovering), (attached_thread, attached.to_string_lossy().into_owned()));
+    assert_eq!(fs::read_to_string(attached.join("already-here")).unwrap(), "user data");
+    assert!(!git(&project, &["config", "--local", "--list"]).contains("branch.workflow-attached.t3-"));
+    let turns: (i64, i64) = db
+        .query_row(
+            "SELECT count(*), count(DISTINCT thread_id) FROM native_provider_jobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(turns, (11, 5));
+}
+
+#[test]
+fn workflow_structured_output_uses_native_jobs_and_recovers_a_waiter() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({"workflowsEnabled":true,"providerInstances":{"codex":{"config":{"binaryPath":provider}}}}).to_string(),
+    ).unwrap();
+    fs::write(definitions.join("structured.ts"), r#"
+const output = Schema.Struct({ count: Schema.Number });
+export default T3.workflow("structured", {
+  version: 1,
+  payload: Schema.Struct({ project: Schema.String, mode: Schema.String }),
+  returns: Schema.Number,
+}, Effect.fn(function* ({ project, mode }) {
+  const first = yield* T3.agent("launch", {
+    project,
+    model: { instanceId: "codex", model: "fixture-model" },
+    runtimeMode: "approval-required",
+    brief: mode === "invalid" ? "/compact" : `fixture structured ${mode}`,
+    returns: output,
+    quiet: mode === "defer" ? "1 minute" : undefined,
+  });
+  if (mode !== "direct") return first.value.count;
+  const next = yield* T3.agent("continue", {
+    thread: first.thread, brief: "fixture structured direct", returns: output,
+  });
+  return first.value.count + next.value.count;
+}));
+"#).unwrap();
+    let start = || {
+        let mut host = cli(home, &bin);
+        host.env("T3CODE_WORKFLOWS", &definitions);
+        server_with_command(home, host)
+    };
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let launch = |mode| {
+        let value: Value = serde_json::from_str(&command(home, &bin, &[
+            "workflow", "start", "structured", "--key", mode,
+            "--input", &json!({"project":project,"mode":mode}).to_string(), "--json",
+        ])).unwrap();
+        value["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    let until = |check: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !check() {
+            assert!(Instant::now() < end, "structured workflow did not settle");
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let workflow = |run: &str, expected: &str| {
+        until(&mut || {
+            let (status, detail): (String, Option<String>) = db.query_row(
+                "SELECT status, detail FROM workflow_runs WHERE run_id=?1", [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert!(status != "paused" || expected == "paused", "{detail:?}");
+            status == expected
+        });
+        let out: Value = serde_json::from_str(&command(home, &bin, &["workflow", "show", run, "--json"])).unwrap();
+        out["run"].clone()
+    };
+    let host = start();
+    let direct = launch("direct");
+    assert_eq!(workflow(&direct, "completed")["result"], 4);
+    let invalid = launch("invalid");
+    assert!(workflow(&invalid, "paused")["detail"].as_str().unwrap()
+        .contains("A command cannot be asked for a result"));
+    let invalid_schema = home.join("invalid-schema.json");
+    fs::write(&invalid_schema, r#"{"type":"not-a-json-schema-type"}"#).unwrap();
+    let refused = cli(home, &bin).args([
+        "thread", "start", project.to_str().unwrap(), "fixture structured direct",
+        "--output-schema", invalid_schema.to_str().unwrap(), "--json",
+    ]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not a usable JSON Schema"));
+
+    let deferred = launch("defer");
+    let mut owed = None;
+    until(&mut || {
+        owed = db.query_row(
+            "SELECT s.thread_id,s.turn_id FROM workflow_steps s
+             JOIN native_provider_jobs j ON j.run_id=s.turn_id
+             JOIN workflow_waits w ON w.run_id=s.run_id AND w.signalled_at IS NULL
+             WHERE s.run_id=?1 AND j.state='completed' AND w.watch_json IS NOT NULL",
+            [&deferred], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).ok();
+        owed.is_some()
+    });
+    let (thread, turn) = owed.unwrap();
+    drop(host);
+    let _host = start();
+    assert_eq!(launch("defer"), deferred);
+    let wake: Value = serde_json::from_str(&command(home, &bin, &[
+        "thread", "send", &thread, "fixture structured wake", "--json",
+    ])).unwrap();
+    wait(&db, wake["runId"].as_str().unwrap(), "completed");
+    assert_eq!(workflow(&deferred, "completed")["result"], 5);
+    let stored: (i64, i64) = db.query_row(
+        "SELECT json_extract(payload_json,'$.output.value.count'),
+          (SELECT count(*) FROM native_provider_jobs WHERE thread_id=?2)
+         FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        params![turn, thread], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(stored, (5, 2));
+    let output_events: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_events WHERE event_type='run.output-submitted'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(output_events, 3);
+    let jobs: i64 = db.query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0)).unwrap();
+    assert_eq!(jobs, 4);
+}
+
 #[test]
 fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session() {
     let temp=tempfile::tempdir().unwrap();let home=temp.path().join("home");let bin=temp.path().join("bin");let project=temp.path().join("project");

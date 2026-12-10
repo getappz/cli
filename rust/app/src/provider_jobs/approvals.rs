@@ -237,11 +237,12 @@ mod tests {
             None,
             None,
             None,
+            None,
             &at,
         )
         .unwrap();
         projection::create_run(
-            &tx, "thread", "run", "message", &selection, "pi", "running", &at,
+            &tx, "thread", "run", "message", &selection, "pi", "running", None, &at,
         )
         .unwrap();
         provider_turn::start(&tx, "run", Provider::Pi, "pi", "fixture-session", &at).unwrap();

@@ -256,6 +256,23 @@ fn dispatch_command(
     }
 }
 
+fn workflow_cancel(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let Some(run) = payload["runId"].as_str() else {
+        return exit(id, None);
+    };
+    let reason = payload.get("reason").and_then(Value::as_str);
+    if reason.is_none() && payload.get("reason").is_some() {
+        return exit(id, None);
+    }
+    match crate::mcp_server::workflow_cancel(authority.dir(), run, reason, Some(&authority.workflows)) {
+        Ok(()) => exit(id, Some(Value::Null)),
+        Err(message) => failure(id, json!({"_tag":"WorkflowRequestError","message":message})),
+    }
+}
+
 fn force_stop_thread(
     authority: &auth::Authority,
     session: &str,
@@ -1123,6 +1140,14 @@ async fn process(
                         ),
                         Err(_) => exit(id, None),
                     }
+                } else if input["tag"] == "workflows.cancel" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || workflow_cancel(&a, &session, &request_id, &payload))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some("workflows.get" | "workflows.about")

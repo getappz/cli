@@ -341,6 +341,7 @@ pub(crate) struct Authority {
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
     pub(super) terminals: super::terminal::Manager,
     pub(super) mcp_uploads: super::attachments::McpUploads,
+    pub(super) previews: super::preview_sessions::Sessions,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
     key: [u8; 32],
@@ -415,6 +416,7 @@ impl Authority {
             workspace_heads: Default::default(),
             terminals: super::terminal::Manager::new(dir),
             mcp_uploads: Default::default(),
+            previews: Default::default(),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {

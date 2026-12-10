@@ -78,8 +78,13 @@ impl Subscriptions {
         self.desktop.insert(id.clone(), desktop::Subscription::handoff(handoff));
     }
 
-    pub(super) fn start_desktop(&mut self, id: &RpcId, input: &Value) -> bool {
-        let Some(stream) = desktop::Subscription::new(input) else {
+    pub(super) fn start_desktop(
+        &mut self,
+        id: &RpcId,
+        input: &Value,
+        authority: &auth::Authority,
+    ) -> bool {
+        let Some(stream) = desktop::Subscription::new(input, authority) else {
             return false;
         };
         self.desktop.insert(id.clone(), stream);

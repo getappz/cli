@@ -131,7 +131,7 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" | "preview:operate" => OPERATE_SCOPE,
         "terminal:read" => "terminal:operate",
         _ => scope,
     };
@@ -1381,7 +1381,27 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if streams.start_desktop(id, &input) {
+                } else if let Some((tag, scope)) = input["tag"]
+                    .as_str()
+                    .and_then(|tag| Some((tag.to_owned(), preview_sessions::scope(tag)?)))
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match a.previews.call(&tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if streams.start_desktop(id, &input, &authority) {
                     rpc.finish(Exit::Success);
                     continue;
                 } else {

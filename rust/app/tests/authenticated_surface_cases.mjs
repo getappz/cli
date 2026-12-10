@@ -499,8 +499,123 @@ export async function reviewedRpcCases(context) {
   NodeAssert.equal(settled._tag, "Success", JSON.stringify(settled));
   const settledRoot = settled.value.threads.find(({ id }) => id === "root");
   NodeAssert.equal(settledRoot.activeRunId, null);
+  const workId = "fixture-background-command";
+  {
+    using db = new NodeSqlite.DatabaseSync(
+      NodePath.join(context.home, "userdata", "statev2.sqlite"),
+    );
+    db.exec("PRAGMA busy_timeout=3000");
+    const runId = "fixture-run-2";
+    const attemptId = "fixture-attempt";
+    const turnId = "fixture-provider-turn";
+    const nodeId = "fixture-node";
+    db.prepare(
+      `UPDATE orchestration_v2_projection_runs
+         SET payload_json=json_set(payload_json,'$.activeAttemptId',?) WHERE run_id=?`,
+    ).run(attemptId, runId);
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_run_attempts
+         (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,
+          provider_thread_id,provider_turn_id,status,payload_json)
+       VALUES (?,'root',?,1,?,'codex',?,?,'completed',?)`,
+    ).run(
+      attemptId,
+      runId,
+      nodeId,
+      providerThreadId,
+      turnId,
+      JSON.stringify({
+        id: attemptId,
+        runId,
+        attemptOrdinal: 1,
+        rootNodeId: nodeId,
+        providerInstanceId: "codex",
+        providerThreadId,
+        providerTurnId: turnId,
+        reason: "initial",
+        status: "completed",
+        startedAt: at,
+        completedAt: at,
+      }),
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_provider_turns
+         (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,
+          status,started_at,completed_at,payload_json)
+       VALUES (?,'root',?,?,?,1,'completed',?,?,?)`,
+    ).run(
+      turnId,
+      providerThreadId,
+      nodeId,
+      attemptId,
+      at,
+      at,
+      JSON.stringify({
+        id: turnId,
+        providerThreadId,
+        nodeId,
+        runAttemptId: attemptId,
+        nativeTurnRef: { driver: "codex", nativeId: null, strength: "none" },
+        ordinal: 1,
+        status: "completed",
+        startedAt: at,
+        completedAt: at,
+      }),
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_turn_items
+         (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,
+          ordinal,type,status,updated_at,payload_json)
+       VALUES (?,'root',?,?,?,?,3,'command_execution','running',?,?)`,
+    ).run(
+      workId,
+      runId,
+      nodeId,
+      providerThreadId,
+      turnId,
+      at,
+      JSON.stringify({
+        id: workId,
+        threadId: "root",
+        runId,
+        nodeId,
+        providerThreadId,
+        providerTurnId: turnId,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 3,
+        status: "running",
+        title: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+        type: "command_execution",
+        input: "echo fixture",
+      }),
+    );
+  }
+  const before = await rpc(context, "orchestration.getThreadFamily", { threadId: "root" });
+  const forceBackground = await rpc(context, "orchestration.forceStopThread", { threadId: "root" });
+  const recovered = await rpc(context, "orchestration.getThreadFamily", { threadId: "root" });
+  NodeAssert.equal(before._tag, "Success", JSON.stringify(before));
+  NodeAssert.equal(recovered._tag, "Success", JSON.stringify(recovered));
+  using db = new NodeSqlite.DatabaseSync(
+    NodePath.join(context.home, "userdata", "statev2.sqlite"),
+    { readOnly: true },
+  );
   return {
     staleStop,
+    backgroundRecovery: {
+      result: forceBackground,
+      before: before.value.threads.find(({ id }) => id === "root").pendingBackgroundTasks,
+      after: recovered.value.threads.find(({ id }) => id === "root").pendingBackgroundTasks,
+      workStatus: db
+        .prepare("SELECT status FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?")
+        .get(workId).status,
+      runStatus: db
+        .prepare("SELECT status FROM orchestration_v2_projection_runs WHERE run_id='fixture-run-2'")
+        .get().status,
+    },
     activeProvider: {
       activeRunId: root.activeRunId,
       activeProviderThreadId: root.activeProviderThreadId,

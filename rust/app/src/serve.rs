@@ -207,6 +207,7 @@ struct Ready {
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
+    codex: Option<Arc<crate::provider_run::CodexPool>>,
     preview: Option<Arc<preview::Preview>>,
 }
 mod trial;
@@ -808,11 +809,12 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if !compatible {
             return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
         }
-        if let Some(authority) = &ready.authority {
+        if let (Some(authority), Some(codex)) = (&ready.authority, &ready.codex) {
             return socket::upgrade(
                 authority.clone(),
                 ready.rpc_config.clone(),
                 ready.lifecycle.clone(),
+                codex.clone(),
                 request,
             )
             .await;
@@ -1082,6 +1084,7 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
+        descriptor["capabilities"]["threadForceStop"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
@@ -1159,6 +1162,7 @@ async fn run(config: Config) -> Result<()> {
         client,
         development,
         authority: authority.clone(),
+        codex: provider_workers.as_ref().map(|workers| workers.codex.clone()),
         preview,
     };
     tmp.persist(&state)?;

@@ -257,7 +257,17 @@ export function inventory() {
       ].map((route) => [route, ["local browser PKCE"]]),
     ),
     rpc: {
-      "orchestration.getThreadFamily": ["family from a deleted member", "unknown family"],
+      "orchestration.getThreadFamily": [
+        "family from a deleted member",
+        "unknown family",
+        "family active provider work",
+        "family inherited history stops at the forked run",
+      ],
+      "orchestration.forceStopThread": [
+        "force-stop rejects a superseded run",
+        "force-stop settles background work after a completed run",
+        "Codex force-stop preserves the sibling and queued follow-up",
+      ],
     },
     mcp: {
       t3_thread_search: [
@@ -309,11 +319,6 @@ export function inventory() {
       ...(review ? { review: review.name } : {}),
     };
   });
-  const knownDifferenceComparisons = Object.fromEntries(
-    reviewedGaps
-      .filter(({ runtimeCases }) => runtimeCases)
-      .map(({ name, runtimeCases }) => [name, runtimeCases]),
-  );
   return {
     node,
     rust,
@@ -323,7 +328,6 @@ export function inventory() {
     withoutCliRecording,
     reviewedGaps,
     candidateTriage,
-    knownDifferenceComparisons,
     recordedCliFlags,
     anonymousHttpComparisons,
     authenticatedComparisons,

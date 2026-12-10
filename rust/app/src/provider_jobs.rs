@@ -146,6 +146,7 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
             .into(),
     ))
 }
+pub(crate) use control::force_stop;
 pub(crate) use worker::{prepare, settled_epoch, wait_settled};
 
 static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =

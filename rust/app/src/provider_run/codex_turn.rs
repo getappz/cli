@@ -18,6 +18,8 @@ struct Idle {
     key: Key,
     server: AppServer,
     session: String,
+    thread_id: String,
+    ordinal: i64,
     unsubscribe: u64,
     since: Instant,
 }
@@ -68,13 +70,27 @@ impl Pool {
         drop(expired);
     }
 
+    pub(crate) fn release_thread(&self, thread_id: &str, through: i64) {
+        let released = {
+            let mut idle = self.idle.lock().unwrap();
+            let mut released = Vec::new();
+            while let Some(index) = idle.iter().position(|entry| {
+                entry.thread_id == thread_id && entry.ordinal <= through
+            }) {
+                released.extend(idle.remove(index));
+            }
+            released
+        };
+        drop(released);
+    }
+
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
         let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
         idle.remove(index)
     }
 
-    fn put(&self, key: Key, mut server: AppServer, session: String) {
+    fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64) {
         let unsubscribe = server.next_id();
         // A cold resume inside the warm process applies the next run's MCP configuration.
         if server.send(json!({"id":unsubscribe,"method":"thread/unsubscribe","params":{"threadId":session}})).is_err() {
@@ -83,7 +99,7 @@ impl Pool {
         let evicted = {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
-            idle.push_back(Idle { key, server, session, unsubscribe, since: Instant::now() });
+            idle.push_back(Idle { key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, since: Instant::now() });
             evicted
         };
         drop(evicted);
@@ -92,9 +108,10 @@ impl Pool {
 
 pub(super) fn run(
     pool: &Pool,
-    instance: &str,
+    (instance, thread_id, ordinal): (&str, &str, i64),
     turn: &Turn,
     mut active: impl FnMut() -> bool,
+    force_stopped: impl Fn() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
     steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
@@ -137,9 +154,9 @@ pub(super) fn run(
             (server, session)
         }
     };
-    let result = run_on(&mut server, turn, session, sandbox, startup, active, emit, steering);
-    if let Ok(completed) = &result {
-        pool.put(key, server, completed.session_id.clone());
+    let result = run_on(&mut server, turn, session, sandbox, startup, active, &force_stopped, emit, steering);
+    if let Ok(completed) = &result && !force_stopped() {
+        pool.put(key, server, completed.session_id.clone(), thread_id, ordinal);
     }
     result
 }
@@ -198,6 +215,7 @@ fn run_on(
     sandbox: &str,
     startup: Instant,
     mut active: impl FnMut() -> bool,
+    force_stopped: impl Fn() -> bool,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
     mut steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
@@ -240,6 +258,9 @@ fn run_on(
     loop {
         let now = Instant::now();
         if !active() {
+            if force_stopped() {
+                return Err("Provider turn canceled".into());
+            }
             let deadline = *cancel_deadline.get_or_insert(now + Duration::from_secs(2));
             if now >= deadline {
                 return Err("Provider turn canceled".into());

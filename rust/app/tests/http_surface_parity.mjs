@@ -185,7 +185,7 @@ const selectedCases = selected
   ? anonymousHttpCases.filter(({ name }) => name === selected)
   : anonymousHttpCases;
 if (selected === "reviewed-rpc") {
-  NodeTest.test("reviewed RPC gaps on the paired local servers", async (t) => {
+  NodeTest.test("reviewed RPC behavior on the paired local servers", async (t) => {
     const [node, rust] = await Promise.all([
       capture(null, []),
       capture(NodePath.resolve(binary), []),
@@ -204,10 +204,20 @@ if (selected === "reviewed-rpc") {
           },
         ],
       });
-      NodeAssert.deepEqual(rust.staleStop, {
-        _tag: "Failure",
-        cause: [{ _tag: "Die", defect: "RPC unavailable or unauthorized" }],
+      NodeAssert.deepEqual(rust.staleStop, node.staleStop);
+    });
+    await t.test("force-stop settles background work after a completed run", () => {
+      NodeAssert.deepEqual(node.backgroundRecovery, {
+        result: { _tag: "Success", value: { outcome: "released", sharedWithThreadIds: [] } },
+        before: [
+          { kind: "command", taskId: "fixture-background-task" },
+          { kind: "command", taskId: "fixture-background-command", description: "echo fixture" },
+        ],
+        after: [],
+        workStatus: "interrupted",
+        runStatus: "completed",
       });
+      NodeAssert.deepEqual(rust.backgroundRecovery, node.backgroundRecovery);
     });
     await t.test("family active provider work", () => {
       const common = {
@@ -222,12 +232,7 @@ if (selected === "reviewed-rpc") {
         providerInstanceHistory: ["codex"],
         pendingAfterRun: [{ kind: "command", taskId: "fixture-background-task" }],
       });
-      NodeAssert.deepEqual(rust.activeProvider, {
-        ...common,
-        goal: null,
-        providerInstanceHistory: [],
-        pendingAfterRun: [],
-      });
+      NodeAssert.deepEqual(rust.activeProvider, node.activeProvider);
     });
     await t.test("family inherited history stops at the forked run", () => {
       const common = {
@@ -236,7 +241,7 @@ if (selected === "reviewed-rpc") {
         localItemCount: 0,
       };
       NodeAssert.deepEqual(node.inheritedHistory, { ...common, visibleItemCount: 2 });
-      NodeAssert.deepEqual(rust.inheritedHistory, { ...common, visibleItemCount: 0 });
+      NodeAssert.deepEqual(rust.inheritedHistory, node.inheritedHistory);
     });
   });
 } else if (selected === "authenticated" || selected === "browser-oauth") {

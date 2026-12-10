@@ -1,6 +1,8 @@
 use super::{Arc, Connection, Duration, Path, Value, json};
 use rusqlite::OpenFlags;
 
+mod family;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(super) fn open(dir: &Path) -> Result<Connection> {
@@ -135,20 +137,19 @@ fn read_threads(db: &Connection, archived: bool, family_of: Option<&str>) -> Res
             let saved: Value = serde_json::from_str(&row.get::<_, String>("payload_json")?)?;
             value["latestUserAuthoredMessageAt"] = row.get::<_, Option<String>>("latest_authored_at")?.into();
             value["pullRequests"] = saved.get("pullRequests").cloned().unwrap_or_else(|| json!([]));
-            value["pendingBackgroundTasks"] = json!([]);
-            value["providerInstanceHistory"] = json!([]);
             value["pendingGuestMessageCount"] = json!(0);
             for field in ["latestRunBackgroundWake", "latestRunStopRequested", "blockedOnThreadWait"] {
                 value[field] = json!(false);
             }
             for field in [
-                "autoSettleDisabledAt", "goal", "lastError", "lastErrorClass", "lastErrorCode",
+                "autoSettleDisabledAt", "lastError", "lastErrorClass", "lastErrorCode",
                 "lastTitleRegeneration", "lastVisitedAt", "limitRecovery", "opens", "pinOrderKey",
                 "pinnedAt", "snoozedAt", "snoozedUntil", "titleRegeneration", "unsettledAt",
                 "usageLimitResetAt",
             ] {
                 value[field] = saved[field].clone();
             }
+            family::populate(db, &saved, &mut value)?;
         }
         threads.push(value);
     }

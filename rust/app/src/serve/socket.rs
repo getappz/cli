@@ -30,6 +30,7 @@ pub(super) async fn upgrade(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
     lifecycle: Arc<Value>,
+    codex: Arc<crate::provider_run::CodexPool>,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -74,7 +75,7 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
             let _open = open;
-            process(authority, config, lifecycle, sid, socket, &span, http_sources).await;
+            process(authority, config, lifecycle, sid, socket, &span, http_sources, codex).await;
             span.set_attribute("http.response.status_code", 101);
             span.finish(Exit::Success);
         })
@@ -195,6 +196,38 @@ fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payl
     }
 }
 
+fn force_stop_thread(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    payload: &Value,
+    codex: &crate::provider_run::CodexPool,
+) -> Value {
+    let authorized = || authority.has_scope(session, OPERATE_SCOPE);
+    if !authorized() {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let result = crate::provider_jobs::force_stop(authority.dir(), payload, codex, authorized);
+    if !authorized() {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    match result {
+        Ok(Some(value)) => exit(id, Some(value)),
+        result => {
+            let mut error = json!({
+                "_tag": "OrchestrationV2ForceStopThreadError",
+                "threadId": payload["threadId"]
+            });
+            match result {
+                Ok(None) => error["reason"] = "superseded".into(),
+                Err(cause) => error["cause"] = cause.to_string().into(),
+                Ok(Some(_)) => unreachable!(),
+            }
+            failure(id, error)
+        }
+    }
+}
+
 fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Value) -> Value {
     if !authority.has_scope(sid, READ_SCOPE) {
         return read_denied(id);
@@ -254,6 +287,7 @@ async fn process(
     mut socket: WebSocket,
     connection: &Span,
     http_sources: bool,
+    codex: Arc<crate::provider_run::CodexPool>,
 ) {
     let activity = authority.activity.connect();
     let mut pending: Option<Pending> = None;
@@ -492,6 +526,14 @@ async fn process(
                             dispatch_command(&a, &session, &request_id, &payload)
                         }
                     })
+                        .await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.forceStopThread" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let codex = codex.clone();
+                    tokio::task::spawn_blocking(move || force_stop_thread(&a, &session, &request_id, &payload, &codex))
                         .await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "assets.persistChatAttachments" {
                     let a = authority.clone();

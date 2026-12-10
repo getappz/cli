@@ -83,7 +83,6 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   const {
     reviewedGaps,
     candidateTriage,
-    knownDifferenceComparisons,
     withoutMappedCases,
     withoutRustMcpDeclaration,
     withoutRustRpcLiteral,
@@ -94,11 +93,9 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(reviewed("terminal.open").status, "absent");
   NodeAssert.match(reviewed("terminal.open").evidence, /529c6644.*14 named cases/);
   NodeAssert.equal(reviewed("orchestration.getThreadFamily").status, "partially-implemented");
-  NodeAssert.equal(candidate("orchestration.forceStopThread").status, "absent");
-  NodeAssert.deepEqual(candidate("orchestration.forceStopThread").nodeDispatchSite, {
-    file: "apps/server/src/ws.ts",
-    key: "ORCHESTRATION_V2_WS_METHODS.forceStopThread",
-  });
+  NodeAssert.equal(reviewed("orchestration.forceStopThread").status, "implemented");
+  NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.forceStopThread"));
+  NodeAssert.ok(!withoutMappedCases.rpc.includes("orchestration.forceStopThread"));
   NodeAssert.equal(candidate("pullRequests.generateReviewGuide").status, "absent");
   NodeAssert.equal(candidate("t3_feedback").status, "absent");
   NodeAssert.equal(candidate("service update").status, "implemented");
@@ -106,13 +103,6 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(candidate("connect publish").status, "absent");
   NodeAssert.equal(candidate("tool_search").status, "unverified");
   NodeAssert.equal(candidate("device.action").status, "unverified");
-  NodeAssert.deepEqual(knownDifferenceComparisons["orchestration.forceStopThread"], [
-    "force-stop rejects a superseded run",
-  ]);
-  NodeAssert.deepEqual(knownDifferenceComparisons["orchestration.getThreadFamily"], [
-    "family active provider work",
-    "family inherited history stops at the forked run",
-  ]);
   NodeAssert.ok(withoutMappedCases.rpc.includes("terminal.open"));
   NodeAssert.ok(withoutRustRpcLiteral.includes("terminal.open"));
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.getThreadFamily"));
@@ -121,5 +111,12 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.deepEqual(authenticatedComparisons.rpc["orchestration.getThreadFamily"], [
     "family from a deleted member",
     "unknown family",
+    "family active provider work",
+    "family inherited history stops at the forked run",
+  ]);
+  NodeAssert.deepEqual(authenticatedComparisons.rpc["orchestration.forceStopThread"], [
+    "force-stop rejects a superseded run",
+    "force-stop settles background work after a completed run",
+    "Codex force-stop preserves the sibling and queued follow-up",
   ]);
 });

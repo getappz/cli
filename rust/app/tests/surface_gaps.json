@@ -15,24 +15,19 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/ws.ts",
     "rustSource": "rust/app/src/serve/shell.rs",
-    "evidence": "Normal paired cases cover active family rows from a deleted member and an unknown family. The reviewed RPC fixture compares a running provider and a fork anchored to an earlier run. Active run, provider thread ID, activity status, fork anchor and local counts agree. Rust omits the provider goal, instance history and background work after the run settles, and returns zero visible fork items where Node shows the inherited item and fork marker.",
+    "evidence": "Paired fixtures cover active family rows from a deleted member, an unknown family, the active provider goal and instance history, post-run background work, and a fork anchored to an earlier run. Other derived shell fields (including delegated-delivery state and error summaries) still need parity work.",
     "nodeDispatch": "getThreadFamily -> readOmittableShellRows -> ThreadManagementService.readShellSnapshot -> ProjectionStore.decodeShellSnapshot",
-    "rustDispatch": "orchestration.getThreadFamily -> shell::family -> read_threads",
-    "runtimeCases": [
-      "family active provider work",
-      "family inherited history stops at the forked run"
-    ]
+    "rustDispatch": "orchestration.getThreadFamily -> shell::family -> read_threads -> family::populate"
   },
   {
     "surface": "rpc",
     "name": "orchestration.forceStopThread",
-    "status": "absent",
+    "status": "implemented",
     "nodeSource": "apps/server/src/ws.ts",
     "nodeDispatch": "forceStopThread -> ThreadManagementService.forceStopThread -> locked run check and thread agent scope",
-    "rustSource": "rust/app/src/serve/socket.rs",
-    "rustDispatch": "Unknown RPC fallback",
-    "evidence": "The paired reviewed RPC fixture submits the superseded run ID while a newer fixture run is active. Node returns its typed superseded error, Rust returns a generic RPC-unavailable defect, and the newer run stays active on both. The fixture exercises the stale-target guard without killing a provider.",
-    "runtimeCases": ["force-stop rejects a superseded run"]
+    "rustSource": "rust/app/src/provider_jobs/control.rs",
+    "rustDispatch": "socket::force_stop_thread -> provider_jobs::control::force_stop -> scoped job and Codex pool teardown",
+    "evidence": "Paired fixtures cover a typed superseded refusal, background settlement without rewriting the completed run, and a local Codex process with read-only denial, a rejected queued target, successful force-stop, an intact sibling process and a completing queued follow-up. Node's shared-session outcome has no equivalent live shared session in this Rust transport."
   },
   {
     "surface": "mcp",

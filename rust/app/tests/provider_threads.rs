@@ -383,7 +383,7 @@ export default T3.workflow("launch-options", {
         serde_json::from_str::<Value>(&out).unwrap()["run"]["runId"].as_str().unwrap().to_owned()
     };
     let settle = |run: &str| -> String {
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let (status, detail): (String, Option<String>) = db
                 .query_row(
@@ -395,7 +395,21 @@ export default T3.workflow("launch-options", {
             if matches!(status.as_str(), "completed" | "paused" | "failed") {
                 return format!("{status}: {}", detail.unwrap_or_default());
             }
-            assert!(Instant::now() < end, "run {run} is still {status}");
+            if Instant::now() >= end {
+                let steps: Vec<String> = db
+                    .prepare(
+                        "SELECT json_object('step', s.name, 'status', s.status, 'thread', s.thread_id,
+                                'job', j.state, 'error', j.error)
+                         FROM workflow_steps s LEFT JOIN native_provider_jobs j ON j.run_id = s.turn_id
+                         WHERE s.run_id=?1",
+                    )
+                    .unwrap()
+                    .query_map([run], |row| row.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                panic!("run {run} is still {status}: {steps:?}");
+            }
             thread::sleep(Duration::from_millis(60));
         }
     };

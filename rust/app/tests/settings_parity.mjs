@@ -193,7 +193,12 @@ try {
     const status = await firstValue("server.getDatabaseStorage");
     NodeAssert.ok(status.databaseBytes > status.reclaimableBytes, JSON.stringify(status));
     NodeAssert.match(status.compactCommand, / doctor "?--base-dir"? /);
-    const { databaseBytes, reclaimableBytes, compactCommand, ...rest } = status;
+    const {
+      databaseBytes: _bytes,
+      reclaimableBytes: _free,
+      compactCommand: _command,
+      ...rest
+    } = status;
     result = { keys: Object.keys(status).sort(), ...rest };
   } else if (scenario === "defaults") {
     result = await read();

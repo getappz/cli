@@ -109,6 +109,8 @@ ${finish(
       "--input-type=module",
       "--eval",
       `
+      // --eval defines a global \`module\`, which a definition loaded as a module would see.
+      delete globalThis.module;
       import * as NodeServices from "@effect/platform-node/NodeServices";
       import * as Effect from "effect/Effect";
       import { loadDefinitions } from ${JSON.stringify(runtime.href)};

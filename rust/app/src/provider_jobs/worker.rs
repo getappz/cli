@@ -76,6 +76,9 @@ const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_owner(thread_id TEXT PRIMARY KEY,instance TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_context(thread_id TEXT PRIMARY KEY,session TEXT NOT NULL,tokens INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_boundaries(run_id TEXT PRIMARY KEY,session TEXT NOT NULL,cursor TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS native_provider_restarts(run_id TEXT PRIMARY KEY,message_id TEXT NOT NULL,prompt TEXT NOT NULL,selection TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS native_provider_steers(message_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,prompt TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS native_provider_steers_run ON native_provider_steers(run_id);
  CREATE TABLE IF NOT EXISTS native_provider_resume_cursors(thread_id TEXT PRIMARY KEY,session TEXT NOT NULL,cursor TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS native_provider_jobs(run_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,project_id TEXT NOT NULL,
    selection TEXT NOT NULL,mode TEXT NOT NULL,prompt TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
@@ -116,6 +119,16 @@ pub(crate) fn prepare(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    for (column, definition) in [("after_ordinal", "INTEGER"), ("rejected", "INTEGER NOT NULL DEFAULT 0")] {
+        let exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_provider_steers') WHERE name=?1)",
+            [column], |row| row.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())?;
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE native_provider_steers ADD COLUMN {column} {definition}"))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     tx.execute_batch(queue_steer::SCHEMA).map_err(|e| e.to_string())?;
     let active = tx
         .prepare("SELECT run_id FROM native_provider_jobs WHERE state='running'")
@@ -133,6 +146,7 @@ pub(crate) fn prepare(
             None,
             None,
             None,
+            false,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -191,13 +205,25 @@ pub(crate) fn prepare(
                     }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
-                        Ok(Some((rid, tid))) => {
+                        Ok(Some((rid, tid, generate_title))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
                             let codex = codex.clone();
                             let completed = completed.clone();
                             let spawned = thread::Builder::new()
                                 .name("t3-provider-turn".into())
-                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex, &completed));
+                                .spawn(move || thread::scope(|scope| {
+                                    let title = generate_title.then(|| scope.spawn(|| {
+                                        if !stop.load(Ordering::Acquire)
+                                            && let Err(error) = title::run(&dir, &tid, &rid, &stop)
+                                        {
+                                            eprintln!("Could not update the title for {tid}: {error}");
+                                        }
+                                    }));
+                                    run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex, &completed);
+                                    if let Some(title) = title {
+                                        let _ = title.join();
+                                    }
+                                }));
                             match spawned {
                                 Ok(turn) => turns.push(turn),
                                 // The claimed job stays running; the next start marks it interrupted.
@@ -251,7 +277,8 @@ fn run_turn(
         let saved = (|| -> Result<Option<idle_compaction::Timer>> {
             let mut db = open(dir)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase)?;
+            end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase,
+                    !stop.load(Ordering::Acquire))?;
             let timer = execution.filter(|_| status == "completed")
                 .and_then(|execution| idle_compaction::Timer::for_completion(&tx, tid, rid, &execution.result));
             tx.commit()?;
@@ -325,7 +352,7 @@ fn check_rebases(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn take(dir: &Path) -> Result<Option<(String, String)>> {
+fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
     let mut db = open(dir)?;
     const NEXT_THREAD:&str="SELECT j.thread_id FROM native_provider_jobs j
         JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
@@ -341,11 +368,13 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     let Some(tid) = tx.query_row(NEXT_THREAD, [], |row| row.get::<_, String>(0)).optional()? else {
         return Ok(None);
     };
-    let rid: String = tx.query_row(
-        "SELECT j.run_id FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
+    let (rid, generate_title): (String, bool) = tx.query_row(
+        "SELECT j.run_id,coalesce(json_extract(t.payload_json,'$.titleRegeneration.requestId')=j.run_id,0)
+         FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=j.thread_id
          WHERE j.thread_id=?1 AND j.state='queued' AND coalesce(json_extract(r.payload_json,'$.queueHeld'),0)=0
          ORDER BY (r.status='preparing') DESC, coalesce(json_extract(r.payload_json,'$.queuePosition'),r.ordinal),r.ordinal LIMIT 1",
-        [&tid], |row| row.get(0),
+        [&tid], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     tx.execute(
         "UPDATE native_provider_jobs SET state='running',error=NULL WHERE run_id=?1",
@@ -353,10 +382,23 @@ fn take(dir: &Path) -> Result<Option<(String, String)>> {
     )?;
     let at = now();
     projection::apply_job_model(&tx, &rid, &at)?;
+    let fresh: bool = tx.query_row(
+        "SELECT json_extract(payload_json,'$.freshContext') IS 1
+         FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [&rid], |row| row.get(0),
+    )?;
+    if fresh {
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [&tid])?;
+        if let Some(mut transfer) = fork::pending(&tx, &tid)? {
+            transfer["status"] = "superseded".into();
+            transfer["error"] = "Superseded by a fresh session.".into();
+            merge_back::save(&tx, &mut transfer, &at, "context-transfer.updated")?;
+        }
+    }
     projection::status(&tx, &rid, "running", &at)?;
     tx.commit()?;
     publish_projection(&tid);
-    Ok(Some((rid, tid)))
+    Ok(Some((rid, tid, generate_title)))
 }
 struct Execution {
     result: provider_run::Completed,
@@ -386,8 +428,8 @@ fn execute(
 ) -> Result<Execution> {
     let db = open(dir)?;
     let writer = SqliteWriter::for_dir(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema):
-        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema, fresh):
+        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>, bool) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
@@ -398,7 +440,8 @@ fn execute(
                         WHERE request_key=json_array('browser.launch',j.thread_id)
                           AND json_extract(args,'$.launch.workspace.type')='existing_worktree'),
                 json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal, t.interaction_mode='plan',
-                json_extract(r.payload_json,'$.outputSchema')
+                json_extract(r.payload_json,'$.outputSchema'),
+                json_extract(r.payload_json,'$.freshContext') IS 1
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -407,7 +450,7 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
@@ -454,7 +497,7 @@ fn execute(
             WHERE thread_id=?1 AND state='completed' ORDER BY rowid DESC LIMIT 1),
           provider_instance_id) FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [tid], |row| row.get(0))?;
-    let switching = owner != instance;
+    let switching = !fresh && owner != instance;
     let input: Option<(Option<String>, bool)> = db.query_row(
         "SELECT json_extract(message.payload_json,'$.attachments'),
                 json_extract(message.payload_json,'$.idleCompaction') IS 'beforeCacheExpires'
@@ -473,11 +516,11 @@ fn execute(
         return Err("The Claude session has changed since idle compaction was scheduled.".into());
     }
     let portable_compact = compact && !timed_compaction;
-    let merge = merge_back::pending(&db, tid)?.map(|transfer| {
+    let merge = (!fresh).then(|| merge_back::pending(&db, tid)).transpose()?.flatten().map(|transfer| {
         let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
     }).transpose()?;
-    let fork = fork::pending(&db, tid)?;
+    let fork = if fresh { None } else { fork::pending(&db, tid)? };
     if (merge.is_some() || fork.is_some()) && prompt.trim_start().starts_with('/') {
         return Err("Send an ordinary message to apply the pending handoff.".into());
     }
@@ -507,7 +550,9 @@ fn execute(
             return was_active;
         }
         let is_active = db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id JOIN projection_projects p ON p.project_id=t.project_id
-        WHERE r.run_id=?1 AND r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL)",[rid],|r|r.get::<_,bool>(0)).unwrap_or(false);
+        WHERE r.run_id=?1 AND r.status='running'
+        AND NOT EXISTS(SELECT 1 FROM native_provider_restarts restart WHERE restart.run_id=r.run_id)
+        AND t.archived_at IS NULL AND t.deleted_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL)",[rid],|r|r.get::<_,bool>(0)).unwrap_or(false);
         active_cache.set(Some((now, is_active)));
         is_active
     };
@@ -674,7 +719,7 @@ fn execute(
         if !context.is_empty() {
             turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
         }
-    } else if !compact && resume.is_none() && !turn.prompt.trim_start().starts_with('/') {
+    } else if !compact && !fresh && resume.is_none() && !turn.prompt.trim_start().starts_with('/') {
         if let Some(context) = handoff::bootstrap_context(&db, tid, rid)? {
             let context = context["summaryText"].as_str().ok_or("Missing handoff context")?;
             turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
@@ -725,7 +770,8 @@ fn execute(
                             }
                             None
                         }
-                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. } => None,
+                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. }
+                        | provider_run::Event::Request { .. } | provider_run::Event::SteerFinished { .. } => None,
                     };
                     if let Some(started) = started_native {
                         native = Some(started);
@@ -767,16 +813,38 @@ fn execute(
     let mut seen = String::new();
     let mut native: Option<provider_turn::Native> = None;
     let mut assistant_messages = std::collections::HashMap::<String, String>::new();
-    let mut steering = |event: provider_run::SteerEvent<'_>| -> std::result::Result<_, String> {
-        match event {
-            provider_run::SteerEvent::Poll => queue_steer::next(&db, rid),
-            provider_run::SteerEvent::Acknowledged { queued_run, accepted } =>
-                queue_steer::finish(&db, tid, rid, queued_run, accepted).map(|()| None),
-        }.map_err(|error| error.to_string())
+    let response = |id: &str| interactive::poll(&db, rid, id).map_err(|error| error.to_string());
+    // Direct steers and promoted queued messages share the transport's one in-flight slot.
+    let steer = || -> std::result::Result<Option<provider_run::Steer>, String> {
+        let next = (|| -> Result<Option<provider_run::Steer>> {
+            let row: Option<(String, String, String)> = db.query_row(
+                "SELECT s.message_id,s.prompt,m.payload_json FROM native_provider_steers s
+                 JOIN orchestration_v2_projection_messages m USING(message_id)
+                 JOIN orchestration_v2_projection_runs r ON r.run_id=s.run_id
+                 WHERE s.run_id=?1 AND r.status='running' AND s.rejected=0
+                   AND NOT EXISTS(SELECT 1 FROM native_provider_restarts restart WHERE restart.run_id=r.run_id)
+                 ORDER BY s.rowid LIMIT 1",
+                [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?;
+            let Some((id, prompt, raw)) = row else {
+                return Ok(queue_steer::next(&db, rid)?
+                    .map(|(id, text)| (id, vec![json!({"type":"text","text":text,"text_elements":[]})])));
+            };
+            let message: Value = serde_json::from_str(&raw)?;
+            let attachments = message["attachments"].as_array().map_or(&[][..], Vec::as_slice);
+            let (prompt, images) = provider_inputs(dir, tid, prompt, attachments, None)?;
+            let mut input = Vec::new();
+            if !prompt.trim().is_empty() {
+                input.push(json!({"type":"text","text":prompt,"text_elements":[]}));
+            }
+            input.extend(images.into_iter().map(|path| json!({"type":"localImage","path":path})));
+            Ok(Some((id, input)))
+        })();
+        next.map_err(|error| error.to_string())
     };
     let result = provider_run::run(&turn, (codex, instance, tid, ordinal), active, || {
         force_stopped(&db, rid).unwrap_or(false)
-    }, |event| {
+    }, response, steer, |event| {
         let mut apply = || -> Result<()> {
             let rid_owned = rid.to_owned();
             let tid_owned = tid.to_owned();
@@ -828,7 +896,7 @@ fn execute(
                                 projection::update_assistant(tx, &tid_owned, &rid_owned, &mid, &text, streaming, &at)?;
                             } else if !text.is_empty() {
                                 let mid = id();
-                                projection::message_state(tx, &tid_owned, &rid_owned, &mid, "assistant", "provider", &text, &[], None, None, &at, streaming, None)?;
+                                projection::message_state(tx, &tid_owned, &rid_owned, &mid, "assistant", "provider", &text, &[], None, None, &at, streaming, None, None)?;
                                 if let Some(native_ref) = &native_ref {
                                     provider_turn::claim(tx, native_ref, &mid, &at)?;
                                 }
@@ -840,6 +908,44 @@ fn execute(
                     if let Some(mid) = inserted_mid {
                         assistant_messages.insert(native_id.clone(), mid);
                     }
+                }
+                provider_run::Event::SteerFinished { id: steer_id, error } => {
+                    let steer_id = steer_id.clone();
+                    let accepted = error.is_none();
+                    let native_ref = native.clone();
+                    writer.write(move |tx| {
+                        if force_stopped(tx, &rid_owned)? { return Ok(()); }
+                        let direct: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM native_provider_steers WHERE message_id=?1 AND run_id=?2)",
+                            params![steer_id, rid_owned], |row| row.get(0),
+                        )?;
+                        if !direct {
+                            return queue_steer::finish(tx, &tid_owned, &rid_owned, &steer_id, accepted);
+                        }
+                        let at = now();
+                        if !accepted {
+                            tx.execute("UPDATE native_provider_steers SET rejected=1 WHERE message_id=?1 AND run_id=?2",
+                                params![steer_id, rid_owned])?;
+                        } else {
+                            control::steer_finished(tx, &tid_owned, &rid_owned, &steer_id, "completed", &at)?;
+                            if let Some(native_ref) = &native_ref {
+                                provider_turn::claim(tx, native_ref, &steer_id, &at)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                provider_run::Event::Request { id: request_id, kind, params } => {
+                    let native_ref = native.clone().ok_or("Codex requested input before starting")?;
+                    let request_id = request_id.clone();
+                    let kind = *kind;
+                    let params = params.clone();
+                    writer.write(move |tx| {
+                        if !force_stopped(tx, &rid_owned)? {
+                            provider_turn::request(tx, &tid_owned, &rid_owned, &native_ref, &request_id, kind, &params, &now())?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 provider_run::Event::Item(item) => {
                     if let Some(native_ref) = native.clone() {
@@ -875,7 +981,7 @@ fn execute(
             seen = text.clone();
         }
         Ok(())
-    }, Some(&mut steering));
+    });
     if result.as_ref().is_err_and(|error| error == provider_run::CONVERSATION_LOST) {
         if turn.resume_cursor.is_some() {
             return Err("Claude no longer has the session for the selected checkpoint".into());
@@ -947,6 +1053,7 @@ fn end(
     execution: Option<&Execution>,
     capture: Option<&checkpoint::Capture>,
     rebase: Option<&RebaseWait>,
+    allow_restart: bool,
 ) -> Result<()> {
     let at = now();
     let run: Option<(String, Option<String>)> = tx
@@ -987,6 +1094,36 @@ fn end(
         .map(|(end, start)| end.max(start))
         .unwrap_or(&at);
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
+    let tid: String = tx.query_row(
+        "SELECT thread_id FROM native_provider_jobs WHERE run_id=?1",
+        [rid], |row| row.get(0),
+    )?;
+    interactive::cancel(tx, &tid, rid, completed_at)?;
+    if current == Some("interrupted") {
+        for text in control::cancel_steers(tx, &tid, rid, completed_at)? {
+            notice(tx, rid, &format!("The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: {text:?}"), completed_at)?;
+        }
+    } else {
+        control::recover_steers(tx, &tid, rid, completed_at)?;
+    }
+    let restart: Option<(String, String, String)> = tx.query_row(
+        "DELETE FROM native_provider_restarts WHERE run_id=?1 RETURNING message_id,prompt,selection",
+        [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if allow_restart && current == Some("running") && let Some((mid, prompt, selection)) = restart {
+        provider_turn::end(tx, rid, "superseded", completed_at, None)?;
+        let raw: String = tx.query_row(
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,
+                '$.userMessageId',?2,'$.activeAttemptId',NULL,'$.modelSelection',json(?3))
+             WHERE run_id=?1 RETURNING payload_json",
+            params![rid, mid, selection], |row| row.get(0),
+        )?;
+        projection::event(tx, &tid, Some(rid), "run.updated", &serde_json::from_str(&raw)?, &at)?;
+        tx.execute("UPDATE native_provider_jobs SET state='queued',error=NULL,prompt=?2,selection=?3 WHERE run_id=?1",
+            params![rid, prompt, selection])?;
+        tx.execute("DELETE FROM native_provider_fresh_sessions WHERE run_id=?1", [rid])?;
+        return projection::status(tx, rid, "preparing", &at);
+    }
     let cache_usage = execution.filter(|_| status == "completed").and_then(|execution| {
         let result = &execution.result;
         let tokens = result.context_tokens?;

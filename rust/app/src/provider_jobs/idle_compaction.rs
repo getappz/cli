@@ -162,6 +162,7 @@ fn enqueue(dir: &Path, tid: &str, rid: &str, clock: SystemTime) -> Result<bool> 
         &selection,
         "claudeAgent",
         "preparing",
+        false,
         None,
         &at,
     )?;
@@ -178,6 +179,7 @@ fn enqueue(dir: &Path, tid: &str, rid: &str, clock: SystemTime) -> Result<bool> 
         None,
         &at,
         false,
+        None,
         Some(MODE),
     )?;
     tx.execute(
@@ -239,8 +241,9 @@ mod tests {
             &selection,
             "claudeAgent",
             "running",
-            None,
-            &at,
+            false,
+        None,
+        &at,
         )
         .unwrap();
         projection::message(

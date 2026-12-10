@@ -40,7 +40,12 @@ fn iso(ms: i64) -> Result<String> {
 }
 fn db(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(Duration::from_secs(3))?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    db.set_prepared_statement_cache_capacity(100);
+    let _ = db.execute_batch(
+        "PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    );
     Ok(db)
 }
 pub(crate) fn valid_scope(s: &str) -> bool {

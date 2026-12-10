@@ -104,6 +104,17 @@ impl Pool {
         drop(released);
     }
 
+    pub(crate) fn release_instance(&self, instance: &str) {
+        let released: VecDeque<_> = {
+            let mut idle = self.idle.lock().unwrap();
+            let (released, kept) = std::mem::take(&mut *idle).into_iter().partition(|entry| entry.key.instance == instance);
+            *idle = kept;
+            released
+        };
+        self.approvals.lock().unwrap().retain(|(key, _), _| key.instance != instance);
+        drop(released);
+    }
+
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
         let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;

@@ -1,4 +1,6 @@
+mod install;
 mod oauth;
+pub(crate) mod reachability;
 pub(crate) mod relay;
 
 use serde_json::{Value, json};
@@ -372,7 +374,7 @@ mod tests {
     }
 }
 
-fn relay_client(state_dir: &Path) -> Value {
+fn relay_platform() -> (&'static str, &'static str) {
     let platform = match env::consts::OS {
         "windows" => "win32",
         "macos" => "darwin",
@@ -384,12 +386,18 @@ fn relay_client(state_dir: &Path) -> Value {
         "aarch64" => "arm64",
         arch => arch,
     };
-    let executable = if cfg!(windows) {
+    (platform, arch)
+}
+
+fn relay_executable_name() -> &'static str {
+    if cfg!(windows) {
         "cloudflared.exe"
     } else {
         "cloudflared"
-    };
-    let probe = |path: PathBuf, source: &str| -> Option<Value> {
+    }
+}
+
+fn probe_relay_executable(path: PathBuf, source: &str, timeout: Duration) -> Option<Value> {
         if !path.is_file() {
             return None;
         }
@@ -413,7 +421,7 @@ fn relay_client(state_dir: &Path) -> Value {
             .ok()?;
         let output = runtime
             .block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), command.output()).await
+                tokio::time::timeout(timeout, command.output()).await
             })
             .ok()?
             .ok()?;
@@ -424,7 +432,12 @@ fn relay_client(state_dir: &Path) -> Value {
         Some(json!({
             "status":"available", "executablePath":path, "source":source, "version":version
         }))
-    };
+}
+
+fn relay_client(state_dir: &Path) -> Value {
+    let (platform, arch) = relay_platform();
+    let executable = relay_executable_name();
+    let probe = |path, source| probe_relay_executable(path, source, Duration::from_secs(10));
     let missing = || json!({"status":"missing", "version":PINNED});
     if let Some(path) = configured_value("T3CODE_CLOUDFLARED_PATH", None) {
         return probe(PathBuf::from(path), "override").unwrap_or_else(missing);
@@ -591,10 +604,14 @@ fn status(secrets: &Secrets, dir: &Path, flags: &Flags) -> Result<()> {
                 "\nThis link only publishes agent activity. Remote access through T3 Connect is off, so other devices need their own route to this machine, such as LAN or Tailscale."
             );
         } else {
-            println!(
-                "\nNo running server answered, so reachability was not checked. Check the background service with `{}`.",
-                hint("service status", flags)
-            );
+            if let Some(result) = reachability.as_ref().and_then(reachability::format_status) {
+                println!("\n{result}");
+            } else {
+                println!(
+                    "\nNo running server answered, so reachability was not checked. Check the background service with `{}`.",
+                    hint("service status", flags)
+                );
+            }
         }
     }
     let link = hint("connect link", flags);
@@ -621,13 +638,10 @@ fn link(config: &Config, secrets: &Secrets, dir: &Path, flags: &Flags) -> Result
     require_allowed()?;
     println!("T3 Connect\n");
     if !flags.publish_only {
-        let client = relay_client(dir);
-        let version = client["version"]
-            .as_str()
-            .filter(|_| client["status"] == "available")
-            .ok_or(
-                "Install a compatible cloudflared relay client before linking this environment.",
-            )?;
+        let Some(client) = install::acquire(dir, true)? else {
+            return Ok(());
+        };
+        let version = client["version"].as_str().expect("available relay version");
         println!("✓ Relay client ready · cloudflared {version}");
     }
     let token = oauth::authorize(config, secrets, flags.headless)?;
@@ -691,11 +705,8 @@ pub(crate) fn prepare_service_setup(
         let config = Config::load().ok_or("T3 Connect is unavailable in this build.")?;
         require_allowed()?;
         let secrets = Secrets::open(dir)?;
-        let client = relay_client(dir);
-        let version = client["version"]
-            .as_str()
-            .filter(|_| client["status"] == "available")
-            .ok_or("Install a compatible cloudflared relay client before enabling T3 Connect.")?;
+        let client = install::acquire(dir, false)?.expect("explicit Connect setup");
+        let version = client["version"].as_str().expect("available relay version");
         println!("✓ Relay client ready · cloudflared {version}");
         let token = oauth::authorize(&config, &secrets, headless)?;
         let prior_publish_only = secrets.get(DESIRED)?.as_deref() == Some("publish_only");

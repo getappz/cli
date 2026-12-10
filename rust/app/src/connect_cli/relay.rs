@@ -7,6 +7,7 @@ use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const SIGNING_KEY: &str = "cloud-link-ed25519-key-pair";
 const MINT_KEY: &str = "cloud-mint-ed25519-public-key";
@@ -113,7 +114,7 @@ impl SigningKey {
     }
 }
 
-fn relay_http(timeout: Duration) -> Result<ureq::Agent> {
+pub(super) fn relay_http(timeout: Duration) -> Result<ureq::Agent> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     let mut builder = ureq::AgentBuilder::new().redirects(0).timeout(timeout);
     if let Some(path) = env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
@@ -184,6 +185,52 @@ fn now() -> i64 {
 
 fn claims(issuer: &str, audience: &str, subject: &str, issued: i64, expires: i64) -> Value {
     json!({"iss":issuer,"aud":audience,"sub":subject,"iat":issued,"exp":expires,"jti":uuid::Uuid::new_v4().to_string()})
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ActivityLink {
+    relay: Url,
+    issuer: String,
+    credential: String,
+}
+
+impl ActivityLink {
+    pub(crate) fn load(dir: &Path) -> Result<Option<Self>> {
+        let secrets = Secrets(dir.join("secrets"));
+        if secrets.get(PUBLISH)?.as_deref() != Some("true") || secrets.get(REVOKED)?.is_some() {
+            return Ok(None);
+        }
+        require_allowed()?;
+        let Some(relay) = secrets.get(RELAY_URL)?.as_deref().and_then(secure_origin) else {
+            return Ok(None);
+        };
+        let Some(credential) = secrets.get(RELAY_CREDENTIAL)?.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let issuer = secrets.get(ISSUER)?.and_then(|value| secure_origin(value.trim()))
+            .unwrap_or_else(|| relay.clone()).origin().ascii_serialization();
+        Ok(Some(Self { relay, issuer, credential }))
+    }
+
+    pub(crate) fn publish(&self, dir: &Path, environment: &str, thread: &str, state: &Value) -> Result<bool> {
+        if Self::load(dir)?.as_ref() != Some(self) {
+            return Ok(false);
+        }
+        let key = SigningKey::load(&Secrets(dir.join("secrets")), false)?;
+        let issued = now();
+        let mut proof = claims(&format!("t3-env:{environment}"), &self.issuer, environment, issued, issued + 300);
+        proof["environmentId"] = environment.into();
+        proof["threadId"] = thread.into();
+        proof["state"] = state.clone();
+        let proof = key.sign("t3-env-activity+jwt", &proof)?;
+        let mut url = self.relay.clone();
+        url.path_segments_mut()
+            .expect("HTTPS origin")
+            .pop_if_empty()
+            .extend(["v1", "environments", environment, "threads", thread, "agent-activity"]);
+        let reply = relay_post(&self.relay, url.path(), &self.credential, &json!({"state": state, "proof": proof}), 10)?;
+        Ok(reply["ok"] == true)
+    }
 }
 
 pub(super) fn lock(secrets: &Secrets) -> io::Result<fs::File> {
@@ -327,7 +374,8 @@ pub(crate) fn start(
 }
 
 fn available_executable(dir: &Path) -> Result<PathBuf> {
-    relay_client(dir)["executablePath"]
+    let client = install::acquire(dir, false)?.expect("configured managed tunnel");
+    client["executablePath"]
         .as_str()
         .map(PathBuf::from)
         .ok_or_else(|| {
@@ -370,7 +418,7 @@ impl Connector {
                 == Some(&self.config))
     }
 
-    pub(crate) async fn run(&self, dir: &Path) -> Result<()> {
+    pub(crate) async fn run(&self, dir: &Path, state: &reachability::ConnectorState) -> Result<()> {
         let secrets = Secrets(dir.join("secrets"));
         let mut command = tokio::process::Command::new(&self.executable);
         command
@@ -388,7 +436,7 @@ impl Connector {
             .env("TUNNEL_TOKEN", field(&self.config, "connectorToken")?)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if configured_value("TUNNEL_POST_QUANTUM", None).is_none() {
             command.env("TUNNEL_POST_QUANTUM", "true");
@@ -403,10 +451,17 @@ impl Connector {
             }
             command.spawn()?
         };
+        let facts = state.started();
+        let mut output = BufReader::new(child.stderr.take().expect("piped cloudflared stderr")).lines();
+        let mut output_open = true;
         let mut check = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 result = child.wait() => return Err(format!("cloudflared exited with {}.", result?).into()),
+                line = output.next_line(), if output_open => match line {
+                    Ok(Some(line)) => facts.observe(&line),
+                    Ok(None) | Err(_) => output_open = false,
+                },
                 _ = check.tick() => if !self.unchanged(&secrets)? {
                     child.kill().await?;
                     return Ok(());

@@ -13,7 +13,8 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
 const native = NodePath.resolve(process.argv[2]);
-const exerciseManaged = process.argv.includes("--managed");
+const reachabilityOnly = process.argv.includes("--reachability-only");
+const exerciseManaged = reachabilityOnly || process.argv.includes("--managed");
 const node = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-relay-parity-"));
 const ca = NodePath.join(scratch.path, "ca.pem");
@@ -98,6 +99,9 @@ fn main() {
     assert_eq!(args.last().map(String::as_str), Some("run"));
     assert_eq!(std::env::var("TUNNEL_TOKEN").unwrap(), "fixture-connector-token");
     assert_eq!(std::env::var("TUNNEL_POST_QUANTUM").unwrap(), "true");
+    let metrics = std::env::var("CONNECT_FIXTURE_METRICS").unwrap();
+    eprintln!("INF Starting metrics server on {metrics}/metrics");
+    eprintln!("INF Registered tunnel connection protocol=quic");
     let marker = std::env::var_os("CONNECT_FIXTURE_MARKER").unwrap();
     std::fs::write(&marker, std::process::id().to_string()).unwrap();
     while std::path::Path::new(&marker).exists() {
@@ -143,6 +147,18 @@ const requests = [];
 let provisioned;
 let failure;
 let challenge;
+let probeStatus = 200;
+const activities = [];
+const metrics = NodeHttp.createServer((request, response) => {
+  response.setHeader("content-type", "application/json");
+  if (request.url === "/ready") {
+    response.end(JSON.stringify({ readyConnections: 1 }));
+  } else if (request.url === "/config") {
+    response.end(JSON.stringify({ config: { ingress: [{ hostname: new URL(relayUrl).host }] } }));
+  } else {
+    response.writeHead(404).end();
+  }
+});
 const relay = NodeHttps.createServer(
   {
     cert: NodeFS.readFileSync(NodePath.join(scratch.path, "relay.pem")),
@@ -150,6 +166,10 @@ const relay = NodeHttps.createServer(
   },
   async (request, response) => {
     try {
+      if (request.url === "/.well-known/t3/environment") {
+        response.writeHead(probeStatus).end(probeStatus === 530 ? "error code: 1033" : "{}");
+        return;
+      }
       if (request.method === "DELETE") {
         NodeAssert.default.ok(managed);
         NodeAssert.default.equal(request.headers.authorization, "Bearer fixture-oauth");
@@ -165,7 +185,31 @@ const relay = NodeHttps.createServer(
       const body = [];
       for await (const chunk of request) body.push(chunk);
       const payload = JSON.parse(Buffer.concat(body));
-      if (recoverStoredTunnel) {
+      if (request.url?.endsWith("/agent-activity")) {
+        NodeAssert.default.equal(request.method, "POST");
+        NodeAssert.default.equal(request.headers.authorization, "Bearer fixture-relay-credential");
+        NodeAssert.default.equal(
+          request.url,
+          `/v1/environments/${provisioned.environmentId}/threads/activity-thread/agent-activity`,
+        );
+        const signed = claims(
+          payload.proof,
+          "t3-env-activity+jwt",
+          provisioned.environmentPublicKey,
+        );
+        NodeAssert.default.equal(signed.aud, relayUrl);
+        NodeAssert.default.equal(signed.iss, `t3-env:${provisioned.environmentId}`);
+        NodeAssert.default.equal(signed.sub, provisioned.environmentId);
+        NodeAssert.default.equal(signed.environmentId, provisioned.environmentId);
+        NodeAssert.default.equal(signed.threadId, "activity-thread");
+        NodeAssert.default.equal(signed.exp - signed.iat, 300);
+        NodeAssert.default.deepEqual(signed.state, payload.state);
+        activities.push(payload.state);
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ ok: true, deliveries: [] }));
+        return;
+      }
+      if (request.url?.includes("/tunnel")) {
         NodeAssert.default.equal(request.method, "POST");
         NodeAssert.default.equal(request.headers.authorization, "Bearer fixture-relay-credential");
         const root = `/v1/environments/${provisioned.environmentId}/tunnel`;
@@ -193,7 +237,7 @@ const relay = NodeHttps.createServer(
         response.end(
           JSON.stringify(
             registering
-              ? { status: "recovery_required" }
+              ? { status: recoverStoredTunnel ? "recovery_required" : "ready" }
               : { endpoint: provisioned.endpoint, endpointRuntime: tunnelConfig },
           ),
         );
@@ -304,16 +348,18 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
     if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(variable)) delete env[variable];
   }
   const marker = NodePath.join(home, "mock-connector.pid");
-  const launcher = managed
-    ? NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-        windowsHide: true,
-      })
-    : undefined;
+  const launcher =
+    managed && !name.startsWith("node")
+      ? NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+          windowsHide: true,
+        })
+      : undefined;
   const launcherExited = launcher ? NodeEvents.once(launcher, "exit") : undefined;
-  if (launcher) {
-    env.T3CODE_LAUNCHER_PID = String(launcher.pid);
+  if (managed) {
+    if (launcher) env.T3CODE_LAUNCHER_PID = String(launcher.pid);
     env.T3CODE_CLOUDFLARED_PATH = connectorPath;
     env.CONNECT_FIXTURE_MARKER = marker;
+    env.CONNECT_FIXTURE_METRICS = `127.0.0.1:${metrics.address().port}`;
     env.TUNNEL_POST_QUANTUM = "";
   }
   const child = NodeChildProcess.spawn(
@@ -461,6 +507,11 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         return (await response.json()).credential;
       },
     });
+    const reachability =
+      managed && !recover ? await checkReachability(program, prefix, env, home) : undefined;
+    if (managed && !recover && !reachabilityOnly && !name.startsWith("node")) {
+      await checkActivity(home, secrets, environmentId, port);
+    }
     if (launcher) {
       storedLink = provisioned;
       launcher.stdin.end();
@@ -483,14 +534,101 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
       wrongKey: wrongKey.status,
       replayMint: replayMint.status,
       redemption,
+      reachability,
     };
   } finally {
     if (launcher && launcher.exitCode === null && launcher.signalCode === null) launcher.kill();
     await launcherExited;
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
+    const connectorPid = Number(readFileIfReady(marker));
     NodeFS.rmSync(marker, { force: true });
+    if (connectorPid > 0) {
+      // Windows keeps the fixture executable locked until the connector sees the deleted marker.
+      for (let attempt = 0; attempt < 50; attempt++) {
+        try {
+          process.kill(connectorPid, 0);
+        } catch (error) {
+          if (error.code !== "ESRCH") throw error;
+          break;
+        }
+        await NodeTimersPromises.setTimeout(100);
+      }
+    }
   }
+}
+
+async function checkActivity(home, secrets, environmentId, port) {
+  using db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  const at = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+     VALUES ('activity-project','Fixture project',?,'[]',?,?)`,
+  ).run(home, at, at);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_threads
+       (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+     VALUES ('activity-thread','activity-project','Fixture task','codex','full-access','default',?,?,?)`,
+  ).run(at, at, JSON.stringify({ modelSelection: { model: "fixture-model" } }));
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_runs
+       (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+     VALUES ('activity-run','activity-thread',1,'codex','running',?,'{}')`,
+  ).run(at);
+  const preference = NodePath.join(secrets, "cloud-publish-agent-activity.bin");
+  const publishing = async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/.well-known/t3/environment`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    return (await response.json()).capabilities.agentActivityPublishing;
+  };
+  NodeAssert.default.deepEqual(activities, []);
+  NodeAssert.default.equal(await publishing(), false);
+  NodeFS.writeFileSync(preference, "true");
+  async function next(count) {
+    const deadline = Date.now() + 30_000;
+    while (activities.length < count) {
+      if (failure) throw failure;
+      NodeAssert.default.ok(Date.now() < deadline, "No signed agent activity arrived");
+      await NodeTimersPromises.setTimeout(100);
+    }
+    NodeAssert.default.equal(activities.length, count);
+    return activities[count - 1];
+  }
+  try {
+    NodeAssert.default.equal(await publishing(), true);
+    NodeAssert.default.deepEqual(await next(1), {
+      environmentId,
+      threadId: "activity-thread",
+      projectTitle: "Fixture project",
+      threadTitle: "Fixture task",
+      phase: "running",
+      headline: "Agent is working",
+      modelTitle: "fixture-model",
+      updatedAt: at,
+      deepLink: `/threads/${environmentId}/activity-thread`,
+    });
+    const done = new Date().toISOString();
+    db.prepare(
+      "UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=? WHERE run_id='activity-run'",
+    ).run(done);
+    db.prepare(
+      "UPDATE orchestration_v2_projection_threads SET updated_at=? WHERE thread_id='activity-thread'",
+    ).run(done);
+    NodeAssert.default.equal((await next(2)).phase, "completed");
+    db.prepare(
+      "UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='activity-thread'",
+    ).run(done);
+    NodeAssert.default.equal(await next(3), null);
+    console.log(
+      "Rust signed activity",
+      activities.map((state) => state?.phase ?? null),
+    );
+  } finally {
+    NodeFS.rmSync(preference, { force: true });
+  }
+  NodeAssert.default.equal(await publishing(), false);
 }
 
 async function redeemMinted({
@@ -722,6 +860,13 @@ async function exerciseAccess(port, accessToken, sign, otherDevice) {
     };
   }
   const sessionPath = "/api/auth/session";
+  if (managed) {
+    const route = "/api/connect/reachability";
+    NodeAssert.default.equal(await requestStatus(port, route, { method: "POST" }), 401);
+    const denied = await auth(route, proof(route, "POST", accessToken), "POST");
+    NodeAssert.default.equal(denied.status, 403);
+    NodeAssert.default.equal(denied.body.requiredScope, "relay:read");
+  }
   const sessionProof = proof(sessionPath, "GET", accessToken);
   const { body: session } = await auth(sessionPath, sessionProof);
   NodeAssert.default.equal(session.authenticated, true);
@@ -802,29 +947,91 @@ function readFileIfReady(file) {
   }
 }
 
+async function checkReachability(program, prefix, env, home) {
+  const status = async (...args) => {
+    const child = NodeChildProcess.spawn(
+      program,
+      [...prefix, "connect", "status", "--base-dir", home, ...args],
+      { env, windowsHide: true },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (data) => {
+      stdout += data;
+    });
+    child.stderr.on("data", (data) => {
+      stderr += data;
+    });
+    const [exit] = await NodeEvents.once(child, "close");
+    NodeAssert.default.equal(exit, 0, stderr);
+    return stdout;
+  };
+  const results = [];
+  try {
+    for (const [httpStatus, expected] of [
+      [200, "reachable"],
+      [502, "origin_unreachable"],
+      [530, "no_connector"],
+    ]) {
+      probeStatus = httpStatus;
+      const [json, text] = await Promise.all([status("--json"), status()]);
+      const { reachability } = JSON.parse(json);
+      NodeAssert.default.ok(reachability, "Running server returned no reachability result");
+      const { checkedAt, ...result } = reachability;
+      NodeAssert.default.ok(Number.isFinite(Date.parse(checkedAt)));
+      NodeAssert.default.equal(result.cause ?? result.status, expected);
+      const lines = text.split(/\r?\n/);
+      const start = lines.findIndex(
+        (line) =>
+          line.includes("Other devices can reach") || line.includes("T3 Connect is NOT reachable"),
+      );
+      NodeAssert.default.notEqual(start, -1, lines.join("\n"));
+      const end = lines.indexOf("", start);
+      results.push({ result, text: lines.slice(start, end === -1 ? undefined : end) });
+    }
+  } finally {
+    probeStatus = 200;
+  }
+  return results;
+}
+
 try {
-  const expected = await run(process.execPath, [node], "node");
-  console.log("Node", expected);
-  const pending = await run(process.execPath, [node], "node-approval", false, false, true);
-  console.log("Node approval", pending.redemption);
-  const actual = await run(native, [], "rust");
-  NodeAssert.default.deepEqual(actual, expected);
-  console.log("Rust", actual);
-  const actualPending = await run(native, [], "rust-approval", false, false, true);
-  NodeAssert.default.deepEqual(actualPending, pending);
-  console.log("Rust approval", actualPending.redemption);
+  if (!reachabilityOnly) {
+    const expected = await run(process.execPath, [node], "node");
+    console.log("Node", expected);
+    const pending = await run(process.execPath, [node], "node-approval", false, false, true);
+    console.log("Node approval", pending.redemption);
+    const actual = await run(native, [], "rust");
+    NodeAssert.default.deepEqual(actual, expected);
+    console.log("Rust", actual);
+    const actualPending = await run(native, [], "rust-approval", false, false, true);
+    NodeAssert.default.deepEqual(actualPending, pending);
+    console.log("Rust approval", actualPending.redemption);
+  }
   if (exerciseManaged) {
+    metrics.listen(0, "127.0.0.1");
+    await NodeEvents.once(metrics, "listening");
+    const expectedManaged = await run(process.execPath, [node], "node-managed", true);
+    console.log("Node reachability", expectedManaged.reachability);
     const result = await run(native, [], "rust-managed", true);
-    NodeAssert.default.deepEqual(result.requests, [...expected.requests, "release"]);
+    NodeAssert.default.deepEqual(result.reachability, expectedManaged.reachability);
+    NodeAssert.default.deepEqual(result.requests, [
+      "/v1/client/environment-link-challenges",
+      "/v1/client/environment-links",
+      "release",
+    ]);
     NodeAssert.default.deepEqual(result.scopes, [
       "agent_activity_notifications",
       "managed_tunnels",
     ]);
     console.log("Rust managed", result);
-    const recovered = await run(native, [], "rust-managed", true, true);
-    NodeAssert.default.deepEqual(recovered.requests, ["register", "recover", "release"]);
-    console.log("Rust managed recovery", recovered);
+    if (!reachabilityOnly) {
+      const recovered = await run(native, [], "rust-managed", true, true);
+      NodeAssert.default.deepEqual(recovered.requests, ["register", "recover", "release"]);
+      console.log("Rust managed recovery", recovered);
+    }
   }
 } finally {
+  metrics.close();
   relay.close();
 }

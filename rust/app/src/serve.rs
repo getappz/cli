@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod activity;
+mod connect_activity;
 mod desktop_providers;
 mod workspace_files;
 mod development;
@@ -200,6 +201,7 @@ fn parse_port(text: &str) -> Result<u16> {
 
 struct Ready {
     connect_dir: PathBuf,
+    connector: crate::connect_cli::reachability::ConnectorState,
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
@@ -211,6 +213,15 @@ struct Ready {
 }
 mod trial;
 type Shared = Arc<OnceLock<Ready>>;
+
+async fn activity_publishing(dir: &Path) -> bool {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::connect_cli::relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some())
+    })
+    .await
+    .unwrap_or_default()
+}
 
 fn rejection(request: &Request) -> Response {
     auth_rejection(request, None)
@@ -375,7 +386,10 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
     }
     let read = request.method() == Method::GET || request.method() == Method::HEAD;
     if read && path == "/.well-known/t3/environment" {
-        return Json(&ready.descriptor).into_response();
+        let mut descriptor = ready.descriptor.clone();
+        descriptor["capabilities"]["agentActivityPublishing"] =
+            activity_publishing(&ready.connect_dir).await.into();
+        return Json(descriptor).into_response();
     }
     if let Some(authority) = &ready.authority {
         if request.method() == Method::POST && path == "/oauth/token" {
@@ -565,8 +579,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         let thread_snapshot = (request.method() == Method::GET)
             .then(|| thread_detail::http_route(path)).flatten();
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
+        let reachability = request.method() == Method::POST && path == "/api/connect/reachability";
         let dpop_token = dpop_authorization(headers);
-        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files) {
+        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -648,6 +663,28 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     a.session(token).map_err(|_| "invalid_credential")
                 }
             };
+            if reachability {
+                let Some(token) = token else { return rejection(&request) };
+                let a = authority.clone();
+                let authorization = tokio::task::spawn_blocking(move || {
+                    let session = authenticate(&a, &token)?;
+                    Ok::<_, &str>(session["sessionId"].as_str().is_some_and(|sid| a.has_scope(sid, "relay:read")))
+                }).await;
+                return match authorization {
+                    Ok(Ok(true)) => {
+                        let result = ready.connector.check(&ready.connect_dir).await;
+                        ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+                    }
+                    Ok(Ok(false)) => (StatusCode::FORBIDDEN, Json(json!({
+                        "_tag": "EnvironmentScopeRequiredError",
+                        "code": "insufficient_scope",
+                        "requiredScope": "relay:read",
+                        "traceId": Uuid::new_v4().simple().to_string()
+                    }))).into_response(),
+                    Ok(Err(reason)) => auth_rejection(&request, Some(reason)),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             if read && path == "/api/auth/clients" {
                 let deny = rejection(&request);
                 let Some(token) = token else { return deny };
@@ -769,10 +806,16 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
         }
         if let Some(authority) = &ready.authority {
+            let publishing = activity_publishing(&ready.connect_dir).await;
+            let mut lifecycle = ready.lifecycle.as_ref().clone();
+            for event in lifecycle.as_array_mut().expect("lifecycle events") {
+                event["payload"]["environment"]["capabilities"]["agentActivityPublishing"] =
+                    publishing.into();
+            }
             return socket::upgrade(
                 authority.clone(),
                 ready.rpc_config.clone(),
-                ready.lifecycle.clone(),
+                Arc::new(lifecycle),
                 request,
             )
             .await;
@@ -863,10 +906,12 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
         return StatusCode::BAD_REQUEST.into_response();
     };
     let dir = dir.to_path_buf();
-    let descriptor = descriptor.clone();
+    let mut descriptor = descriptor.clone();
     let proof = proof.to_owned();
     let outcome = tokio::task::spawn_blocking(move || {
         let require_approval = rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
+        descriptor["capabilities"]["agentActivityPublishing"] =
+            relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some()).into();
         relay::signed_request(&dir, &descriptor, &proof, mint, require_approval).map_err(|_| ())
     }).await;
     let operation = if mint { "mint" } else { "health" };
@@ -1145,6 +1190,7 @@ async fn run(config: Config) -> Result<()> {
     ]));
     let ready = Ready {
         connect_dir: dir.clone(),
+        connector: Default::default(),
         descriptor,
         session,
         rpc_config,
@@ -1202,13 +1248,14 @@ async fn run(config: Config) -> Result<()> {
         () = scheduled_tasks::run(&dir), if local_pairing => None,
         () = limit_sources::poll(&dir, authority.as_ref()) => None,
         () = gc::run(dir.clone()), if local_pairing => None,
+        () = connect_activity::run(&dir, &id) => None,
         () = async {
             if let Some(startup) = connect_startup {
                 match startup.await {
                     Ok(Ok(started)) => {
                         connector = started;
                         if let Some(child) = &connector
-                            && let Err(error) = child.run(&dir).await
+                            && let Err(error) = child.run(&dir, &shared.get().expect("server ready").connector).await
                         {
                             eprintln!("T3 Connect connector failed: {error}");
                         }

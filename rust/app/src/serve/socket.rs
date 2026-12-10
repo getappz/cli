@@ -3,6 +3,7 @@ use axum::extract::{
     FromRequestParts, WebSocketUpgrade,
     ws::{Message, WebSocket},
 };
+mod provider_auth;
 mod provider_install;
 mod subscriptions;
 mod update;
@@ -459,7 +460,16 @@ async fn process(
                     });
                     continue;
                 }
-                if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
+                if let Some(method @ ("provider.auth.logout" | "provider.auth.removeMethod")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let logout = method == "provider.auth.logout";
+                    tokio::task::spawn_blocking(move || {
+                        provider_auth::mutate(&a, &session, &request_id, &payload, logout)
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();

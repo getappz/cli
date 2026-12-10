@@ -45,6 +45,18 @@ impl Account {
     pub(super) fn sharing(&self) -> bool {
         self.scopes.iter().any(|scope| scope == SHARING)
     }
+
+    pub(super) fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    pub(super) fn id_token(&self) -> Option<&str> {
+        self.id_token.as_deref()
+    }
+
+    pub(super) fn refresh_token(&self) -> Option<&str> {
+        self.refresh_token.as_deref().filter(|token| !token.is_empty())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -62,10 +74,52 @@ enum Stored {
 }
 
 pub(super) fn slot(dir: &Path, instance: &str) -> PathBuf {
+    store(dir, "codex-chatgpt", instance)
+}
+
+pub(super) fn store(dir: &Path, driver: &str, instance: &str) -> PathBuf {
     // ProviderCredentialStore hashes the driver length, driver and binding as a tuple.
-    let key = Sha256::digest(format!("13:codex-chatgpt{instance}"));
+    let key = Sha256::digest(format!("{}:{driver}{instance}", driver.len()));
     dir.join("secrets")
         .join(format!("provider-auth-{key:x}.bin"))
+}
+
+/// Writes a secret slot the way Node's ServerSecretStore does: a private file replaced atomically.
+pub(super) fn write_slot(path: &Path, value: &impl Serialize) -> Result<(), ()> {
+    let parent = path.parent().ok_or(())?;
+    fs::create_dir_all(parent).map_err(drop)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(drop)?;
+    serde_json::to_writer(&mut file, value).map_err(drop)?;
+    file.flush().and_then(|_| file.as_file().sync_all()).map_err(drop)?;
+    file.persist(path).map_err(drop)?;
+    Ok(())
+}
+
+/// The active client id and every saved session; a missing slot has none.
+pub(super) fn sessions(path: &Path) -> Result<(Option<String>, Vec<Account>), &'static str> {
+    match read(path) {
+        Ok(saved) => Ok((saved.active_client_id, saved.sessions)),
+        Err(SIGN_IN) => Ok((None, Vec::new())),
+        Err(error) => Err(error),
+    }
+}
+
+/// Node's `clearTokens`: drops the active session and keeps the others inactive.
+pub(super) fn clear_active(path: &Path, lease: &Lease) -> Result<Option<Account>, &'static str> {
+    let mut saved = match read(path) {
+        Err(SIGN_IN) => return Ok(None),
+        saved => saved?,
+    };
+    let Ok(index) = saved.active() else {
+        return Ok(None);
+    };
+    let account = saved.sessions.remove(index);
+    saved.active_client_id = None;
+    lease.check()?;
+    saved
+        .save(path)
+        .map_err(|_| "Could not clear the ChatGPT connection. Try again.")?;
+    Ok(Some(account))
 }
 
 fn read(path: &Path) -> Result<Sessions, &'static str> {
@@ -101,16 +155,12 @@ impl Sessions {
 
     fn save(&self, path: &Path) -> Result<(), &'static str> {
         if self.sessions.is_empty() {
-            return fs::remove_file(path).map_err(|_| SAVE_ERROR);
+            return match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(SAVE_ERROR),
+                _ => Ok(()),
+            };
         }
-        let mut file =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|_| SAVE_ERROR)?;
-        serde_json::to_writer(&mut file, self).map_err(|_| SAVE_ERROR)?;
-        file.flush()
-            .and_then(|_| file.as_file().sync_all())
-            .map_err(|_| SAVE_ERROR)?;
-        file.persist(path).map_err(|_| SAVE_ERROR)?;
-        Ok(())
+        write_slot(path, self).map_err(|_| SAVE_ERROR)
     }
 
     fn disconnect(&mut self, index: usize, path: &Path) -> Result<Account, &'static str> {
@@ -129,7 +179,7 @@ pub(super) fn inspect(path: &Path) -> Result<Account, &'static str> {
 
 // Match Node's proper-lockfile lock directory. Its two-minute stale threshold exceeds
 // the renewal deadline, so a Rust process never needs to heartbeat an owned lease.
-struct Lease {
+pub(super) struct Lease {
     path: PathBuf,
     created: SystemTime,
 }
@@ -143,7 +193,7 @@ impl Lease {
         metadata.modified()
     }
 
-    fn acquire(path: &Path) -> Result<Self, &'static str> {
+    pub(super) fn acquire(path: &Path) -> Result<Self, &'static str> {
         let path = path.with_extension("bin.lock");
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {

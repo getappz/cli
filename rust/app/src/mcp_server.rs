@@ -28,6 +28,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
+    ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("t3_attachment_prepare_upload", "Get a signed URL and POST the exact attachment bytes to it."),
     ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
@@ -121,6 +122,13 @@ fn tool_schema(name: &str) -> Value {
         "t3_submit_output" => {
             props["json"] = string.clone();
             required.push("json");
+        }
+        "t3_thread_organize" => {
+            for key in ["environmentId", "threadId", "snoozedUntil"] {
+                props[key] = string.clone();
+            }
+            props["action"] = json!({"type":"string","enum":["pin","unpin","snooze","unsnooze","settle","unsettle","archive","unarchive","mark_unread"]});
+            required.push("action");
         }
         "t3_thread_search" => {
             props["projectId"] = string.clone();
@@ -226,6 +234,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 );
             }
             let args = params["arguments"].clone();
+            // This tool's refusals carry their own code.
+            let coded = tool == "t3_thread_organize";
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -248,6 +258,16 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     );
                 }
                 let dir = authority.dir().to_owned();
+                if tool == "t3_thread_organize" {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    let plan = crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)?;
+                    let server = authority.clone();
+                    let close = move |thread: &str| server.close_idle_terminals(thread);
+                    return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
                 if tool == "t3_workflow" {
                     return workflow_call(&dir, &principal, &args, Some(&authority.workflows));
                 }
@@ -300,7 +320,15 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 Ok(Err(e)) => {
                     let code = if e == READ_ONLY_ATTACHMENT { "capability_denied" } else { "invalid_request" };
-                    json!({"isError":true,"content":[{"type":"text","text":json!({"code":code,"message":e}).to_string()}]})
+                    let error = coded
+                        .then(|| serde_json::from_str::<Value>(&e).ok())
+                        .flatten()
+                        .filter(|error| error["code"].is_string())
+                        .unwrap_or_else(|| json!({"code":code,"message":e}));
+                    if error["code"] == "invalid_params" {
+                        return rpc_error(id, -32602, error["message"].as_str().unwrap_or_default());
+                    }
+                    json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
                 }
                 Err(_) => return rpc_error(id, -32603, "Internal error"),
             }

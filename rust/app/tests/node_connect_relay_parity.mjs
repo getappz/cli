@@ -1584,9 +1584,18 @@ try {
           const started = Date.now();
           const result = await run(program, prefix, `${label}-managed`, true, true);
           sequences[label] = result.requests.filter((request) => request !== "release");
-          console.log(`${label} startup registration retry`, sequences[label], Date.now() - started);
+          console.log(
+            `${label} startup registration retry`,
+            sequences[label],
+            Date.now() - started,
+          );
         }
-        NodeAssert.default.deepEqual(sequences.rust, ["register", "register", "register", "recover"]);
+        NodeAssert.default.deepEqual(sequences.rust, [
+          "register",
+          "register",
+          "register",
+          "recover",
+        ]);
         NodeAssert.default.deepEqual(sequences.rust, sequences.node);
       }
     }

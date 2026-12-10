@@ -44,6 +44,13 @@ pub(super) fn start(tx: &Transaction, rid: &str, provider: Provider, instance: &
         VALUES (?1,?2,NULL,?3,NULL,'active',?4,?4,?5,?6)
         ON CONFLICT(provider_thread_id) DO UPDATE SET status='active',last_run_ordinal=?4,updated_at=?5,payload_json=?6",
         params![thread, tid, driver, ordinal, at, provider_thread.to_string()])?;
+    tx.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET active_provider_thread_id=?2,
+             payload_json=json_set(payload_json,'$.activeProviderThreadId',?2)
+         WHERE thread_id=?1",
+        params![tid, thread],
+    )?;
     projection::event(tx, &tid, Some(rid), "provider-thread.updated", &provider_thread, at)?;
 
     let attempt_ordinal: i64 = tx.query_row(

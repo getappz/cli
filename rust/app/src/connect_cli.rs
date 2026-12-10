@@ -797,7 +797,7 @@ fn disconnect(config: &Config, secrets: &Secrets, dir: &Path, logout: bool) -> R
             "environment-links",
             &id,
         ]);
-        let response = oauth::http()
+        let response = relay::relay_http(Duration::from_secs(10))?
             .delete(endpoint.as_str())
             .set("Authorization", &format!("Bearer {}", token.access_token))
             .call()?;

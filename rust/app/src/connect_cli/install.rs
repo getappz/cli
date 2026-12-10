@@ -61,9 +61,6 @@ pub(super) fn acquire(dir: &Path, ask: bool) -> Result<Option<Value>> {
             "T3CODE_CLOUDFLARED_PATH must point to a compatible cloudflared executable.".into(),
         );
     }
-    let (platform, arch) = relay_platform();
-    let (asset, checksum) = asset(platform, arch)
-        .ok_or_else(|| format!("Managed cloudflared is unsupported on {platform}-{arch}."))?;
     if ask {
         if !io::stdin().is_terminal() {
             return Err("Use `t3 up --connect` to install the required relay client without an interactive prompt.".into());
@@ -79,6 +76,13 @@ pub(super) fn acquire(dir: &Path, ask: bool) -> Result<Option<Value>> {
         }
     }
 
+    pinned(dir).map(Some)
+}
+
+pub(super) fn pinned(dir: &Path) -> Result<Value> {
+    let (platform, arch) = relay_platform();
+    let (asset, checksum) = asset(platform, arch)
+        .ok_or_else(|| format!("Managed cloudflared is unsupported on {platform}-{arch}."))?;
     let managed = dir
         .parent()
         .unwrap_or(dir)
@@ -98,7 +102,7 @@ pub(super) fn acquire(dir: &Path, ask: bool) -> Result<Option<Value>> {
             .filter(|client| client["version"] == PINNED)
     };
     if let Some(client) = validate(destination.clone()) {
-        return Ok(Some(client));
+        return Ok(client);
     }
 
     let staged = tempfile::Builder::new()
@@ -150,7 +154,7 @@ pub(super) fn acquire(dir: &Path, ask: bool) -> Result<Option<Value>> {
         .ok_or("The downloaded relay client did not report the pinned version.")?;
     fs::rename(executable, &destination)?;
     client["executablePath"] = json!(destination);
-    Ok(Some(client))
+    Ok(client)
 }
 
 #[cfg(test)]

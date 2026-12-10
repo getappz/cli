@@ -13,8 +13,11 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
 const native = NodePath.resolve(process.argv[2]);
+const supervisorOnly = process.argv.includes("--supervisor");
+const upgradeOnly = process.argv.includes("--managed-upgrade");
 const reachabilityOnly = process.argv.includes("--reachability-only");
-const exerciseManaged = reachabilityOnly || process.argv.includes("--managed");
+const exerciseManaged =
+  supervisorOnly || upgradeOnly || reachabilityOnly || process.argv.includes("--managed");
 const node = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
 using scratch = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "t3-relay-parity-"));
 const ca = NodePath.join(scratch.path, "ca.pem");
@@ -91,8 +94,17 @@ if (exerciseManaged) {
     `
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let upgrade = std::env::var_os("CONNECT_FIXTURE_UPGRADE").map(std::path::PathBuf::from);
+    let old = std::env::current_exe().unwrap().components().any(|part| part.as_os_str() == "2026.10.3");
     if args == ["version"] {
-        println!("cloudflared version 2026.10.4");
+        if let Some(root) = &upgrade {
+            if !old && std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(root.join("pin-probed")).is_ok()
+            {
+                return;
+            }
+        }
+        println!("cloudflared version {}", if old { "2026.10.3" } else { "2026.10.4" });
         return;
     }
     assert_eq!(args.first().map(String::as_str), Some("tunnel"));
@@ -101,16 +113,36 @@ fn main() {
     assert_eq!(std::env::var("TUNNEL_POST_QUANTUM").unwrap(), "true");
     let metrics = std::env::var("CONNECT_FIXTURE_METRICS").unwrap();
     eprintln!("INF Starting metrics server on {metrics}/metrics");
-    eprintln!("INF Registered tunnel connection protocol=quic");
     let marker = std::env::var_os("CONNECT_FIXTURE_MARKER").unwrap();
+    if let Some(root) = &upgrade && !old {
+        while !std::path::Path::new(&marker).exists() {
+            if root.join("stop-connectors").exists() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if let Some(journal) = std::env::var_os("CONNECT_FIXTURE_JOURNAL") {
+        use std::io::Write;
+        let mut journal = std::fs::OpenOptions::new().create(true).append(true).open(journal).unwrap();
+        writeln!(journal, "{}", std::process::id()).unwrap();
+    }
+    if let Some(root) = &upgrade && !old {
+        while !root.join("register-candidate").exists() {
+            if root.join("stop-connectors").exists() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    eprintln!("INF Registered tunnel connection protocol=quic");
     std::fs::write(&marker, std::process::id().to_string()).unwrap();
     while std::path::Path::new(&marker).exists() {
+        if upgrade.as_ref().is_some_and(|root| root.join("stop-connectors").exists()) { return; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 `,
   );
-  NodeChildProcess.execFileSync("rustc", [fixture, "-o", connectorPath], { windowsHide: true });
+  NodeChildProcess.execFileSync("rustc", ["--edition", "2024", fixture, "-o", connectorPath], {
+    windowsHide: true,
+  });
 }
 const tunnelConfig = {
   providerKind: "cloudflare_tunnel",
@@ -148,11 +180,16 @@ let provisioned;
 let failure;
 let challenge;
 let probeStatus = 200;
+let readinessStatus = 200;
+let readinessChecks = 0;
 const activities = [];
 const metrics = NodeHttp.createServer((request, response) => {
   response.setHeader("content-type", "application/json");
   if (request.url === "/ready") {
-    response.end(JSON.stringify({ readyConnections: 1 }));
+    readinessChecks += 1;
+    response
+      .writeHead(readinessStatus)
+      .end(JSON.stringify({ readyConnections: Number(readinessStatus === 200) }));
   } else if (request.url === "/config") {
     response.end(JSON.stringify({ config: { ingress: [{ hostname: new URL(relayUrl).host }] } }));
   } else {
@@ -173,11 +210,12 @@ const relay = NodeHttps.createServer(
       if (request.method === "DELETE") {
         NodeAssert.default.ok(managed);
         NodeAssert.default.equal(request.headers.authorization, "Bearer fixture-oauth");
+        const unlink = `/v1/client/environment-links/${provisioned.environmentId}`;
         NodeAssert.default.equal(
           request.url,
-          `/v1/client/environment-links/${provisioned.environmentId}/tunnel`,
+          supervisorOnly && request.url === unlink ? unlink : `${unlink}/tunnel`,
         );
-        requests.push("release");
+        requests.push(request.url === unlink ? "unlink" : "release");
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify({ ok: true }));
         return;
@@ -348,6 +386,8 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
     if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(variable)) delete env[variable];
   }
   const marker = NodePath.join(home, "mock-connector.pid");
+  const journal = NodePath.join(home, "mock-connector-journal");
+  if (supervisorOnly) NodeFS.rmSync(journal, { force: true });
   const launcher =
     managed && !name.startsWith("node")
       ? NodeChildProcess.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
@@ -359,8 +399,26 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
     if (launcher) env.T3CODE_LAUNCHER_PID = String(launcher.pid);
     env.T3CODE_CLOUDFLARED_PATH = connectorPath;
     env.CONNECT_FIXTURE_MARKER = marker;
+    if (supervisorOnly || upgradeOnly) env.CONNECT_FIXTURE_JOURNAL = journal;
     env.CONNECT_FIXTURE_METRICS = `127.0.0.1:${metrics.address().port}`;
     env.TUNNEL_POST_QUANTUM = "";
+    if (upgradeOnly) {
+      for (const variable of Object.keys(env)) {
+        if (/^(PATH|T3CODE_CLOUDFLARED_PATH)$/i.test(variable)) delete env[variable];
+      }
+      env.PATH = home;
+      env.CONNECT_FIXTURE_UPGRADE = home;
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- This standalone fixture runs without an Effect runtime.
+      const releaseDirectory = `${NodeOS.platform()}-${NodeOS.arch()}`;
+      for (const version of ["2026.10.3", "2026.10.4"]) {
+        const install = NodePath.join(home, "tools", "cloudflared", version, releaseDirectory);
+        NodeFS.mkdirSync(install, { recursive: true });
+        NodeFS.copyFileSync(
+          connectorPath,
+          NodePath.join(install, NodePath.basename(connectorPath)),
+        );
+      }
+    }
   }
   const child = NodeChildProcess.spawn(
     program,
@@ -404,7 +462,8 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         (!recover || recovered)
       )
         break;
-      if (output.includes("T3 Code listening at") && name === "rust") listeningAt ??= Date.now();
+      if (output.includes("T3 Code listening at") && name.startsWith("rust"))
+        listeningAt ??= Date.now();
       if (Date.now() >= deadline || (listeningAt && Date.now() - listeningAt > 15_000))
         throw new Error(`${name} did not install the relay link: ${output}`);
       await NodeTimersPromises.setTimeout(100);
@@ -507,6 +566,64 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         return (await response.json()).credential;
       },
     });
+    if (upgradeOnly) {
+      try {
+        await waitFor(
+          () => connectorStarts(journal).length === 2,
+          10_000,
+          "older managed connector ran without starting the pinned candidate",
+        );
+        const [old, candidate] = connectorStarts(journal);
+        NodeAssert.default.ok(pidAlive(old), "old connector exited before replacement registered");
+        NodeAssert.default.ok(pidAlive(candidate));
+        NodeFS.writeFileSync(NodePath.join(home, "register-candidate"), "");
+        await waitFor(
+          () => !pidAlive(old),
+          10_000,
+          "old connector survived replacement registration",
+        );
+        NodeAssert.default.ok(pidAlive(candidate));
+        launcher.stdin.end();
+        await exited;
+        NodeAssert.default.equal(child.exitCode, 0, output);
+        await waitFor(() => !pidAlive(candidate), 2_000, "pinned connector survived shutdown");
+        NodeAssert.default.equal(requests.at(-1), "release");
+        NodeAssert.default.deepEqual(connectorStarts(journal), [old, candidate]);
+        return;
+      } finally {
+        NodeFS.writeFileSync(NodePath.join(home, "register-candidate"), "");
+      }
+    }
+    if (supervisorOnly) {
+      await checkSupervisor(
+        marker,
+        journal,
+        async () => {
+          if (!recover) {
+            storedLink = provisioned;
+            launcher.stdin.end();
+            await exited;
+            NodeAssert.default.equal(child.exitCode, 0, output);
+            NodeAssert.default.equal(requests.at(-1), "release");
+          } else {
+            const logout = NodeChildProcess.spawn(
+              program,
+              ["connect", "logout", "--base-dir", home],
+              {
+                env,
+                windowsHide: true,
+              },
+            );
+            const [code] = await NodeEvents.once(logout, "close");
+            NodeAssert.default.equal(code, 0);
+            NodeAssert.default.equal(requests.at(-1), "unlink");
+          }
+        },
+        recover,
+      );
+      if (failure) throw failure;
+      return;
+    }
     const reachability =
       managed && !recover ? await checkReachability(program, prefix, env, home) : undefined;
     if (managed && !recover && !reachabilityOnly && !name.startsWith("node")) {
@@ -537,25 +654,92 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
       reachability,
     };
   } finally {
+    if (upgradeOnly) NodeFS.writeFileSync(NodePath.join(home, "stop-connectors"), "");
     if (launcher && launcher.exitCode === null && launcher.signalCode === null) launcher.kill();
     await launcherExited;
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await exited;
     const connectorPid = Number(readFileIfReady(marker));
     NodeFS.rmSync(marker, { force: true });
-    if (connectorPid > 0) {
-      // Windows keeps the fixture executable locked until the connector sees the deleted marker.
-      for (let attempt = 0; attempt < 50; attempt++) {
-        try {
-          process.kill(connectorPid, 0);
-        } catch (error) {
-          if (error.code !== "ESRCH") throw error;
-          break;
-        }
-        await NodeTimersPromises.setTimeout(100);
-      }
-    }
+    const owned = upgradeOnly || supervisorOnly ? connectorStarts(journal) : [connectorPid];
+    await waitFor(
+      () => owned.every((pid) => !(pid > 0 && pidAlive(pid))),
+      5_000,
+      "a fixture connector survived cleanup",
+    );
   }
+}
+
+function connectorStarts(journal) {
+  return (readFileIfReady(journal) ?? "").trim().split(/\s+/).filter(Boolean).map(Number);
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
+async function waitFor(condition, timeout, message) {
+  const deadline = Date.now() + timeout;
+  while (!condition()) {
+    NodeAssert.default.ok(Date.now() < deadline, message);
+    await NodeTimersPromises.setTimeout(50);
+  }
+}
+
+async function checkSupervisor(marker, journal, stop, logout) {
+  const starts = () => connectorStarts(journal);
+  const restart = async (minimumDelay) => {
+    const previous = starts();
+    const began = Date.now();
+    NodeFS.rmSync(marker);
+    await waitFor(
+      () => starts().length > previous.length && readFileIfReady(marker),
+      8_000,
+      "cloudflared exited without a replacement",
+    );
+    NodeAssert.default.ok(
+      Date.now() - began >= minimumDelay,
+      "cloudflared restarted without backoff",
+    );
+    NodeAssert.default.ok(!pidAlive(previous.at(-1)), "previous cloudflared is still alive");
+  };
+  await restart(0);
+  await restart(950);
+  await restart(1_950);
+  if (logout) {
+    const previous = starts();
+    NodeFS.rmSync(marker);
+    await waitFor(() => !pidAlive(previous.at(-1)), 2_000, "cloudflared did not exit");
+    await stop();
+    await NodeTimersPromises.setTimeout(4_500);
+    NodeAssert.default.deepEqual(starts(), previous, "cloudflared restarted after logout");
+    return;
+  }
+  const previous = starts();
+  const before = readinessChecks;
+  readinessStatus = 503;
+  try {
+    await waitFor(
+      () => starts().length > previous.length,
+      200_000,
+      "unready cloudflared was never replaced",
+    );
+    NodeAssert.default.equal(readinessChecks - before, 6);
+    NodeAssert.default.ok(!pidAlive(previous.at(-1)), "unready cloudflared is still alive");
+  } finally {
+    readinessStatus = 200;
+  }
+  const active = starts();
+  await stop();
+  await waitFor(() => !pidAlive(active.at(-1)), 2_000, "cloudflared survived server shutdown");
+  NodeAssert.default.deepEqual(starts(), active, "cloudflared restarted during shutdown");
+  NodeAssert.default.equal(new Set(active).size, active.length);
 }
 
 async function checkActivity(home, secrets, environmentId, port) {
@@ -609,18 +793,101 @@ async function checkActivity(home, secrets, environmentId, port) {
       updatedAt: at,
       deepLink: `/threads/${environmentId}/activity-thread`,
     });
+    const childAt = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+       VALUES ('activity-child','activity-project','Private child title','codex','full-access','default',?,?,?)`,
+    ).run(
+      childAt,
+      childAt,
+      JSON.stringify({
+        creationSource: "mcp",
+        lineage: { relationshipToParent: "subagent", parentThreadId: "activity-thread" },
+        modelSelection: { model: "private-child-model" },
+      }),
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+       VALUES ('activity-child-run','activity-child',1,'codex','waiting',?,'{}')`,
+    ).run(childAt);
+    const addApproval = db.prepare(
+      `INSERT INTO orchestration_v2_projection_runtime_requests
+        (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+       VALUES (?,'activity-child','fixture-node','command_approval','pending',?,'{}')`,
+    );
+    addApproval.run("private-request-1", childAt);
+    const firstWait = await next(2);
+    NodeAssert.default.equal(firstWait.phase, "waiting_for_approval");
+    NodeAssert.default.equal(firstWait.threadTitle, "Fixture task");
+    NodeAssert.default.equal(firstWait.updatedAt, childAt);
+    NodeAssert.default.doesNotMatch(JSON.stringify(firstWait), /private/i);
+    const newer = new Date().toISOString();
+    db.exec("BEGIN");
+    db.exec(
+      "DELETE FROM orchestration_v2_projection_runtime_requests WHERE thread_id='activity-child'",
+    );
+    addApproval.run("private-request-2", newer);
+    db.prepare(
+      "UPDATE orchestration_v2_projection_threads SET updated_at=? WHERE thread_id='activity-child'",
+    ).run(newer);
+    db.exec("COMMIT");
+    NodeAssert.default.deepEqual(await next(3), { ...firstWait, updatedAt: newer });
+    db.exec(
+      "DELETE FROM orchestration_v2_projection_runtime_requests WHERE thread_id='activity-child'",
+    );
+    NodeAssert.default.equal((await next(4)).phase, "running");
+    const secretAt = new Date().toISOString();
+    db.exec("BEGIN");
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+       VALUES ('private-secret','activity-child','activity-child-run','fixture-node',1,'secret_request','waiting',?,'{}')`,
+    ).run(secretAt);
+    db.prepare(
+      "UPDATE orchestration_v2_projection_threads SET updated_at=? WHERE thread_id='activity-child'",
+    ).run(secretAt);
+    db.exec("COMMIT");
+    const input = await next(5);
+    NodeAssert.default.equal(input.phase, "waiting_for_input");
+    NodeAssert.default.equal(input.updatedAt, secretAt);
+    NodeAssert.default.doesNotMatch(JSON.stringify(input), /private/i);
+    db.exec("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='activity-child'");
+    NodeAssert.default.equal((await next(6)).phase, "running");
     const done = new Date().toISOString();
+    db.exec("BEGIN");
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_provider_threads
+        (provider_thread_id,thread_id,provider,status,updated_at,payload_json)
+       VALUES ('activity-provider','activity-thread','codex','idle',?,?)`,
+    ).run(
+      done,
+      JSON.stringify({
+        pendingBackgroundTasks: [{ taskId: "private-task", kind: "background_task" }],
+      }),
+    );
     db.prepare(
       "UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=? WHERE run_id='activity-run'",
     ).run(done);
     db.prepare(
       "UPDATE orchestration_v2_projection_threads SET updated_at=? WHERE thread_id='activity-thread'",
     ).run(done);
-    NodeAssert.default.equal((await next(2)).phase, "completed");
+    db.exec("COMMIT");
+    await NodeTimersPromises.setTimeout(7_000);
+    NodeAssert.default.equal(
+      activities.length,
+      6,
+      "completion was published with background work pending",
+    );
+    db.exec(
+      "UPDATE orchestration_v2_projection_provider_threads SET payload_json='{}' WHERE provider_thread_id='activity-provider'",
+    );
+    NodeAssert.default.equal((await next(7)).phase, "completed");
     db.prepare(
       "UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='activity-thread'",
     ).run(done);
-    NodeAssert.default.equal(await next(3), null);
+    NodeAssert.default.equal(await next(8), null);
     console.log(
       "Rust signed activity",
       activities.map((state) => state?.phase ?? null),
@@ -996,7 +1263,18 @@ async function checkReachability(program, prefix, env, home) {
 }
 
 try {
-  if (!reachabilityOnly) {
+  if (supervisorOnly || upgradeOnly) {
+    metrics.listen(0, "127.0.0.1");
+    await NodeEvents.once(metrics, "listening");
+    if (upgradeOnly) {
+      await run(native, [], "rust-upgrade", true);
+      console.log("Rust older managed connector handed over to the pinned connector");
+    } else {
+      await run(native, [], "rust-supervisor", true);
+      await run(native, [], "rust-supervisor", true, true);
+      console.log("Rust connector crash backoff, readiness recovery, shutdown, and logout passed");
+    }
+  } else if (!reachabilityOnly) {
     const expected = await run(process.execPath, [node], "node");
     console.log("Node", expected);
     const pending = await run(process.execPath, [node], "node-approval", false, false, true);
@@ -1008,7 +1286,7 @@ try {
     NodeAssert.default.deepEqual(actualPending, pending);
     console.log("Rust approval", actualPending.redemption);
   }
-  if (exerciseManaged) {
+  if (exerciseManaged && !supervisorOnly && !upgradeOnly) {
     metrics.listen(0, "127.0.0.1");
     await NodeEvents.once(metrics, "listening");
     const expectedManaged = await run(process.execPath, [node], "node-managed", true);

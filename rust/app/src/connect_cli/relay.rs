@@ -373,8 +373,13 @@ pub(crate) fn start(
     Ok(connector)
 }
 
-fn available_executable(dir: &Path) -> Result<PathBuf> {
-    let client = install::acquire(dir, false)?.expect("configured managed tunnel");
+#[derive(Clone)]
+struct RelayExecutable {
+    path: PathBuf,
+    outdated_managed: bool,
+}
+
+fn executable_path(client: &Value) -> Result<PathBuf> {
     client["executablePath"]
         .as_str()
         .map(PathBuf::from)
@@ -383,13 +388,28 @@ fn available_executable(dir: &Path) -> Result<PathBuf> {
         })
 }
 
+fn available_executable(dir: &Path) -> Result<RelayExecutable> {
+    let client = install::acquire(dir, false)?.expect("configured managed tunnel");
+    Ok(RelayExecutable {
+        path: executable_path(&client)?,
+        outdated_managed: client["source"] == "managed" && client["version"] != PINNED,
+    })
+}
+
 pub(crate) struct Connector {
-    executable: PathBuf,
+    executable: RelayExecutable,
     config: Value,
 }
 
+struct ChildConnector {
+    process: tokio::process::Child,
+    output: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+    started: tokio::time::Instant,
+    facts: reachability::ConnectorFacts,
+}
+
 impl Connector {
-    fn new(executable: PathBuf, config: Value) -> Result<Self> {
+    fn new(executable: RelayExecutable, config: Value) -> Result<Self> {
         if config["providerKind"] != "cloudflare_tunnel" {
             return Err("Unsupported Connect tunnel provider.".into());
         }
@@ -418,9 +438,8 @@ impl Connector {
                 == Some(&self.config))
     }
 
-    pub(crate) async fn run(&self, dir: &Path, state: &reachability::ConnectorState) -> Result<()> {
-        let secrets = Secrets(dir.join("secrets"));
-        let mut command = tokio::process::Command::new(&self.executable);
+    fn spawn(&self, path: &Path, secrets: &Secrets) -> Result<Option<ChildConnector>> {
+        let mut command = tokio::process::Command::new(path);
         command
             .args([
                 "tunnel",
@@ -443,29 +462,152 @@ impl Connector {
         }
         #[cfg(windows)]
         command.creation_flags(0x08000000);
-        // The link may be superseded while the relay request is in flight.
-        let mut child = {
-            let _guard = lock(&secrets)?;
-            if !self.unchanged(&secrets)? {
-                return Ok(());
-            }
-            command.spawn()?
-        };
-        let facts = state.started();
-        let mut output = BufReader::new(child.stderr.take().expect("piped cloudflared stderr")).lines();
-        let mut output_open = true;
-        let mut check = tokio::time::interval(Duration::from_secs(1));
+        // A logout or a superseding link can arrive while a launch is pending.
+        let _guard = lock(secrets)?;
+        if !self.unchanged(secrets)? {
+            return Ok(None);
+        }
+        let mut process = command.spawn()?;
+        let output =
+            BufReader::new(process.stderr.take().expect("piped cloudflared stderr")).lines();
+        Ok(Some(ChildConnector {
+            process,
+            output,
+            started: tokio::time::Instant::now(),
+            facts: Default::default(),
+        }))
+    }
+
+    async fn upgrade(
+        &self,
+        dir: &Path,
+        secrets: &Secrets,
+        next_attempt: &mut tokio::time::Instant,
+    ) -> Option<(PathBuf, ChildConnector)> {
         loop {
-            tokio::select! {
-                result = child.wait() => return Err(format!("cloudflared exited with {}.", result?).into()),
-                line = output.next_line(), if output_open => match line {
-                    Ok(Some(line)) => facts.observe(&line),
-                    Ok(None) | Err(_) => output_open = false,
-                },
-                _ = check.tick() => if !self.unchanged(&secrets)? {
-                    child.kill().await?;
-                    return Ok(());
-                },
+            tokio::time::sleep_until(*next_attempt).await;
+            *next_attempt = tokio::time::Instant::now() + Duration::from_secs(10 * 60);
+            let folder = dir.to_owned();
+            let attempt = async {
+                let (result, installed) = tokio::sync::oneshot::channel();
+                // The bounded installer must not hold the server runtime open at shutdown.
+                std::thread::Builder::new()
+                    .name("connect-cloudflared-install".into())
+                    .spawn(move || {
+                        let _ = result
+                            .send(install::pinned(&folder).map_err(|error| error.to_string()));
+                    })?;
+                let client = installed.await??;
+                let path = executable_path(&client)?;
+                let Some(mut child) = self.spawn(&path, secrets)? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(None);
+                };
+                // Keep the old tunnel live while the candidate registers.
+                tokio::time::timeout(Duration::from_secs(180), async {
+                    while let Some(line) = child.output.next_line().await? {
+                        child.facts.observe(&line);
+                        if child.facts.registered {
+                            return Ok(());
+                        }
+                    }
+                    Err(io::Error::other("cloudflared exited before registering"))
+                })
+                .await??;
+                Ok(Some((path, child)))
+            };
+            match attempt.await {
+                Ok(candidate) => return candidate,
+                Err(error) => eprintln!("T3 Connect cloudflared upgrade failed: {error}"),
+            }
+        }
+    }
+
+    pub(crate) async fn run(&self, dir: &Path, state: &reachability::ConnectorState) -> Result<()> {
+        const BASE_DELAY: Duration = Duration::from_secs(1);
+        const MAX_DELAY: Duration = Duration::from_secs(60);
+        const STABLE_UPTIME: Duration = Duration::from_secs(30);
+        let secrets = Secrets(dir.join("secrets"));
+        let mut executable = self.executable.clone();
+        let mut replacement = None;
+        let mut next_upgrade = tokio::time::Instant::now();
+        let mut restart_delay = Duration::ZERO;
+        let mut readiness_threshold = reachability::INITIAL_READINESS_THRESHOLD;
+        let mut check = tokio::time::interval(Duration::from_secs(1));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let child = match replacement.take() {
+                Some(candidate) => Ok(Some(candidate)),
+                None => self.spawn(&executable.path, &secrets),
+            };
+            let stable = match child {
+                Ok(Some(ChildConnector {
+                    mut process,
+                    mut output,
+                    started,
+                    facts,
+                })) => {
+                    let facts = state.started(facts);
+                    let mut output_open = true;
+                    let health = facts.wait_until_unready(&mut readiness_threshold);
+                    tokio::pin!(health);
+                    let upgrade = self.upgrade(dir, &secrets, &mut next_upgrade);
+                    tokio::pin!(upgrade);
+                    loop {
+                        tokio::select! {
+                            result = process.wait() => {
+                                eprintln!("T3 Connect cloudflared exited with {}.", result?);
+                                break;
+                            }
+                            line = output.next_line(), if output_open => match line {
+                                Ok(Some(line)) => facts.observe(&line),
+                                Ok(None) | Err(_) => output_open = false,
+                            },
+                            _ = check.tick() => if !self.unchanged(&secrets)? {
+                                process.kill().await?;
+                                return Ok(());
+                            },
+                            () = &mut health => {
+                                eprintln!("T3 Connect cloudflared has no live tunnel connection; restarting it.");
+                                process.kill().await?;
+                                break;
+                            }
+                            candidate = &mut upgrade, if executable.outdated_managed => {
+                                process.kill().await?;
+                                let Some((path, upgraded)) = candidate else { return Ok(()) };
+                                if !self.unchanged(&secrets)? {
+                                    return Ok(());
+                                }
+                                executable = RelayExecutable { path, outdated_managed: false };
+                                replacement = Some(upgraded);
+                                restart_delay = Duration::ZERO;
+                                break;
+                            }
+                        }
+                    }
+                    started.elapsed() >= STABLE_UPTIME && facts.registered()
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    eprintln!("T3 Connect could not start cloudflared: {error}");
+                    false
+                }
+            };
+            if stable || restart_delay.is_zero() {
+                restart_delay = BASE_DELAY;
+            } else {
+                eprintln!(
+                    "T3 Connect cloudflared restart delayed by {} seconds.",
+                    restart_delay.as_secs()
+                );
+                let delay = tokio::time::sleep(restart_delay);
+                tokio::pin!(delay);
+                loop {
+                    tokio::select! {
+                        () = &mut delay => break,
+                        _ = check.tick() => if !self.unchanged(&secrets)? { return Ok(()); },
+                    }
+                }
+                restart_delay = (restart_delay * 2).min(MAX_DELAY);
             }
         }
     }
@@ -526,7 +668,7 @@ fn resume(
     signer: &SigningKey,
     id: &str,
     origin: &Value,
-    executable: PathBuf,
+    executable: RelayExecutable,
     stored: &str,
 ) -> Result<Option<Connector>> {
     let relay = secrets

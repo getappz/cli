@@ -10,9 +10,10 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-struct ConnectorFacts {
+pub(super) struct ConnectorFacts {
     metrics: Option<SocketAddrV4>,
     protocol: Option<String>,
+    pub(super) registered: bool,
 }
 
 #[derive(Default)]
@@ -28,8 +29,8 @@ impl Drop for RunningConnector<'_> {
     }
 }
 
-impl RunningConnector<'_> {
-    pub(super) fn observe(&self, line: &str) {
+impl ConnectorFacts {
+    pub(super) fn observe(&mut self, line: &str) {
         static METRICS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"\bStarting metrics server on (127\.0\.0\.1:\d+)/metrics\b").unwrap()
         });
@@ -43,13 +44,71 @@ impl RunningConnector<'_> {
         if metrics.is_none() && !registered {
             return;
         }
-        let mut state = self.0.facts.lock().unwrap();
-        let facts = state.as_mut().expect("connector is running");
         if let Some(address) = metrics {
-            facts.metrics.get_or_insert(address);
+            self.metrics.get_or_insert(address);
         }
         if registered {
-            facts.protocol = PROTOCOL.captures(line).map(|capture| capture[1].to_owned());
+            self.registered = true;
+            self.protocol = PROTOCOL.captures(line).map(|capture| capture[1].to_owned());
+        }
+    }
+}
+
+pub(super) const INITIAL_READINESS_THRESHOLD: u32 = 6;
+
+impl RunningConnector<'_> {
+    pub(super) fn observe(&self, line: &str) {
+        self.0
+            .facts
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("connector is running")
+            .observe(line);
+    }
+
+    pub(super) fn registered(&self) -> bool {
+        self.0
+            .facts
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|facts| facts.registered)
+    }
+
+    pub(super) async fn wait_until_unready(&self, threshold: &mut u32) {
+        const MAX_THRESHOLD: u32 = 60;
+        let mut failures = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let address = self
+                .0
+                .facts
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|facts| facts.metrics);
+            let Some(address) = address else { continue };
+            let status = tokio::task::spawn_blocking(move || {
+                metrics_response(address, "ready").map(|reply| reply.status())
+            })
+            .await
+            .ok()
+            .flatten();
+            match status {
+                Some(200) => {
+                    failures = 0;
+                    *threshold = INITIAL_READINESS_THRESHOLD;
+                }
+                Some(503) => {
+                    failures += 1;
+                    if failures >= *threshold {
+                        *threshold = (*threshold * 2).min(MAX_THRESHOLD);
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -70,12 +129,16 @@ fn response(
     }
 }
 
-fn metrics(address: SocketAddrV4, path: &str) -> Option<Value> {
+fn metrics_response(address: SocketAddrV4, path: &str) -> Option<ureq::Response> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_secs(5))
         .build();
-    let reply = response(agent.get(&format!("http://{address}/{path}")).call()).ok()?;
+    response(agent.get(&format!("http://{address}/{path}")).call()).ok()
+}
+
+fn metrics(address: SocketAddrV4, path: &str) -> Option<Value> {
+    let reply = metrics_response(address, path)?;
     serde_json::from_reader(reply.into_reader().take(1024 * 1024)).ok()
 }
 
@@ -197,8 +260,8 @@ async fn exit_node_hint() -> Option<String> {
 }
 
 impl ConnectorState {
-    pub(super) fn started(&self) -> RunningConnector<'_> {
-        *self.facts.lock().unwrap() = Some(ConnectorFacts::default());
+    pub(super) fn started(&self, facts: ConnectorFacts) -> RunningConnector<'_> {
+        *self.facts.lock().unwrap() = Some(facts);
         RunningConnector(self)
     }
 

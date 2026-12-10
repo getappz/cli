@@ -107,7 +107,9 @@ fn generate(
     let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
     let (selection, driver, launch) = select_provider(dir, &config, overrides, &defaults)?;
     let selection = &selection;
-    let instance = selection["instanceId"].as_str().ok_or("Missing title provider")?;
+    let instance = selection["instanceId"]
+        .as_str()
+        .ok_or("Missing title provider")?;
     let model = selection["model"].as_str().ok_or("Missing title model")?;
     let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
     let instructions = overrides["threadTitleInstructions"]
@@ -259,6 +261,7 @@ User request:
     wait(
         cli_command()
             .args(DISABLE_EXTENSIONS)
+            .args(&launch.args)
             .args(["mcp", "list", "--json"])
             .stdout(fs::File::create(&listed)?),
         stop,
@@ -280,6 +283,7 @@ User request:
     let mut exec = cli_command();
     exec.arg("exec")
         .args(DISABLE_EXTENSIONS)
+        .args(&launch.args)
         .args(["-c", &format!("mcp_servers={{{}}}", overrides.join(","))])
         .args([
             "-c",
@@ -335,60 +339,64 @@ fn select_provider(
         }
         let item = &instances[instance];
         let kind = item["driver"].as_str().unwrap_or(instance);
-        check_launch_configuration(kind, item)?;
-        let mut launch = launch::Launch::new(dir, instance, kind, item)?;
-        if kind == "opencode" {
-            let cfg = &item["config"];
-            if item["enabled"]
-                .as_bool()
-                .or_else(|| cfg["enabled"].as_bool())
-                != Some(true)
-            {
+        let cfg = &item["config"];
+        // Check this first: preparing a launch can unlock a vault.
+        let enabled = item["enabled"]
+            .as_bool()
+            .or_else(|| cfg["enabled"].as_bool());
+        match kind {
+            "opencode" if enabled != Some(true) => {
                 return Err("OpenCode title provider is disabled".into());
             }
+            "muse" if enabled != Some(true) => {
+                return Err("Muse title provider is disabled".into());
+            }
+            "pi" if item["enabled"] == false || cfg["enabled"] == false => {
+                return Err("Pi title provider is disabled".into());
+            }
+            _ => {}
+        }
+        if kind == "opencode" {
+            let mut launch = launch::Launch::new(dir, instance, kind, item)?;
             provider_run::opencode_title::model(&selection["model"])?;
             let (endpoint, _) = provider_run::opencode_title::connection_settings(&launch.config)?;
             if endpoint.is_none() {
-                launch.executable = launch.binary(configured_executable(cfg, "opencode"))?;
+                launch.executable =
+                    launch.binary(Provider::OpenCode, configured_executable(cfg, "opencode"))?;
             }
             return Ok(("opencode", launch));
         }
         if kind == "muse" {
-            let cfg = &item["config"];
-            if item["enabled"]
-                .as_bool()
-                .or_else(|| cfg["enabled"].as_bool())
-                != Some(true)
-            {
-                return Err("Muse title provider is disabled".into());
-            }
-            launch.executable = launch.binary(configured_executable(cfg, "muse"))?;
+            let mut launch = launch::Launch::new(dir, instance, kind, item)?;
+            launch.executable =
+                launch.binary(Provider::Muse, configured_executable(cfg, "muse"))?;
             return Ok(("muse", launch));
         }
         if kind == "pi" {
-            let cfg = &item["config"];
-            if item["enabled"] == false || cfg["enabled"] == false {
-                return Err("Pi title provider is disabled".into());
-            }
+            let mut launch = launch::Launch::new(dir, instance, kind, item)?;
             launch.configure_pi(configured_executable(cfg, "pi"))?;
             launch.args = provider_run::pi_title::launch_args(&cfg["launchArgs"])?;
             return Ok(("pi", launch));
         }
         let (provider, executable) = super::driver(config, instance)?;
-        launch.executable = match provider {
-            Provider::Codex | Provider::Claude => {
-                launch.binary(&executable)?
-            }
-            Provider::Antigravity => {
-                let configured = item["config"]["binaryPath"].as_str().unwrap_or("");
-                launch.path_candidate(Path::new(configured))?
-            }
-            _ => return Err("The configured provider has no dedicated title adapter".into()),
-        };
-        if provider == Provider::Antigravity {
+        if !matches!(
+            provider,
+            Provider::Codex | Provider::Claude | Provider::Antigravity
+        ) {
+            return Err("The configured provider has no dedicated title adapter".into());
+        }
+        let mut launch = launch::Launch::new(dir, instance, kind, item)?;
+        if provider == Provider::Codex && crate::codex_managed::managed(item) {
+            launch.managed_codex(dir, instance, item)?;
+        } else if provider == Provider::Antigravity {
+            launch.executable = cfg["binaryPath"].as_str().unwrap_or("").into();
             crate::provider_status::antigravity_executable(
-                dir.parent().unwrap_or(dir), &launch.executable.to_string_lossy(),
+                dir.parent().unwrap_or(dir),
+                &launch.executable.to_string_lossy(),
+                &launch.environment,
             )?;
+        } else {
+            launch.executable = launch.binary(provider, &executable)?;
         }
         Ok((provider.driver(), launch))
     };
@@ -397,21 +405,22 @@ fn select_provider(
         .get("textGenerationModelSelection")
         .filter(|v| !v.is_null())
         .unwrap_or(&defaults["textGenerationModelSelection"]);
-    let check_preferred = |selection: &Value| {
+    // An explicit managed selection must never use another provider's credentials.
+    let managed = |selection: &Value| {
         let id = selection["instanceId"].as_str().unwrap_or_default();
-        let instance = &instances[id];
-        check_launch_configuration(instance["driver"].as_str().unwrap_or(id), instance)
+        let item = &instances[id];
+        item["driver"].as_str().unwrap_or(id) == "codex" && crate::codex_managed::managed(item)
     };
     if !project_selection.is_null() {
-        check_preferred(project_selection)?;
-        if let Ok((driver, path)) = resolve(project_selection) {
-            return Ok((project_selection.clone(), driver, path));
+        match resolve(project_selection) {
+            Ok((driver, path)) => return Ok((project_selection.clone(), driver, path)),
+            Err(error) if managed(project_selection) => return Err(error),
+            Err(_) => {}
         }
     }
-    // An explicit managed selection must never use another provider's credentials.
-    check_preferred(environment)?;
     let rejection = match resolve(environment) {
         Ok((driver, path)) => return Ok((environment.clone(), driver, path)),
+        Err(error) if managed(environment) => return Err(error),
         Err(error) => error,
     };
     let rejected = if project_selection.is_null() {
@@ -441,15 +450,6 @@ fn select_provider(
         }
     }
     Err(rejection)
-}
-
-fn check_launch_configuration(driver: &str, instance: &Value) -> Result<()> {
-    let config = &instance["config"];
-    // shortcut: managed Codex titles need a dedicated broker once #224 is integrated.
-    if driver == "codex" && config["setupMode"] == "managed" {
-        return Err("Managed Codex title generation is unavailable".into());
-    }
-    Ok(())
 }
 
 fn configured_executable<'a>(config: &'a Value, default: &'a str) -> &'a Path {
@@ -505,21 +505,4 @@ fn wait(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<(
         thread::sleep(Duration::from_millis(25));
     }
     Err("Title generation was stopped or timed out".into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn managed_codex_has_no_unmanaged_title_launch() {
-        let instance = json!({"config":{"setupMode":"managed"}});
-        assert_eq!(
-            check_launch_configuration("codex", &instance)
-                .unwrap_err()
-                .to_string(),
-            "Managed Codex title generation is unavailable"
-        );
-        assert!(check_launch_configuration("codex", &json!({})).is_ok());
-    }
 }

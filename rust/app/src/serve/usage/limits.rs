@@ -270,10 +270,11 @@ fn refresh(
                 .into_iter()
                 .map(move |(id, instance)| (provider, home_var, id, instance))
         })
-        .filter(|(_, _, id, instance)| {
+        .filter(|(provider, _, id, instance)| {
             selected.is_none_or(|selected| selected == id)
                 && enabled(instance)
                 && instance["usageAccess"] == "allowed"
+                && !(*provider == "codex" && crate::codex_managed::managed(instance))
         })
         .collect();
     let active_ref = &active;
@@ -366,6 +367,12 @@ fn refresh(
                         &consent_current,
                     ))
                 } else if provider == "opencode" {
+                    let mut instance = instance.clone();
+                    if let Ok(config) = crate::serve::provider_configuration::open_code_config(
+                        dir, &id, instance["config"].clone(),
+                    ) {
+                        instance["config"] = config;
+                    }
                     Ok(Some(json!({
                         "usageLimits": super::opencode_limits::read(&instance, &consent_current)
                     })))
@@ -635,7 +642,9 @@ pub(in crate::serve) fn consume_reset_credit(
 }
 
 pub(super) fn get(dir: &Path, id: &str, instance: &Value) -> Option<Value> {
-    if instance["usageAccess"] != "allowed" {
+    if instance["usageAccess"] != "allowed"
+        || (instance["driver"].as_str().unwrap_or(id) == "codex" && crate::codex_managed::managed(instance))
+    {
         return None;
     }
     READINGS

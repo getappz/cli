@@ -1,0 +1,326 @@
+//! Grok Build uses the Node Cursor SDK worker's private NDJSON protocol.
+use super::{
+    CANCELED, Completed, Event, MAX_PROMPT_BYTES, Turn,
+    acp::{Connection, Failure, turn::prompt},
+};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Launch {
+    key: String,
+    thread: String,
+    model: Value,
+}
+
+impl Launch {
+    pub(crate) fn new(
+        dir: &Path,
+        instance: &str,
+        thread: &str,
+        selection: &Value,
+        environment: &[(String, String)],
+    ) -> Result<Self, String> {
+        let key = environment
+            .iter()
+            .rev()
+            .find(|(name, _)| {
+                name == "CURSOR_API_KEY"
+                    || (cfg!(windows) && name.eq_ignore_ascii_case("CURSOR_API_KEY"))
+            })
+            .map(|(_, value)| value.trim())
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .or_else(|| crate::serve::usage::stored_cursor_key(dir, instance))
+            .ok_or("Sign in with Grok Build or add CURSOR_API_KEY in provider settings.")?;
+        let model = selection["model"]
+            .as_str()
+            .filter(|model| super::valid_model(model))
+            .ok_or("Invalid Grok Build model")?;
+        let mut model = json!({"id":if model == "auto" {"default"} else {model}});
+        if let Some(options) = selection["options"]
+            .as_array()
+            .filter(|options| !options.is_empty())
+        {
+            let params = options
+                .iter()
+                .map(|option| {
+                    let id = match option["id"].as_str() {
+                        Some("contextWindow") => "context",
+                        Some("fastMode") => "fast",
+                        Some(id) if super::valid_model(id) => id,
+                        _ => return Err("Invalid Grok Build model option"),
+                    };
+                    let value = match &option["value"] {
+                        Value::String(value) => value.clone(),
+                        value @ (Value::Bool(_) | Value::Number(_)) => value.to_string(),
+                        _ => return Err("Invalid Grok Build model option value"),
+                    };
+                    Ok(json!({"id":id,"value":value}))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            model["params"] = json!(params);
+        }
+        Ok(Self {
+            key,
+            thread: thread.to_owned(),
+            model,
+        })
+    }
+}
+
+fn packaged_worker() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    if executable.file_stem()? != "t3-native" {
+        return None;
+    }
+    // CLI archives put the Node executable beside the native runtime.
+    let worker = executable.with_file_name(format!("t3{}", std::env::consts::EXE_SUFFIX));
+    (worker.canonicalize().ok()? == worker && worker.is_file()).then_some(worker)
+}
+
+fn worker_command() -> Result<Command, String> {
+    let path = match std::env::var_os("T3CODE_CURSOR_SDK_WORKER") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() || !path.is_file() {
+                return Err("T3CODE_CURSOR_SDK_WORKER must be an absolute path to a file.".into());
+            }
+            path
+        }
+        None => packaged_worker().ok_or(
+            "Grok Build SDK worker is missing. Use the CLI archive or set T3CODE_CURSOR_SDK_WORKER.",
+        )?,
+    };
+    let mut command = if matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("ts" | "mjs" | "cjs" | "js")
+    ) {
+        let mut command = Command::new(super::binary(Path::new("node"))?);
+        command.arg(&path);
+        command
+    } else {
+        Command::new(super::binary(&path)?)
+    };
+    command
+        .current_dir(path.parent().ok_or("Invalid Grok Build SDK worker path")?)
+        .arg("__cursor-sdk-worker")
+        .env_remove("CURSOR_API_KEY");
+    super::apply_environment(&mut command, &[]);
+    Ok(command)
+}
+
+pub(crate) fn worker_available() -> bool {
+    worker_command().is_ok()
+}
+
+fn runtime_policy(mode: &str) -> Result<(bool, bool), String> {
+    match mode {
+        "approval-required" | "auto" => Ok((true, !cfg!(windows))),
+        "auto-accept-edits" if !cfg!(windows) => Ok((false, true)),
+        "full-access" => Ok((false, false)),
+        _ => Err("Unsupported Grok Build runtime mode on this platform".into()),
+    }
+}
+
+fn transport_error(error: Failure) -> String {
+    match error {
+        Failure::Stopped(_) => CANCELED,
+        Failure::TimedOut => "Grok Build SDK worker timed out",
+        _ => "Grok Build SDK worker disconnected",
+    }
+    .into()
+}
+
+fn checked_result(frame: &Value) -> Result<&Value, String> {
+    if frame["ok"] != true {
+        // The SDK can include request credentials in its error and stack.
+        return Err("Grok Build SDK worker rejected the request".into());
+    }
+    Ok(&frame["result"])
+}
+
+fn receive_response(
+    worker: &Connection,
+    id: u64,
+    deadline: Instant,
+    active: impl Fn() -> bool,
+) -> Result<Value, String> {
+    loop {
+        let frame = worker.receive(deadline, &active).map_err(transport_error)?;
+        if frame["type"] == "response" && frame["id"] == id {
+            return checked_result(&frame).cloned();
+        }
+    }
+}
+
+pub(super) fn run(
+    turn: &Turn,
+    active: impl FnMut() -> bool,
+    mut emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    let launch = turn
+        .cursor
+        .as_ref()
+        .ok_or("Missing Grok Build SDK configuration")?;
+    let (auto_review, sandboxed) = runtime_policy(&turn.runtime_mode)?;
+    if turn.prompt.len() > MAX_PROMPT_BYTES
+        || (turn.prompt.trim().is_empty() && turn.images.is_empty())
+    {
+        return Err("Invalid provider prompt".into());
+    }
+    let mut sources = vec!["user", "team", "mdm", "plugins"];
+    if turn.runtime_mode == "full-access" {
+        sources.insert(0, "project");
+    }
+    let message = if turn.images.is_empty() {
+        json!(turn.prompt)
+    } else {
+        let blocks = prompt(turn, "Grok Build")?;
+        let images: Vec<_> = blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .map(|block| json!({"mimeType":block["mimeType"],"data":block["data"]}))
+            .collect();
+        json!({"text":turn.prompt,"images":images})
+    };
+    let mut servers = turn.mcp_servers()?;
+    for server in servers.values_mut() {
+        server["type"] = json!("stdio");
+    }
+    let active = RefCell::new(active);
+    let active = || (active.borrow_mut())();
+    if !active() {
+        return Err(CANCELED.into());
+    }
+    let mut command = worker_command()?;
+    let mut worker =
+        Connection::start(&mut command).map_err(|_| "Could not start the Grok Build SDK worker")?;
+    let mut open = json!({
+        "id":1,"type":"open","operation":if turn.resume.is_some() {"resume"} else {"create"},
+        "threadId":launch.thread,"providerSessionId":uuid::Uuid::new_v4().to_string(),
+        "storeCwd":turn.cwd,
+        "options":{"apiKey":launch.key,"model":launch.model,"mode":"agent",
+            "name":format!("Appz Studio {}",launch.thread),
+            "local":{"cwd":turn.cwd,"autoReview":auto_review,"settingSources":sources,
+                "sandboxOptions":{"enabled":sandboxed},"enableAgentRetries":true}},
+    });
+    if let Some(id) = &turn.resume {
+        open["agentId"] = json!(id);
+    }
+    worker.write(&open).map_err(transport_error)?;
+    let opened = receive_response(&worker, 1, Instant::now() + Duration::from_secs(60), active)?;
+    let agent = opened["agentId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+        .ok_or("Grok Build SDK worker did not return an agent ID")?;
+    if turn.resume.as_deref().is_some_and(|id| id != agent) {
+        return Err("Grok Build SDK worker returned a different agent".into());
+    }
+    emit(&Event::Started(agent.to_owned()))?;
+    if !active() {
+        return Err(CANCELED.into());
+    }
+    let mut options = json!({"mode":"agent","model":launch.model});
+    if !servers.is_empty() {
+        options["mcpServers"] = json!(servers);
+    }
+    worker
+        .write(&json!({"id":2,"type":"send","sessionId":1,"message":message,"options":options}))
+        .map_err(transport_error)?;
+    let completed = run_updates(&worker, agent, active, &mut emit);
+    if completed.as_ref().is_err_and(|reason| reason == CANCELED)
+        && worker
+            .write(&json!({"id":3,"type":"cancel","sendId":2}))
+            .is_ok()
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Ok(frame) = worker.receive(deadline, || true) {
+            if frame["type"] == "runDone" && frame["sendId"] == 2 {
+                break;
+            }
+        }
+    }
+    if worker.write(&json!({"id":4,"type":"close"})).is_ok() {
+        let _ = receive_response(&worker, 4, Instant::now() + Duration::from_secs(2), || true);
+    }
+    completed
+}
+
+fn run_updates(
+    worker: &Connection,
+    agent: &str,
+    active: impl Fn() -> bool,
+    emit: &mut impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    let startup = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
+    let mut run = None;
+    let mut done = None;
+    let mut text = String::new();
+    while run.is_none() || done.is_none() {
+        let frame = worker
+            .receive(if run.is_none() { startup } else { deadline }, &active)
+            .map_err(transport_error)?;
+        match frame["type"].as_str() {
+            Some("response") if frame["id"] == 2 => {
+                let result = checked_result(&frame)?;
+                if result["agentId"] != agent {
+                    return Err("Grok Build SDK worker returned a different agent".into());
+                }
+                run = Some(
+                    result["runId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or("Grok Build SDK worker did not return a run ID")?
+                        .to_owned(),
+                );
+            }
+            Some("delta") if frame["sendId"] == 2 && frame["update"]["type"] == "text-delta" => {
+                if let Some(delta) = frame["update"]["text"].as_str() {
+                    text.push_str(delta);
+                    emit(&Event::AssistantOutput {
+                        id: "cursor-reply".into(),
+                        text: text.clone(),
+                        streaming: true,
+                    })?;
+                }
+            }
+            Some("runDone") if frame["sendId"] == 2 => done = Some(checked_result(&frame)?.clone()),
+            _ => {}
+        }
+    }
+    let result = done.ok_or("Grok Build SDK worker did not finish the run")?;
+    if result["id"].as_str() != run.as_deref() {
+        return Err("Grok Build SDK worker finished a different run".into());
+    }
+    match result["status"].as_str() {
+        Some("finished") => {}
+        Some("cancelled") => return Err(CANCELED.into()),
+        _ => return Err("Grok Build SDK run failed".into()),
+    }
+    if text.is_empty() {
+        text = result["result"].as_str().unwrap_or_default().to_owned();
+    }
+    if !text.is_empty() {
+        emit(&Event::AssistantOutput {
+            id: "cursor-reply".into(),
+            text: text.clone(),
+            streaming: false,
+        })?;
+    }
+    Ok(Completed {
+        session_id: agent.to_owned(),
+        cursor: None,
+        text,
+        completed_at: None,
+        context_tokens: None,
+        prompt_cache_expires_at: None,
+    })
+}

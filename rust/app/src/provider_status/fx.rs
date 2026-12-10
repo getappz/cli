@@ -9,7 +9,7 @@
 //! Not ported: the version advisory and update capabilities, which Rust reports for no driver yet.
 use super::{Ran, cli_version, probe_timeout, run_cli, run_cli_in};
 use serde_json::{Map, Value, json};
-use std::{env, path::Path, thread, time::Duration};
+use std::{path::Path, thread, time::Duration};
 
 const VERSION_TIMEOUT_MS: u64 = 10_000;
 /// `AUTH_PROBE_TIMEOUT_MS`.
@@ -250,7 +250,7 @@ fn status_backend(model_source: Option<&str>) -> String {
 /// model.
 pub(crate) fn default_choice(binary: &str, cwd: &Path) -> Option<(String, String)> {
     let timeout = probe_timeout("FX", AUTH_TIMEOUT_MS);
-    let stdout = read(binary, &["status", "--json"], timeout, Some(cwd), &[])?;
+    let stdout = read(binary, &["status", "--json"], timeout, Some(cwd), &[], &[])?;
     let status = decode_status(&stdout)?;
     let model = non_empty(status.model.as_deref())?;
     Some((status_backend(status.model_source.as_deref()), model))
@@ -262,9 +262,10 @@ fn read(
     args: &[&str],
     timeout: Duration,
     cwd: Option<&Path>,
-    env: &[(&str, &str)],
+    environment: &[(String, String)],
+    overrides: &[(&str, &str)],
 ) -> Option<String> {
-    match run_cli_in(binary, args, timeout, cwd, env) {
+    match run_cli_in(binary, args, timeout, cwd, environment, overrides) {
         Ran::Exited {
             code: 0, stdout, ..
         } => Some(stdout),
@@ -274,10 +275,9 @@ fn read(
 
 /// `readFxConfiguredBackends`: the `providers` keys of fx's profile settings (`$FX_HOME`, else
 /// `$HOME/.fx`) that fx accepts as ids and that are not built-in names.
-fn configured_backends() -> Vec<String> {
+fn configured_backends(environment: &[(String, String)]) -> Vec<String> {
     let trimmed = |name: &str| {
-        env::var(name)
-            .ok()
+        super::environment_value(environment, name)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
@@ -317,28 +317,47 @@ fn valid_backend_id(id: &str) -> bool {
 /// `probeFxBackend`: `FX_PROVIDER` points `fx status` and `fx models` at one backend. fx refuses
 /// a backend without a saved model unless `FX_MODEL` names one; any value does, since neither
 /// command uses it.
-fn probe_backend(binary: &str, id: &str, name: &str, login: Option<&str>) -> Backend {
+fn probe_backend(
+    binary: &str,
+    id: &str,
+    name: &str,
+    login: Option<&str>,
+    environment: &[(String, String)],
+) -> Backend {
     let timeout = probe_timeout("FX", AUTH_TIMEOUT_MS);
     let env = [
         ("MISE_OFFLINE", "1"),
         ("FX_PROVIDER", id),
         ("FX_MODEL", DEFAULT_MODEL_SLUG),
     ];
-    let status = read(binary, &["status", "--json"], timeout, None, &env)
-        .and_then(|stdout| decode_status(&stdout));
-    let signed_in = match auth_of(status.as_ref().and_then(|s| s.auth.as_deref()))["status"]
-        .as_str()
-    {
-        Some("authenticated") => Some(true),
-        Some("unauthenticated") => Some(false),
-        _ => None,
-    };
+    let status = read(
+        binary,
+        &["status", "--json"],
+        timeout,
+        None,
+        environment,
+        &env,
+    )
+    .and_then(|stdout| decode_status(&stdout));
+    let signed_in =
+        match auth_of(status.as_ref().and_then(|s| s.auth.as_deref()))["status"].as_str() {
+            Some("authenticated") => Some(true),
+            Some("unauthenticated") => Some(false),
+            _ => None,
+        };
     let models = if signed_in == Some(false) {
         None
     } else {
-        read(binary, &["models", "--json"], timeout, None, &env)
-            .and_then(|stdout| decode_models(&stdout))
-            .map(|ids| ids.iter().filter_map(|id| non_empty(Some(id))).collect())
+        read(
+            binary,
+            &["models", "--json"],
+            timeout,
+            None,
+            environment,
+            &env,
+        )
+        .and_then(|stdout| decode_models(&stdout))
+        .map(|ids| ids.iter().filter_map(|id| non_empty(Some(id))).collect())
     };
     let sign_in_hint = match login {
         Some(login) => format!("Signed out. Run `{login}` on this machine."),
@@ -355,12 +374,13 @@ fn probe_backend(binary: &str, id: &str, name: &str, login: Option<&str>) -> Bac
 }
 
 /// `checkFxProviderStatus` for an enabled instance.
-pub(crate) fn probe(binary: &str) -> Status {
+pub(super) fn probe(binary: &str, environment: &[(String, String)]) -> Status {
     let unknown = || json!({"status":"unknown"});
     let version = match run_cli(
         binary,
         &["--version"],
         probe_timeout("FX", VERSION_TIMEOUT_MS),
+        environment,
     ) {
         Ran::Missing => {
             return Status::new(false, None, "error", unknown())
@@ -378,15 +398,22 @@ pub(crate) fn probe(binary: &str) -> Status {
         }
     };
     let timeout = probe_timeout("FX", AUTH_TIMEOUT_MS);
-    let status = read(binary, &["status", "--json"], timeout, None, &[("MISE_OFFLINE", "1")])
-        .and_then(|stdout| decode_status(&stdout))
-        .unwrap_or_default();
+    let status = read(
+        binary,
+        &["status", "--json"],
+        timeout,
+        None,
+        environment,
+        &[("MISE_OFFLINE", "1")],
+    )
+    .and_then(|stdout| decode_status(&stdout))
+    .unwrap_or_default();
     let mut targets: Vec<(String, String, Option<&str>)> = BUILT_IN_BACKENDS
         .iter()
         .map(|(id, name, login)| ((*id).to_owned(), (*name).to_owned(), Some(*login)))
         .collect();
     targets.extend(
-        configured_backends()
+        configured_backends(environment)
             .into_iter()
             .map(|id| (id.clone(), id, None)),
     );
@@ -394,7 +421,9 @@ pub(crate) fn probe(binary: &str) -> Status {
     let backends: Vec<Backend> = thread::scope(|scope| {
         let probes: Vec<_> = targets
             .iter()
-            .map(|(id, name, login)| scope.spawn(|| probe_backend(binary, id, name, *login)))
+            .map(|(id, name, login)| {
+                scope.spawn(|| probe_backend(binary, id, name, *login, environment))
+            })
             .collect();
         probes
             .into_iter()

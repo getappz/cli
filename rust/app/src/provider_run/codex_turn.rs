@@ -12,6 +12,8 @@ struct Key {
     instance: String,
     cwd: PathBuf,
     executable: PathBuf,
+    environment: Vec<(String, String)>,
+    launch_args: Vec<String>,
 }
 
 mod elicitation;
@@ -31,6 +33,8 @@ struct Idle {
     ordinal: i64,
     unsubscribe: u64,
     since: Instant,
+    // Declared after `server` so the process stops before managed Codex can be pruned.
+    _runtime_lease: Option<std::fs::File>,
 }
 
 impl Idle {
@@ -67,6 +71,7 @@ impl Idle {
 pub(crate) struct Pool {
     idle: Mutex<VecDeque<Idle>>,
     approvals: Mutex<HashMap<(Key, String), (String, std::collections::HashSet<&'static str>)>>,
+    pub(crate) managed: crate::codex_managed::Broker,
 }
 
 impl Pool {
@@ -105,6 +110,9 @@ impl Pool {
     }
 
     fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64) {
+        let Ok(runtime_lease) = crate::codex_install::managed::executable_lease(&key.executable) else {
+            return;
+        };
         let unsubscribe = server.next_id();
         // A cold resume inside the warm process applies the next run's MCP configuration.
         if server.send(json!({"id":unsubscribe,"method":"thread/unsubscribe","params":{"threadId":session}})).is_err() {
@@ -113,7 +121,10 @@ impl Pool {
         let evicted = {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
-            idle.push_back(Idle { key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, since: Instant::now() });
+            idle.push_back(Idle {
+                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe,
+                since: Instant::now(), _runtime_lease: runtime_lease,
+            });
             evicted
         };
         drop(evicted);
@@ -144,6 +155,8 @@ pub(super) fn run(
         instance: instance.into(),
         cwd: command.get_current_dir().unwrap_or(&turn.cwd).to_owned(),
         executable: command.get_program().into(),
+        environment: turn.environment.clone(),
+        launch_args: turn.launch_args.clone(),
     };
     let startup = Instant::now() + Duration::from_secs(25);
     let warm = pool.take(&key).and_then(|mut idle| {
@@ -526,6 +539,7 @@ fn run_on(
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 context_tokens: tokens,
+                prompt_cache_expires_at: None,
             });
         }
         if cancel_deadline.is_some() {

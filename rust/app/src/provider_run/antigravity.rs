@@ -20,7 +20,7 @@ use super::{
     AntigravityLaunch, Completed, Event, Turn,
     acp::{
         Connection, ERROR_OUTPUT, Failure, Incoming, OUTPUT, initialize_params,
-        turn::{State, permission_outcome, prompt, select_values, unfinished_stop_message},
+        turn::{State, approval_outcome, prompt, select_values, unfinished_stop_message},
     },
 };
 use crate::provider_status::{
@@ -99,7 +99,7 @@ pub(super) fn run(
     }
     let base = launch.dir.parent().unwrap_or(&launch.dir);
     let executable =
-        antigravity_executable(base, launch.config["binaryPath"].as_str().unwrap_or(""))?;
+        antigravity_executable(base, launch.config["binaryPath"].as_str().unwrap_or(""), &turn.environment)?;
     if let Some(refusal) = executable
         .version
         .as_deref()
@@ -108,7 +108,7 @@ pub(super) fn run(
         return Err(refusal);
     }
     let profile = antigravity_profile(&launch.dir, &launch.instance);
-    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth, None)?;
+    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth, &turn.environment, false)?;
     let mut session = Session {
         agent,
         launch,
@@ -137,8 +137,9 @@ pub(super) fn run(
         state: State::default(),
         emit,
         launch,
-        runtime_mode: &turn.runtime_mode,
+        turn,
         session: &session_id,
+        active,
         cwd: &cwd,
         stopping: false,
     };
@@ -192,6 +193,7 @@ pub(super) fn run(
             .unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 
@@ -230,7 +232,9 @@ pub(crate) fn generate_title(
     if let Some(issue) = auth.config_issue() {
         return Err(issue.into());
     }
-    let executable = antigravity_executable(dir.parent().unwrap_or(dir), &launch.executable.to_string_lossy())?;
+    let executable = antigravity_executable(
+        dir.parent().unwrap_or(dir), &launch.executable.to_string_lossy(), &launch.environment,
+    )?;
     let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
     let cwd = workspace.path().canonicalize().map_err(|error| error.to_string())?;
     private_dir(&profile)?;
@@ -239,7 +243,7 @@ pub(crate) fn generate_title(
     // agy resolves the app-data directory under its profile. A private directory means no
     // title prompt gets saved alongside the user's conversations.
     let app_data = data.path().file_name().ok_or("Invalid Antigravity title directory")?;
-    let agent = connect(&executable, &profile, app_data, &cwd, &auth, Some(&launch.environment))?;
+    let agent = connect(&executable, &profile, app_data, &cwd, &auth, &launch.environment, true)?;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let active = || !stop.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline;
     let turn = Turn {
@@ -248,6 +252,7 @@ pub(crate) fn generate_title(
         runtime_mode: "approval-required".into(), prompt: String::new(), resume: None,
         fork_session: false, resume_cursor: None, images: vec![], delivery_scope: None,
         preview: None, skill_state_dir: None, antigravity: None,
+        environment: launch.environment.clone(), launch_args: vec![], local_acp: None, cursor: None,
     };
     let launch = AntigravityLaunch {
         dir: dir.to_owned(), instance: instance.to_owned(), config: config.clone(),
@@ -315,18 +320,21 @@ pub(crate) fn generate_title(
 
 fn connect(
     executable: &AntigravityExecutable, profile: &Path, app_data: &std::ffi::OsStr,
-    cwd: &Path, auth: &AntigravityAuth, title_environment: Option<&[(String, String)]>,
+    cwd: &Path, auth: &AntigravityAuth, environment_overrides: &[(String, String)], title: bool,
 ) -> Result<Connection, String> {
-    let mut inherited: Vec<_> = std::env::vars().filter(|(key, _)| {
-        if let Some(overrides) = title_environment {
+    let mut inherited: std::collections::BTreeMap<String, String> = std::env::vars()
+        .map(|(key, value)| (if cfg!(windows) { key.to_ascii_uppercase() } else { key }, value))
+        .collect();
+    inherited.extend(environment_overrides.iter().cloned());
+    inherited.retain(|key, _| {
+        if title {
             !super::title_forbidden_env(key)
-                && !overrides.iter().any(|(name, _)| key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
         } else {
             !crate::serve::preview::RELAY_ENV.iter().any(|name| key.eq_ignore_ascii_case(name))
                 && !key.eq_ignore_ascii_case(crate::serve::preview::TOKEN_ENV)
         }
-    }).collect();
-    inherited.extend(title_environment.unwrap_or_default().iter().cloned());
+    });
+    let inherited: Vec<_> = inherited.into_iter().collect();
     let browser = prepare_profile(profile, &inherited, auth)?;
     let mut command = Command::new(&executable.path);
     command.args(["acp", "--gemini-dir"]).arg(profile)
@@ -936,8 +944,9 @@ struct Prompt<'a> {
     state: State,
     emit: &'a mut dyn FnMut(&Event) -> Result<(), String>,
     launch: &'a AntigravityLaunch,
-    runtime_mode: &'a str,
+    turn: &'a Turn,
     session: &'a str,
+    active: &'a dyn Fn() -> bool,
     cwd: &'a str,
     stopping: bool,
 }
@@ -979,10 +988,10 @@ impl Prompt<'_> {
                         .as_str()
                         .and_then(|call| self.state.tool_kind(call))
                 });
-                let answer = if self.stopping {
+                let answer = if self.stopping || params["sessionId"] != self.session {
                     json!({"outcome":{"outcome":"cancelled"}})
                 } else {
-                    permission_outcome(&params, allows(self.runtime_mode, kind))
+                    approval_outcome(self.turn, &params, allows(&self.turn.runtime_mode, kind), self.active)?
                 };
                 connection.respond(id, Ok(answer))
             }
@@ -1190,6 +1199,9 @@ mod tests {
         let state = dir.path().join("t3").join("userdata");
         let config = json!({"binaryPath":agy});
         let mut turn = Turn {
+            environment: Vec::new(),
+            launch_args: Vec::new(),
+            local_acp: None,
             provider: Provider::Antigravity,
             executable: agy.clone(),
             cwd: dir.path().to_owned(),
@@ -1202,6 +1214,7 @@ mod tests {
             fork_session: false,
             delivery_scope: None,
             skill_state_dir: None,
+            cursor: None,
             antigravity: Some(AntigravityLaunch {
                 dir: state.clone(),
                 instance: "ag".into(),
@@ -1266,7 +1279,7 @@ mod tests {
         // agy's own Auto already reviewed what it asks: the user decides, so it is refused.
         assert!(first.contains(r#""optionId":"no""#), "{first}");
         // The session signed the account in and listed its models and commands.
-        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
+        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config, &[])
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(
             (fields["status"].clone(), fields["version"].clone()),
@@ -1315,7 +1328,7 @@ mod tests {
         // A sign-in link ends the turn and signs the account out.
         std::fs::write(dir.path().join("agy-signed-out"), "").unwrap();
         assert_eq!(run_exec(&turn, || true, |_| Ok(())).err().unwrap(), SIGN_IN_REQUIRED);
-        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
+        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config, &[])
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(
             (fields["status"].clone(), fields["models"].clone()),

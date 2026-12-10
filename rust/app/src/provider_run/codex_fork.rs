@@ -73,6 +73,8 @@ mod tests {
 pub(crate) fn fork_codex(
     executable: &Path,
     cwd: &Path,
+    environment: &[(String, String)],
+    launch_args: &[String],
     source: &str,
     cursor: Option<&str>,
     active: impl FnMut() -> bool,
@@ -86,7 +88,7 @@ pub(crate) fn fork_codex(
     if let Some(cursor) = cursor {
         params["lastTurnId"] = cursor.into();
     }
-    with_app_server(executable, cwd, active, |request| {
+    with_app_server(executable, cwd, environment, launch_args, active, |request| {
         let result = request(
             serde_json::json!({"id":1,"method":"thread/fork","params":params}),
             Some(1),
@@ -109,6 +111,8 @@ pub(crate) fn fork_codex(
 pub(crate) fn rewind_codex(
     executable: &Path,
     cwd: &Path,
+    environment: &[(String, String)],
+    launch_args: &[String],
     session: &str,
     kept: &str,
 ) -> Result<(), String> {
@@ -122,6 +126,8 @@ pub(crate) fn rewind_codex(
     with_app_server(
         executable,
         cwd,
+        environment,
+        launch_args,
         || true,
         |request| {
             let thread = request(
@@ -202,7 +208,7 @@ pub(super) fn exec_cursor(
     active: impl FnMut() -> bool,
 ) -> Option<String> {
     // exec --json omits the turn ID. Correlate its successful turn with persisted history.
-    with_app_server(&turn.executable, &turn.cwd, active, |request| {
+    with_app_server(&turn.executable, &turn.cwd, &turn.environment, &turn.launch_args, active, |request| {
         let history = request(turns_request(source, 2, "full"), Some(2))?;
         let turns = &history["data"];
         if turns[1]["completedAt"]
@@ -326,7 +332,7 @@ fn with_codex_account<T>(
     ) -> Result<T, String>,
 ) -> Result<Option<T>, String> {
     let mut command = Command::new(binary(executable)?);
-    command.env("CODEX_HOME", home);
+    command.env("CODEX_HOME", home).arg("app-server");
     run_app_server(command, timeout, active, |request| {
         let account = request(
             json!({"id":1,"method":"account/read","params":{"refreshToken":false}}),
@@ -367,13 +373,17 @@ fn with_codex_account<T>(
 fn with_app_server<T>(
     executable: &Path,
     cwd: &Path,
+    environment: &[(String, String)],
+    launch_args: &[String],
     active: impl FnMut() -> bool,
     operation: impl FnOnce(
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut command = Command::new(binary(executable)?);
-    command.current_dir(cwd);
+    let executable = super::binary_on_instance_path(super::Provider::Codex, executable.into(), environment)?;
+    let mut command = Command::new(binary(&executable)?);
+    command.current_dir(cwd).arg("app-server").args(launch_args);
+    crate::codex_managed::apply_environment(&mut command, environment, launch_args);
     run_app_server(command, Duration::from_secs(25), active, operation)
 }
 
@@ -489,9 +499,9 @@ fn run_app_server<T>(
     run_initialized(command, timeout, turn_client(), active, |_, request| operation(request))
 }
 
-/// `run_app_server` with the caller's `initialize` params; `operation` also gets the reply.
+/// Runs a prepared app-server command with the caller's `initialize` params.
 pub(crate) fn run_initialized<T>(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     initialize: Value,
     mut active: impl FnMut() -> bool,
@@ -503,7 +513,6 @@ pub(crate) fn run_initialized<T>(
     if !active() {
         return Err("Codex app-server request was cancelled".into());
     }
-    command.arg("app-server");
     let mut server = AppServer::spawn(command)?;
     let deadline = Instant::now() + timeout;
     let initialized = server.initialize(initialize, deadline, &mut active)?;

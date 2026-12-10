@@ -26,11 +26,13 @@ mod context;
 mod edit;
 mod fork;
 mod handoff;
+mod idle_compaction;
 mod lean_ctx;
 mod merge_back;
 mod projection;
 mod run_output;
 pub(crate) use run_output::submit_output;
+pub(crate) mod approvals;
 mod provider_turn;
 mod queue_steer;
 mod settlement;
@@ -41,9 +43,8 @@ pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
 pub(crate) use catalog::{
-    ClaudeModel, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models, instance_config,
-    instances,
-    valid_instance_id, with_custom_models,
+    ClaudeModel, Instance, MODEL_MANIFEST, claude_catalog, claude_models_for, custom_models,
+    instance_config, instances, valid_instance_id, with_custom_models,
 };
 mod worktree_freshness;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,9 +82,9 @@ pub(crate) fn rank(mode: &str) -> Result<usize> {
     .position(|&s| s == mode)
     .ok_or_else(|| "Unsupported runtime mode".into())
 }
-fn settings(dir: &Path) -> Result<Value> {
+pub(crate) fn settings(dir: &Path) -> Result<Value> {
     match fs::read(dir.join("settings.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Ok(b) => crate::theme_cli::parse_settings(std::str::from_utf8(&b)?).ok_or_else(|| "Invalid settings file".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(e.into()),
     }
@@ -96,7 +97,7 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
 fn disabled(item: &Value, provider: Provider) -> bool {
     let enabled = item["enabled"].as_bool().or_else(|| item["config"]["enabled"].as_bool());
     match provider {
-        Provider::Kiro | Provider::Fx | Provider::Antigravity => enabled != Some(true),
+        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => enabled != Some(true),
         _ => item["enabled"] == false || item["config"]["enabled"] == false,
     }
 }
@@ -109,25 +110,45 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
         "claudeAgent" => (Provider::Claude, "claude"),
         "kiro" => (Provider::Kiro, "kiro-cli"),
         "fx" => (Provider::Fx, "fx"),
+        "acpRegistry" => (Provider::LocalAcp, ""),
+        "cursor" => (Provider::Cursor, "cursor-agent"),
+        "opencode" => (Provider::OpenCode, "opencode"),
+        "pi" => (Provider::Pi, "pi"),
+        "muse" => (Provider::Muse, "muse"),
         // Antigravity finds its runtime itself (`provider_status::antigravity_executable`).
         "antigravity" => (Provider::Antigravity, ""),
         _ => return Err("This provider driver has no standalone execution adapter".into()),
     };
-    if (!listed_if_disabled && disabled(item, provider)) || item.get("environment").is_some() {
-        return Err("Provider disabled or uses an unsupported environment override".into());
+    if !listed_if_disabled && disabled(item, provider) {
+        return Err("Provider disabled".into());
     }
     let cfg = &item["config"];
+    if provider == Provider::Cursor && !cfg.is_null() && !cfg.as_object().is_some_and(|options| {
+        options.iter().all(|(key, value)| crate::serve::provider_configuration::public_option(kind, key, value))
+    }) {
+        return Err("Invalid Grok Build provider configuration".into());
+    }
+    if provider == Provider::LocalAcp {
+        let key = if cfg["source"] == "local" { "commandPath" } else { "agentId" };
+        if cfg[key].as_str().is_none_or(|value| value.trim().is_empty()) {
+            return Err("ACP Registry execution requires a local command or registry agent ID".into());
+        }
+    }
     let supported = |key: &str, value: &Value| match key {
         "enabled" | "binaryPath" | "customModels" => true,
+        "apiEndpoint" => crate::serve::provider_configuration::public_option(kind, key, value),
+        "launchArgs" | "shadowHomePath" | "setupMode" | "autoCompactWindow" | "idleCompaction" =>
+            crate::serve::provider_configuration::public_option(kind, key, value),
         "authMethod" | "gcpProject" | "gcpLocation" => provider == Provider::Antigravity,
-        // A key kept in the secret store (settings.json holds a mask or a reference) cannot be
-        // read here yet.
-        "apiKey" => {
-            provider == Provider::Antigravity
-                && value
-                    .as_str()
-                    .is_some_and(|key| key != crate::provider_status::ANTIGRAVITY_SECRET_REDACTED)
-        }
+        "apiKey" => provider == Provider::Antigravity && (value.is_string() || value.is_object()),
+        "source" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("local" | "registry")),
+        "agentId" | "authMethodId" | "commandPath" | "commandArgs" => provider == Provider::LocalAcp,
+        "distribution" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("auto" | "binary" | "npx" | "uvx")),
+        "homePath" => matches!(provider, Provider::Codex | Provider::Claude) && value.is_string(),
+        "serverUrl" => provider == Provider::OpenCode && value.as_str().is_some_and(|url| {
+            url.trim().is_empty() || provider_run::open_code_url(url).is_some()
+        }),
+        "serverPassword" => provider == Provider::OpenCode && (value.is_string() || value.is_object()),
         _ => false,
     };
     if cfg.as_object().is_some_and(|o| {
@@ -140,15 +161,12 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
     }) {
         return Err("Provider-specific configuration requires an unsupported option".into());
     }
-    Ok((
-        provider,
-        cfg["binaryPath"]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or(default)
-            .into(),
-    ))
+    if provider == Provider::OpenCode && cfg["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some() {
+        return Ok((provider, PathBuf::new()));
+    }
+    let key = if provider == Provider::LocalAcp { "commandPath" } else { "binaryPath" };
+    let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
+    Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
 pub(crate) use control::force_stop;
 pub(crate) use worker::{prepare, settled_epoch, wait_settled};
@@ -321,6 +339,9 @@ pub(crate) fn dispatch_browser_command(
     input: &Value,
     authorized: impl Fn() -> bool,
 ) -> Result<Value> {
+    if input["type"] == "runtime-request.respond" {
+        return approvals::dispatch(dir, input, authorized);
+    }
     if input["type"] == "thread.visit" {
         return visit::dispatch(dir, input, authorized);
     }
@@ -464,8 +485,15 @@ pub(crate) fn project_submission(
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
-    let (_, executable) = driver(&settings(dir)?, instance)?;
-    provider_run::binary(&executable)?;
+    let settings = settings(dir)?;
+    let (provider, executable) = driver(&settings, instance)?;
+    if matches!(provider, Provider::LocalAcp | Provider::OpenCode) && executable.as_os_str().is_empty() {
+        // Registry and external OpenCode connections are resolved outside the project transaction.
+        return Ok(());
+    }
+    crate::serve::provider_configuration::check_executable(
+        dir, instance, &settings["providerInstances"][instance], provider, executable,
+    )?;
     Ok(())
 }
 
@@ -577,6 +605,21 @@ pub(crate) fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str
 #[cfg(test)]
 mod model_option_tests {
     use super::*;
+
+    #[test]
+    fn cursor_validates_sdk_config_and_preserves_legacy_fields() {
+        let mut settings = json!({"providerInstances":{"fixture":{
+            "driver":"cursor", "enabled":true,
+            "config":{"binaryPath":"legacy-cli","apiEndpoint":"https://example.invalid"}
+        }}});
+        assert!(driver(&settings, "fixture").is_ok());
+        let config = &mut settings["providerInstances"]["fixture"]["config"];
+        config["apiEndpoint"] = json!(42);
+        assert!(driver(&settings, "fixture").is_err());
+        let config = &mut settings["providerInstances"]["fixture"]["config"];
+        *config = json!({"setupMode":"managed"});
+        assert!(driver(&settings, "fixture").is_err());
+    }
 
     #[test]
     fn accepts_and_keeps_offered_options() {
@@ -1002,10 +1045,12 @@ fn quota_fallback(
     }
     let fallback_provider = driver(settings, fallback_id)
         .ok()
-        .filter(|(_, executable)| {
+        .filter(|(provider, executable)| {
             valid_launch_model(fallback)
                 && model_options(fallback).is_ok()
-                && provider_run::binary(executable).is_ok()
+                && crate::serve::provider_configuration::check_executable(
+                    dir, fallback_id, &settings["providerInstances"][fallback_id], *provider, executable.clone(),
+                ).is_ok()
         })
         .map(|(provider, _)| provider)
         .ok_or_else(|| format!("{error}. Configured fallback {fallback_id} is unavailable."))?;
@@ -1165,6 +1210,25 @@ fn submit_tx(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn resolves_enabled_remaining_builtin_adapters() {
+        for (kind, executable) in [
+            ("cursor", "cursor-agent"),
+            ("opencode", "opencode"),
+            ("pi", "pi"),
+            ("muse", "muse"),
+        ] {
+            let settings = serde_json::json!({
+                "providerInstances":{"fixture":{"driver":kind,"enabled":true}}
+            });
+            let (provider, binary) = super::driver(&settings, "fixture").unwrap();
+            assert_eq!(provider.driver(), kind);
+            assert_eq!(binary, std::path::Path::new(executable));
+            assert!(super::driver(&serde_json::json!({}), kind).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]

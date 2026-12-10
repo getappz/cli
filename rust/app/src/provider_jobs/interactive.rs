@@ -234,6 +234,7 @@ pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) 
             &at,
             false,
             Some(&serde_json::from_str(item)?),
+            None,
         )?;
     }
     let result = control::commit(tx, &response.thread_id, &key, input)?;

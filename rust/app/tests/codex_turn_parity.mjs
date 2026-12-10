@@ -1,5 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -41,6 +42,19 @@ NodeFS.writeFileSync(
   launcher,
   `fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if std::env::current_exe().unwrap().file_stem().unwrap() == "op" {
+        assert!(args.iter().any(|arg| arg == "read"), "Unsupported op fixture arguments");
+        print!("fixture title secret");
+        return;
+    }
+    if std::env::var_os("T3_FIXTURE_MANAGED_CODEX").is_some()
+        && (args.iter().any(|arg| arg == "--output-last-message")
+            || args.windows(3).any(|args| args == ["mcp", "list", "--json"])) {
+        let status = std::process::Command::new(std::env::var_os("T3_CODEX_TURN_NODE").unwrap())
+            .arg(std::env::var_os("T3_CODEX_MANAGED_TITLE").unwrap())
+            .args(&args).status().unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
     if args.iter().any(|arg| arg == "--version") {
         let exe = std::env::current_exe().unwrap();
         println!("{}", match exe.file_stem().unwrap().to_str().unwrap() {
@@ -116,6 +130,36 @@ NodeFS.writeFileSync(
 }`,
 );
 NodeChildProcess.execFileSync("rustc", [launcher, "-o", provider]);
+NodeFS.copyFileSync(provider, NodePath.join(scratch, "op" + NodePath.extname(process.execPath)));
+// A managed title child must see only the private runtime, and its token helper must answer.
+const managedTitle = NodePath.join(scratch, "managed-title.cjs");
+NodeFS.writeFileSync(
+  managedTitle,
+  `const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const args = process.argv.slice(2);
+for (const name of ["ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "T3CODE_CODEX_LAUNCH_ARGS"]) {
+  assert.equal(process.env[name], undefined, name);
+}
+assert.equal(process.env.T3_FIXTURE_TITLE_SECRET, "fixture title secret");
+assert.match(
+  process.env.CODEX_HOME.replaceAll("\\\\", "/"),
+  /providers\\/codex\\/fixture_managed_codex\\/shadow$/,
+);
+assert.ok(args.includes('model_provider="openai_token_sharing"'));
+const provider = args.find((arg) => arg.startsWith("model_providers.openai_token_sharing="));
+const [, command, helper] = provider.match(/auth=\\{command=(.*?),args=(\\[.*?\\]),timeout_ms=/);
+const token = execFileSync(JSON.parse(command), JSON.parse(helper), { encoding: "utf8" });
+assert.equal(token.trim(), "fixture-access");
+const output = args.indexOf("--output-last-message");
+if (output === -1) console.log("[]");
+else {
+  assert.match(fs.readFileSync(0, "utf8"), /parity title/);
+  fs.writeFileSync(args[output + 1], JSON.stringify({ title: "Managed fixture title" }));
+}
+`,
+);
 const claude = NodePath.join(scratch, "claude" + NodePath.extname(process.execPath));
 NodeFS.copyFileSync(provider, claude);
 const pi = NodePath.join(scratch, "pi" + NodePath.extname(process.execPath));
@@ -150,6 +194,7 @@ const env = {
   T3CODE_TELEMETRY_ENABLED: "false",
   ...(forceStop ? { T3_CODEX_FORCE_STOP: "1" } : {}),
   T3_CODEX_TURN_NODE: process.execPath,
+  T3_CODEX_MANAGED_TITLE: managedTitle,
   T3_CODEX_TURN_PEER: peer,
   T3_CODEX_TURN_TRACE: trace,
   T3_CODEX_TURN_GATE: gate,
@@ -1206,18 +1251,92 @@ import(${JSON.stringify(NodeURL.pathToFileURL(peer).href)});`,
       enabled: false,
       config: { binaryPath: provider },
     };
+    // Managed Codex: a private runtime and account store, plus an external secret reference.
+    const release = NodePath.join(home, "tools", "codex", "0.166.0");
+    const exe = NodePath.extname(process.execPath);
+    for (const file of [`bin/codex${exe}`, `bin/codex-code-mode-host${exe}`, `codex-path/rg${exe}`]) {
+      NodeFS.mkdirSync(NodePath.dirname(NodePath.join(release, file)), { recursive: true });
+      NodeFS.copyFileSync(provider, NodePath.join(release, file));
+    }
+    const target = `${{ arm64: "aarch64", x64: "x86_64" }[process.arch]}-${
+      { win32: "pc-windows-msvc", darwin: "apple-darwin", linux: "unknown-linux-musl" }[
+        process.platform
+      ]
+    }`;
+    NodeFS.writeFileSync(
+      NodePath.join(release, ".install-complete.json"),
+      JSON.stringify({ version: "0.166.0", target, sha256: "a".repeat(64) }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(release, "codex-package.json"),
+      JSON.stringify({
+        version: "0.166.0",
+        target,
+        layoutVersion: 1,
+        entrypoint: `bin/codex${exe}`,
+      }),
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(release, "..", "active.json"),
+      JSON.stringify({ version: "0.166.0" }),
+    );
+    const account = NodeCrypto.createHash("sha256")
+      .update("13:codex-chatgptfixture_managed_codex")
+      .digest("hex");
+    NodeFS.writeFileSync(
+      NodePath.join(secrets, `provider-auth-${account}.bin`),
+      JSON.stringify({
+        activeClientId: "oaiapp_fixture",
+        sessions: [
+          {
+            clientId: "oaiapp_fixture",
+            subject: "fixture-user",
+            idToken: "fixture-sign-in",
+            email: null,
+            accessToken: "fixture-access",
+            refreshToken: "fixture-refresh",
+            expiresAt: 4102444800000,
+            earliestRefreshAt: null,
+            scopes: ["chatgpt.tokens.use.direct"],
+          },
+        ],
+      }),
+    );
+    settings.secretProviders = {
+      fixture_op: {
+        kind: "one_password",
+        label: "Fixture",
+        config: { account: "fixture.account" },
+      },
+    };
+    settings.providerInstances.fixture_managed_codex = {
+      driver: "codex",
+      enabled: true,
+      config: { setupMode: "managed" },
+      environment: [
+        { name: "T3_FIXTURE_MANAGED_CODEX", value: "1" },
+        { name: "OPENAI_BASE_URL", value: "https://example.invalid" },
+        {
+          name: "T3_FIXTURE_TITLE_SECRET",
+          value: "",
+          sensitive: true,
+          secret: { provider: "fixture_op", reference: "op://vault/item/field" },
+        },
+      ],
+    };
     if (build) {
-      settings.providerInstances.fixture_managed_codex = {
+      settings.providerInstances.fixture_signed_out_codex = {
         driver: "codex",
         enabled: true,
-        config: { setupMode: "managed", binaryPath: provider },
+        config: { setupMode: "managed" },
       };
     }
     for (const [instanceId, model, expected] of [
       ["claudeAgent", "haiku", "Claude fixture title"],
       ["antigravity", "antigravity-default", "Antigravity fixture title"],
       ["pi", "default", "Pi fixture title"],
-      ...(build ? [["fixture_managed_codex", "gpt-5.6-luna", "Title seed"]] : []),
+      ["fixture_managed_codex", "gpt-5.6-luna", "Managed fixture title"],
+      ...(build ? [["fixture_signed_out_codex", "gpt-5.6-luna", "Title seed"]] : []),
       ...(checkPiShim ? [["fixture_pi_shim", "default", "Pi fixture title"]] : []),
       ["opencode", "fixture/title", "OpenCode fixture title"],
       ["fixture_opencode2", "fixture/title", "OpenCode 2 fixture title"],
@@ -1272,10 +1391,11 @@ import(${JSON.stringify(NodeURL.pathToFileURL(peer).href)});`,
           : undefined;
       }, `${instanceId} title generation did not settle`);
       NodeAssert.default.equal(title.pending, null);
-      if (instanceId === "fixture_managed_codex") {
+      if (instanceId === "fixture_signed_out_codex") {
+        // An explicit managed selection never borrows another provider's credentials.
         const outcome = JSON.parse(title.outcome);
         NodeAssert.default.equal(outcome.status, "failed");
-        NodeAssert.default.equal(outcome.message, "Managed Codex title generation is unavailable");
+        NodeAssert.default.equal(outcome.message, "Sign in with ChatGPT to use managed Codex.");
       } else if (build) NodeAssert.default.equal(JSON.parse(title.outcome).status, "renamed");
       else NodeAssert.default.equal(title.outcome, null);
       NodeAssert.default.equal(

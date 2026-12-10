@@ -61,6 +61,38 @@ pub(in super::super) fn unfinished_stop_message(stop_reason: &str) -> Option<&'s
     }
 }
 
+/// An interactive permission on the current ACP session, with the headless policy preserved.
+pub(in super::super) fn approval_outcome(
+    turn: &Turn,
+    params: &Value,
+    allow: bool,
+    active: &dyn Fn() -> bool,
+) -> Result<Value, super::Failure> {
+    if allow || turn.delivery_scope.is_none() {
+        return Ok(permission_outcome(params, allow));
+    }
+    let mut choices = super::super::local_acp::permission_choices(&params["options"]);
+    // Antigravity labels certain persistent grants with additional security warnings.
+    if turn.provider == super::super::Provider::Antigravity {
+        choices.retain(|choice| choice.0 != "acceptAlways");
+    }
+    choices.push(("cancel", "Cancel", ""));
+    let title = params["toolCall"]["title"].as_str().unwrap_or("ACP requests permission");
+    let input = &params["toolCall"]["rawInput"];
+    let detail = input["command"]
+        .as_str()
+        .or_else(|| input["CommandLine"].as_str())
+        .or_else(|| input["path"].as_str());
+    let message = detail.map(|detail| format!("{title}\n{detail}"));
+    let choice = super::super::approve(turn, message.as_deref().unwrap_or(title), &choices, &|| active());
+    let selected = match choice {
+        Err(error) if error != super::super::CANCELED => return Err(super::Failure::Stopped(error)),
+        choice => choice.ok().flatten().filter(|id| !id.is_empty()),
+    };
+    Ok(selected.map_or_else(|| permission_outcome(&Value::Null, false),
+        |option| json!({"outcome":{"outcome":"selected","optionId":option}})))
+}
+
 /// What the turn has said so far.
 #[derive(Default)]
 pub(in super::super) struct State {

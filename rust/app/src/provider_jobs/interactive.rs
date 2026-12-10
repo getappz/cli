@@ -437,7 +437,8 @@ mod tests {
         std::thread::scope(|threads| {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let active = move || std::time::Instant::now() < deadline;
-            let waiter = threads.spawn(|| ask_question(Some(&scope), "que_1", &questions, &active));
+            let (scope, questions) = (&scope, &questions);
+            let waiter = threads.spawn(move || ask_question(Some(scope), "que_1", questions, &active));
             let request: String = loop {
                 if let Some(id) = db.query_row(
                     "SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests WHERE status='pending'",

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeEvents from "node:events";
 import * as NodePath from "node:path";
@@ -22,6 +23,7 @@ async function waitForFile(path) {
   }
 }
 let active;
+let threadId = process.env.T3_CODEX_FORCE_STOP ? NodeCrypto.randomUUID() : rootThreadId;
 let preview;
 async function previewStatus(config) {
   if (config === undefined) return undefined;
@@ -36,8 +38,7 @@ async function previewStatus(config) {
 for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   const reply = (result) => write({ id, result });
-  const notify = (method, params) =>
-    write({ method, params: { threadId: rootThreadId, ...params } });
+  const notify = (method, params) => write({ method, params: { threadId, ...params } });
   if (method === "initialize") {
     reply({
       userAgent: "codex-cli/0.159.0",
@@ -60,7 +61,11 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
         previousPreviewStatus,
       }) + "\n",
     );
-    reply(responses.threadStart);
+    if (method === "thread/resume") threadId = params.threadId;
+    reply({
+      ...responses.threadStart,
+      thread: { ...responses.threadStart.thread, id: threadId, sessionId: threadId },
+    });
   } else if (method === "thread/unsubscribe") {
     reply({ status: "unsubscribed" });
     notify("thread/closed", {});
@@ -79,11 +84,11 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       ...responses.turnStart.turn,
       id:
         "12345678-1234-4abc-8123-123456789ab" +
-        ["parity first", "parity resumed", "parity cancel"].indexOf(prompt),
+        ["parity first", "parity resumed", "parity cancel", "parity sibling"].indexOf(prompt),
     };
     reply({ ...responses.turnStart, turn: active });
     notify("turn/started", { turn: active });
-    if (prompt === "parity cancel") continue;
+    if (prompt === "parity cancel" || prompt === "parity sibling") continue;
     const item = {
       id: `reply-${active.id}`,
       type: "agentMessage",

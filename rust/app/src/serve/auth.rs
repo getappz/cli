@@ -408,31 +408,37 @@ impl Authority {
         self.sign(&json!({"kind":"peer-client","name":name,"origin":self.origin}))
     }
     pub(crate) fn peer_client_name(&self, id: &str) -> Result<String> {
+        let v = self.oauth_client(id, "peer-client")?;
+        Ok(v["name"].as_str().ok_or("Invalid client name")?.to_string())
+    }
+    pub(crate) fn oauth_client(&self, id: &str, kind: &str) -> Result<Value> {
         let (payload, sig) = id.split_once('.').ok_or("Invalid OAuth client")?;
-        if payload.len() > 8192 {
+        if id.len() > 10_240 {
             return Err("Invalid OAuth client".into());
         }
         let mut h = self.mac();
         h.update(payload.as_bytes());
         h.verify_slice(&B64.decode(sig)?)?;
         let v: Value = serde_json::from_slice(&B64.decode(payload)?)?;
-        if v["kind"] != "peer-client" || v["origin"] != self.origin {
+        if v["kind"] != kind || v["origin"] != self.origin {
             return Err("Unknown OAuth client".into());
         }
-        Ok(v["name"].as_str().ok_or("Invalid client name")?.to_string())
+        Ok(v)
     }
-    pub(crate) fn peer_token(
+    pub(crate) fn oauth_token(
         &self,
         tx: &rusqlite::Transaction<'_>,
         name: &str,
         level: &str,
         scopes: &[&str],
+        peer: bool,
     ) -> Result<Value> {
         let sid = Uuid::new_v4().to_string();
         let now = millis();
         let ttl = 30 * 86_400_000;
         let exp = now + ttl;
-        let mut claims = json!({"v":1,"kind":"session","sid":sid,"sub":"mcp-client","scopes":scopes,"method":"bearer-access-token","iat":now,"exp":exp,"plk":1});
+        let mut claims = json!({"v":1,"kind":"session","sid":sid,"sub":"mcp-client","scopes":scopes,"method":"bearer-access-token","iat":now,"exp":exp});
+        claims[if peer { "plk" } else { "mcp" }] = json!(1);
         if level != "read-only" {
             claims["rtc"] = json!(level)
         }
@@ -441,9 +447,9 @@ impl Authority {
             json!({"access_token":self.sign(&claims),"token_type":"Bearer","expires_in":ttl/1000,"scope":scopes.join(" ")}),
         )
     }
-    pub(crate) fn revoke_peer(&self, token: &str) -> Result<()> {
+    pub(crate) fn revoke_oauth_client(&self, token: &str) -> Result<()> {
         if let Ok(v) = self.verify_claims(token, "session", true) {
-            if v["plk"] == 1 && v["sub"] == "mcp-client" {
+            if (v["plk"] == 1 || v["mcp"] == 1) && v["sub"] == "mcp-client" {
                 db(&self.path)?.execute("UPDATE auth_sessions SET revoked_at=? WHERE session_id=? AND subject='mcp-client' AND revoked_at IS NULL",params![iso(millis())?,v["sid"].as_str()])?;
             }
         }
@@ -495,7 +501,7 @@ impl Authority {
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(result)
     }
-    pub(super) fn sign(&self, claims: &Value) -> String {
+    pub(crate) fn sign(&self, claims: &Value) -> String {
         let payload = B64.encode(claims.to_string());
         let mut mac = self.mac();
         mac.update(payload.as_bytes());
@@ -526,6 +532,7 @@ impl Authority {
             || (!mcp && v.get("rtc").is_some())
             || ["jkt", "rnw"].iter().any(|k| v.get(k).is_some())
             || v.get("plk").is_some_and(|p| !mcp || p.as_u64() != Some(1))
+            || v.get("mcp").is_some_and(|p| !mcp || p.as_u64() != Some(1))
         {
             return Err("Invalid or unsupported credential".into());
         }
@@ -554,7 +561,7 @@ impl Authority {
         }
         if v["sub"] != "mcp-client"
             || v["method"] != "bearer-access-token"
-            || (!peer && agent.is_none() && !matches!(ceiling, "full-access" | "read-only"))
+            || (!peer && v["mcp"] != 1 && agent.is_none() && !matches!(ceiling, "full-access" | "read-only"))
             || v["scopes"] != json!(expected)
             || peer && !crate::environment_cli::enabled(self.dir())
         {
@@ -1067,7 +1074,7 @@ mod tests {
         let mut conn = db(&a.path).unwrap();
         let tx = conn.transaction().unwrap();
         let scopes = ["orchestration:read"];
-        let grant = a.peer_token(&tx, "peer", "read-only", &scopes).unwrap();
+        let grant = a.oauth_token(&tx, "peer", "read-only", &scopes, true).unwrap();
         tx.commit().unwrap();
         let token = grant["access_token"].as_str().unwrap().to_owned();
         let sid = a.mcp_principal(&token).unwrap().session_id;
@@ -1103,7 +1110,7 @@ mod tests {
     #[test]
     fn unlinking_ends_a_link_past_its_signed_expiry() {
         let (_dir, a, token, _) = linked();
-        a.revoke_peer(&aged(&a, &token)).unwrap();
+        a.revoke_oauth_client(&aged(&a, &token)).unwrap();
         assert!(a.mcp_principal(&token).is_err());
     }
 }

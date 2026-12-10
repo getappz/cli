@@ -20,6 +20,8 @@ struct Idle {
     key: Key,
     server: AppServer,
     session: String,
+    thread_id: String,
+    ordinal: i64,
     unsubscribe: u64,
     since: Instant,
     // Declared after `server` so the process stops before managed Codex can be pruned.
@@ -73,13 +75,27 @@ impl Pool {
         drop(expired);
     }
 
+    pub(crate) fn release_thread(&self, thread_id: &str, through: i64) {
+        let released = {
+            let mut idle = self.idle.lock().unwrap();
+            let mut released = Vec::new();
+            while let Some(index) = idle.iter().position(|entry| {
+                entry.thread_id == thread_id && entry.ordinal <= through
+            }) {
+                released.extend(idle.remove(index));
+            }
+            released
+        };
+        drop(released);
+    }
+
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
         let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
         idle.remove(index)
     }
 
-    fn put(&self, key: Key, mut server: AppServer, session: String) {
+    fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64) {
         let Ok(runtime_lease) = crate::codex_install::managed::executable_lease(&key.executable) else {
             return;
         };
@@ -92,7 +108,8 @@ impl Pool {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
             idle.push_back(Idle {
-                key, server, session, unsubscribe, since: Instant::now(), _runtime_lease: runtime_lease,
+                key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe,
+                since: Instant::now(), _runtime_lease: runtime_lease,
             });
             evicted
         };
@@ -102,10 +119,12 @@ impl Pool {
 
 pub(super) fn run(
     pool: &Pool,
-    instance: &str,
+    (instance, thread_id, ordinal): (&str, &str, i64),
     turn: &Turn,
     mut active: impl FnMut() -> bool,
+    force_stopped: impl Fn() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
+    steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -148,9 +167,9 @@ pub(super) fn run(
             (server, session)
         }
     };
-    let result = run_on(&mut server, turn, session, sandbox, startup, active, emit);
-    if let Ok(completed) = &result {
-        pool.put(key, server, completed.session_id.clone());
+    let result = run_on(&mut server, turn, session, sandbox, startup, active, &force_stopped, emit, steering);
+    if let Ok(completed) = &result && !force_stopped() {
+        pool.put(key, server, completed.session_id.clone(), thread_id, ordinal);
     }
     result
 }
@@ -209,7 +228,9 @@ fn run_on(
     sandbox: &str,
     startup: Instant,
     mut active: impl FnMut() -> bool,
+    force_stopped: impl Fn() -> bool,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
+    mut steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -245,9 +266,14 @@ fn run_on(
     let mut read_id = None;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
+    let mut pending_steer: Option<(u64, String)> = None;
+    let mut next_steer_poll = Instant::now();
     loop {
         let now = Instant::now();
         if !active() {
+            if force_stopped() {
+                return Err("Provider turn canceled".into());
+            }
             let deadline = *cancel_deadline.get_or_insert(now + Duration::from_secs(2));
             if now >= deadline {
                 return Err("Provider turn canceled".into());
@@ -259,6 +285,19 @@ fn run_on(
             }
         } else if now >= end || (turn_id.is_none() && now >= startup) {
             return Err("Provider turn timed out".into());
+        }
+        if cancel_deadline.is_none() && pending_steer.is_none() && now >= next_steer_poll
+            && let (Some(native_turn), Some(control)) = (&turn_id, &mut steering)
+        {
+            next_steer_poll = now + Duration::from_millis(200);
+            if let Some((queued_run, text)) = control(super::SteerEvent::Poll)? {
+                let id = server.next_id();
+                server.send(json!({"id":id,"method":"turn/steer","params":{
+                    "threadId":session,"expectedTurnId":native_turn,
+                    "input":[{"type":"text","text":text,"text_elements":[]}]
+                }}))?;
+                pending_steer = Some((id, queued_run));
+            }
         }
         if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
             let id = server.next_id();
@@ -273,6 +312,16 @@ fn run_on(
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return Err(error),
         };
+        if frame["method"].is_null()
+            && pending_steer.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
+            && let Some((_, queued_run)) = pending_steer.take()
+            && let Some(control) = &mut steering
+        {
+            let accepted = AppServer::result(frame).ok()
+                .and_then(|result| result["turnId"].as_str().map(str::to_owned)) == turn_id;
+            control(super::SteerEvent::Acknowledged { queued_run: &queued_run, accepted })?;
+            continue;
+        }
         if read_id.is_some() && read_id == frame["id"].as_u64() && frame["method"].is_null() {
             read_id = None;
             next_read = now + quiet_interval;

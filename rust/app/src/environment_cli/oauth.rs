@@ -17,9 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+mod browser;
+
 struct Decision {
     client: String,
     origin: String,
+    redirect: String,
+    peer: bool,
     name: String,
     level: String,
     challenge: String,
@@ -39,8 +43,27 @@ fn invalid() -> Response {
 }
 pub(crate) async fn handle(a: Arc<Authority>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
+    if request.method() == axum::http::Method::GET {
+        return browser::authorize(&a, request.uri().query().unwrap_or_default());
+    }
+    let browser_token = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| {
+            cookies
+                .split(';')
+                .filter_map(|cookie| cookie.trim().split_once('='))
+                .find(|(name, _)| *name == a.cookie)
+        })
+        .map(|(_, value)| value.to_owned());
     let form = matches!(path.as_str(), "/oauth/mcp/token" | "/oauth/mcp/revoke");
-    if !form && !matches!(path.as_str(), "/oauth/mcp/register" | "/oauth/mcp/decision") {
+    if !form
+        && !matches!(
+            path.as_str(),
+            "/oauth/mcp/register" | "/oauth/mcp/approval" | "/oauth/mcp/decision"
+        )
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     let media = request
@@ -75,22 +98,46 @@ pub(crate) async fn handle(a: Arc<Authority>, request: Request) -> Response {
         };
         v
     };
-    let result =
-        tokio::task::spawn_blocking(move || process(&a, &path, &input).map_err(|_| ())).await;
+    let result = tokio::task::spawn_blocking(move || {
+        process(&a, &path, &input, browser_token.as_deref()).map_err(|_| ())
+    })
+    .await;
     match result {
         Ok(Ok((status, Some(v)))) => {
             (status, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
         }
-        Ok(Ok((status, None))) => status.into_response(),
+        Ok(Ok((status, None))) => (status, [(header::CACHE_CONTROL, "no-store")]).into_response(),
         _ => invalid(),
     }
 }
-fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCode, Option<Value>)> {
+type Outcome = (StatusCode, Option<Value>);
+
+fn process(
+    a: &Authority,
+    path: &str,
+    input: &Value,
+    browser_token: Option<&str>,
+) -> super::Result<Outcome> {
     if path == "/oauth/mcp/revoke" {
-        a.revoke_peer(field(input, "token")?)?;
+        if let Some(token) = input["token"].as_str() {
+            a.revoke_oauth_client(token)?;
+        }
         return Ok((StatusCode::OK, None));
     }
-    if !enabled(a.dir()) {
+    if path == "/oauth/mcp/register" && input["software_id"] != "t3code-peer-link" {
+        return browser::register(a, input);
+    }
+    let auth = &input["authorization"];
+    let browser_client = |input: &Value| {
+        input["client_id"]
+            .as_str()
+            .is_some_and(|id| a.oauth_client(id, "browser-client").is_ok())
+    };
+    if path == "/oauth/mcp/approval" || path == "/oauth/mcp/decision" && browser_client(auth) {
+        return browser::approval(a, path, input, browser_token);
+    }
+    let browser_exchange = path == "/oauth/mcp/token" && browser_client(input);
+    if !browser_exchange && !enabled(a.dir()) {
         if path == "/oauth/mcp/register" {
             let refusal = json!({"error":"invalid_client_metadata","error_description":OFF_THERE});
             return Ok((StatusCode::BAD_REQUEST, Some(refusal)));
@@ -158,8 +205,12 @@ fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCod
             let code = random(32)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let revocations = revocations(&tx)?;
-            let changed=tx.execute("UPDATE auth_pairing_links SET consumed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE credential=?1 AND method='one-time-token' AND revoked_at IS NULL AND consumed_at IS NULL AND julianday(expires_at)>julianday('now') AND (subject='one-time-token' OR subject=?2) AND proof_key_thumbprint IS NULL AND requires_connect_approval=0 AND NOT EXISTS(SELECT 1 FROM json_each(?3) needed WHERE needed.value NOT IN (SELECT value FROM json_each(auth_pairing_links.scopes)))",params![pairing,format!("mcp-approval:peer-link:{level}"),serde_json::to_string(&grants)?])?;
-            if changed != 1 {
+            if !consume_pairing(
+                &tx,
+                &pairing,
+                &format!("mcp-approval:peer-link:{level}"),
+                &grants,
+            )? {
                 return Err("Peer code refused.".into());
             }
             tx.commit()?;
@@ -168,6 +219,8 @@ fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCod
                 Decision {
                     client: client.into(),
                     origin: a.origin.clone(),
+                    redirect: REDIRECT.into(),
+                    peer: true,
                     name,
                     level: level.into(),
                     challenge: challenge.into(),
@@ -187,35 +240,52 @@ fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCod
         }
         "/oauth/mcp/token" => {
             let verifier = field(input, "code_verifier")?;
-            if input["grant_type"] != "authorization_code"
-                || input["redirect_uri"] != REDIRECT
-                || input["resource"] != format!("{}/mcp", a.origin)
-                || !(43..=128).contains(&verifier.len())
-                || !verifier
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-            {
-                return Err("Invalid grant.".into());
+            if input["grant_type"] != "authorization_code" {
+                return Ok(browser::error(
+                    "unsupported_grant_type",
+                    "Only authorization_code is supported.",
+                ));
+            }
+            let client = field(input, "client_id")?;
+            let redirect = field(input, "redirect_uri")?;
+            if !browser_exchange && a.peer_client_name(client).is_err() {
+                return Ok(browser::error("invalid_client", "The client is unknown."));
             }
             let d = CODES
                 .lock()
                 .map_err(|_| "Peer sign-in unavailable.")?
-                .remove(field(input, "code")?)
-                .ok_or("Invalid grant.")?;
+                .remove(field(input, "code")?);
+            let grant_error = || {
+                browser::error(
+                    "invalid_grant",
+                    "The authorization code is invalid or expired.",
+                )
+            };
+            let Some(d) = d else {
+                return Ok(grant_error());
+            };
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if d.expires <= Instant::now()
-                || d.client != field(input, "client_id")?
+                || d.client != client
                 || d.origin != a.origin
+                || d.redirect != redirect
+                || (d.peer && input["resource"] != format!("{}/mcp", a.origin))
+                || (!d.peer && !browser::same_resource(a, input))
+                || !(43..=128).contains(&verifier.len())
+                || !verifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
                 || d.challenge != B64.encode(Sha256::digest(verifier.as_bytes()))
                 || revocations(&tx)? != d.revocations
             {
-                return Err("Invalid grant.".into());
+                return Ok(grant_error());
             }
-            let token = a.peer_token(
+            let token = a.oauth_token(
                 &tx,
                 &d.name,
                 &d.level,
                 &access(&d.level).ok_or("Invalid access.")?,
+                d.peer,
             )?;
             tx.commit()?;
             Ok((StatusCode::OK, Some(token)))
@@ -223,6 +293,23 @@ fn process(a: &Authority, path: &str, input: &Value) -> super::Result<(StatusCod
         _ => Err("Unsupported OAuth request.".into()),
     }
 }
+fn consume_pairing(
+    tx: &rusqlite::Transaction<'_>,
+    credential: &str,
+    subject: &str,
+    grants: &[&str],
+) -> super::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE auth_pairing_links SET consumed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE credential=?1 AND method='one-time-token' AND revoked_at IS NULL AND consumed_at IS NULL
+           AND julianday(expires_at)>julianday('now') AND (subject='one-time-token' OR subject=?2)
+           AND proof_key_thumbprint IS NULL AND requires_connect_approval=0
+           AND NOT EXISTS(SELECT 1 FROM json_each(?3) needed
+             WHERE needed.value NOT IN (SELECT value FROM json_each(auth_pairing_links.scopes)))",
+        params![credential, subject, serde_json::to_string(grants)?],
+    )? == 1)
+}
+
 fn revocations(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row(
         "SELECT count(*) FROM auth_sessions WHERE revoked_at IS NOT NULL",

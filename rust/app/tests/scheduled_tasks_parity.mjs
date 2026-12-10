@@ -26,6 +26,7 @@ const modes = args.filter((arg) =>
     "--terminal",
     "--ghostty",
     "--plan",
+    "--managed-plan",
     "--linked-schedules",
   ].includes(arg),
 );
@@ -34,7 +35,8 @@ const ghostty = modes.includes("--ghostty");
 const terminal = ghostty || modes.includes("--terminal");
 const desktop = modes.includes("--desktop");
 const mcpIsolation = modes.includes("--mcp-isolation");
-const plan = modes.includes("--plan");
+const managedPlan = modes.includes("--managed-plan");
+const plan = managedPlan || modes.includes("--plan");
 const linkedSchedules = modes.includes("--linked-schedules");
 if (args[0] === "--compare") {
   NodeAssert.ok(args[1], "Pass the Rust t3 executable");
@@ -45,23 +47,26 @@ if (args[0] === "--compare") {
         encoding: "utf8",
         timeout: 360_000,
         windowsHide: true,
+        stdio: ["ignore", "pipe", "inherit"],
       }),
     );
   const expected = capture();
   NodeAssert.deepEqual(capture("--native", args[1]), expected);
-  const suite = ghostty
-    ? "Ghostty cold replay"
-    : terminal
-      ? "terminal lifecycle"
-      : desktop
-        ? "desktop"
-        : mcpIsolation
-          ? "MCP schedule isolation"
-          : plan
-            ? "scheduled plan execution"
-            : linkedSchedules
-              ? "linked scheduling"
-              : "scheduled-task lifecycle";
+  const suite = managedPlan
+    ? "managed scheduled plan execution"
+    : ghostty
+      ? "Ghostty cold replay"
+      : terminal
+        ? "terminal lifecycle"
+        : desktop
+          ? "desktop"
+          : mcpIsolation
+            ? "MCP schedule isolation"
+            : plan
+              ? "scheduled plan execution"
+              : linkedSchedules
+                ? "linked scheduling"
+                : "scheduled-task lifecycle";
   console.log(`Node and Rust match ${expected.length} ${suite} checks.`);
   process.exit(0);
 }
@@ -69,6 +74,7 @@ const native = args[0] === "--native" ? NodePath.resolve(args[1]) : null;
 const repo = NodeURL.fileURLToPath(new URL("../../..", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-schedules-parity-"));
 const workspace = NodePath.join(base, "workspace");
+const policyPath = NodePath.join(base, "policy.json");
 const fallback = NodePath.join(base, "fallback.log");
 const env = {
   ...process.env,
@@ -80,6 +86,7 @@ const env = {
   RUST_ANYTHING_FALLBACK_LOG: fallback,
 };
 for (const key of Object.keys(env)) if (key.startsWith("T3CODE_RUST_")) delete env[key];
+if (managedPlan) env.T3CODE_DEV_MANAGED_POLICY_PATH = policyPath;
 if (terminal) {
   env.T3CODE_TERMINAL_SHELL = process.execPath;
 }
@@ -116,7 +123,7 @@ async function stop() {
   }
 }
 
-async function start(profile = { base, workspace, env, native }, peer) {
+async function start(profile = { base, workspace, env, native }, peer, authenticate = true) {
   const { base, workspace, env, native } = profile;
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
@@ -169,6 +176,7 @@ async function start(profile = { base, workspace, env, native }, peer) {
     );
     await NodeTimersPromises.setTimeout(100);
   }
+  if (!authenticate) return;
   let credential = env.T3CODE_DEV_AUTH_TOKEN;
   if (native) {
     const paired = NodeChildProcess.execFileSync(
@@ -523,8 +531,24 @@ async function scheduledTaskCases() {
 
 try {
   await NodeFSP.mkdir(workspace);
+  const planBinary = process.env.T3_PARITY_PLAN_PROVIDER;
+  const policy = {
+    schemaVersion: 1,
+    organization: "Scheduling fixture",
+    limits: {
+      maxRuntimeMode: "auto-accept-edits",
+      providers: {
+        allowedDrivers: ["codex"],
+        instances: { codex: { locked: true, binaryPath: planBinary } },
+      },
+    },
+  };
+  const writePolicy = async (value) => {
+    const pending = policyPath + ".pending";
+    await NodeFSP.writeFile(pending, JSON.stringify(value));
+    await NodeFSP.rename(pending, policyPath);
+  };
   if (mcpIsolation || terminal || plan || linkedSchedules) {
-    const planBinary = process.env.T3_PARITY_PLAN_PROVIDER;
     if (plan)
       NodeAssert.ok(
         planBinary && NodePath.isAbsolute(planBinary),
@@ -540,9 +564,18 @@ try {
           codex: {
             driver: "codex",
             config: {
-              binaryPath: plan ? planBinary : NodePath.join(base, "missing-codex"),
+              binaryPath: plan && !managedPlan ? planBinary : NodePath.join(base, "missing-codex"),
+              ...(managedPlan ? { launchArgs: "--invalid-user-launch-arguments" } : {}),
             },
           },
+          ...(managedPlan
+            ? {
+                "other-provider": {
+                  driver: "claudeAgent",
+                  config: { binaryPath: NodePath.join(base, "missing-claude") },
+                },
+              }
+            : {}),
           ...(terminal
             ? {
                 "fixture-provider": {
@@ -563,7 +596,11 @@ try {
       }),
     );
   }
+  // Node loads policy at startup. Rust's local pairing bootstraps the fixture before
+  // a policy is installed, then the running provider boundary reads the disposable file.
+  if (managedPlan && !native) await writePolicy(policy);
   await start();
+  if (managedPlan && native) await writePolicy(policy);
   if (terminal) {
     output.push(...(await terminalLifecycleCases({ base, rpc, success, workspace, ghostty })));
   } else if (desktop) {
@@ -581,7 +618,15 @@ try {
       })),
     );
   } else if (plan) {
-    output.push(...(await scheduledPlanCases({ base, success, workspace })));
+    const managed = managedPlan ? { policy } : undefined;
+    if (managed && native) {
+      managed.writePolicy = writePolicy;
+      managed.restart = async () => {
+        await stop();
+        await start(undefined, undefined, false);
+      };
+    }
+    output.push(...(await scheduledPlanCases({ base, rpc, success, workspace, managed })));
   } else if (linkedSchedules) {
     output.push(
       ...(await linkedScheduleCases({ base, env, native, origin, repo, start, success })),

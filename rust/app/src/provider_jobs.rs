@@ -26,12 +26,15 @@ mod edit;
 mod fork;
 mod handoff;
 mod lean_ctx;
+mod managed;
 mod merge_back;
 mod projection;
 mod provider_turn;
 pub(crate) mod settlement;
 mod visit;
 mod worker;
+use managed::ExecutionPolicy;
+
 pub(crate) fn catalog(dir: &Path, checked_at: &str) -> Vec<Value> {
     catalog::load(dir, checked_at)
 }
@@ -99,7 +102,10 @@ fn disabled(item: &Value, provider: Provider) -> bool {
 }
 /// `driver`, or with `listed_if_disabled` the executable of a disabled instance too.
 fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result<(Provider, PathBuf)> {
-    let item = &settings["providerInstances"][instance];
+    resolve_instance(&settings["providerInstances"][instance], instance, listed_if_disabled)
+}
+
+fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> Result<(Provider, PathBuf)> {
     let kind = item["driver"].as_str().unwrap_or(instance);
     let (provider, default) = match kind {
         "codex" => (Provider::Codex, "codex"),
@@ -756,9 +762,6 @@ fn prepare_submission(
     if !scopes.iter().any(|s| s == "orchestration:operate") {
         return Err("Missing orchestration:operate permission".into());
     }
-    if crate::policy_cli::installed_policy()?.is_some() {
-        return Err("Managed provider execution is unavailable".into());
-    }
     let launch = match tool {
         "t3_thread_launch" => true,
         "t3_thread_send" => false,
@@ -819,7 +822,8 @@ fn prepare_submission(
     {
         return Err("This provider supports queue and idle auto send".into());
     }
-    let settings = settings(dir)?;
+    let policy = ExecutionPolicy::read(dir)?;
+    let settings = &policy.settings;
 
     let target = if launch { "projectId" } else { "threadId" };
     let target = args[target]
@@ -865,7 +869,7 @@ fn prepare_submission(
             .as_str()
             .ok_or("Missing provider instance")?
             .to_owned();
-        let (mut provider, _) = driver(&settings, &instance)?;
+        let (mut provider, _, _) = policy.driver(&instance)?;
         if args["modelSelection"].is_null() && !args["routingTier"].is_null() {
             let tier: Tier = serde_json::from_value(args["routingTier"].clone())
                 .map_err(|_| "Invalid routing tier")?;
@@ -878,11 +882,12 @@ fn prepare_submission(
         if !valid_launch_model(&sel) || model_options(&sel).is_err() {
             return Err("Invalid or unsupported model selection".into());
         }
-        let mode = args["runtimeMode"]
-            .as_str()
-            .or(overrides["defaultRuntimeMode"].as_str())
-            .or(settings["defaultRuntimeMode"].as_str())
-            .unwrap_or("full-access");
+        let mode = match args["runtimeMode"].as_str() {
+            Some(mode) => mode,
+            None => policy.default_mode(overrides["defaultRuntimeMode"].as_str()
+                .or(settings["defaultRuntimeMode"].as_str()).unwrap_or("full-access"))?,
+        };
+        policy.check_mode(mode)?;
         if rank(mode)? > rank(ceiling)? {
             return Err("Requested runtime mode exceeds the credential ceiling".into());
         }
@@ -893,7 +898,7 @@ fn prepare_submission(
         }
         if args["modelSelection"].is_null() && prompt.is_some()
             && let Some((fallback, fallback_provider)) =
-                quota_fallback(dir, &settings, overrides, &sel, provider, refresh_limits)?
+                quota_fallback(dir, &policy, overrides, &sel, provider, refresh_limits)?
         {
             sel = fallback;
             provider = fallback_provider;
@@ -904,6 +909,7 @@ fn prepare_submission(
         (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
     } else {
         let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        policy.check_mode(&mode)?;
         if rank(&mode)? > rank(ceiling)? {
             return Err("Thread mode exceeds the credential ceiling".into());
         }
@@ -921,7 +927,7 @@ fn prepare_submission(
             .as_str()
             .ok_or("Invalid saved model selection")?
             .to_owned();
-        let (provider, _) = driver(&settings, &instance)?;
+        let (provider, _, _) = policy.driver(&instance)?;
         resolve_auto_selection(&mut selection, provider, &instance, prompt, args["design"] == true);
         (
             target.to_owned(),
@@ -971,12 +977,13 @@ fn valid_launch_model(selection: &Value) -> bool {
 }
 
 fn quota_fallback(
-    dir: &Path, settings: &Value, overrides: &Value, preferred: &Value,
+    dir: &Path, policy: &ExecutionPolicy, overrides: &Value, preferred: &Value,
     provider: Provider, refresh_limits: bool,
 ) -> Result<Option<(Value, Provider)>> {
     if provider != Provider::Codex {
         return Ok(None);
     }
+    let settings = &policy.settings;
     let exhausted = |instance: &str| {
         if refresh_limits {
             usage::refresh_codex_limits(dir, Some(instance), || true);
@@ -999,14 +1006,14 @@ fn quota_fallback(
     if overrides["providerInstances"][fallback_id]["enabled"] == false {
         return Err(format!("{error}. Configured fallback {fallback_id} is disabled for this project.").into());
     }
-    let fallback_provider = driver(settings, fallback_id)
+    let fallback_provider = policy.driver(fallback_id)
         .ok()
-        .filter(|(_, executable)| {
+        .filter(|(_, executable, _)| {
             valid_launch_model(fallback)
                 && model_options(fallback).is_ok()
                 && provider_run::binary(executable).is_ok()
         })
-        .map(|(provider, _)| provider)
+        .map(|(provider, _, _)| provider)
         .ok_or_else(|| format!("{error}. Configured fallback {fallback_id} is unavailable."))?;
     if fallback_provider == Provider::Codex
         && let Some(blocked) = if fallback_id == instance { Some(window) } else { exhausted(fallback_id) }

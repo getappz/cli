@@ -383,12 +383,11 @@ fn execute(
         [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
-    if crate::policy_cli::installed_policy()?.is_some() {
-        return Err("Managed provider execution is unavailable".into());
-    }
-    let cfg = settings(dir)?;
+    let policy = ExecutionPolicy::read(dir)?;
+    policy.check_mode(&mode)?;
+    let cfg = &policy.settings;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
-    let (provider, executable) = driver(&cfg, instance)?;
+    let (provider, executable, provider_config) = policy.driver(instance)?;
     if plan && !matches!(provider, Provider::Codex | Provider::Claude) {
         return Err("The selected provider does not support plan mode in the native server".into());
     }
@@ -490,11 +489,13 @@ fn execute(
         preview_thread_id: (cfg!(unix) && !compact).then(|| tid.to_owned()),
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
-        preview: preview.filter(|_| !compact).map(|service| service.authorize()),
+        preview: preview
+            .filter(|_| !compact && policy.allows_preview())
+            .map(|service| service.authorize()),
         antigravity: (provider == Provider::Antigravity).then(|| provider_run::AntigravityLaunch {
             dir: dir.to_owned(),
             instance: instance.to_owned(),
-            config: cfg["providerInstances"][instance]["config"].clone(),
+            config: provider_config,
             options: selection["options"]
                 .as_array()
                 .into_iter()

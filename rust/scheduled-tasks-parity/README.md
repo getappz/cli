@@ -21,6 +21,7 @@ cargo build --locked --manifest-path rust/app/tests/fixtures/Cargo.toml --bin sc
 $fixtureTarget = (cargo metadata --locked --no-deps --format-version 1 --manifest-path rust/app/tests/fixtures/Cargo.toml | ConvertFrom-Json).target_directory
 $env:T3_PARITY_PLAN_PROVIDER = Join-Path $fixtureTarget "debug/scheduled_plan.exe"
 node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --plan
+node rust/app/tests/scheduled_tasks_parity.mjs --compare $native --managed-plan
 rust-anything app replay rust/scheduled-tasks-parity --build "node $((Resolve-Path rust/app/tests/scheduled_tasks_parity.mjs).Path) --native $native" --json
 ```
 
@@ -68,7 +69,13 @@ so the comparison stops at workspace preparation and dispatch.
 The plan comparison runs a local fake Codex app server. It checks the stored
 schedule, launched thread, provider attempt and app-server request. A bound
 schedule deliberately stores broader modes to verify that the run follows its
-thread's current modes. The linked scheduling comparison exercises a disposable
+thread's current modes. The managed comparison pins the fake binary in a
+disposable policy and checks the runtime ceiling. Its Rust run also exercises
+provider and configuration denials, policy changes between queueing and
+dispatch, invalid policy, and automatic scheduling after a managed restart.
+Use a Rust debug build for the development policy-file override.
+
+The linked scheduling comparison exercises a disposable
 Node peer, including reads, limited-link write denial and full-access routing.
 Set `T3_PARITY_LINKED_PEER` to an absolute Rust executable path to use a Rust
 peer instead.

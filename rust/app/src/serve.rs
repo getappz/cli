@@ -989,7 +989,9 @@ async fn run(config: Config) -> Result<()> {
     let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"T3 Code".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
-    let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
+    let managed_policy = crate::policy_cli::installed_policy()?;
+    let local_execution = !remote;
+    let local_pairing = local_execution && managed_policy.is_none();
     if local_pairing {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
@@ -1008,7 +1010,7 @@ async fn run(config: Config) -> Result<()> {
     } else {
         None
     };
-    let provider_workers = if local_pairing {
+    let provider_workers = if local_execution {
         Some(crate::provider_jobs::prepare(&dir, preview.clone())?)
     } else {
         None
@@ -1110,7 +1112,7 @@ async fn run(config: Config) -> Result<()> {
         result = server => result.map_err(|error| error.into()).and_then(|result| result.map_err(|error| error.into())),
         _ = &mut stop_requested => Ok(()),
         () = crate::project_coordination::schedule::run(&dir), if local_pairing => Ok(()),
-        () = scheduled_tasks::run(&dir), if local_pairing => Ok(()),
+        () = scheduled_tasks::run(&dir), if local_execution => Ok(()),
         () = limit_sources::poll(&dir, authority.as_ref()) => Ok(()),
         () = gc::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),

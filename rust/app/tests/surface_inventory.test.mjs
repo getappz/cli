@@ -103,9 +103,12 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_attachment_discard"));
   NodeAssert.equal(candidate("service update").status, "implemented");
   NodeAssert.equal(candidate("__ssh-helper wait-ready").review, "__ssh-helper");
-  NodeAssert.equal(candidate("connect publish").status, "absent");
+  NodeAssert.equal(candidate("connect publish").status, "implemented");
   NodeAssert.equal(candidate("tool_search").status, "unverified");
-  NodeAssert.equal(candidate("device.action").status, "unverified");
+  NodeAssert.equal(candidate("device.action").status, "absent");
+  NodeAssert.equal(reviewed("t3_background_wait"), undefined);
+  NodeAssert.equal(candidate("t3_background_wait").status, "unverified");
+  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 21);
   NodeAssert.ok(withoutMappedCases.rpc.includes("terminal.open"));
   NodeAssert.ok(withoutRustRpcLiteral.includes("terminal.open"));
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.getThreadFamily"));

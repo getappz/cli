@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 pub(crate) struct Launch {
@@ -11,6 +12,7 @@ pub(crate) struct Launch {
     pub environment: Vec<(String, String)>,
     pub config: Value,
     pub args: Vec<String>,
+    pi_entry: Option<PathBuf>,
 }
 
 impl Launch {
@@ -89,10 +91,19 @@ impl Launch {
             environment,
             config,
             args: Vec::new(),
+            pi_entry: None,
         })
     }
 
     pub(crate) fn path_candidate(&self, name: &Path) -> Result<PathBuf, String> {
+        self.path_candidate_with_fallback(name, None)
+    }
+
+    fn path_candidate_with_fallback(
+        &self,
+        name: &Path,
+        fallback: Option<&Path>,
+    ) -> Result<PathBuf, String> {
         let Some((_, path)) = self.environment.iter().rev().find(|(key, _)| key == "PATH") else {
             return Ok(name.to_owned());
         };
@@ -105,7 +116,9 @@ impl Launch {
         }
         env::split_paths(path)
             .filter(|path| path.is_absolute())
-            .map(|path| path.join(&name))
+            .flat_map(|path| {
+                std::iter::once(path.join(&name)).chain(fallback.map(|name| path.join(name)))
+            })
             .find(|path| path.is_file())
             .ok_or_else(|| "Title provider executable was not found on the instance PATH".into())
     }
@@ -113,6 +126,58 @@ impl Launch {
     pub(crate) fn binary(&self, name: &Path) -> Result<PathBuf, String> {
         super::binary(&self.path_candidate(name)?)
             .map_err(|_| "Title provider executable is unavailable".into())
+    }
+
+    pub(crate) fn configure_pi(&mut self, name: &Path) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let default = name.as_os_str().eq_ignore_ascii_case("pi");
+            let shim_name = Path::new("pi.cmd");
+            let candidate =
+                self.path_candidate_with_fallback(name, default.then_some(shim_name))?;
+            let explicit_shim = candidate
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("pi.cmd"));
+            if !explicit_shim && let Ok(binary) = super::binary(&candidate) {
+                self.executable = binary;
+                return Ok(());
+            }
+            let shim = if candidate.is_absolute() && explicit_shim && candidate.is_file() {
+                Some(candidate)
+            } else if !candidate.is_absolute()
+                && (default || candidate.as_os_str().eq_ignore_ascii_case("pi.cmd"))
+            {
+                env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join(shim_name))
+                    .find(|file| file.is_file())
+            } else {
+                None
+            }
+            .ok_or("Pi title executable is unavailable")?;
+            // Resolve the npm entry point directly so no batch file is interpreted.
+            let modules = shim.with_file_name("node_modules");
+            let entry = ["@earendil-works", "@mariozechner"]
+                .into_iter()
+                .map(|scope| modules.join(scope).join("pi-coding-agent/dist/cli.js"))
+                .find(|entry| entry.is_file())
+                .ok_or("Could not find the Pi npm launcher")?;
+            self.executable = self.binary(Path::new("node"))?;
+            self.pi_entry = Some(entry);
+        }
+        #[cfg(not(windows))]
+        {
+            self.executable = self.binary(name)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        let mut command = super::title_command(&self.executable, &self.environment);
+        if let Some(entry) = &self.pi_entry {
+            command.arg(entry);
+        }
+        command
     }
 }
 

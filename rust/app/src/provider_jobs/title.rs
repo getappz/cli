@@ -129,7 +129,7 @@ Title instructions: {instructions}
 User request:
 {text}"
     );
-    let command = || provider_run::title_command(&launch.executable, &launch.environment);
+    let command = || launch.command();
     if driver == "opencode" {
         return parse_title(&provider_run::opencode_title::generate(
             command(),
@@ -370,7 +370,7 @@ fn select_provider(
             if item["enabled"] == false || cfg["enabled"] == false {
                 return Err("Pi title provider is disabled".into());
             }
-            launch.executable = launch.binary(configured_executable(cfg, "pi"))?;
+            launch.configure_pi(configured_executable(cfg, "pi"))?;
             launch.args = provider_run::pi_title::launch_args(&cfg["launchArgs"])?;
             return Ok(("pi", launch));
         }
@@ -397,11 +397,19 @@ fn select_provider(
         .get("textGenerationModelSelection")
         .filter(|v| !v.is_null())
         .unwrap_or(&defaults["textGenerationModelSelection"]);
-    if !project_selection.is_null()
-        && let Ok((driver, path)) = resolve(project_selection)
-    {
-        return Ok((project_selection.clone(), driver, path));
+    let check_preferred = |selection: &Value| {
+        let id = selection["instanceId"].as_str().unwrap_or_default();
+        let instance = &instances[id];
+        check_launch_configuration(instance["driver"].as_str().unwrap_or(id), instance)
+    };
+    if !project_selection.is_null() {
+        check_preferred(project_selection)?;
+        if let Ok((driver, path)) = resolve(project_selection) {
+            return Ok((project_selection.clone(), driver, path));
+        }
     }
+    // An explicit managed selection must never use another provider's credentials.
+    check_preferred(environment)?;
     let rejection = match resolve(environment) {
         Ok((driver, path)) => return Ok((environment.clone(), driver, path)),
         Err(error) => error,

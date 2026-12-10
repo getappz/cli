@@ -1073,6 +1073,7 @@ try {
       enabled: true,
       config: { binaryPath: opencode },
     };
+    const checkPiShim = build && NodePath.sep === "\\";
     if (build) {
       const encode = (value) => Buffer.from(value).toString("base64url");
       const secrets = NodePath.join(NodePath.dirname(settingsPath), "secrets");
@@ -1102,6 +1103,41 @@ try {
         { name: "T3_FIXTURE_PRIVATE_TITLE", sensitive: true, valueRedacted: true },
         { name: "T3_MCP_BEARER_TOKEN", value: "blocked" },
       ];
+      if (checkPiShim) {
+        const shimBin = NodePath.join(scratch, "private-shim-bin");
+        const entry = NodePath.join(
+          shimBin,
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+        );
+        NodeFS.mkdirSync(entry, { recursive: true });
+        NodeFS.copyFileSync(process.execPath, NodePath.join(shimBin, "node.exe"));
+        NodeFS.writeFileSync(NodePath.join(shimBin, "pi.cmd"), "@exit /b 91\r\n");
+        NodeFS.writeFileSync(
+          NodePath.join(entry, "cli.js"),
+          `const assert = require("node:assert/strict");
+const path = require("node:path");
+assert.equal(path.basename(path.dirname(process.execPath)), "private-shim-bin");
+assert.equal(process.env.T3_FIXTURE_PRIVATE_TITLE, "pi shim env");
+assert.equal(process.env.T3_MCP_BEARER_TOKEN, undefined);
+assert.deepEqual(process.argv.slice(2), [
+  "--mode", "rpc", "--theme", "fixture theme", "--no-session", "--offline",
+  "--no-extensions", "--no-tools",
+]);
+process.argv[2] = "pi-title";
+import(${JSON.stringify(NodeURL.pathToFileURL(peer).href)});`,
+        );
+        settings.providerInstances.fixture_pi_shim = {
+          ...settings.providerInstances.pi,
+          environment: [
+            { name: "PATH", value: shimBin },
+            { name: "T3_FIXTURE_PRIVATE_TITLE", value: "pi shim env" },
+            { name: "T3_MCP_BEARER_TOKEN", value: "blocked" },
+          ],
+        };
+      }
     }
     settings.providerInstances.fixture_opencode2 = {
       driver: "opencode",
@@ -1118,10 +1154,19 @@ try {
       enabled: false,
       config: { binaryPath: provider },
     };
+    if (build) {
+      settings.providerInstances.fixture_managed_codex = {
+        driver: "codex",
+        enabled: true,
+        config: { setupMode: "managed", binaryPath: provider },
+      };
+    }
     for (const [instanceId, model, expected] of [
       ["claudeAgent", "haiku", "Claude fixture title"],
       ["antigravity", "antigravity-default", "Antigravity fixture title"],
       ["pi", "default", "Pi fixture title"],
+      ...(build ? [["fixture_managed_codex", "gpt-5.6-luna", "Title seed"]] : []),
+      ...(checkPiShim ? [["fixture_pi_shim", "default", "Pi fixture title"]] : []),
       ["opencode", "fixture/title", "OpenCode fixture title"],
       ["fixture_opencode2", "fixture/title", "OpenCode 2 fixture title"],
       ["muse", "muse-fixture", "Muse fixture title"],
@@ -1175,7 +1220,11 @@ try {
           : undefined;
       }, `${instanceId} title generation did not settle`);
       NodeAssert.default.equal(title.pending, null);
-      if (build) NodeAssert.default.equal(JSON.parse(title.outcome).status, "renamed");
+      if (instanceId === "fixture_managed_codex") {
+        const outcome = JSON.parse(title.outcome);
+        NodeAssert.default.equal(outcome.status, "failed");
+        NodeAssert.default.equal(outcome.message, "Managed Codex title generation is unavailable");
+      } else if (build) NodeAssert.default.equal(JSON.parse(title.outcome).status, "renamed");
       else NodeAssert.default.equal(title.outcome, null);
       NodeAssert.default.equal(
         title.title,

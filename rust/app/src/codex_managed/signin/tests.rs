@@ -431,3 +431,132 @@ fn an_id_token_for_another_nonce_saves_nothing() {
     assert!(failed["message"].as_str().unwrap().contains("could not be verified"));
     assert!(account::inspect(&account::slot(dir, "codex")).is_err());
 }
+
+#[test]
+fn reconnect_profile_follows_node_selection() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    assert_eq!(reconnect_profile(dir, "codex", "chatgpt").unwrap(), Value::Null);
+    write(&registration_slot(dir, "codex"), json!({"lastClientId":"oaiapp_b","profiles":[
+        {"clientId":"oaiapp_a","subject":"sub-oaiapp_a","email":"oaiapp_a@example.com","extra":1},{"clientId":"oaiapp_b"}]}));
+    let mut active = session("oaiapp_a", Some("refresh"));
+    active["idToken"] = json!("id-a");
+    write(&account::slot(dir, "codex"), json!({"activeClientId":"oaiapp_a","sessions":[active]}));
+    assert_eq!(reconnect_profile(dir, "codex", "chatgpt-change-account").unwrap(), Value::Null);
+    // The active session wins over the last-used registration, and carries its ID token as a hint.
+    assert_eq!(reconnect_profile(dir, "codex", "chatgpt").unwrap(), json!({"clientId":"oaiapp_a",
+        "subject":"sub-oaiapp_a","email":"oaiapp_a@example.com","connectionLabel":"Connection 1","idTokenHint":"id-a"}));
+    assert_eq!(reconnect_profile(dir, "codex", "chatgpt-profile:oaiapp_b").unwrap(),
+        json!({"clientId":"oaiapp_b","connectionLabel":"Connection 2"}));
+    assert_eq!(reconnect_profile(dir, "codex", "chatgpt-profile:oaiapp_gone").unwrap_err(),
+        ("export", "This saved connection is no longer available."));
+}
+
+fn transferred(issuer: &Issuer, base: &str, subject: &str, expires: f64) -> Value {
+    json!({
+        "registration":{"clientId":"oaiapp_t","subject":"user-1","email":"me@example.com","connectionLabel":"Laptop",
+            "idTokenHint":"hint"},
+        "credentials":{"clientId":"oaiapp_t","accessToken":"access","refreshToken":"refresh",
+            "idToken":issuer.token(json!({"iss":base,"aud":"oaiapp_t","sub":subject,"email":"me@example.com","exp":seconds() + 600.0})),
+            "issuer":base,"expiresAt":expires,"earliestRefreshAt":null,"scopes":[SHARING],
+            "subject":"user-1","email":"me@example.com"}
+    })
+}
+
+#[test]
+fn importing_a_transferred_profile_verifies_then_activates_it() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let (base, _requests) = openid(issuer.clone(), Arc::new(Mutex::new(None)), 5);
+    let sign_in = SignIn::with_discovery(format!("{base}/discovery"));
+    let now = browser::now_ms();
+    let expired = transferred(&issuer, &base, "user-1", now - 1.0);
+    assert!(valid_transfer(&expired));
+    assert_eq!(sign_in.import_profile(dir, "codex", &expired, || Ok(())).unwrap_err(), transfer::IMPORT_INVALID);
+    let forged = transferred(&issuer, &base, "user-2", now + 3.6e6);
+    assert_eq!(sign_in.import_profile(dir, "codex", &forged, || panic!("validated first")).unwrap_err().1,
+        "The transferred ChatGPT identity does not match its profile.");
+    assert!(!account::slot(dir, "codex").exists());
+    let mut stopped = false;
+    let state = sign_in.import_profile(dir, "codex", &transferred(&issuer, &base, "user-1", now + 3.6e6), || {
+        stopped = true;
+        Ok(())
+    }).unwrap();
+    assert!(stopped);
+    assert_eq!((state["phase"].as_str(), state["message"].as_str()), (Some("succeeded"), None));
+    assert_eq!(state["methods"][0]["accountEmail"], "me@example.com");
+    let active = account::inspect(&account::slot(dir, "codex")).unwrap();
+    assert_eq!((active.client_id(), active.subject()), ("oaiapp_t", "user-1"));
+    let saved = registrations(dir, "codex").unwrap();
+    assert_eq!(saved.profiles[0]["connectionLabel"], "Laptop");
+    assert!(saved.profiles[0].get("idTokenHint").is_none());
+    assert!(!valid_transfer(&json!({"registration":{"clientId":"bad"},"credentials":{}})));
+}
+
+#[test]
+fn a_handoff_signs_in_privately_and_exports_the_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let token = Arc::new(Mutex::new(None));
+    let (base, _requests) = openid(issuer.clone(), token.clone(), 3);
+    let sign_in = SignIn::with_discovery(format!("{base}/discovery"));
+    let handoff = sign_in.handoff(dir, HandoffRequest {
+        instance: "codex".into(),
+        owner: "client".into(),
+        environment_id: "11111111-2222-3333-4444-555555555555".into(),
+        return_url: "http://localhost:3000/settings/providers".into(),
+        profile: Some(json!({"clientId":"oaiapp_t","subject":"user-1","email":"me@example.com",
+            "idTokenHint":"hint"}).as_object().unwrap().clone()),
+    }).unwrap();
+    let waiting = (0..200).find_map(|_| {
+        let state = handoff.poll().unwrap();
+        if state["state"]["phase"] == "waiting" { Some(state) } else { thread::sleep(Duration::from_millis(25)); None }
+    }).unwrap();
+    assert!(!transfer::Handoff::ends(&waiting));
+    let authorize = url::Url::parse(waiting["state"]["authorizationUrl"].as_str().unwrap()).unwrap();
+    let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).map(|(_, value)| value.into_owned());
+    assert_eq!(param("client_id").as_deref(), Some("oaiapp_t"));
+    assert_eq!(param("id_token_hint").as_deref(), Some("hint"));
+    assert_eq!(param("login_hint").as_deref(), Some("me@example.com"));
+    assert_eq!(param("ext_agent_host_id").as_deref(), Some("urn:uuid:11111111-2222-3333-4444-555555555555"));
+    *token.lock().unwrap() = Some(json!({
+        "access_token":"access","refresh_token":"refresh","token_type":"Bearer","expires_in":3600,
+        "scope":"openid chatgpt.tokens.use.direct",
+        "id_token":issuer.token(json!({"iss":base,"aud":"oaiapp_t","sub":"user-1","email":"me@example.com",
+            "exp":seconds() + 600.0,"nonce":param("nonce").unwrap()}))
+    }));
+    ureq::get(&format!("{}?code=c&state={}", param("redirect_uri").unwrap(), param("state").unwrap())).call().unwrap();
+    let finished = (0..200).find_map(|_| {
+        let state = handoff.poll().unwrap();
+        if state["phase"] == "finished" { Some(state) } else { thread::sleep(Duration::from_millis(25)); None }
+    }).unwrap();
+    assert!(transfer::Handoff::ends(&finished));
+    assert_eq!(finished["profile"]["registration"]["subject"], "user-1");
+    assert_eq!(finished["profile"]["credentials"]["refreshToken"], "refresh");
+    assert_eq!(finished["profile"]["credentials"]["issuer"], base.as_str());
+    assert!(valid_transfer(&finished["profile"]));
+    // Nothing reaches this environment's own slots, and the private store goes with the stream.
+    assert!(!account::slot(dir, "codex").exists());
+    drop(handoff);
+    assert_eq!(std::fs::read_dir(dir.join("secrets")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_rejected_refresh_token_remembers_the_account() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    write(&registration_slot(dir, "codex"), json!({"lastClientId":"oaiapp_a","profiles":[{"clientId":"oaiapp_a"}]}));
+    let mut expired = session("oaiapp_a", Some("spent"));
+    expired["expiresAt"] = json!(0.0);
+    write(&account::slot(dir, "codex"), json!({"activeClientId":"oaiapp_a","sessions":[expired, session("oaiapp_b", None)]}));
+    let result = account::access(&account::slot(dir, "codex"), None,
+        |_, _| Err(account::RenewalError::Disconnected), |active| remember(dir, "codex", active).unwrap());
+    assert_eq!(result.err(), Some("Your ChatGPT connection expired or was disconnected. Sign in again."));
+    let saved = registrations(dir, "codex").unwrap();
+    assert_eq!((saved.profiles[0]["subject"].as_str(), saved.profiles[0]["email"].as_str()),
+        (Some("sub-oaiapp_a"), Some("oaiapp_a@example.com")));
+    let (active, sessions) = account::sessions(&account::slot(dir, "codex")).unwrap();
+    assert_eq!((active, sessions.len()), (None, 1));
+}

@@ -388,7 +388,8 @@ fn exit_after(db: &Connection, sql: &str, armed: &Cell<bool>) {
             .filter(|at| !at.is_empty())
     });
     let Some(at) = AT.as_deref() else { return };
-    if sql.split_whitespace().collect::<Vec<_>>().join(" ").contains(at) {
+    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    if sql.contains(at) {
         armed.set(true);
     }
     if armed.get() && db.is_autocommit() {

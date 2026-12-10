@@ -293,6 +293,15 @@ fn workflow_engine_recovers_crashes_after_a_wait_claim_and_inside_a_cancel() {
     for path in [&bin, &project, &definitions] {
         fs::create_dir(path).unwrap();
     }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    for args in [
+        &["init"][..],
+        &["add", "workspace"],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Workspace"],
+    ] {
+        let output = Command::new("git").current_dir(&project).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
     let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     compiler::copy_fixture("provider", &provider);
     command(home, &bin, &["project", "add", project.to_str().unwrap()]);
@@ -388,6 +397,15 @@ export default [
     let host = start(Some("UPDATE workflow_waits SET signalled_at"));
     let claimed = launch("crash-claim");
     crashed(host);
+    let job: (String, Option<String>) = db
+        .query_row(
+            "SELECT j.state, j.error FROM native_provider_jobs j
+             JOIN workflow_steps s ON s.turn_id = j.run_id WHERE s.run_id = ?1",
+            [&claimed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(job.0, "completed", "{job:?}");
     assert_eq!(status(&claimed), "waiting");
     assert_eq!(
         one(
@@ -397,7 +415,28 @@ export default [
         1,
     );
     let host = start(None);
-    until("the claimed run", &mut || status(&claimed) == "completed");
+    let dump = |run: &str| -> String {
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = db.prepare(sql).unwrap();
+            statement
+                .query_map([run], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        format!(
+            "runs {:?}\nwaits {:?}\nsteps {:?}\nmessages {:?}",
+            rows("SELECT json_object('status',status,'detail',detail,'updated',updated_at) FROM workflow_runs WHERE run_id=?1"),
+            rows("SELECT json_object('name',name,'token',token,'signalled',signalled_at,'woke',woke_json) FROM workflow_waits WHERE run_id=?1"),
+            rows("SELECT json_object('name',name,'status',status,'kind',kind) FROM workflow_steps WHERE run_id=?1"),
+            rows("SELECT json_object('id',id,'tag',tag,'processed',processed,'entity',entity_id,'reply',last_reply_id) FROM cluster_messages WHERE ?1 IS NOT NULL ORDER BY id DESC LIMIT 12"),
+        )
+    };
+    let end = Instant::now() + Duration::from_secs(90);
+    while status(&claimed) != "completed" {
+        assert!(Instant::now() < end, "the claimed run did not settle\n{}", dump(&claimed));
+        thread::sleep(Duration::from_millis(100));
+    }
     assert_eq!(jobs(&claimed), 1, "a turn was dispatched again after the crash");
     drop(host);
 

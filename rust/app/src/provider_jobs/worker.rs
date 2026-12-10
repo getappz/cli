@@ -364,13 +364,17 @@ fn execute(
     codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, first_run, output_schema):
-        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool, Option<Value>) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, first_run, output_schema):
+        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, bool, Option<Value>) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
+                json_type(t.payload_json,'$.workflowRun') IS 'object'
+                    AND EXISTS (SELECT 1 FROM native_provider_receipts
+                        WHERE request_key=json_array('browser.launch',j.thread_id)
+                          AND json_extract(args,'$.launch.workspace.type')='existing_worktree'),
                 json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal=1,
                 json_extract(r.payload_json,'$.outputSchema')
          FROM native_provider_jobs j
@@ -381,7 +385,7 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
     if crate::policy_cli::installed_policy()?.is_some() {
@@ -391,7 +395,7 @@ fn execute(
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
     let (provider, executable) = driver(&cfg, instance)?;
     if check_worktree {
-        worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), stop)?;
+        worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }
     let owner: String = db.query_row(
         "SELECT coalesce((SELECT instance FROM native_provider_owner WHERE thread_id=?1),

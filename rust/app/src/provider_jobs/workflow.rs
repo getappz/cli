@@ -99,22 +99,28 @@ fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
     Ok(turn(&receipt))
 }
 
-pub(super) fn prepare_worktree(
+pub(super) fn prepare_workspace(
     tx: &Transaction,
     dir: &Path,
     project: &str,
     thread: &str,
     strategy: &Value,
-) -> Result<Option<(PathBuf, String)>> {
-    if strategy.is_null() || strategy["type"] == "root" {
-        return Ok(None);
-    }
-    if strategy["type"] != "worktree"
-        || strategy.get("repositories").is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-        || strategy.get("startFromOrigin").is_some_and(|value| value != false)
+) -> Result<(Option<PathBuf>, Option<String>)> {
+    let kind = strategy["type"].as_str();
+    let at_root = strategy.is_null() || kind == Some("root");
+    let existing = kind == Some("existing_worktree");
+    if !at_root
+        && !existing
+        && (kind != Some("worktree")
+            || strategy.get("repositories").is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            || strategy.get("startFromOrigin").is_some_and(|value| value != false))
     {
         return Err("Workflow agents support new single-repository worktrees from a local ref".into());
     }
+    let requested_branch = strategy.get("branch").map(|value| {
+        value.as_str().map(str::trim).filter(|branch| !branch.is_empty() && !branch.starts_with('-'))
+            .ok_or("Invalid workflow workspace branch")
+    }).transpose()?;
     let (root, tracked, scripts): (String, String, String) = tx.query_row(
         "SELECT workspace_root, coalesce(tracked_folders_json, '[]'), coalesce(scripts_json, '[]')
          FROM projection_projects WHERE project_id=?1",
@@ -122,6 +128,13 @@ pub(super) fn prepare_worktree(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let root = Path::new(&root);
+    let current_branch = |path: &Path| {
+        git_project_value(path, &["symbolic-ref", "--quiet", "HEAD"]).ok()
+            .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned))
+    };
+    if at_root {
+        return Ok((None, requested_branch.map(str::to_owned).or_else(|| current_branch(root))));
+    }
     let project_file = match fs::read_to_string(root.join("t3.json")) {
         Ok(source) => crate::theme_cli::parse_settings(&source).ok_or("Invalid t3.json")?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
@@ -129,9 +142,44 @@ pub(super) fn prepare_worktree(
     };
     let saved_scripts: Vec<Value> = serde_json::from_str(&scripts)?;
     let config_scripts = project_file["scripts"].as_array().into_iter().flatten();
+    let has_setup_script = |script: &Value| script["runOnWorktreeCreate"] == true;
+    let local_setup = saved_scripts.iter().chain(config_scripts).any(has_setup_script);
+    if existing {
+        let path = strategy["worktreePath"].as_str().map(str::trim).map(Path::new)
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .ok_or("The existing workflow worktree must be an absolute Git checkout path")?;
+        if checkpoint::root(path)?.is_none() {
+            return Err("The existing workflow worktree must be a Git checkout root".into());
+        }
+        let branch = current_branch(path);
+        if let Some(expected) = requested_branch
+            && branch.as_deref() != Some(expected)
+        {
+            return Err(format!("The existing workflow worktree is not on {expected}").into());
+        }
+        let config = settings(dir)?;
+        let override_scripts = config["projectSettingsOverrides"][project]["defaultProjectScripts"].as_array();
+        let legacy = config["projectScriptOverrides"].get(project);
+        let launch_scripts = override_scripts.map(Vec::as_slice).or_else(|| {
+            if config["projectSettingsFolded"] == true || legacy.is_some_and(Value::is_null) {
+                return config["defaultProjectScripts"].as_array().map(Vec::as_slice);
+            }
+            legacy.and_then(Value::as_array).map(Vec::as_slice).or_else(|| {
+                if saved_scripts.is_empty() {
+                    config["defaultProjectScripts"].as_array().map(Vec::as_slice)
+                } else {
+                    Some(saved_scripts.as_slice())
+                }
+            })
+        });
+        if local_setup || launch_scripts.is_some_and(|scripts| scripts.iter().any(has_setup_script)) {
+            return Err("Workflow worktree setup scripts require server workspace preparation".into());
+        }
+        return Ok((Some(path.to_owned()), branch));
+    }
     if !project_file["worktreeLayout"].is_null()
         || !serde_json::from_str::<Vec<Value>>(&tracked)?.is_empty()
-        || saved_scripts.iter().chain(config_scripts).any(|script| script["runOnWorktreeCreate"] == true)
+        || local_setup
         || root.join(".gitmodules").try_exists()?
     {
         return Err("Workflow worktrees with layout, tracked folders, setup scripts or submodules require server workspace preparation".into());
@@ -148,15 +196,11 @@ pub(super) fn prepare_worktree(
         return Err("Workflow worktrees with submodules require server workspace preparation".into());
     }
     let suffix = thread.strip_prefix("workflow:").ok_or("Invalid workflow thread ID")?;
-    let branch = match strategy.get("branch") {
-        Some(value) => value.as_str().filter(|branch| !branch.starts_with('-'))
-            .ok_or("Invalid workflow worktree branch")?.to_owned(),
-        None => format!("t3/workflow-{suffix}"),
-    };
+    let branch = requested_branch.map(str::to_owned).unwrap_or_else(|| format!("t3/workflow-{suffix}"));
     git_project_value(root, &["check-ref-format", &format!("refs/heads/{branch}")])?;
     let path = dir.join("workflow-worktrees").join(suffix);
     create_project_worktree(root, &path, &branch, &base)?;
-    Ok(Some((path, branch)))
+    Ok((Some(path), Some(branch)))
 }
 
 fn turn(receipt: &Value) -> Value {

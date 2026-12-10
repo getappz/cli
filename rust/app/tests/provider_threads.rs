@@ -27,6 +27,9 @@ fn workflow_agents_use_native_jobs_across_restart() {
     git(&project, &["add", "workspace"]);
     git(&project, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Workspace"]);
     let base = git(&project, &["rev-parse", "HEAD"]);
+    let attached = home.join("existing checkout");
+    git(&project, &["worktree", "add", "-b", "workflow-attached", attached.to_str().unwrap()]);
+    fs::write(attached.join("already-here"), "user data").unwrap();
     let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     compiler::copy_fixture("provider", &provider);
     command(home, &bin, &["project", "add", project.to_str().unwrap()]);
@@ -78,6 +81,9 @@ export default T3.workflow("agent-restart", {
             "complete" => json!({"type":"worktree", "baseRef":base, "branch":"workflow-test"}),
             "bad-base" => json!({"type":"worktree", "baseRef":"missing-workflow-base", "branch":"invalid-workflow-test"}),
             "recover" => json!({"type":"worktree", "baseRef":base}),
+            "attached" | "attached-recover" => json!({"type":"existing_worktree", "worktreePath":attached}),
+            "missing-checkout" => json!({"type":"existing_worktree", "worktreePath":home.join("missing checkout")}),
+            "wrong-branch" => json!({"type":"existing_worktree", "worktreePath":attached, "branch":"different-branch"}),
             _ => Value::Null,
         };
         let request = json!({"project": project, "gate": gate, "useDefault": key == "missing-model", "workspace": workspace}).to_string();
@@ -116,6 +122,13 @@ export default T3.workflow("agent-restart", {
         )
         .unwrap()
     };
+    let complete = |run: &str| {
+        until(&mut || {
+            let current = status(run);
+            assert_ne!(current, "paused", "{}", show(run));
+            current == "completed"
+        });
+    };
     let active_turn = |run: &str| {
         let mut turn = None;
         until(&mut || {
@@ -134,11 +147,7 @@ export default T3.workflow("agent-restart", {
     };
     let host = start();
     let completed = launch("complete", false);
-    until(&mut || {
-        let current = status(&completed);
-        assert_ne!(current, "paused", "{}", show(&completed));
-        current == "completed"
-    });
+    complete(&completed);
     assert_eq!(
         show(&completed)["run"]["result"],
         "Codex response/Codex response"
@@ -164,6 +173,21 @@ export default T3.workflow("agent-restart", {
     for turn in ["launch", "continue"] {
         assert!(worktree.join(format!("fixture-{turn}")).is_file());
         assert!(!project.join(format!("fixture-{turn}")).exists());
+    }
+
+    let borrowed = launch("attached", false);
+    complete(&borrowed);
+    assert_eq!(show(&borrowed)["run"]["result"], "Codex response/Codex response");
+    assert_eq!(Path::new(&workspace_for(&borrowed).1), attached);
+    assert!(attached.join("fixture-launch").is_file() && attached.join("fixture-continue").is_file());
+
+    for (key, error) in [
+        ("missing-checkout", "existing workflow worktree"),
+        ("wrong-branch", "different-branch"),
+    ] {
+        let invalid = launch(key, false);
+        until(&mut || status(&invalid) == "paused");
+        assert!(show(&invalid)["run"]["detail"].as_str().unwrap().contains(error));
     }
 
     let bad_base = launch("bad-base", false);
@@ -195,6 +219,9 @@ export default T3.workflow("agent-restart", {
     let recovering = launch("recover", true);
     let (_, turn) = active_turn(&recovering);
     let recovering_workspace = workspace_for(&recovering);
+    fs::remove_file(home.join("design-gate-ready")).unwrap();
+    let attached_recovering = launch("attached-recover", true);
+    let (attached_thread, attached_turn) = active_turn(&attached_recovering);
     drop(host);
     fs::write(home.join("design-gate-open"), "").unwrap();
 
@@ -231,6 +258,21 @@ export default T3.workflow("agent-restart", {
             .unwrap()
             .contains("was stopped")
     );
+    complete(&attached_recovering);
+    wait(&db, &attached_turn, "interrupted");
+    assert_eq!(launch("attached-recover", true), attached_recovering);
+    assert!(show(&attached_recovering)["run"]["result"].as_str().unwrap().contains("was stopped"));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM native_provider_jobs WHERE thread_id=?1",
+            [&attached_thread],
+            |row| row.get::<_, i64>(0),
+        ).unwrap(),
+        2,
+    );
+    assert_eq!(workspace_for(&attached_recovering), (attached_thread, attached.to_string_lossy().into_owned()));
+    assert_eq!(fs::read_to_string(attached.join("already-here")).unwrap(), "user data");
+    assert!(!git(&project, &["config", "--local", "--list"]).contains("branch.workflow-attached.t3-"));
     let turns: (i64, i64) = db
         .query_row(
             "SELECT count(*), count(DISTINCT thread_id) FROM native_provider_jobs",
@@ -238,7 +280,7 @@ export default T3.workflow("agent-restart", {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(turns, (7, 3));
+    assert_eq!(turns, (11, 5));
 }
 
 #[test]

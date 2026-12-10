@@ -1061,17 +1061,17 @@ fn submit_tx(
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     if let Some(title) = &title {
-        let workflow_worktree = if browser.is_some_and(|browser| browser.workflow_origin.is_some()) {
-            workflow::prepare_worktree(tx, dir, &project, &tid, &args["workspaceStrategy"])?
+        let workspace;
+        let (path, branch) = if browser.is_some_and(|browser| browser.workflow_origin.is_some()) {
+            workspace = workflow::prepare_workspace(tx, dir, &project, &tid, &args["workspaceStrategy"])?;
+            (workspace.0.as_deref(), workspace.1.as_deref())
         } else {
-            None
+            browser.and_then(|b| b.worktree).unzip()
         };
-        let worktree = workflow_worktree.as_ref().map(|(path, branch)| (path.as_path(), branch.as_str()))
-            .or_else(|| browser.and_then(|b| b.worktree));
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             browser.map_or("mcp", |b| b.source),
             browser.and_then(|b| b.scheduled.map(|task| task.created_by).or(b.workflow_origin.map(|_| "system"))),
-            worktree, browser.and_then(|b| b.workflow_origin), &at)?;
+            (path, branch), browser.and_then(|b| b.workflow_origin), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);

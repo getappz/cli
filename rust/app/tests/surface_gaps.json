@@ -35,7 +35,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "rustSource": "rust/app/src/mcp_server/search.rs",
-    "evidence": "Paired fixtures cover title and message search, curly-quoted exact Unicode title matching, and a single-word transposition. Shared palette ranking, multiword typos, and Unicode message snippets still need parity work.",
+    "evidence": "Paired fixtures cover title and message search, exact quoted phrases, single and multiword typos, cross-field and filler words, Unicode and CJK message matches with their snippets, and link text. Hit limits on large histories are not exercised, and linked environment routing is unavailable in Rust.",
     "nodeDispatch": "Thread toolkit t3_thread_search -> thread search service",
     "rustDispatch": "mcp_server::handle -> search::call"
   },

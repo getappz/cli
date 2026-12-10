@@ -339,6 +339,57 @@ function seedThreads(home, activeFamily = false) {
   }
 }
 
+function seedSearchMessages(home) {
+  using db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000");
+  const at = "2026-01-02T03:04:05.000Z";
+  const insert = db.prepare(
+    `INSERT INTO orchestration_v2_projection_messages
+      (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+     VALUES (?,?,NULL,?,0,?,?,?)`,
+  );
+  const family = "👩‍👩‍👧‍👦 🇵🇱🇺🇸 ";
+  for (const [id, threadId, role, text] of [
+    [
+      "long-unicode",
+      "outside",
+      "assistant",
+      `Intro ${family.repeat(6)}see **the** [zażółć\\_gęślą](https://example.test/x) for ` +
+        `Crème brûlée tail ${"é".repeat(3)} ${"🇯🇵👍🏽".repeat(80)} end`,
+    ],
+    ["prefix-only", "unicode", "user", "creme brulees are mentioned once"],
+    ["cjk", "unicode", "assistant", `${"あ".repeat(60)}東京タワー v2 の写真`],
+  ]) {
+    const message = {
+      id,
+      threadId,
+      runId: null,
+      nodeId: null,
+      role,
+      text,
+      createdBy: role === "user" ? "user" : "agent",
+      creationSource: "web",
+      attachments: [],
+      streaming: false,
+      createdAt: at,
+      updatedAt: at,
+    };
+    insert.run(id, threadId, role, at, at, JSON.stringify(message));
+  }
+}
+
+const broaderSearches = {
+  "multiword typo title search": "lodz githbu",
+  "cross-field title search": "surface golden",
+  "filler word title search": "the golden",
+  "long Unicode message snippet": "creme brulee",
+  "link text message snippet": "zażółć gęślą",
+  "stroke letter the message index keeps": "zazolc gesla",
+  "exact phrase message search": "“brulee tail”",
+  "two-character CJK message search": "東京",
+  "short word narrows message search": "タワー v2",
+};
+
 async function browserSession(origin, credential) {
   const session = await post(origin, "/api/auth/browser-session", { credential });
   NodeAssert.equal(session.status, 200);
@@ -687,6 +738,7 @@ async function checkNativeQueueWrites(home, origin) {
 export async function authenticatedCases(context) {
   const { origin, home, native } = context;
   seedThreads(home);
+  seedSearchMessages(home);
   const oauth = await browserPkce(context, (label, actual, expected) => {
     if (!native) NodeAssert.equal(actual, expected, label);
   });
@@ -723,7 +775,17 @@ export async function authenticatedCases(context) {
   });
   const unicodeSearch = await tool("t3_thread_search", { query: "“lodz github”" });
   const typoSearch = await tool("t3_thread_search", { query: "githbu" });
-  for (const result of [search, messageSearch, unicodeSearch, typoSearch]) {
+  const broader = {};
+  for (const [label, query] of Object.entries(broaderSearches)) {
+    broader[label] = await tool("t3_thread_search", { query, projectId: "parity-project" });
+  }
+  for (const result of [
+    search,
+    messageSearch,
+    unicodeSearch,
+    typoSearch,
+    ...Object.values(broader),
+  ]) {
     for (const match of result.matches ?? []) {
       NodeAssert.ok(match.link.includes(environmentId), match.link);
       match.link = match.link.replace(environmentId, "<environment>");
@@ -742,6 +804,7 @@ export async function authenticatedCases(context) {
     "thread message search": messageSearch,
     "exact Unicode title search": unicodeSearch,
     "single-word typo title search": typoSearch,
+    ...broader,
     "queue list": await tool("t3_queue", { action: "list", threadId: "root", limit: 1 }),
     "read-only queue write": { denied: denied.isError },
     "queue read": await tool("t3_queue", {
@@ -762,6 +825,17 @@ export async function authenticatedCases(context) {
     NodeAssert.equal(messageSearch.matches[0]?.snippet, "First queued");
     NodeAssert.equal(unicodeSearch.matches[0]?.threadId, "unicode");
     NodeAssert.equal(typoSearch.matches[0]?.threadId, "unicode");
+    const found = (label) => broader[label].matches.map(({ threadId }) => threadId);
+    NodeAssert.deepEqual(found("multiword typo title search"), ["unicode"]);
+    NodeAssert.deepEqual(found("cross-field title search"), ["root"]);
+    NodeAssert.deepEqual(found("filler word title search"), ["root"]);
+    NodeAssert.deepEqual(found("long Unicode message snippet"), ["outside", "unicode"]);
+    NodeAssert.deepEqual(found("link text message snippet"), ["outside"]);
+    NodeAssert.deepEqual(found("stroke letter the message index keeps"), []);
+    NodeAssert.deepEqual(found("exact phrase message search"), ["outside"]);
+    NodeAssert.deepEqual(found("two-character CJK message search"), ["unicode"]);
+    NodeAssert.deepEqual(found("short word narrows message search"), ["unicode"]);
+    NodeAssert.match(broader["long Unicode message snippet"].matches[0].snippet, /^….*Crème.*…$/u);
   }
   if (credential) {
     const revoke = await localRequest(origin, "/oauth/mcp/revoke", {

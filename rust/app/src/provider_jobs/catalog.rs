@@ -339,7 +339,7 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Fx => "fx",
             Provider::Antigravity => "Antigravity",
             Provider::LocalAcp => "ACP Registry",
-            Provider::Cursor => "Cursor",
+            Provider::Cursor => "Grok Build",
             Provider::OpenCode => "OpenCode",
             Provider::Pi => "Pi",
             Provider::Muse => "Muse Code",
@@ -377,7 +377,14 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Claude => ClaudeStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Kiro => KiroStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Fx => FxStatus::pending(enabled).fields(enabled, checked_at),
-            Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => {
+            Provider::Cursor => {
+                let installed = provider_run::cursor::worker_available();
+                json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
+                    "status":if !enabled {"disabled"} else if installed {"ready"} else {"error"},
+                    "message":if installed {None} else {Some("Configure the Grok Build SDK worker with T3CODE_CURSOR_SDK_WORKER.")},
+                    "checkedAt":checked_at})
+            }
+            Provider::LocalAcp | Provider::OpenCode | Provider::Pi | Provider::Muse => {
                 let remote = provider == Provider::OpenCode
                     && item["config"]["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some();
                 let installed = remote || (!executable.as_os_str().is_empty()
@@ -405,6 +412,8 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
                 entry["supportedRuntimeModes"] = match provider {
                     Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
                     Provider::Muse => json!(["approval-required", "full-access"]),
+                    Provider::Cursor if cfg!(windows) => json!(["approval-required", "auto", "full-access"]),
+                    Provider::Cursor => json!(["approval-required", "auto", "auto-accept-edits", "full-access"]),
                     Provider::OpenCode if item["config"]["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some() =>
                         json!(["approval-required", "auto-accept-edits", "full-access"]),
                     _ => json!(["approval-required"]),

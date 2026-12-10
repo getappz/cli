@@ -1095,6 +1095,7 @@ mod tests {
             fork_session: false,
             delivery_scope: None,
             skill_state_dir: None,
+            cursor: None,
             antigravity: Some(AntigravityLaunch {
                 dir: state.clone(),
                 instance: "ag".into(),

@@ -118,7 +118,7 @@ pub(super) fn run(
     } else {
         let mut command = Command::new(super::binary(&turn.executable)?);
         match turn.provider {
-            super::Provider::Cursor | super::Provider::OpenCode => {
+            super::Provider::OpenCode => {
                 command.arg("acp");
             }
             _ => {
@@ -461,6 +461,7 @@ mod tests {
             preview: None,
             skill_state_dir: None,
             antigravity: None,
+            cursor: None,
         };
         let result = run(&turn, || true, |_| Ok(())).unwrap();
         assert_eq!(result.session_id, "fixture");

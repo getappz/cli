@@ -204,6 +204,7 @@ pub(crate) fn public_option(driver: &str, key: &str, value: &Value) -> bool {
             value.as_str(), Some("default" | "onReturn" | "beforeCacheExpires" | "off"),
         ),
         "binaryPath" => literal(value).is_some(),
+        "apiEndpoint" => driver == "cursor" && literal(value).is_some(),
         "customModels" => value.as_array().is_some_and(|items| {
             items.iter().all(|item| {
                 item.as_str()

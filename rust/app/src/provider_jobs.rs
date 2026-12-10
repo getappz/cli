@@ -118,6 +118,11 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
         return Err("Provider disabled".into());
     }
     let cfg = &item["config"];
+    if provider == Provider::Cursor && !cfg.is_null() && !cfg.as_object().is_some_and(|options| {
+        options.iter().all(|(key, value)| crate::serve::provider_configuration::public_option(kind, key, value))
+    }) {
+        return Err("Invalid Grok Build provider configuration".into());
+    }
     if provider == Provider::LocalAcp {
         let key = if cfg["source"] == "local" { "commandPath" } else { "agentId" };
         if cfg[key].as_str().is_none_or(|value| value.trim().is_empty()) {
@@ -126,6 +131,7 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
     }
     let supported = |key: &str, value: &Value| match key {
         "enabled" | "binaryPath" | "customModels" => true,
+        "apiEndpoint" => crate::serve::provider_configuration::public_option(kind, key, value),
         "launchArgs" | "shadowHomePath" | "setupMode" | "autoCompactWindow" | "idleCompaction" =>
             crate::serve::provider_configuration::public_option(kind, key, value),
         "authMethod" | "gcpProject" | "gcpLocation" => provider == Provider::Antigravity,
@@ -580,6 +586,21 @@ fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod model_option_tests {
     use super::*;
+
+    #[test]
+    fn cursor_validates_sdk_config_and_preserves_legacy_fields() {
+        let mut settings = json!({"providerInstances":{"fixture":{
+            "driver":"cursor", "enabled":true,
+            "config":{"binaryPath":"legacy-cli","apiEndpoint":"https://example.invalid"}
+        }}});
+        assert!(driver(&settings, "fixture").is_ok());
+        let config = &mut settings["providerInstances"]["fixture"]["config"];
+        config["apiEndpoint"] = json!(42);
+        assert!(driver(&settings, "fixture").is_err());
+        let config = &mut settings["providerInstances"]["fixture"]["config"];
+        *config = json!({"setupMode":"managed"});
+        assert!(driver(&settings, "fixture").is_err());
+    }
 
     #[test]
     fn accepts_and_keeps_offered_options() {

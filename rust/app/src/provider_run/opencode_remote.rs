@@ -584,6 +584,7 @@ mod tests {
             preview: None,
             skill_state_dir: None,
             antigravity: None,
+            cursor: None,
         }
     }
 

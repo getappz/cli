@@ -20,6 +20,7 @@ mod codex_turn;
 mod fx;
 mod kiro;
 mod local_acp;
+pub(crate) mod cursor;
 mod opencode_remote;
 pub(crate) use opencode_remote::server_url as open_code_url;
 mod muse;
@@ -80,6 +81,7 @@ pub(crate) struct Turn {
     pub environment: Vec<(String, String)>,
     pub launch_args: Vec<String>,
     pub local_acp: Option<local_acp::Options>,
+    pub cursor: Option<cursor::Launch>,
     pub cwd: PathBuf,
     pub model: Option<String>,
     /// Codex `model_reasoning_effort` or Claude `--effort`.
@@ -794,7 +796,8 @@ fn run_with_transport(
     let (name, driver) = match turn.provider {
         Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
         Provider::Claude => ("ClaudeAdapterV2.startTurn", "claudeAgent"),
-        Provider::Kiro | Provider::Fx | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => ("AcpAdapterV2.startTurn", turn.provider.driver()),
+        Provider::Kiro | Provider::Fx | Provider::LocalAcp | Provider::OpenCode => ("AcpAdapterV2.startTurn", turn.provider.driver()),
+        Provider::Cursor => ("CursorAdapterV2.startTurn", "cursor"),
         Provider::Pi => ("PiRpcAdapter.startTurn", "pi"),
         Provider::Muse => ("MuseMspAdapter.startTurn", "muse"),
         Provider::Antigravity => ("AntigravityAdapterV2.startTurn", "antigravity"),
@@ -831,7 +834,8 @@ fn run_turn(
         return Err("Provider turn canceled".into());
     }
     match turn.provider {
-        Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => return local_acp::run(turn, active, emit),
+        Provider::LocalAcp | Provider::OpenCode => return local_acp::run(turn, active, emit),
+        Provider::Cursor => return cursor::run(turn, active, emit),
         Provider::Pi => return pi::run(turn, active, emit),
         Provider::Muse => return muse::run(turn, active, emit),
         Provider::Kiro => return kiro::run(turn, active, emit),
@@ -1075,7 +1079,7 @@ mod tests {
                 effort: None, service_tier: None, runtime_mode: mode.into(),
                 prompt: "question".into(), resume: None, fork_session: false, resume_cursor: None,
                 images: Vec::new(), delivery_scope: None, preview: None,
-                skill_state_dir: None, antigravity: None,
+                skill_state_dir: None, antigravity: None, cursor: None,
             };
             let first = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
             assert_eq!(first.text, "answer", "{provider:?}");
@@ -1206,6 +1210,7 @@ mod tests {
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
+            cursor: None,
             resume_cursor: None,
             images: Vec::new(),
             preview: None,
@@ -1297,6 +1302,7 @@ mod tests {
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
+            cursor: None,
             resume_cursor: None,
             images: Vec::new(),
             preview: None,
@@ -1416,6 +1422,7 @@ mod tests {
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
+            cursor: None,
             resume_cursor: None,
             images: Vec::new(),
             preview: None,

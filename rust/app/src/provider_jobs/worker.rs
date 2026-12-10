@@ -407,7 +407,7 @@ fn execute(
         let (provider, executable) = driver(&cfg, instance)?;
         let item = &cfg["providerInstances"][instance];
         let environment = provider_configuration::environment(dir, instance, item)?;
-        let executable = if provider == Provider::Antigravity
+        let executable = if matches!(provider, Provider::Antigravity | Provider::Cursor)
             || (provider == Provider::Codex && crate::codex_managed::managed(item))
         {
             executable
@@ -417,7 +417,7 @@ fn execute(
         let antigravity = (provider == Provider::Antigravity)
             .then(|| provider_configuration::launch_config(dir, instance, "antigravity", item["config"].clone()))
             .transpose()?;
-        let local_acp = matches!(provider, Provider::LocalAcp | Provider::Cursor | Provider::OpenCode)
+        let local_acp = matches!(provider, Provider::LocalAcp | Provider::OpenCode)
             .then(|| {
                 let config = if provider == Provider::OpenCode {
                     provider_configuration::launch_config(dir, instance, "opencode", item["config"].clone())?
@@ -523,6 +523,9 @@ fn execute(
         provider,
         executable,
         local_acp,
+        cursor: (provider == Provider::Cursor)
+            .then(|| provider_run::cursor::Launch::new(dir, instance, tid, &selection, &environment))
+            .transpose()?,
         launch_args,
         environment,
         cwd: PathBuf::from(workspace),

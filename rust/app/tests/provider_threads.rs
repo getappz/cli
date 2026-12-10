@@ -183,6 +183,86 @@ fn managed_codex_turn_uses_private_broker_and_node_account_store() {
 }
 
 #[test]
+fn cursor_turns_use_the_sdk_worker_and_instance_credentials() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("t3");
+    let bin = temp.path().join("bin");
+    let project = temp.path().join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&project).unwrap();
+    command(&home, &bin, &["project", "add", project.to_str().unwrap()]);
+    let state = home.join("userdata");
+    fs::create_dir_all(state.join("secrets")).unwrap();
+    for (id, expires) in [("cursor-fixture", 1_i64), ("cursor-expired", 1)] {
+        let hash = Sha256::digest(format!("6:cursor{id}"));
+        fs::write(state.join(format!("secrets/provider-auth-{hash:x}.bin")), json!({
+            "version":1, "backendUrl":"https://example.invalid", "createdAtMs":0,
+            "apiKey":"expired-fixture-key", "apiKeyExpiresAtMs":expires,
+        }).to_string()).unwrap();
+    }
+    fs::write(state.join("settings.json"), json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{
+            "cursor-fixture":{"driver":"cursor","enabled":true,
+                "config":{"binaryPath":"missing-cursor-cli","apiEndpoint":"https://example.invalid"},
+                "environment":[{"name":"CURSOR_API_KEY","value":" fixture-cursor-key "}]},
+            "cursor-expired":{"driver":"cursor","enabled":true}
+        }
+    }).to_string()).unwrap();
+    let mut host = cli(&home, &bin);
+    host.env("PATH", std::env::var_os("PATH").unwrap())
+        .env("CURSOR_API_KEY", "ambient-cursor-key")
+        .env("T3CODE_CURSOR_SDK_WORKER", Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/cursor_sdk_worker_fixture.cjs"));
+    let _server = server_with_command(&home, host);
+    let db = Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let start = |id: &str, prompt: &str| -> Value {
+        serde_json::from_str(&command(&home, &bin, &[
+            "thread","start",project.to_str().unwrap(),prompt,"--provider",id,"--model","auto","--json",
+        ])).unwrap()
+    };
+    let first = start("cursor-fixture", "new turn");
+    wait(&db, first["runId"].as_str().unwrap(), "completed");
+    let stored = Sha256::digest("6:cursorcursor-fixture");
+    fs::write(state.join(format!("secrets/provider-auth-{stored:x}.bin")), json!({
+        "version":1, "backendUrl":"https://example.invalid", "createdAtMs":0,
+        "apiKey":"fixture-cursor-key", "apiKeyExpiresAtMs":4102444800000_i64,
+    }).to_string()).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(state.join("settings.json")).unwrap()).unwrap();
+    settings["providerInstances"]["cursor-fixture"]["environment"] = json!([]);
+    fs::write(state.join("settings.json"), settings.to_string()).unwrap();
+    let tid = first["threadId"].as_str().unwrap();
+    command(&home, &bin, &["thread","send",tid,"continued turn","--wait","--json"]);
+    assert_eq!(fs::read_to_string(project.join("cursor-sdk-operations")).unwrap(), "create\nresume\n");
+    let outputs: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_projection_messages WHERE role='assistant' AND json_extract(payload_json,'$.text')='early-late'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(outputs, 2);
+    for (provider, prompt, expected) in [
+        ("cursor-expired", "no valid credential", "Sign in with Grok Build"),
+        ("cursor-fixture", "worker error", "Grok Build SDK worker rejected"),
+    ] {
+        let run = start(provider, prompt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reason: Option<String> = db.query_row("SELECT error FROM native_provider_jobs WHERE run_id=?1",
+                [run["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+            if let Some(reason) = reason {
+                assert!(reason.contains(expected), "{reason}");
+                assert!(!reason.contains("fixture-cursor-key"), "{reason}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "Expected failed Cursor run");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+#[test]
 fn auto_launch_checks_quota_before_selecting_the_provider() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");

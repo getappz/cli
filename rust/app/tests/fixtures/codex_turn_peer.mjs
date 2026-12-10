@@ -451,7 +451,12 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     };
     reply({ ...responses.turnStart, turn: active });
     notify("turn/started", { turn: active });
-    if (["parity cancel", "parity sibling", "parity steer target", "parity title held"].includes(prompt)) continue;
+    if (
+      ["parity cancel", "parity sibling", "parity steer target", "parity title held"].includes(
+        prompt,
+      )
+    )
+      continue;
     if (prompt === "parity steer rejected" || prompt === "parity steer stop") continue;
     if (request === "parity output caller") {
       await waitForFile(process.env.T3_CODEX_TURN_OUTPUT_THREAD);

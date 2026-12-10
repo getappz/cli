@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod subscription;
+
 const PROBE_TIMEOUT_MS: u64 = 20_000;
 const VERSION_TIMEOUT_MS: u64 = 4_000;
 /// `CODEX_DISCOVERY_MARGIN_MS`: optional requests end this long before the probe's own timeout.
@@ -54,11 +56,12 @@ pub(super) struct Probe {
 }
 
 /// What an answered probe lists besides its status.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Listing {
     models: Vec<Value>,
     skills: Vec<Value>,
     options: Options,
+    subscription: Option<subscription::Catalog>,
 }
 
 /// The provider fields a probe decides: Node's `ProviderProbeResult` without usage limits, and
@@ -87,6 +90,9 @@ impl Status {
 
     /// The manifest's current models that the installed CLI is too old to list, given `models`.
     pub(crate) fn update_required(&self, models: &Value) -> Vec<Value> {
+        if self.listing.as_ref().is_some_and(|listing| listing.subscription.is_some()) {
+            return Vec::new();
+        }
         codex_models::update_required(self.version.as_deref(), models)
     }
 
@@ -94,18 +100,19 @@ impl Status {
     /// `custom_rows`; `None` when the probe failed, and the entry keeps its pending lists.
     pub(crate) fn listing(&self, custom_rows: &Value) -> Option<(Value, Value, Value)> {
         let listing = self.listing.as_ref()?;
-        let mut models = codex_models::listed(&listing.models, custom_rows, &listing.options);
-        if self.auth["subscriptionSharing"] == true {
-            for model in &mut models {
-                if let Some(options) = model["capabilities"]["optionDescriptors"].as_array_mut() {
-                    options.retain(|option| option["id"] != "serviceTier");
-                }
+        let native = codex_models::listed(&listing.models, custom_rows, &listing.options);
+        let mut slash_commands = codex_models::slash_commands();
+        let models = match &listing.subscription {
+            Some(catalog) => {
+                slash_commands.as_array_mut().unwrap().retain(|command| command["name"] != "feedback");
+                catalog.listed(&native)
             }
-        }
+            None => native,
+        };
         Some((
             models.into(),
             listing.skills.clone().into(),
-            codex_models::slash_commands(),
+            slash_commands,
         ))
     }
 
@@ -210,6 +217,7 @@ pub(super) fn status(
                     models: probe.models.unwrap_or_default(),
                     skills: probe.skills,
                     options: probe.options,
+                    subscription: None,
                 }),
             }
         }
@@ -593,13 +601,18 @@ pub(super) fn probe_managed(
     environment: Vec<(String, String)>,
 ) -> Status {
     use crate::codex_managed;
+    let empty_listing = || Listing {
+        subscription: Some(subscription::Catalog::default()),
+        ..Listing::default()
+    };
     let (_, version) = match codex_managed::installed(dir) {
         Ok(installed) => installed,
-        Err(error) => return Status::new(false, "error", error),
+        Err(error) => return Status { listing: Some(empty_listing()), ..Status::new(false, "error", error) },
     };
     let unavailable = |message: String| Status {
         version: Some(version.clone()),
         auth: json!({"status":"unauthenticated"}),
+        listing: Some(empty_listing()),
         ..Status::new(true, "warning", message)
     };
     let (_, profile) = match codex_managed::auth(dir, id) {
@@ -616,13 +629,28 @@ pub(super) fn probe_managed(
             Failure::Other(_) => Failure::Other("Could not query managed Codex".into()),
             error => error,
         });
+    let catalog = (launch.profile == profile)
+        .then(|| codex_managed::access_token(dir, id, &profile).ok())
+        .flatten()
+        .and_then(|token| subscription::Catalog::fetch(subscription::URL, &token));
     let Ok((auth, current)) = codex_managed::auth(dir, id) else {
         return unavailable("The ChatGPT connection changed while checking Codex. Retry.".into());
     };
     if current != launch.profile || current != profile {
         return unavailable("The ChatGPT connection changed while checking Codex. Retry.".into());
     }
-    let mut status = status("codex", None, outcome, || None);
+    let mut status = match catalog {
+        Some(catalog) => {
+            let mut status = status("codex", None, outcome, || None);
+            status.listing.get_or_insert_with(Listing::default).subscription = Some(catalog);
+            status
+        }
+        None => {
+            let mut status = unavailable("Could not check Codex right now. Retry, or reconnect in provider settings.".into());
+            status.auth = auth;
+            return status;
+        }
+    };
     status.auth = auth;
     status.version.get_or_insert(version);
     status

@@ -246,6 +246,11 @@ pub(crate) fn installed(dir: &Path) -> Result<(PathBuf, String), String> {
     crate::codex_install::managed::resolve(dir)
 }
 
+pub(crate) fn access_token(dir: &Path, instance: &str, profile: &str) -> Result<String, &'static str> {
+    account::access(&account::slot(dir, instance), Some(profile), account::renew)
+        .map(|account| account.access_token)
+}
+
 pub(crate) fn auth(dir: &Path, instance: &str) -> Result<(Value, String), &'static str> {
     let account = account::inspect(&account::slot(dir, instance))?;
     if !account.sharing() {

@@ -269,7 +269,9 @@ fn lineage(
                  AND julianday(r.completed_at)<julianday(fork.created_at),0) END)
            ))
          ) AND {LOCAL_VISIBILITY}
-         ORDER BY i.ordinal,i.turn_item_id"
+           AND (i.turn_item_id NOT GLOB 'migration:v1:turn-item:*' OR {published})
+         ORDER BY i.ordinal,i.turn_item_id",
+        published = crate::legacy_history::published_event("i.thread_id", "i.turn_item_id"),
     );
     let mut query = db.prepare_cached(&sql)?;
     let local = query.query_map(

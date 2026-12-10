@@ -72,10 +72,11 @@ fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
                  WHERE thread_id=t.thread_id AND status IN ('preparing', 'starting', 'running')
                  ORDER BY ordinal DESC LIMIT 1) AS active_run,
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
-                 WHERE m.thread_id=t.thread_id AND m.role='user') AS latest_user_at,
+                 WHERE m.thread_id=t.thread_id AND m.role='user' AND {published_message}) AS latest_user_at,
                 (SELECT count(*) FROM orchestration_v2_projection_turn_items i
                  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
-                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back' AND {visibility}) AS item_count,
+                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back' AND {visibility}
+                   AND (i.turn_item_id NOT GLOB 'migration:v1:turn-item:*' OR {published_item})) AS item_count,
                 EXISTS(SELECT 1 FROM orchestration_v2_projection_plans p
                   WHERE p.thread_id=t.thread_id AND p.kind='proposed_plan' AND p.status='active') AS proposed_plan,
                 (SELECT json_object('id', q.runtime_request_id, 'kind', q.kind,
@@ -95,6 +96,8 @@ fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
          )
          WHERE (t.archived_at IS NOT NULL) = ?1 AND t.deleted_at IS NULL
          ORDER BY t.updated_at DESC, t.thread_id ASC",
+        published_message = crate::legacy_history::published_message(),
+        published_item = crate::legacy_history::published_event("i.thread_id", "i.turn_item_id"),
     ))?;
     let mut rows = query.query(rusqlite::params![archived, Option::<&str>::None])?;
     let mut threads = Vec::new();

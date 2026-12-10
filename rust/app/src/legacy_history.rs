@@ -111,19 +111,23 @@ fn event(
     payload: &Value,
     metadata: &Value,
 ) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
-         SELECT ?1,'thread',?2,coalesce(max(stream_version)+1,0),?3,?4,'server',?5,?6,2
-         FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=?2",
-        params![id,thread,kind,at,payload.to_string(),metadata.to_string()],
-    )?;
+         VALUES (?1,'thread',?2,coalesce((
+             SELECT stream_version+1 FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=?2
+             ORDER BY stream_version DESC LIMIT 1
+         ),0),?3,?4,'server',?5,?6,2)",
+    )?.execute(params![id,thread,kind,at,payload.to_string(),metadata.to_string()])?;
     Ok(())
 }
 
+const BATCH_SIZE: i64 = 50;
+const BATCH_PAUSE: Duration = Duration::from_millis(1);
 const MESSAGES: &str =
-    "SELECT message_id,role,text,is_streaming,created_at,updated_at,attachments_json,context_json,
-    row_number() OVER (ORDER BY created_at,message_id) AS ordinal
-    FROM projection_thread_messages WHERE thread_id=?1 AND role IN ('user','assistant') ORDER BY created_at,message_id";
+    "SELECT message_id,role,text,is_streaming,created_at,updated_at,attachments_json,context_json
+     FROM projection_thread_messages WHERE thread_id=?1
+       AND (created_at,message_id) >= (?2,?3)
+     ORDER BY created_at,message_id LIMIT ?4";
 const PREVIEWS: &str = "SELECT message.*, (
     SELECT count(*) FROM projection_thread_messages earlier
     WHERE earlier.thread_id=?1 AND earlier.role IN ('user','assistant')
@@ -136,104 +140,103 @@ const PREVIEWS: &str = "SELECT message.*, (
          ORDER BY created_at DESC,message_id DESC LIMIT 1)
     ) ORDER BY CASE role WHEN 'user' THEN 0 ELSE 1 END";
 
-fn import_messages(tx: &Transaction<'_>, thread: &str, now: &str, sql: &str) -> Result<i64> {
-    let mut query = tx.prepare(sql)?;
-    let mut rows = query.query([thread])?;
-    let mut count = 0;
-    while let Some(row) = rows.next()? {
-        count += 1;
-        let id: String = row.get("message_id")?;
-        let event_id = format!("migration:v1:message:{id}");
-        if tx
-            .prepare_cached("SELECT 1 FROM orchestration_events WHERE event_id=?1")?
-            .exists([&event_id])?
-        {
-            continue;
-        }
-        let item_id = format!("migration:v1:turn-item:{id}");
-        let role: String = row.get("role")?;
-        let text: String = row.get("text")?;
-        let ordinal: i64 = row.get("ordinal")?;
-        let updated: String = row.get("updated_at")?;
-        let created = time(&row.get::<_, String>("created_at")?, &time(&updated, now));
-        let updated = time(&updated, &created);
-        let attachments = json_column(row, "attachments_json")?;
-        let attachments = attachments
-            .as_array()
-            .filter(|items| {
-                items.iter().all(|item| {
-                    ["id", "type", "name", "mimeType"].iter().all(|key| {
-                        item[*key]
-                            .as_str()
-                            .is_some_and(|value| !value.trim().is_empty())
-                    }) && item["sizeBytes"].as_u64().is_some()
-                })
-            })
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let user = role == "user";
-        let mut message = json!({
-            "id":id,"threadId":thread,"runId":null,"nodeId":null,"role":role,"text":text,"attachments":attachments,
-            "createdBy":if user {"user"} else {"agent"},"creationSource":"server","streaming":false,
-            "createdAt":created,"updatedAt":updated
-        });
-        let status = if row.get::<_, i64>("is_streaming")? == 1 {
-            "interrupted"
-        } else {
-            "completed"
-        };
-        let kind = if user {
-            "user_message"
-        } else {
-            "assistant_message"
-        };
-        let mut item = json!({
-            "id":item_id,"threadId":thread,"runId":null,"nodeId":null,"providerThreadId":null,"providerTurnId":null,
-            "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":status,"title":null,
-            "startedAt":created,"completedAt":updated,"updatedAt":updated,"type":kind,"messageId":id,"text":text
-        });
-        if user {
-            item["createdBy"] = json!("user");
-            item["creationSource"] = json!("server");
-            item["inputIntent"] = json!("turn_start");
-            item["attachments"] = json!(attachments);
-        } else {
-            item["streaming"] = json!(false);
-        }
-        let context = json_column(row, "context_json")?;
-        if context["version"] == 1 && context["records"].is_array() {
-            message["context"] = context.clone();
-            item["context"] = context;
-        }
-        tx.execute(
-            "INSERT INTO orchestration_v2_turn_item_positions(thread_id,turn_item_id,ordinal)
-            VALUES (?1,?2,?3) ON CONFLICT(thread_id,turn_item_id) DO NOTHING",
-            params![thread, item_id, ordinal],
-        )?;
-        tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
-            VALUES (?1,?2,?3,0,?4,?5,?6)", params![id,thread,role,created,updated,message.to_string()])?;
-        tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
-            VALUES (?1,?2,?3,?4,?5,?6,?7)", params![item_id,thread,ordinal,kind,status,updated,item.to_string()])?;
-        event(
-            tx,
-            thread,
-            &event_id,
-            "message.updated",
-            &updated,
-            &message,
-            &json!({}),
-        )?;
-        event(
-            tx,
-            thread,
-            &item_id,
-            "turn-item.updated",
-            &updated,
-            &item,
-            &json!({}),
-        )?;
+fn import_message(
+    tx: &Transaction<'_>,
+    thread: &str,
+    now: &str,
+    row: &Row<'_>,
+    ordinal: i64,
+    role: &str,
+) -> Result<()> {
+    let id: String = row.get("message_id")?;
+    let event_id = format!("migration:v1:message:{id}");
+    if tx
+        .prepare_cached("SELECT 1 FROM orchestration_events WHERE event_id=?1")?
+        .exists([&event_id])?
+    {
+        return Ok(());
     }
-    Ok(count)
+    let item_id = format!("migration:v1:turn-item:{id}");
+    let text: String = row.get("text")?;
+    let updated: String = row.get("updated_at")?;
+    let created = time(&row.get::<_, String>("created_at")?, &time(&updated, now));
+    let updated = time(&updated, &created);
+    let attachments = json_column(row, "attachments_json")?;
+    let attachments = attachments
+        .as_array()
+        .filter(|items| {
+            items.iter().all(|item| {
+                ["id", "type", "name", "mimeType"].iter().all(|key| {
+                    item[*key]
+                        .as_str()
+                        .is_some_and(|value| !value.trim().is_empty())
+                }) && item["sizeBytes"].as_u64().is_some()
+            })
+        })
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let user = role == "user";
+    let mut message = json!({
+        "id":id,"threadId":thread,"runId":null,"nodeId":null,"role":role,"text":text,"attachments":attachments,
+        "createdBy":if user {"user"} else {"agent"},"creationSource":"server","streaming":false,
+        "createdAt":created,"updatedAt":updated
+    });
+    let status = if row.get::<_, i64>("is_streaming")? == 1 {
+        "interrupted"
+    } else {
+        "completed"
+    };
+    let kind = if user {
+        "user_message"
+    } else {
+        "assistant_message"
+    };
+    let mut item = json!({
+        "id":item_id,"threadId":thread,"runId":null,"nodeId":null,"providerThreadId":null,"providerTurnId":null,
+        "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":status,"title":null,
+        "startedAt":created,"completedAt":updated,"updatedAt":updated,"type":kind,"messageId":id,"text":text
+    });
+    if user {
+        item["createdBy"] = json!("user");
+        item["creationSource"] = json!("server");
+        item["inputIntent"] = json!("turn_start");
+        item["attachments"] = json!(attachments);
+    } else {
+        item["streaming"] = json!(false);
+    }
+    let context = json_column(row, "context_json")?;
+    if context["version"] == 1 && context["records"].is_array() {
+        message["context"] = context.clone();
+        item["context"] = context;
+    }
+    tx.execute(
+        "INSERT INTO orchestration_v2_turn_item_positions(thread_id,turn_item_id,ordinal)
+        VALUES (?1,?2,?3) ON CONFLICT(thread_id,turn_item_id) DO NOTHING",
+        params![thread, item_id, ordinal],
+    )?;
+    tx.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES (?1,?2,?3,0,?4,?5,?6)", params![id,thread,role,created,updated,message.to_string()])?;
+    tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json)
+        VALUES (?1,?2,?3,?4,?5,?6,?7)", params![item_id,thread,ordinal,kind,status,updated,item.to_string()])?;
+    event(
+        tx,
+        thread,
+        &event_id,
+        "message.updated",
+        &updated,
+        &message,
+        &json!({}),
+    )?;
+    event(
+        tx,
+        thread,
+        &item_id,
+        "turn-item.updated",
+        &updated,
+        &item,
+        &json!({}),
+    )?;
+    Ok(())
 }
 
 fn writer(path: &Path) -> Result<Connection> {
@@ -306,7 +309,23 @@ pub(crate) fn reconcile_shells(path: &Path) -> Result<()> {
             &thread,
             &meta,
         )?;
-        let previews = import_messages(&tx, &id, &now, PREVIEWS)?;
+        let previews = {
+            let mut query = tx.prepare_cached(PREVIEWS)?;
+            let mut rows = query.query([&id])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                import_message(
+                    &tx,
+                    &id,
+                    &now,
+                    row,
+                    row.get("ordinal")?,
+                    &row.get::<_, String>("role")?,
+                )?;
+                count += 1;
+            }
+            count
+        };
         event(
             &tx,
             &id,
@@ -326,31 +345,83 @@ pub(crate) fn reconcile_shells(path: &Path) -> Result<()> {
 const PENDING: &str = "SELECT 1 FROM orchestration_v2_legacy_imports
     WHERE thread_id=?1 AND transcript_imported_at IS NULL";
 
+// Until completion, only the migration events written before the shell are public.
+pub(crate) fn published_event(thread: &str, event_id: &str) -> String {
+    format!(
+        "NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_legacy_imports pending
+            JOIN orchestration_events imported ON imported.event_id=({event_id})
+            WHERE pending.thread_id={thread} AND pending.transcript_imported_at IS NULL
+              AND imported.sequence>coalesce((
+                SELECT sequence FROM orchestration_events
+                WHERE event_id='migration:v1:thread:' || pending.thread_id || ':shell'
+              ),0)
+        )"
+    )
+}
+
+pub(crate) fn published_message() -> String {
+    published_event("m.thread_id", "'migration:v1:message:' || m.message_id")
+}
+
 pub(crate) fn ensure_transcript(dir: &Path, reader: &Connection, thread: &str) -> Result<()> {
     if !reader.prepare_cached(PENDING)?.exists([thread])? {
         return Ok(());
     }
-    hydrate_transcript(&mut writer(&dir.join("statev2.sqlite"))?, thread)
+    let mut db = writer(&dir.join("statev2.sqlite"))?;
+    let mut cursor = MessageCursor::default();
+    let imported_at = now();
+    while !hydrate_batch(&mut db, thread, &imported_at, &mut cursor)? {
+        std::thread::sleep(BATCH_PAUSE);
+    }
+    Ok(())
 }
 
-fn hydrate_transcript(db: &mut Connection, thread: &str) -> Result<()> {
+#[derive(Default)]
+struct MessageCursor {
+    created: String,
+    id: String,
+    count: i64,
+}
+
+fn hydrate_batch(
+    db: &mut Connection,
+    thread: &str,
+    imported_at: &str,
+    cursor: &mut MessageCursor,
+) -> Result<bool> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Recheck after acquiring the writer lock so simultaneous first reads import only once.
-    if tx
-        .query_row(PENDING, [thread], |_| Ok(()))
-        .optional()?
-        .is_none()
-    {
-        return Ok(());
+    // Completion or purge by another connection is authoritative at each batch boundary.
+    if !tx.prepare_cached(PENDING)?.exists([thread])? {
+        return Ok(true);
     }
-    let now = now();
-    let count = import_messages(&tx, thread, &now, MESSAGES)?;
-    tx.execute(
-        "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at=?2,imported_message_count=?3,last_error=NULL WHERE thread_id=?1",
-        params![thread,now,count],
-    )?;
+    let done = {
+        let mut query = tx.prepare_cached(MESSAGES)?;
+        let mut rows = query.query(params![thread, cursor.created, cursor.id, BATCH_SIZE + 1])?;
+        let mut count = 0;
+        loop {
+            let Some(row) = rows.next()? else { break true };
+            if count == BATCH_SIZE {
+                cursor.created = row.get("created_at")?;
+                cursor.id = row.get("message_id")?;
+                break false;
+            }
+            count += 1;
+            let role = row.get::<_, String>("role")?;
+            if matches!(role.as_str(), "user" | "assistant") {
+                cursor.count += 1;
+                import_message(&tx, thread, imported_at, row, cursor.count, &role)?;
+            }
+        }
+    };
+    if done {
+        tx.execute(
+            "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at=?2,imported_message_count=?3,last_error=NULL WHERE thread_id=?1",
+            params![thread, now(), cursor.count],
+        )?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(done)
 }
 
 pub(crate) async fn import_pending_transcripts(dir: &Path) -> Result<usize> {
@@ -358,9 +429,8 @@ pub(crate) async fn import_pending_transcripts(dir: &Path) -> Result<usize> {
     let mut cursor = (String::new(), String::new());
     let mut attempted = 0;
     loop {
-        // Keep each transaction inside the server's ownership scope, including during shutdown.
         let next = tokio::task::block_in_place(|| -> Result<Option<(String, String)>> {
-            let next = db
+            Ok(db
                 .prepare_cached(
                     "SELECT shell_imported_at, thread_id FROM orchestration_v2_legacy_imports
                      WHERE transcript_imported_at IS NULL AND (shell_imported_at, thread_id) > (?1, ?2)
@@ -369,27 +439,39 @@ pub(crate) async fn import_pending_transcripts(dir: &Path) -> Result<usize> {
                 .query_row(params![cursor.0, cursor.1], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .optional()?;
-            if let Some((_, thread)) = &next
-                && let Err(error) = hydrate_transcript(&mut db, thread)
-            {
-                eprintln!("Failed to hydrate legacy v1 transcript for {thread}: {error}");
-                if let Err(error) = db.execute(
-                    "UPDATE orchestration_v2_legacy_imports
-                     SET last_error='Transcript hydration failed; retry on next open.'
-                     WHERE thread_id=?1 AND transcript_imported_at IS NULL",
-                    [thread],
-                ) {
-                    eprintln!(
-                        "Failed to record legacy v1 transcript failure for {thread}: {error}"
-                    );
-                }
-            }
-            Ok(next)
+                .optional()?)
         })?;
         let Some(next) = next else {
             return Ok(attempted);
         };
+        let thread = &next.1;
+        let mut messages = MessageCursor::default();
+        let imported_at = now();
+        loop {
+            // Keep each transaction inside the server's ownership scope during shutdown.
+            match tokio::task::block_in_place(|| {
+                hydrate_batch(&mut db, thread, &imported_at, &mut messages)
+            }) {
+                Ok(true) => break,
+                Ok(false) => tokio::time::sleep(BATCH_PAUSE).await,
+                Err(error) => {
+                    eprintln!("Failed to hydrate legacy v1 transcript for {thread}: {error}");
+                    if let Err(error) = tokio::task::block_in_place(|| {
+                        db.execute(
+                            "UPDATE orchestration_v2_legacy_imports
+                         SET last_error='Transcript hydration failed; retry on next open.'
+                         WHERE thread_id=?1 AND transcript_imported_at IS NULL",
+                            [thread],
+                        )
+                    }) {
+                        eprintln!(
+                            "Failed to record legacy v1 transcript failure for {thread}: {error}"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
         cursor = next;
         attempted += 1;
         tokio::task::yield_now().await;

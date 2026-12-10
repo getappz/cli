@@ -148,15 +148,15 @@ fn read_threads(
                  ORDER BY card.updated_at DESC, card.turn_item_id DESC LIMIT 1) AS waiting_card,
                 CASE WHEN ?3 AND activity.run_id IS NULL
                   AND latest.status IN ('cancelled', 'completed', 'failed', 'interrupted', 'waiting') THEN
-                  json_object('provider', (SELECT json_group_array(json(task.value))
+                  json_object('provider', json((SELECT json_group_array(json(task.value))
                    FROM orchestration_v2_projection_provider_threads p,
                         json_each(p.payload_json, '$.pendingBackgroundTasks') task
                    WHERE p.thread_id=t.thread_id AND
                      (t.active_provider_thread_id IS NULL OR p.provider_thread_id=t.active_provider_thread_id)
-                     AND json_extract(task.value,'$.taskId') <> ''),
+                     AND json_extract(task.value,'$.taskId') <> '')),
                   -- Mirrors Node's selectShellPendingTurnItemRows: live background items, then
                   -- finished app-owned delegates whose completion delivery is still owed.
-                  'items', (SELECT json_group_array(json_object(
+                  'items', json((SELECT json_group_array(json_object(
                        'taskId', coalesce(nullif(json_extract(item.payload_json, '$.nativeItemRef.nativeId'), ''),
                                           item.turn_item_id),
                        'kind', CASE WHEN item.type='subagent' THEN 'subagent'
@@ -186,7 +186,7 @@ fn read_threads(
                            AND i.status IN ('completed', 'interrupted', 'failed', 'cancelled')
                            AND json_extract(r.payload_json, '$.delegatedCompletion.disposition')='open'
                            AND json_extract(r.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
-                         ORDER BY 4) item))
+                         ORDER BY 4) item)))
                 END AS pending_background_tasks,
                 -- Mirrors Node's isBackgroundWakeShellRun for the latest run.
                 ?3 AND EXISTS (
@@ -411,6 +411,59 @@ fn pending_background_tasks(tasks: &Value, pull_requests: &Value) -> Vec<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_reads_background_work_wake_and_stop_from_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        drop(Connection::open(&path).unwrap());
+        for id in 1..=400 {
+            let code = crate::migrations::apply(&path, std::ffi::OsStr::new(&id.to_string()));
+            assert!(
+                code == std::process::ExitCode::SUCCESS
+                    || code == std::process::ExitCode::from(3)
+                    || code == std::process::ExitCode::from(4),
+                "migration {id} failed"
+            );
+        }
+        let db = Connection::open(&path).unwrap();
+        let at = "2026-12-10T00:00:00.000Z";
+        db.execute_batch(&format!(
+            "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+               VALUES ('p','Project','/tmp','[]','{at}','{at}');
+             INSERT INTO orchestration_v2_projection_threads
+               (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+               VALUES ('t','p','Task','codex','full-access','default','{at}','{at}','{{\"modelSelection\":{{\"model\":\"m\"}}}}');
+             INSERT INTO orchestration_v2_projection_messages
+               (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+               VALUES ('wake','t',NULL,NULL,'user',0,'{at}','{at}',
+                 '{{\"notification\":{{\"source\":{{\"kind\":\"monitor\"}},\"outcome\":\"updated\"}}}}');
+             INSERT INTO orchestration_v2_projection_runs
+               (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+               VALUES ('r','t',1,'codex','completed','{at}','{at}','{{\"userMessageId\":\"wake\"}}');
+             INSERT INTO orchestration_v2_projection_provider_threads
+               (provider_thread_id,thread_id,provider,status,updated_at,payload_json)
+               VALUES ('pt','t','codex','idle','{at}',
+                 '{{\"pendingBackgroundTasks\":[{{\"taskId\":\"m\",\"kind\":\"monitor\"}}]}}');
+             INSERT INTO orchestration_v2_projection_turn_items
+               (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+               VALUES ('tool','t','r','n',1,'dynamic_tool','running','{at}','{{}}'),
+                      ('stop','t','r','n',2,'run_interrupt_request','completed','{at}','{{}}');"
+        ))
+        .unwrap();
+        drop(db);
+        let snapshot = Feed::default().read_with_activity(dir.path(), true).unwrap();
+        let thread = &snapshot["threads"][0];
+        assert_eq!(
+            thread["pendingBackgroundTasks"],
+            json!([{"taskId":"m","kind":"monitor"},{"taskId":"tool","kind":"background_task"}])
+        );
+        assert_eq!(thread["latestRunBackgroundWake"], true);
+        assert_eq!(thread["latestRunStopRequested"], true);
+        let plain = Feed::default().read(dir.path()).unwrap();
+        assert!(plain["threads"][0].get("pendingBackgroundTasks").is_none());
+        assert!(plain["threads"][0].get("latestRunBackgroundWake").is_none());
+    }
 
     #[test]
     fn merges_provider_turn_item_and_pull_request_background_work() {

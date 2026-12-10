@@ -1077,6 +1077,7 @@ mod tests {
             effort: None,
             service_tier: None,
             runtime_mode: "auto".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,

@@ -215,6 +215,12 @@ fn run_on(
         "approvalPolicy":"never","sandboxPolicy":{"type":sandbox}});
     if let Some(model) = turn.model.as_deref().filter(|model| *model != "default") {
         params["model"] = json!(model);
+        params["collaborationMode"] = json!({
+            "mode": if turn.plan { "plan" } else { "default" },
+            "settings": {"model": model, "reasoning_effort": turn.effort},
+        });
+    } else if turn.plan {
+        return Err("Plan mode requires an explicit Codex model".into());
     }
     if let Some(effort) = &turn.effort {
         params["effort"] = json!(effort);

@@ -405,6 +405,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 if !matches!(interaction, "default" | "plan") {
                     return StatusCode::BAD_REQUEST.into_response();
                 }
+                principal.plan_only = interaction == "plan";
                 if modes
                     .iter()
                     .position(|m| *m == principal.runtime_mode_ceiling)

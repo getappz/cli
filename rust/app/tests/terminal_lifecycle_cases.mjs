@@ -3,7 +3,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 
-export async function terminalLifecycleCases({ base, rpc, success, workspace }) {
+import { ghosttyReplayCases } from "./ghostty_replay_cases.mjs";
+
+export async function terminalLifecycleCases({ base, rpc, success, workspace, ghostty }) {
   await success("server.reportClientActivity", {
     clientId: "terminal-parity",
     clientKind: "desktop-renderer",
@@ -279,6 +281,13 @@ export async function terminalLifecycleCases({ base, rpc, success, workspace }) 
     NodeAssert.doesNotMatch(afterDelete.history, /fixture-history-marker/);
     await success("terminal.close", { ...ids, deleteHistory: true });
     await waitForExit(afterDelete.pid);
+
+    if (ghostty) {
+      return await ghosttyReplayCases(history, open, async ({ pid }) => {
+        await success("terminal.close", { ...ids, deleteHistory: true });
+        await waitForExit(pid);
+      });
+    }
 
     const reset =
       "\x1b[?1049h\x1b[<100u\x1b[=0;1u\x1b[?1049l" +

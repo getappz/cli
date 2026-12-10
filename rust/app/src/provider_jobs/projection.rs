@@ -25,6 +25,7 @@ pub(super) fn create_thread(
     selection: &Value,
     driver: &str,
     mode: &str,
+    interaction: &str,
     source:&str,
     created_by: Option<&str>,
     path: Option<&Path>,
@@ -32,7 +33,7 @@ pub(super) fn create_thread(
     at: &str,
 ) -> Result<()> {
     let created_by = created_by.unwrap_or(if source == "mcp" { "agent" } else { "user" });
-    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":interaction,"createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
     insert_thread(tx, &thread, driver, at)
 }
 

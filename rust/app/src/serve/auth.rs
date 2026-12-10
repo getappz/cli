@@ -317,6 +317,9 @@ impl Drop for OpenSocket {
 }
 pub(crate) struct McpPrincipal {
     pub peer_link: bool,
+    /// Schedule edits can use narrower modes on a full-access link.
+    pub schedule_write: bool,
+    pub plan_only: bool,
     /// When a peer link now ends, for the linking side to record.
     pub link_expires_at: Option<String>,
     pub session_id: String,
@@ -574,6 +577,9 @@ impl Authority {
         }
         Ok(McpPrincipal {
             peer_link: peer,
+            schedule_write: (!peer || ceiling == "full-access")
+                && scopes.iter().any(|scope| scope == "orchestration:operate"),
+            plan_only: false,
             link_expires_at,
             session_id: sid.to_owned(),
             scopes,

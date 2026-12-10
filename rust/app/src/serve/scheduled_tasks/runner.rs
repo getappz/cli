@@ -272,7 +272,7 @@ fn tick(dir: &Path) -> Result<()> {
 
 /// Node's `runNow`: starts the task's run now, whatever its schedule says, and records it as a
 /// scheduled run is. The caller reads the task back.
-pub(super) fn run_now(dir: &Path, id: &str) -> Result<()> {
+pub(super) fn run_now(dir: &Path, id: &str) -> Result<Option<String>> {
     let mut db = open(dir)?;
     let task = find_task(&db, id)
         .map_err(|_| TaskError::new("Could not load schedule task.", id))?
@@ -343,7 +343,7 @@ fn run_due_tasks(db: &mut Connection, context: &Context) -> Result<()> {
         };
         let result = match slot {
             None => reschedule_missed_run(db, context, &task, now, Some(MISSED_RUN_ERROR)),
-            Some(slot) => run_task(db, context, &task, Trigger::Scheduled(slot)),
+            Some(slot) => run_task(db, context, &task, Trigger::Scheduled(slot)).map(|_| ()),
         };
         if let Err(error) = result {
             eprintln!("Scheduled task {} failed: {error}", task.id);
@@ -408,12 +408,12 @@ fn run_task(
     context: &Context,
     task: &Task,
     trigger: Trigger,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let started = (context.now)();
     let started_iso = iso(started);
     let Some(_reservation) = Reservation::new(&task.id) else {
         return match trigger {
-            Trigger::Scheduled(_) => Ok(()),
+            Trigger::Scheduled(_) => Ok(None),
             Trigger::Manual | Trigger::Webhook(_) => {
                 Err(TaskError::new("Schedule task is already running.", &task.id).into())
             }
@@ -452,7 +452,7 @@ pub(super) fn run_webhook(
     let Some(task) = find_task(db, id)? else {
         return Err(Skipped("The task was deleted before this delivery ran.".into()).into());
     };
-    run_task(db, context, &task, Trigger::Webhook(hook))
+    run_task(db, context, &task, Trigger::Webhook(hook)).map(|_| ())
 }
 
 /// Opens the state and the context a run needs.
@@ -477,11 +477,11 @@ fn fire(
     trigger: Trigger,
     started: DateTime<Utc>,
     started_iso: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     // Re-read the poll's snapshot so deleted, paused or postponed tasks cannot fire.
     let Some(active) = find_task(db, &task.id)? else {
         return match trigger {
-            Trigger::Scheduled(_) => Ok(()),
+            Trigger::Scheduled(_) => Ok(None),
             Trigger::Manual => Err(TaskError::new("Schedule task not found.", &task.id).into()),
             Trigger::Webhook(_) => {
                 Err(Skipped("The task was deleted before this delivery ran.".into()).into())
@@ -498,7 +498,7 @@ fn fire(
             )
             .optional()?;
         if state.as_deref() == Some("completed") {
-            return Ok(());
+            return Ok(None);
         }
     }
     let scheduled = matches!(trigger, Trigger::Scheduled(_));
@@ -506,7 +506,7 @@ fn fire(
         let due = active.next_run_at.as_deref().and_then(parse_iso);
         // The clock can step back after the poll picked a later slot for a missed one.
         if !active.enabled || due.is_none_or(|due| due > started) || slot > started {
-            return Ok(());
+            return Ok(None);
         }
     }
     // A thread that stays busy would otherwise collect one copy of the prompt per interval.
@@ -522,7 +522,7 @@ fn fire(
             &active,
             started,
             held.then_some(HELD_OCCURRENCE_ERROR),
-        );
+        ).map(|_| None);
     }
     // Reject queued deliveries after pause, same-id recreation or trigger changes.
     if let Trigger::Webhook(hook) = trigger {
@@ -647,7 +647,8 @@ fn fire(
         )?;
         tx.commit()?;
         Ok(())
-    })
+    })?;
+    Ok(thread)
 }
 
 /// A failure between marking a run and recording it must still leave a terminal record: due-task
@@ -1387,7 +1388,7 @@ mod tests {
             },
         };
         let task = find_task(db, id).unwrap().unwrap();
-        let result = run_task(db, &context, &task, Trigger::Manual);
+        let result = run_task(db, &context, &task, Trigger::Manual).map(|_| ());
         (result, calls.into_inner())
     }
 

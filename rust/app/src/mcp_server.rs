@@ -22,9 +22,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
+    ("run_scheduled_task_now", "Run a scheduled task now with full access."),
 ];
 fn tool_schema(name: &str) -> Value {
-    if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task") {return crate::serve::scheduled_tasks::mcp::schema(name)}
+    if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
     let string = json!({"type":"string"});
     let mut props = json!({});
@@ -135,7 +136,15 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
     let params = &msg["params"];
     let result = match method {
         "initialize" => {
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}})
+            let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
+            if principal.peer_link {
+                let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
+                if let Ok(session) = principal.session_id.parse() {
+                    response.headers_mut().insert("mcp-session-id", session);
+                }
+                return response;
+            }
+            result
         }
         "ping" => json!({}),
         "tools/list" => {
@@ -159,17 +168,20 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                 if !principal.scopes.iter().any(|s| s == "orchestration:read") {
                     return Err("Access denied.".into());
                 }
+                if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {
+                    return crate::serve::scheduled_tasks::mcp::route(&dir,&principal,&tool,&args);
+                }
                 if args.get("environmentId").is_some_and(|v| !v.is_null()) {
                     return Err("Linked environment routing is unavailable.".into());
                 }
                 if tool == "t3_workflow" {
                     return workflow(&dir, &principal, &args);
                 }
-                if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task") {
-                    return crate::serve::scheduled_tasks::mcp::call(&dir,&principal,&tool,&args);
-                }
                 if matches!(tool.as_str(),"t3_thread_launch"|"t3_thread_send"){
                     if !principal.scopes.iter().any(|s|s=="orchestration:operate"){return Err("Access denied.".into())}
+                    if crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)? {
+                        return Err("Plan mode cannot use this native thread mutation.".into());
+                    }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
                 }
                 if tool == "t3_thread_wait" {
@@ -223,7 +235,8 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
     if !user.scopes.iter().any(|s| s == "orchestration:read")
         || (!read
             && (user.runtime_mode_ceiling != "full-access"
-                || !user.scopes.iter().any(|s| s == "orchestration:operate")))
+                || !user.scopes.iter().any(|s| s == "orchestration:operate")
+                || crate::serve::scheduled_tasks::mcp::plan_caller(dir, &user.session_id)?))
     {
         return Err("Access denied.".into());
     }

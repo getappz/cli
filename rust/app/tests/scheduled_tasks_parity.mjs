@@ -11,17 +11,31 @@ import * as NodeURL from "node:url";
 
 import { desktopDiscoveryCases } from "./desktop_discovery_cases.mjs";
 import { scheduledMcpIsolationCases } from "./scheduled_mcp_isolation_cases.mjs";
+import { scheduledPlanCases } from "./scheduled_plan_cases.mjs";
+import { linkedScheduleCases } from "./linked_schedule_cases.mjs";
 import { terminalLifecycleCases } from "./terminal_lifecycle_cases.mjs";
 
 // Real Node and Rust servers, disposable profiles, identical authenticated RPC requests.
 const args = process.argv.slice(2);
 const modes = args.filter((arg) =>
-  ["--workspace", "--desktop", "--no-listener-scan", "--mcp-isolation", "--terminal"].includes(arg),
+  [
+    "--workspace",
+    "--desktop",
+    "--no-listener-scan",
+    "--mcp-isolation",
+    "--terminal",
+    "--ghostty",
+    "--plan",
+    "--linked-schedules",
+  ].includes(arg),
 );
 const compareWorkspace = modes.includes("--workspace");
-const terminal = modes.includes("--terminal");
+const ghostty = modes.includes("--ghostty");
+const terminal = ghostty || modes.includes("--terminal");
 const desktop = modes.includes("--desktop");
 const mcpIsolation = modes.includes("--mcp-isolation");
+const plan = modes.includes("--plan");
+const linkedSchedules = modes.includes("--linked-schedules");
 if (args[0] === "--compare") {
   NodeAssert.ok(args[1], "Pass the Rust t3 executable");
   const script = NodeURL.fileURLToPath(import.meta.url);
@@ -35,13 +49,19 @@ if (args[0] === "--compare") {
     );
   const expected = capture();
   NodeAssert.deepEqual(capture("--native", args[1]), expected);
-  const suite = terminal
-    ? "terminal lifecycle"
-    : desktop
-      ? "desktop"
-      : mcpIsolation
-        ? "MCP schedule isolation"
-        : "scheduled-task lifecycle";
+  const suite = ghostty
+    ? "Ghostty cold replay"
+    : terminal
+      ? "terminal lifecycle"
+      : desktop
+        ? "desktop"
+        : mcpIsolation
+          ? "MCP schedule isolation"
+          : plan
+            ? "scheduled plan execution"
+            : linkedSchedules
+              ? "linked scheduling"
+              : "scheduled-task lifecycle";
   console.log(`Node and Rust match ${expected.length} ${suite} checks.`);
   process.exit(0);
 }
@@ -62,6 +82,8 @@ const env = {
 for (const key of Object.keys(env)) if (key.startsWith("T3CODE_RUST_")) delete env[key];
 if (terminal) {
   env.T3CODE_TERMINAL_SHELL = process.execPath;
+}
+if (terminal || plan || linkedSchedules) {
   env.HOME = base;
   env.USERPROFILE = base;
 }
@@ -94,12 +116,15 @@ async function stop() {
   }
 }
 
-async function start() {
+async function start(profile = { base, workspace, env, native }, peer) {
+  const { base, workspace, env, native } = profile;
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
   await new Promise((done) => reservation.close(done));
-  origin = `http://127.0.0.1:${port}`;
+  const serverOrigin = `http://127.0.0.1:${port}`;
+  if (peer) peer.origin = serverOrigin;
+  else origin = serverOrigin;
   const flags = [
     "serve",
     "--host",
@@ -112,7 +137,7 @@ async function start() {
     "--dev-url",
     "http://127.0.0.1:1",
   ];
-  child = NodeChildProcess.spawn(
+  const serverChild = NodeChildProcess.spawn(
     native ?? process.execPath,
     native ? flags : ["apps/server/src/bin.ts", ...flags, workspace],
     {
@@ -122,22 +147,25 @@ async function start() {
       windowsHide: true,
     },
   );
+  if (peer) peer.child = serverChild;
+  else child = serverChild;
   let logs = "";
-  for (const stream of [child.stdout, child.stderr]) {
+  for (const stream of [serverChild.stdout, serverChild.stderr]) {
     stream.setEncoding("utf8").on("data", (data) => {
       logs = (logs + data).slice(-4000);
     });
   }
   const deadline = Date.now() + 180_000;
   while (true) {
-    const response = await fetch(`${origin}/.well-known/t3/environment`, {
+    const response = await fetch(`${serverOrigin}/.well-known/t3/environment`, {
       signal: AbortSignal.timeout(1000),
     }).catch(() => null);
     await response?.body?.cancel();
     if (response?.ok) break;
     NodeAssert.ok(
-      child.exitCode === null && child.signalCode === null && Date.now() < deadline,
-      logs || `Server did not become ready (exit ${child.exitCode}, signal ${child.signalCode})`,
+      serverChild.exitCode === null && serverChild.signalCode === null && Date.now() < deadline,
+      logs ||
+        `Server did not become ready (exit ${serverChild.exitCode}, signal ${serverChild.signalCode})`,
     );
     await NodeTimersPromises.setTimeout(100);
   }
@@ -161,7 +189,7 @@ async function start() {
     credential = /^Token: (.+)$/m.exec(paired)?.[1];
     NodeAssert.ok(credential);
   }
-  const session = await fetch(`${origin}/api/auth/browser-session`, {
+  const session = await fetch(`${serverOrigin}/api/auth/browser-session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ credential }),
@@ -169,34 +197,36 @@ async function start() {
   NodeAssert.equal(session.status, 200);
   const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
   await session.body.cancel();
-  const ticketResponse = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+  const ticketResponse = await fetch(`${serverOrigin}/api/auth/websocket-ticket/rpc`, {
     method: "POST",
     headers: { cookie },
   });
   NodeAssert.equal(ticketResponse.status, 200);
   const { ticket } = await ticketResponse.json();
-  socket = new WebSocket(
-    `${origin.replace("http:", "ws:")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
+  const ws = new WebSocket(
+    `${serverOrigin.replace("http:", "ws:")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
   );
-  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
+  if (peer) peer.socket = ws;
+  else socket = ws;
+  await NodeEvents.once(ws, "open", { signal: AbortSignal.timeout(5000) });
 }
 
-async function rpc(tag, payload, stream = false) {
+async function rpc(tag, payload, stream = false, connection = socket) {
   const id = String(++sequence);
-  const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(20_000) });
-  socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+  const replies = NodeEvents.on(connection, "message", { signal: AbortSignal.timeout(20_000) });
+  connection.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
   try {
     for await (const [event] of replies) {
       const frame = JSON.parse(event.data);
-      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame._tag === "Ping") connection.send(JSON.stringify({ _tag: "Pong" }));
       if (frame.requestId !== id) continue;
       if (stream && frame._tag === "Chunk") {
         const match = typeof stream === "function" ? frame.values.find(stream) : frame.values[0];
         if (match !== undefined) {
-          socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+          connection.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
           return match;
         }
-        socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+        connection.send(JSON.stringify({ _tag: "Ack", requestId: id }));
       }
       if (frame._tag === "Exit") return frame.exit;
     }
@@ -206,8 +236,8 @@ async function rpc(tag, payload, stream = false) {
   throw new Error(`No response for ${tag}`);
 }
 
-async function success(tag, input) {
-  const exit = await rpc(tag, input);
+async function success(tag, input, connection) {
+  const exit = await rpc(tag, input, false, connection);
   NodeAssert.equal(exit._tag, "Success", `${tag}: ${JSON.stringify(exit)}`);
   return exit.value;
 }
@@ -493,14 +523,26 @@ async function scheduledTaskCases() {
 
 try {
   await NodeFSP.mkdir(workspace);
-  if (mcpIsolation || terminal) {
+  if (mcpIsolation || terminal || plan || linkedSchedules) {
+    const planBinary = process.env.T3_PARITY_PLAN_PROVIDER;
+    if (plan)
+      NodeAssert.ok(
+        planBinary && NodePath.isAbsolute(planBinary),
+        "Set T3_PARITY_PLAN_PROVIDER to the compiled scheduled_plan fixture",
+      );
     await NodeFSP.mkdir(NodePath.join(base, "userdata"));
     await NodeFSP.writeFile(
       NodePath.join(base, "userdata", "settings.json"),
       JSON.stringify({
+        ...(linkedSchedules ? { linkedEnvironmentsEnabled: true } : {}),
         defaultModelSelection: { instanceId: "codex", model: "gpt-5.4" },
         providerInstances: {
-          codex: { driver: "codex", config: { binaryPath: NodePath.join(base, "missing-codex") } },
+          codex: {
+            driver: "codex",
+            config: {
+              binaryPath: plan ? planBinary : NodePath.join(base, "missing-codex"),
+            },
+          },
           ...(terminal
             ? {
                 "fixture-provider": {
@@ -523,7 +565,7 @@ try {
   }
   await start();
   if (terminal) {
-    output.push(...(await terminalLifecycleCases({ base, rpc, success, workspace })));
+    output.push(...(await terminalLifecycleCases({ base, rpc, success, workspace, ghostty })));
   } else if (desktop) {
     output.push(...(await desktopDiscoveryCases(rpc, env.T3CODE_PORT_DISCOVERY === "0")));
   } else if (mcpIsolation) {
@@ -537,6 +579,12 @@ try {
         success,
         workspace,
       })),
+    );
+  } else if (plan) {
+    output.push(...(await scheduledPlanCases({ base, success, workspace })));
+  } else if (linkedSchedules) {
+    output.push(
+      ...(await linkedScheduleCases({ base, env, native, origin, repo, start, success })),
     );
   } else {
     await scheduledTaskCases();

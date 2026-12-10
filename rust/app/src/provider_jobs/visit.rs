@@ -251,6 +251,7 @@ mod tests {
             &json!({"instanceId":"codex","model":"test"}),
             "codex",
             "auto",
+            "default",
             "web",
             None,
             None,

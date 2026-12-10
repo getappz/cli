@@ -25,7 +25,7 @@ const initialize = mcpRequest(1, "initialize", {
   clientInfo: { name: "schedule-fixture", version: "1" },
 });
 
-async function nodeCall({ base, env, origin, repo }, request) {
+export async function nodeCall({ base, env, origin, repo, access = "auto", modeLimit }, request) {
   async function post(path, body, headers = {}, expectedStatus = 200) {
     const form = body instanceof URLSearchParams;
     const response = await fetch(`${origin}${path}`, {
@@ -68,7 +68,7 @@ async function nodeCall({ base, env, origin, repo }, request) {
       state,
       resource,
     },
-    decision: { _tag: "pairing-code", access: "auto", code: credential },
+    decision: { _tag: "pairing-code", access, code: credential },
   });
   const callback = new URL((await approved.json()).redirectTo);
   NodeAssert.equal(callback.searchParams.get("state"), state);
@@ -89,6 +89,7 @@ async function nodeCall({ base, env, origin, repo }, request) {
   const headers = {
     authorization: `Bearer ${access_token}`,
     accept: "application/json, text/event-stream",
+    ...(modeLimit ? { "t3-mode-limit": modeLimit } : {}),
   };
   const initialized = await post("/mcp", initialize, headers);
   const sessionId = initialized.headers.get("mcp-session-id");

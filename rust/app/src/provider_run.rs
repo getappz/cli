@@ -68,6 +68,7 @@ pub(crate) struct Turn {
     /// Codex `service_tier`.
     pub service_tier: Option<String>,
     pub runtime_mode: String,
+    pub plan: bool,
     pub prompt: String,
     pub resume: Option<String>,
     pub fork_session: bool,
@@ -310,13 +311,14 @@ impl Turn {
                 }
             }
             Provider::Claude => {
-                let mode = match self.runtime_mode.as_str() {
+                let runtime = match self.runtime_mode.as_str() {
                     "approval-required" => "manual",
                     "auto-accept-edits" => "acceptEdits",
                     "auto" => "auto",
                     "full-access" => "bypassPermissions",
                     _ => return Err("Unknown runtime mode".into()),
                 };
+                let mode = if self.plan { "plan" } else { runtime };
                 cmd.args([
                     "--print",
                     "--verbose",
@@ -611,6 +613,9 @@ fn run_with_transport(
         Some((pool, instance)) if turn.provider == Provider::Codex => {
             codex_turn::run(pool, instance, turn, active, emit)
         }
+        _ if turn.plan && turn.provider != Provider::Claude => {
+            Err("Plan mode requires a provider transport that supports it".into())
+        }
         _ => run_turn(turn, active, emit),
     };
     match &result {
@@ -856,6 +861,7 @@ mod tests {
             effort: None,
             service_tier: None,
             runtime_mode: "full-access".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
@@ -945,6 +951,7 @@ mod tests {
             effort: Some("high".into()),
             service_tier: None,
             runtime_mode: "full-access".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
@@ -1062,6 +1069,7 @@ mod tests {
             effort: None,
             service_tier: None,
             runtime_mode: "approval-required".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,

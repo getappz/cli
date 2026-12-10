@@ -798,9 +798,11 @@ fn prepare_submission(
         return Err("Remote provider submission unavailable".into());
     }
     launch_worktree::validate(&args["workspaceStrategy"])?;
-    if args["interactionMode"].as_str().is_some_and(|s| s != "default") {
-        return Err("Only the default interaction mode is available".into());
-    }
+    let interaction = match args.get("interactionMode").filter(|value| !value.is_null()) {
+        None => "default",
+        Some(value) => value.as_str().filter(|mode| matches!(*mode, "default" | "plan"))
+            .ok_or("Unknown interaction mode")?,
+    };
     let attachments = browser.map_or(&[][..], |browser| browser.attachments);
     let prompt = match args.get("message").filter(|v| !v.is_null()) {
         Some(v) => Some(
@@ -895,6 +897,9 @@ fn prepare_submission(
         {
             sel = fallback;
             provider = fallback_provider;
+        }
+        if interaction == "plan" && !matches!(provider, Provider::Codex | Provider::Claude) {
+            return Err("The selected provider does not support plan mode in the native server".into());
         }
         (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
     } else {
@@ -1077,7 +1082,9 @@ fn submit_tx(
         if !authorized() {
             return Err("Missing orchestration permission".into());
         }
+        let interaction = args["interactionMode"].as_str().unwrap_or("default");
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
+            interaction,
             browser.map_or("mcp", |b| b.source), browser.and_then(|b| b.scheduled).map(|task| task.created_by),
             worktree, branch.or(current_branch.as_deref()), &at)?;
     }

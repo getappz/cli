@@ -7,6 +7,8 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub(super) mod connect_exchange;
+
 pub(crate) const SCOPES: &[&str] = &[
     "orchestration:read",
     "orchestration:operate",
@@ -156,6 +158,42 @@ pub(crate) fn issue_code(
     db(&dir.join("statev2.sqlite"))?.execute("INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,label,requires_connect_approval,created_at,expires_at) VALUES (?1,?2,'one-time-token',?3,?7,?4,0,?5,?6)",params![Uuid::new_v4().to_string(),code,serde_json::to_string(&scopes)?,label,iso(now)?,exp,subject])?;
     Ok((code, exp))
 }
+pub(crate) fn issue_connect_code(
+    tx: &rusqlite::Transaction<'_>,
+    thumbprint: &str,
+    require_approval: bool,
+) -> Result<(String, String)> {
+    let now = millis();
+    let timestamp = iso(now)?;
+    let approved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auth_connect_devices WHERE proof_key_thumbprint=?1)",
+        [thumbprint],
+        |row| row.get(0),
+    )?;
+    let pending = require_approval && !approved;
+    if pending && let Some(existing) = tx.query_row(
+        "SELECT credential,expires_at FROM auth_pairing_links
+         WHERE proof_key_thumbprint=?1 AND subject='cloud-connect' AND requires_connect_approval=1
+         AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>?2
+         ORDER BY created_at DESC LIMIT 1",
+        params![thumbprint, timestamp],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()? {
+        return Ok(existing);
+    }
+    let mut random = [0; 12];
+    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+    let code: String = random.iter().map(|byte| char::from(CODE[(byte & 31) as usize])).collect();
+    let expires = iso(now + if pending { 600_000 } else { 120_000 })?;
+    tx.execute(
+        "INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,label,requires_connect_approval,
+         created_at,expires_at,proof_key_thumbprint)
+         VALUES (?1,?2,'one-time-token',?3,'cloud-connect','T3 Connect',?4,?5,?6,?7)",
+        params![Uuid::new_v4().to_string(),code,serde_json::to_string(SCOPES)?,pending,timestamp,expires,thumbprint],
+    )?;
+    Ok((code, expires))
+}
+
 pub(super) fn startup_url(dir: &Path, origin: &str) -> Result<String> {
     let scopes = SCOPES
         .iter()
@@ -291,6 +329,7 @@ fn local_session(
 pub(crate) struct Authority {
     pub(crate) workflows: crate::workflow_host::Host,
     pub(super) activity: super::activity::Activity,
+    pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
@@ -359,6 +398,7 @@ impl Authority {
             origin,
             sockets: Mutex::default(),
             activity: Default::default(),
+            codex_install: Default::default(),
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),
@@ -509,7 +549,11 @@ impl Authority {
         format!("{payload}.{}", B64.encode(mac.finalize().into_bytes()))
     }
     pub(super) fn verify(&self, token: &str, kind: &str) -> Result<Value> {
-        self.verify_claims(token, kind, false)
+        let claims = self.verify_claims(token, kind, false)?;
+        if claims.get("jkt").is_some() {
+            return Err("Proof-bound credential requires DPoP".into());
+        }
+        Ok(claims)
     }
     fn verify_claims(&self, token: &str, kind: &str, mcp: bool) -> Result<Value> {
         let (payload, sig) = token.split_once('.').ok_or("Invalid token")?;
@@ -531,7 +575,8 @@ impl Authority {
                 .as_i64()
                 .is_none_or(|t| t <= iat || (!row_holds_deadline && t <= now))
             || (!mcp && v.get("rtc").is_some())
-            || ["jkt", "rnw"].iter().any(|k| v.get(k).is_some())
+            || v.get("rnw").is_some()
+            || (mcp && v.get("jkt").is_some())
             || v.get("plk").is_some_and(|p| !mcp || p.as_u64() != Some(1))
             || v.get("mcp").is_some_and(|p| !mcp || p.as_u64() != Some(1))
         {
@@ -701,6 +746,43 @@ impl Authority {
             return Err("Session grant mismatch".into());
         }
         Ok(grant)
+    }
+    fn active_dpop(&self, sid: &str, thumbprint: Option<&str>) -> Result<Value> {
+        let (raw, expires) = self.session_row(
+            "SELECT scopes,expires_at FROM auth_sessions WHERE session_id=?1
+             AND subject='cloud-connect' AND method=?2 AND proof_key_thumbprint IS NOT NULL
+             AND revoked_at IS NULL AND (?3 IS NULL OR proof_key_thumbprint=?3) AND expires_at>?4",
+            params![sid, connect_exchange::DPOP, thumbprint, iso(millis())?],
+        )?;
+        let scopes: Vec<String> = serde_json::from_str(&raw)?;
+        if !scopes.iter().all(|scope| valid_scope(scope)) {
+            return Err("Invalid DPoP scopes".into());
+        }
+        Ok(json!({
+            "authenticated":true,"permissions":scopes,"scopes":legacy(&scopes),"sessionId":sid,
+            "expiresAt":expires,"sessionMethod":connect_exchange::DPOP,
+        }))
+    }
+    pub(super) fn dpop_session(
+        &self,
+        token: &str,
+        proof: Option<&str>,
+        method: &Method,
+        url: Option<&url::Url>,
+    ) -> std::result::Result<Value, &'static str> {
+        let claims = self.verify_claims(token, "session", false).map_err(|_| "invalid_credential")?;
+        let thumbprint = claims["jkt"].as_str().filter(|value| !value.is_empty()).ok_or("invalid_proof")?;
+        if claims["method"] != connect_exchange::DPOP || claims["sub"] != "cloud-connect" {
+            return Err("invalid_proof");
+        }
+        let sid = claims["sid"].as_str().ok_or("invalid_credential")?;
+        let mut session = self.active_dpop(sid, Some(thumbprint)).map_err(|_| "invalid_credential")?;
+        if session["permissions"] != claims["scopes"] {
+            return Err("invalid_credential");
+        }
+        connect_exchange::consume_proof(self, proof, method, url, thumbprint, token)?;
+        session["proofKeyThumbprint"] = thumbprint.into();
+        Ok(session)
     }
     pub fn session(&self, token: &str) -> Result<Value> {
         let v = self.verify(token, "session")?;
@@ -891,32 +973,54 @@ impl Authority {
         if let Some(aud) = audience {
             claims["aud"] = aud.into();
         }
+        if audience != Some("media")
+            && let Some(thumbprint) = session["proofKeyThumbprint"].as_str()
+        {
+            claims["jkt"] = thumbprint.into();
+        }
         Ok(json!({"ticket":self.sign(&claims),"expiresAt":iso(exp)?}))
     }
-    pub fn rpc_session(&self, token: &str) -> Result<String> {
-        let v = self.verify(token, "websocket")?;
+    pub(super) fn rpc_session(
+        &self,
+        token: &str,
+        proof: Option<&str>,
+        url: Option<&url::Url>,
+        local: bool,
+    ) -> std::result::Result<String, &'static str> {
+        let v = self.verify_claims(token, "websocket", false).map_err(|_| "invalid_credential")?;
         if v.get("aud").is_some_and(|aud| aud != "rpc") {
-            return Err("Invalid audience".into());
+            return Err("invalid_credential");
         }
-        let id = v["sid"].as_str().unwrap();
-        self.active(id, None)
-            .or_else(|_| self.active_bearer(id, None))?;
+        let id = v["sid"].as_str().ok_or("invalid_credential")?;
+        if let Some(jkt) = v.get("jkt") {
+            let thumbprint = jkt.as_str().filter(|value| !value.is_empty()).ok_or("invalid_proof")?;
+            self.active_dpop(id, Some(thumbprint)).map_err(|_| "invalid_credential")?;
+            connect_exchange::consume_proof(self, proof, &Method::GET, url, thumbprint, token)?;
+        } else {
+            if !local || proof.is_some() {
+                return Err("invalid_credential");
+            }
+            self.active(id, None).or_else(|_| self.active_bearer(id, None))
+                .map_err(|_| "invalid_credential")?;
+        }
         Ok(id.into())
     }
     pub fn still_active(&self, id: &str) -> bool {
-        self.active(id, None)
-            .or_else(|_| self.active_bearer(id, None))
-            .is_ok()
+        self.active_client(id).is_ok()
     }
     pub fn has_scope(&self, id: &str, scope: &str) -> bool {
-        self.active(id, None)
-            .or_else(|_| self.active_bearer(id, None))
+        self.active_client(id)
             .ok()
             .is_some_and(|v| {
                 v["permissions"]
                     .as_array()
                     .is_some_and(|grants| grants.iter().any(|g| g == scope))
             })
+    }
+    fn active_client(&self, id: &str) -> Result<Value> {
+        self.active(id, None)
+            .or_else(|_| self.active_bearer(id, None))
+            .or_else(|_| self.active_dpop(id, None))
     }
     pub fn peer_names(&self, id: &str) -> Result<Value> {
         let mut conn = db(&self.path)?;

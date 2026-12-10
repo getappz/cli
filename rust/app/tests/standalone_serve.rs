@@ -156,11 +156,11 @@ fn starts_standalone_with_packaged_assets_and_no_node() {
     for (method, path) in [
         ("POST", "/api/auth/websocket-ticket/rpc"),
         ("GET", "/ws?orchestrationProtocol=2"),
-        ("POST", "/oauth/token"),
         ("GET", "/mcp"),
     ] {
         assert_eq!(request(port, path, method).0, 401, "{path}");
     }
+    assert_eq!(request(port, "/oauth/token", "POST").0, 415);
     assert_eq!(request(port, "/ws", "GET").0, 426);
     let workflow = || {
         Command::new(&executable)

@@ -170,6 +170,8 @@ pub(crate) fn prepare(
             .name("t3-provider-dispatch".into())
             .spawn(move || {
                 activation.wait();
+                let (completed, completion_events) = std::sync::mpsc::channel();
+                let mut compactions = idle_compaction::Timers::default();
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
                 let mut check_rebases_at = Instant::now();
                 let mut seen_epoch;
@@ -177,20 +179,25 @@ pub(crate) fn prepare(
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
                         codex.prune();
+                        compactions.dispatch_due(&dir);
                         check_rebases_at = Instant::now() + Duration::from_secs(1);
                     }
                     {
                         let (lock, _) = work_signal();
                         seen_epoch = *lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
+                    for timer in completion_events.try_iter() {
+                        compactions.insert(timer);
+                    }
                     turns.retain(|turn| !turn.is_finished());
                     match take(&dir) {
                         Ok(Some((rid, tid))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
                             let codex = codex.clone();
+                            let completed = completed.clone();
                             let spawned = thread::Builder::new()
                                 .name("t3-provider-turn".into())
-                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex));
+                                .spawn(move || run_turn(&dir, &rid, &tid, &stop, preview.as_ref(), &codex, &completed));
                             match spawned {
                                 Ok(turn) => turns.push(turn),
                                 // The claimed job stays running; the next start marks it interrupted.
@@ -216,6 +223,7 @@ fn run_turn(
     stop: &AtomicBool,
     preview: Option<&Arc<crate::serve::preview::Preview>>,
     codex: &provider_run::CodexPool,
+    completed: &std::sync::mpsc::Sender<idle_compaction::Timer>,
 ) {
     let result = execute(dir, rid, tid, stop, preview, codex);
     let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
@@ -240,16 +248,21 @@ fn run_turn(
     }).flatten();
     // Never rerun a provider to repair a failed final database write.
     loop {
-        let saved = (|| -> Result<()> {
+        let saved = (|| -> Result<Option<idle_compaction::Timer>> {
             let mut db = open(dir)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase)?;
+            let timer = execution.filter(|_| status == "completed")
+                .and_then(|execution| idle_compaction::Timer::for_completion(&tx, tid, rid, &execution.result));
             tx.commit()?;
             publish_projection(tid);
-            Ok(())
+            Ok(timer)
         })();
         if saved.is_ok() || stop.load(Ordering::Acquire) {
-            if saved.is_ok() {
+            if let Ok(timer) = saved {
+                if let Some(timer) = timer {
+                    let _ = completed.send(timer);
+                }
                 notify();
                 notify_settled();
             }
@@ -399,9 +412,36 @@ fn execute(
     if crate::policy_cli::installed_policy()?.is_some() {
         return Err("Managed provider execution is unavailable".into());
     }
-    let cfg = settings(dir)?;
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
-    let (provider, executable) = driver(&cfg, instance)?;
+    let (cfg, provider, executable, environment, antigravity_config, local_acp) = {
+        use crate::serve::provider_configuration;
+        let _settings = provider_configuration::lock_settings();
+        let cfg = settings(dir)?;
+        let (provider, executable) = driver(&cfg, instance)?;
+        let item = &cfg["providerInstances"][instance];
+        let environment = provider_configuration::environment(dir, instance, item)?;
+        let executable = if matches!(provider, Provider::Antigravity | Provider::Cursor)
+            || (provider == Provider::Codex && crate::codex_managed::managed(item))
+        {
+            executable
+        } else {
+            provider_run::binary_on_instance_path(provider, executable, &environment)?
+        };
+        let antigravity = (provider == Provider::Antigravity)
+            .then(|| provider_configuration::launch_config(dir, instance, "antigravity", item["config"].clone()))
+            .transpose()?;
+        let local_acp = matches!(provider, Provider::LocalAcp | Provider::OpenCode)
+            .then(|| {
+                let config = if provider == Provider::OpenCode {
+                    provider_configuration::launch_config(dir, instance, "opencode", item["config"].clone())?
+                } else {
+                    item["config"].clone()
+                };
+                provider_run::LocalAcpOptions::new(&config, &selection)
+                    .map(|options| options.with_registry(dir, &config))
+            }).transpose()?;
+        (cfg, provider, executable, environment, antigravity, local_acp)
+    };
     if check_worktree {
         worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }
@@ -412,18 +452,24 @@ fn execute(
           provider_instance_id) FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [tid], |row| row.get(0))?;
     let switching = owner != instance;
-    let raw_attachments: Option<String> = db.query_row(
-        "SELECT json_extract(message.payload_json,'$.attachments')
+    let input: Option<(Option<String>, bool)> = db.query_row(
+        "SELECT json_extract(message.payload_json,'$.attachments'),
+                json_extract(message.payload_json,'$.idleCompaction') IS 'beforeCacheExpires'
          FROM orchestration_v2_projection_runs AS run
          JOIN orchestration_v2_projection_messages AS message
            ON message.message_id=json_extract(run.payload_json,'$.userMessageId')
          WHERE run.run_id=?1 AND message.run_id=run.run_id AND message.role='user'",
-        [rid], |row| row.get(0),
-    ).optional()?.flatten();
+        [rid], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let (raw_attachments, timed_compaction) = input.unwrap_or_default();
     let attachments = raw_attachments.as_deref().map(serde_json::from_str::<Vec<Value>>)
         .transpose()?.unwrap_or_default();
     let design = design.filter(|_| !prompt.trim_start().starts_with('/'));
     let compact = attachments.is_empty() && prompt.trim().eq_ignore_ascii_case("/compact");
+    if timed_compaction && (provider != Provider::Claude || switching || resume.is_none()) {
+        return Err("The Claude session has changed since idle compaction was scheduled.".into());
+    }
+    let portable_compact = compact && !timed_compaction;
     let merge = merge_back::pending(&db, tid)?.map(|transfer| {
         let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
@@ -436,7 +482,9 @@ fn execute(
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(100_000);
+    let idle_compaction = idle_compaction::mode(&cfg, instance);
     let automatic = !compact
+        && (provider != Provider::Claude || idle_compaction != "off")
         && !prompt.trim_start().starts_with('/')
         && threshold > 0
         && db.query_row(
@@ -465,7 +513,7 @@ fn execute(
     } else {
         None
     };
-    let (mut prompt, images) = if compact {
+    let (mut prompt, images) = if portable_compact {
         (handoff::prepare(&db, tid, rid)?, Vec::new())
     } else if attachments.is_empty() {
         (prompt, Vec::new())
@@ -479,9 +527,23 @@ fn execute(
     if let Some(schema) = output_schema {
         run_output::append_instructions(&mut prompt, &schema);
     }
+    let item = &cfg["providerInstances"][instance];
+    let (executable, environment, launch_args, _runtime_lease) = if provider == Provider::Codex && crate::codex_managed::managed(item) {
+        let launch = codex.managed.prepare(dir, instance, item, environment)?;
+        (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
+    } else {
+        let args = provider_run::launch_args(provider, &item["config"], &environment, compact || mode != "full-access")?;
+        (executable, environment, args, None)
+    };
     let mut turn = Turn {
         provider,
         executable,
+        local_acp,
+        cursor: (provider == Provider::Cursor)
+            .then(|| provider_run::cursor::Launch::new(dir, instance, tid, &selection, &environment))
+            .transpose()?,
+        launch_args,
+        environment,
         cwd: PathBuf::from(workspace),
         model: Some(selection["model"].as_str().ok_or("Invalid model")?.into()),
         effort: match provider {
@@ -489,7 +551,9 @@ fn execute(
             Provider::Claude => super::model_option(&selection, "effort"),
             Provider::Fx => super::model_option(&selection, "effort"),
             // Not ported: Kiro's reasoning effort. Antigravity's thinking level rides in its launch.
-            Provider::Kiro | Provider::Antigravity => None,
+            Provider::Pi => super::model_option(&selection, "thinking"),
+            Provider::Muse => super::model_option(&selection, "reasoningEffort"),
+            Provider::Kiro | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => None,
         }.map(str::to_owned),
         service_tier: (provider == Provider::Codex)
             .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
@@ -502,10 +566,10 @@ fn execute(
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
         preview: preview.filter(|_| !compact).map(|service| service.authorize()),
-        antigravity: (provider == Provider::Antigravity).then(|| provider_run::AntigravityLaunch {
+        antigravity: antigravity_config.map(|config| provider_run::AntigravityLaunch {
             dir: dir.to_owned(),
             instance: instance.to_owned(),
-            config: cfg["providerInstances"][instance]["config"].clone(),
+            config,
             options: selection["options"]
                 .as_array()
                 .into_iter()
@@ -521,6 +585,11 @@ fn execute(
         let context = selected.context(&turn.cwd)?;
         turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
     }
+    if provider == Provider::Claude && !compact && idle_compaction == "beforeCacheExpires"
+        && !turn.launch_args.iter().any(|arg| arg == "--include-partial-messages")
+    {
+        turn.launch_args.push("--include-partial-messages".into());
+    }
     let mut transfers = Vec::new();
     if let Some(excerpt) = excerpt {
         lean_ctx::append(&mut turn.prompt, &excerpt);
@@ -535,6 +604,8 @@ fn execute(
                 Provider::Codex => provider_run::fork_codex(
                     &turn.executable,
                     &turn.cwd,
+                    &turn.environment,
+                    &turn.launch_args,
                     &source.session,
                     source.cursor.as_deref(),
                     active,
@@ -564,7 +635,7 @@ fn execute(
                 }
                 // Not ported: native forks over ACP (`session/fork` at a prompt); the fork hands
                 // over the transcript instead.
-                Provider::Kiro | Provider::Fx | Provider::Antigravity => None,
+                Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => None,
             };
         }
         if turn.resume.is_some() {
@@ -602,9 +673,9 @@ fn execute(
         }
     }
     turn.fork_session = native_fork.is_some() && provider == Provider::Claude;
-    if turn.resume.is_none() && !(compact || automatic || switching || !transfers.is_empty()) {
+    if turn.resume.is_none() && !(portable_compact || automatic || switching || !transfers.is_empty()) {
         turn.resume = resume.clone();
-        if provider == Provider::Claude && turn.resume.is_some() {
+        if provider == Provider::Claude && turn.resume.is_some() && !timed_compaction {
             turn.resume_cursor = db.query_row(
                 "SELECT cursor FROM native_provider_resume_cursors WHERE thread_id=?1 AND session=?2",
                 params![tid, turn.resume],
@@ -612,7 +683,7 @@ fn execute(
             ).optional()?;
         }
     }
-    if compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
+    if portable_compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
         // Keep the original session until the replacement and its run commit together.
         // Show the work while it runs; the session and the reply commit with the run.
         let mut native: Option<provider_turn::Native> = None;
@@ -709,7 +780,7 @@ fn execute(
                             projection::update_assistant(&tx, tid, rid, mid, text, *streaming, &at)?;
                         } else if !text.is_empty() {
                             let mid = id();
-                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming)?;
+                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming, None)?;
                             if let Some(native) = &native {
                                 provider_turn::claim(&tx, native, &mid, &at)?;
                             }
@@ -837,7 +908,14 @@ fn end(
         .map(|(end, start)| end.max(start))
         .unwrap_or(&at);
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
-    provider_turn::end(tx, rid, status, completed_at)?;
+    let cache_usage = execution.filter(|_| status == "completed").and_then(|execution| {
+        let result = &execution.result;
+        let tokens = result.context_tokens?;
+        let expires = chrono::DateTime::<chrono::Utc>::from(result.prompt_cache_expires_at?)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Some(json!({"usedTokens":tokens,"maxTokens":null,"promptCacheExpiresAt":expires,"updatedAt":completed_at}))
+    });
+    provider_turn::end(tx, rid, status, completed_at, cache_usage.as_ref())?;
     if current != Some("running") {
         return Ok(());
     }

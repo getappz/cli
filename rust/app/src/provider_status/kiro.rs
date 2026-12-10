@@ -11,7 +11,6 @@ use super::{Ran, cli_version, probe_timeout, run_cli};
 use crate::provider_run::acp::{Connection, Incoming, initialize_params};
 use serde_json::{Map, Value, json};
 use std::{
-    env,
     process::Command,
     thread,
     time::{Duration, Instant},
@@ -337,9 +336,16 @@ pub(crate) fn acp_command(binary: &std::path::Path) -> Command {
 
 /// `probeKiroAgents`: `initialize` and `_kiro/config/template` and nothing more, so no session
 /// is stored and no MCP server starts. The agent runs in the server's working directory.
-fn probe_agents(binary: &str, timeout: Duration) -> Option<Value> {
+fn probe_agents(
+    binary: &str,
+    timeout: Duration,
+    environment: &[(String, String)],
+) -> Option<Value> {
     let path = crate::provider_run::binary(std::path::Path::new(binary)).ok()?;
-    let mut connection = Connection::start(&mut acp_command(&path)).ok()?;
+    let mut command = acp_command(&path);
+    crate::provider_run::apply_environment(&mut command, environment);
+    command.env("MISE_OFFLINE", "1");
+    let mut connection = Connection::start(&mut command).ok()?;
     let deadline = Instant::now() + timeout;
     let ignore = |connection: &mut Connection, incoming| match incoming {
         Incoming::Request { id, .. } => connection.decline(id),
@@ -360,9 +366,11 @@ fn probe_agents(binary: &str, timeout: Duration) -> Option<Value> {
 }
 
 /// `checkKiroProviderStatus` for an enabled instance.
-pub(crate) fn probe(binary: &str) -> Status {
+pub(super) fn probe(binary: &str, environment: &[(String, String)]) -> Status {
     let unknown = || json!({"status":"unknown"});
-    let ran = |args: &[&str], timeout_ms| run_cli(binary, args, probe_timeout("KIRO", timeout_ms));
+    let ran = |args: &[&str], timeout_ms| {
+        run_cli(binary, args, probe_timeout("KIRO", timeout_ms), environment)
+    };
     let (code, output) = match ran(&["--version"], VERSION_TIMEOUT_MS) {
         Ran::Missing => {
             return Status::new(false, None, "error", unknown())
@@ -388,7 +396,8 @@ pub(crate) fn probe(binary: &str) -> Status {
         Ran::Exited { code, stdout, .. } => Some((code, stdout)),
         _ => None,
     };
-    let api_key = env::var("KIRO_API_KEY").is_ok_and(|key| !key.trim().is_empty());
+    let api_key = super::environment_value(environment, "KIRO_API_KEY")
+        .is_some_and(|key| !key.trim().is_empty());
     let auth = auth_from_whoami(whoami.as_ref().map(|(c, s)| (*c, s.as_str())), api_key);
     if auth["status"] == "unauthenticated" {
         return Status::new(true, version, "error", auth)
@@ -402,11 +411,12 @@ pub(crate) fn probe(binary: &str) -> Status {
     // for `whoami` to confirm the account.
     let timeout = probe_timeout("KIRO", AUTH_TIMEOUT_MS);
     let (listed, agents) = thread::scope(|scope| {
-        let agents = scope.spawn(|| probe_agents(binary, timeout));
+        let agents = scope.spawn(|| probe_agents(binary, timeout, environment));
         let listed = match run_cli(
             binary,
             &["chat", "--list-models", "--format", "json"],
             timeout,
+            environment,
         ) {
             Ran::Exited { code, stdout, .. } => models_from_list(Some((code, &stdout))),
             _ => None,

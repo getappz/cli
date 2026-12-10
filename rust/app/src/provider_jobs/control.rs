@@ -103,7 +103,7 @@ pub(crate) fn force_stop(
         stop_native_job(&tx, thread_id, run_id, *active, Some(FORCE_STOP_REASON))?;
         if *active {
             projection::status(&tx, run_id, "interrupted", &at)?;
-            provider_turn::end(&tx, run_id, "interrupted", &at)?;
+            provider_turn::end(&tx, run_id, "interrupted", &at, None)?;
         }
         if *active || *has_turn {
             settle_background(&tx, thread_id, through, &at)?;

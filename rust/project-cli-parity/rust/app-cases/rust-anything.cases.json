@@ -13,7 +13,7 @@
       "wild": []
     },
     "project-add-empty-title": {
-      "digest": "02b38432049cbb719fda41a52e4096172f7d3d74536a133e12042c2078579b91",
+      "digest": "0de87f1606c31eb2be5de09ea4901b5a4d8b7ec5f53588ea667c7016d5bb8417",
       "wild": []
     },
     "project-add-empty-track": {
@@ -21,11 +21,11 @@
       "wild": []
     },
     "project-add-tracked-folder": {
-      "digest": "2ad857de96d3c349f3fc790c617c593a35f9856e53c0314106ac359b320e6fba",
+      "digest": "c979cd4e21130ef858cb5e46e88d86c172701cf44a77fffdcdc52287dce24a84",
       "wild": []
     },
     "project-add-with-color": {
-      "digest": "719f7f09fe962ced58ed356df3510d4e4fe6ea3025a63dd9b63b3d744e6ca8ee",
+      "digest": "61e91cd56575d5a4115f0e7f51e4d2262d6639f67a467d5356fd0f5697ce8a01",
       "wild": []
     },
     "project-remove": {
@@ -33,7 +33,7 @@
       "wild": []
     },
     "project-remove-empty-id": {
-      "digest": "8f23c9cef3cced0b3d4bd21330ce3e5230ccc54b25bf5884e28e0ed83b887c55",
+      "digest": "3b21134fbb568506dadf57ddd82d1e23af881cc00121435edd5f415b2ecc3079",
       "wild": []
     },
     "project-rename": {
@@ -41,7 +41,7 @@
       "wild": []
     },
     "project-rename-empty-id": {
-      "digest": "8729203d62e35b0c1f6940e4fb9f751b4f3c89d0f5c144d83d6f1d13fc21395d",
+      "digest": "de28fb9b52e0d58823a077bf919db5e938bc843a322cbd2b0bd915950cbc39dd",
       "wild": []
     },
     "project-rename-empty-title": {

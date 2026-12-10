@@ -251,7 +251,7 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
     let (tid, raw): (String, String) = tx.query_row(
         "SELECT thread_id,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let run: Value = serde_json::from_str(&raw)?;
-    super::provider_turn::end(tx, rid, "cancelled", at)?;
+    super::provider_turn::end(tx, rid, "cancelled", at, None)?;
     status(tx, rid, "cancelled", at)?;
     let rows = |sql: &str| -> Result<Vec<(String, String)>> {
         Ok(tx.prepare(sql)?.query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
@@ -334,13 +334,13 @@ pub(super) fn message(
     scheduled: Option<&ScheduledDispatch>,
     at: &str,
 ) -> Result<()> {
-    message_state(tx, tid, rid, mid, role, source, text, attachments, context, scheduled, at, false)
+    message_state(tx, tid, rid, mid, role, source, text, attachments, context, scheduled, at, false, None)
 }
 
 pub(super) fn message_state(
     tx: &Transaction, tid: &str, rid: &str, mid: &str, role: &str, source: &str, text: &str,
     attachments: &[Value], context: Option<&Value>, scheduled: Option<&ScheduledDispatch>, at: &str,
-    streaming: bool,
+    streaming: bool, idle_compaction: Option<&str>,
 ) -> Result<()> {
     let status = if streaming { "running" } else { "completed" };
     let completed = (!streaming).then_some(at);
@@ -348,11 +348,14 @@ pub(super) fn message_state(
     let item = format!("item:{mid}");
     let user = role == "user";
     let created_by = scheduled.map_or(
-        if !user { "agent" } else if source == "server" { "system" } else { "user" },
+        if !user || idle_compaction.is_some() { "agent" } else if source == "server" { "system" } else { "user" },
         |task| task.created_by,
     );
 
     let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":root,"role":role,"text":text,"attachments":attachments,"streaming":streaming,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
+    if let Some(mode) = idle_compaction {
+        message["idleCompaction"] = mode.into();
+    }
     if let Some(task) = scheduled {
         message["scheduledTaskId"] = task.task_id.into();
     }
@@ -373,6 +376,9 @@ pub(super) fn message_state(
         v["attachments"] = json!(attachments);
         v["createdBy"] = created_by.into();
         v["creationSource"] = source.into();
+        if let Some(mode) = idle_compaction {
+            v["idleCompaction"] = mode.into();
+        }
         if let Some(context) = context {
             v["context"] = context.clone();
         }

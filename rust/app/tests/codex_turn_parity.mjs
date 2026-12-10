@@ -1254,7 +1254,11 @@ import(${JSON.stringify(NodeURL.pathToFileURL(peer).href)});`,
     // Managed Codex: a private runtime and account store, plus an external secret reference.
     const release = NodePath.join(home, "tools", "codex", "0.166.0");
     const exe = NodePath.extname(process.execPath);
-    for (const file of [`bin/codex${exe}`, `bin/codex-code-mode-host${exe}`, `codex-path/rg${exe}`]) {
+    for (const file of [
+      `bin/codex${exe}`,
+      `bin/codex-code-mode-host${exe}`,
+      `codex-path/rg${exe}`,
+    ]) {
       NodeFS.mkdirSync(NodePath.dirname(NodePath.join(release, file)), { recursive: true });
       NodeFS.copyFileSync(provider, NodePath.join(release, file));
     }

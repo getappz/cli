@@ -22,11 +22,16 @@ static VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$").unwrap());
 const RUNNER_VERSION: &str = r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?";
 static NPX_PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?i)^(?:@[^/@\s]+/[^@\s]+|[a-z0-9][a-z0-9._-]*)@{RUNNER_VERSION}$"))
-        .unwrap()
+    Regex::new(&format!(
+        r"(?i)^(?:@[^/@\s]+/[^@\s]+|[a-z0-9][a-z0-9._-]*)@{RUNNER_VERSION}$"
+    ))
+    .unwrap()
 });
 static UVX_PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?i)^[a-z0-9][a-z0-9._-]*(?:@|==){RUNNER_VERSION}$")).unwrap()
+    Regex::new(&format!(
+        r"(?i)^[a-z0-9][a-z0-9._-]*(?:@|==){RUNNER_VERSION}$"
+    ))
+    .unwrap()
 });
 static PLATFORM_ENTRY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(darwin|linux|windows)-(aarch64|x86_64)(-musl)?$").unwrap());
@@ -66,9 +71,11 @@ fn trimmed(value: &Value, max: usize) -> Option<&str> {
 }
 
 fn https(value: &Value) -> bool {
-    text(value, 2048).and_then(|url| Url::parse(url).ok()).is_some_and(|url| {
-        url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
-    })
+    text(value, 2048)
+        .and_then(|url| Url::parse(url).ok())
+        .is_some_and(|url| {
+            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        })
 }
 
 fn optional(value: &Value, valid: impl Fn(&Value) -> bool) -> bool {
@@ -124,7 +131,8 @@ fn valid_agent(agent: &Value) -> bool {
                         && text(&target["cmd"], 1024).is_some()
                         && optional(&target["sha256"], |hash| {
                             hash.as_str().is_some_and(|hash| {
-                                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                hash.len() == 64
+                                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
                             })
                         })
                         && arguments(&target["args"])
@@ -139,8 +147,14 @@ fn valid_agent(agent: &Value) -> bool {
 /// Node's index envelope, with each agent decoded on its own.
 fn decode_index(index: Value) -> Option<Value> {
     let version = trimmed(&index["version"], 128).filter(|version| VERSION.is_match(version))?;
-    let agents = index["agents"].as_array().filter(|agents| agents.len() <= MAX_AGENTS)?;
-    let agents: Vec<_> = agents.iter().filter(|agent| valid_agent(agent)).cloned().collect();
+    let agents = index["agents"]
+        .as_array()
+        .filter(|agents| agents.len() <= MAX_AGENTS)?;
+    let agents: Vec<_> = agents
+        .iter()
+        .filter(|agent| valid_agent(agent))
+        .cloned()
+        .collect();
     Some(json!({"version":version,"agents":agents}))
 }
 
@@ -161,7 +175,11 @@ fn write_cache(base: &Path, index: &Value) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let temporary = parent.join(format!("registry.json.{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!(
+        "registry.json.{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     if fs::write(&temporary, index.to_string()).is_ok() && fs::rename(&temporary, &path).is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -174,7 +192,11 @@ fn read_cache(base: &Path) -> Option<Value> {
 
 /// Node's `recentRegistry` (with `max_age`) and `refreshRegistry` (without): fetches the index,
 /// or falls back to the one held in memory, then the cached file.
-fn index(dir: &Path, max_age: Option<Duration>, fetch: &dyn Fn() -> Result<Value, String>) -> Reply {
+fn index(
+    dir: &Path,
+    max_age: Option<Duration>,
+    fetch: &dyn Fn() -> Result<Value, String>,
+) -> Reply {
     let mut held = INDEX.lock().unwrap_or_else(|error| error.into_inner());
     if let (Some(max_age), Some(current)) = (max_age, held.get(dir))
         && current.fetched.is_some_and(|at| at.elapsed() < max_age)
@@ -184,7 +206,13 @@ fn index(dir: &Path, max_age: Option<Duration>, fetch: &dyn Fn() -> Result<Value
     match fetch().ok().and_then(decode_index) {
         Some(index) => {
             write_cache(base(dir), &index);
-            held.insert(dir.to_owned(), Held { index: index.clone(), fetched: Some(Instant::now()) });
+            held.insert(
+                dir.to_owned(),
+                Held {
+                    index: index.clone(),
+                    fetched: Some(Instant::now()),
+                },
+            );
             Ok(index)
         }
         None => {
@@ -194,10 +222,19 @@ fn index(dir: &Path, max_age: Option<Duration>, fetch: &dyn Fn() -> Result<Value
             let cached = read_cache(base(dir)).ok_or_else(|| {
                 error(
                     "registry_unavailable",
-                    format!("Could not fetch ACP Registry index from {}.", registry::INDEX_URL),
+                    format!(
+                        "Could not fetch ACP Registry index from {}.",
+                        registry::INDEX_URL
+                    ),
                 )
             })?;
-            held.insert(dir.to_owned(), Held { index: cached.clone(), fetched: None });
+            held.insert(
+                dir.to_owned(),
+                Held {
+                    index: cached.clone(),
+                    fetched: None,
+                },
+            );
             Ok(cached)
         }
     }
@@ -208,7 +245,9 @@ fn distribution(agent: &Value) -> Option<(&'static str, &Value)> {
     let dist = &agent["distribution"];
     registry::binary_targets()
         .iter()
-        .find_map(|target| Some(dist["binary"].get(target.as_str())?).filter(|entry| entry.is_object()))
+        .find_map(|target| {
+            Some(dist["binary"].get(target.as_str())?).filter(|entry| entry.is_object())
+        })
         .map(|entry| ("binary", entry))
         .or_else(|| dist["npx"].is_object().then(|| ("npx", &dist["npx"])))
         .or_else(|| dist["uvx"].is_object().then(|| ("uvx", &dist["uvx"])))
@@ -293,7 +332,13 @@ pub(super) fn search(
             .then_with(|| name(left.1).cmp(&name(right.1)))
             .then_with(|| left.1["id"].as_str().cmp(&right.1["id"].as_str()))
     });
-    let or_null = |value: &Value| if value.is_null() { Value::Null } else { value.clone() };
+    let or_null = |value: &Value| {
+        if value.is_null() {
+            Value::Null
+        } else {
+            value.clone()
+        }
+    };
     let agents: Vec<_> = ranked
         .into_iter()
         .take(limit)
@@ -325,10 +370,13 @@ fn policy_block() -> Option<String> {
     if allowed.iter().any(|driver| driver == "acpRegistry") {
         return None;
     }
-    let organization = policy["organization"]
-        .as_str()
-        .map_or_else(|| "Your organization".to_owned(), |name| format!("{name}'s"));
-    Some(format!("{organization} policy does not allow the ACP Registry provider."))
+    let organization = policy["organization"].as_str().map_or_else(
+        || "Your organization".to_owned(),
+        |name| format!("{name}'s"),
+    );
+    Some(format!(
+        "{organization} policy does not allow the ACP Registry provider."
+    ))
 }
 
 fn host() -> String {
@@ -364,23 +412,37 @@ pub(super) fn prepare(
         .into_iter()
         .flatten()
         .find(|agent| agent["id"] == id)
-        .ok_or_else(|| error("agent_not_found", format!("ACP Registry does not contain agent '{id}'.")))?;
+        .ok_or_else(|| {
+            error(
+                "agent_not_found",
+                format!("ACP Registry does not contain agent '{id}'."),
+            )
+        })?;
     let (kind, _) = distribution(agent).ok_or_else(|| {
         error(
             "unsupported_distribution",
-            format!("ACP Registry agent {id} has no compatible distribution for {}.", host()),
+            format!(
+                "ACP Registry agent {id} has no compatible distribution for {}.",
+                host()
+            ),
         )
     })?;
     if kind != "binary" && !runner(kind) {
         let manager = if kind == "npx" { "npm" } else { "uv" };
         return Err(error(
             "runner_unavailable",
-            format!("ACP Registry agent {id} requires '{manager}', but it is not available on this environment's PATH."),
+            format!(
+                "ACP Registry agent {id} requires '{manager}', but it is not available on this environment's PATH."
+            ),
         ));
     }
     let _install = INSTALLS.lock().unwrap_or_else(|error| error.into_inner());
-    let prepared = registry::prepare(base(dir), id, &index, &[], active)
-        .map_err(|detail| error("install_failed", format!("Could not install ACP Registry agent {id}: {detail}")))?;
+    let prepared = registry::prepare(base(dir), id, &index, &[], active).map_err(|detail| {
+        error(
+            "install_failed",
+            format!("Could not install ACP Registry agent {id}: {detail}"),
+        )
+    })?;
     if prepared == "binary" {
         PREPARED
             .lock()
@@ -421,14 +483,22 @@ pub(super) fn uninstall(dir: &Path, payload: &Value) -> Reply {
     if !root.is_dir() {
         return Ok(json!({"agentId":id,"removed":false}));
     }
-    let failed = || error("install_failed", format!("Could not remove managed binaries for ACP Registry agent {id}."));
+    let failed = || {
+        error(
+            "install_failed",
+            format!("Could not remove managed binaries for ACP Registry agent {id}."),
+        )
+    };
     let mut removed = false;
     let entries = |path: &Path| -> Result<Vec<(String, PathBuf)>, Value> {
         fs::read_dir(path)
             .map_err(|_| failed())?
             .map(|entry| {
                 let entry = entry.map_err(|_| failed())?;
-                Ok((entry.file_name().to_string_lossy().into_owned(), entry.path()))
+                Ok((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                ))
             })
             .collect()
     };
@@ -489,7 +559,12 @@ mod tests {
         let fetch = || Ok(fixture_index());
         let all = |_: &str| true;
         let result = search(&state, &json!({"query":"  "}), &fetch, &all).unwrap();
-        let ids: Vec<_> = result["agents"].as_array().unwrap().iter().map(|agent| agent["id"].clone()).collect();
+        let ids: Vec<_> = result["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| agent["id"].clone())
+            .collect();
         // Invalid agents are dropped; ties sort by name, then id.
         assert_eq!(ids, ["alpha-code", "uv-only", "zeta"]);
         let zeta = &result["agents"][2];
@@ -499,10 +574,21 @@ mod tests {
         assert_eq!(result["agents"][0]["integrity"], "registry");
 
         let ranked = search(&state, &json!({"query":"code"}), &fetch, &all).unwrap();
-        let ids: Vec<_> = ranked["agents"].as_array().unwrap().iter().map(|agent| agent["id"].clone()).collect();
+        let ids: Vec<_> = ranked["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| agent["id"].clone())
+            .collect();
         // A token prefix (alpha-code) outranks a description match; "coding" is no match.
         assert_eq!(ids, ["alpha-code", "zeta"]);
-        let exact = search(&state, &json!({"query":"Zeta Agent","limit":1}), &fetch, &all).unwrap();
+        let exact = search(
+            &state,
+            &json!({"query":"Zeta Agent","limit":1}),
+            &fetch,
+            &all,
+        )
+        .unwrap();
         assert_eq!(exact["agents"][0]["id"], "zeta");
         assert_eq!(exact["agents"].as_array().unwrap().len(), 1);
 
@@ -511,8 +597,17 @@ mod tests {
         let hidden = search(&state, &json!({"query":"python"}), &fetch, &no_uv).unwrap();
         assert_eq!(hidden["agents"], json!([]));
 
-        for payload in [json!({}), json!({"query":"x".repeat(121)}), json!({"query":"a","limit":0}), json!({"query":"a","limit":513})] {
-            assert_eq!(search(&state, &payload, &fetch, &all), Err(Value::Null), "{payload}");
+        for payload in [
+            json!({}),
+            json!({"query":"x".repeat(121)}),
+            json!({"query":"a","limit":0}),
+            json!({"query":"a","limit":513}),
+        ] {
+            assert_eq!(
+                search(&state, &payload, &fetch, &all),
+                Err(Value::Null),
+                "{payload}"
+            );
         }
     }
 
@@ -526,7 +621,13 @@ mod tests {
         // A fetched index is cached on disk for launches and later fallbacks.
         index(&state, None, &|| Ok(fixture_index())).unwrap();
         assert!(registry::index_cache(dir.path()).is_file());
-        assert_eq!(index(&state, None, &offline).unwrap()["agents"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            index(&state, None, &offline).unwrap()["agents"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
         INDEX.lock().unwrap().remove(&state);
         assert_eq!(index(&state, None, &offline).unwrap()["version"], "1.0.0");
         // A fresh index answers searches without fetching again.
@@ -542,19 +643,59 @@ mod tests {
         let state = dir.path().join("userdata");
         let fetch = || Ok(fixture_index());
         let none = |_: &str| false;
-        let missing = prepare(&state, &json!({"agentId":"nobody"}), &fetch, &none, &|| true).unwrap_err();
-        assert_eq!(missing, error("agent_not_found", "ACP Registry does not contain agent 'nobody'."));
-        let runner = prepare(&state, &json!({"agentId":"alpha-code"}), &fetch, &none, &|| true).unwrap_err();
+        let missing = prepare(&state, &json!({"agentId":"nobody"}), &fetch, &none, &|| {
+            true
+        })
+        .unwrap_err();
+        assert_eq!(
+            missing,
+            error(
+                "agent_not_found",
+                "ACP Registry does not contain agent 'nobody'."
+            )
+        );
+        let runner = prepare(
+            &state,
+            &json!({"agentId":"alpha-code"}),
+            &fetch,
+            &none,
+            &|| true,
+        )
+        .unwrap_err();
         assert_eq!(runner["reason"], "runner_unavailable");
-        assert!(runner["message"].as_str().unwrap().contains("requires 'npm'"));
-        let unsupported = prepare(&state, &json!({"agentId":"elsewhere"}), &fetch, &none, &|| true).unwrap_err();
+        assert!(
+            runner["message"]
+                .as_str()
+                .unwrap()
+                .contains("requires 'npm'")
+        );
+        let unsupported = prepare(
+            &state,
+            &json!({"agentId":"elsewhere"}),
+            &fetch,
+            &none,
+            &|| true,
+        )
+        .unwrap_err();
         assert_eq!(unsupported["reason"], "unsupported_distribution");
-        assert_eq!(prepare(&state, &json!({"agentId":"Bad ID"}), &fetch, &none, &|| true), Err(Value::Null));
-        let policy = json!({"organization":"Corp","limits":{"providers":{"allowedDrivers":["codex"]}}});
+        assert_eq!(
+            prepare(&state, &json!({"agentId":"Bad ID"}), &fetch, &none, &|| {
+                true
+            }),
+            Err(Value::Null)
+        );
+        let policy =
+            json!({"organization":"Corp","limits":{"providers":{"allowedDrivers":["codex"]}}});
         let blocked = crate::policy_cli::with_test_policy(Some(policy), || {
             prepare(&state, &json!({"agentId":"zeta"}), &fetch, &none, &|| true).unwrap_err()
         });
-        assert_eq!(blocked, error("install_failed", "Corp's policy does not allow the ACP Registry provider."));
+        assert_eq!(
+            blocked,
+            error(
+                "install_failed",
+                "Corp's policy does not allow the ACP Registry provider."
+            )
+        );
         INDEX.lock().unwrap().remove(&state);
     }
 
@@ -564,25 +705,49 @@ mod tests {
         let state = dir.path().join("userdata");
         fs::create_dir_all(&state).unwrap();
         let root = dir.path().join("tools/fixture");
-        for path in ["1.0.0/windows-x86_64/agent", "1.0.0/linux-aarch64-musl/agent", "2.0.0/notes/keep"] {
+        for path in [
+            "1.0.0/windows-x86_64/agent",
+            "1.0.0/linux-aarch64-musl/agent",
+            "2.0.0/notes/keep",
+        ] {
             fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
             fs::write(root.join(path), "").unwrap();
         }
-        fs::write(state.join("settings.json"), json!({"providerInstances":{"acp":{
-            "driver":"acpRegistry","config":{"source":"registry","agentId":" fixture "}}}}).to_string()).unwrap();
+        fs::write(
+            state.join("settings.json"),
+            json!({"providerInstances":{"acp":{
+            "driver":"acpRegistry","config":{"source":"registry","agentId":" fixture "}}}})
+            .to_string(),
+        )
+        .unwrap();
         let payload = json!({"agentId":"fixture"});
         assert_eq!(uninstall(&state, &payload).unwrap()["removed"], false);
         assert!(root.join("1.0.0/windows-x86_64/agent").is_file());
 
         fs::write(state.join("settings.json"), "{}").unwrap();
-        PREPARED.lock().unwrap().insert((state.clone(), "fixture".into()));
+        PREPARED
+            .lock()
+            .unwrap()
+            .insert((state.clone(), "fixture".into()));
         assert_eq!(uninstall(&state, &payload).unwrap()["removed"], false);
-        PREPARED.lock().unwrap().remove(&(state.clone(), "fixture".into()));
+        PREPARED
+            .lock()
+            .unwrap()
+            .remove(&(state.clone(), "fixture".into()));
 
-        assert_eq!(uninstall(&state, &payload).unwrap(), json!({"agentId":"fixture","removed":true}));
+        assert_eq!(
+            uninstall(&state, &payload).unwrap(),
+            json!({"agentId":"fixture","removed":true})
+        );
         assert!(!root.join("1.0.0").exists());
         assert!(root.join("2.0.0/notes/keep").is_file());
-        assert_eq!(uninstall(&state, &json!({"agentId":"absent"})).unwrap()["removed"], false);
-        assert_eq!(uninstall(&state, &json!({"agentId":"../x"})), Err(Value::Null));
+        assert_eq!(
+            uninstall(&state, &json!({"agentId":"absent"})).unwrap()["removed"],
+            false
+        );
+        assert_eq!(
+            uninstall(&state, &json!({"agentId":"../x"})),
+            Err(Value::Null)
+        );
     }
 }

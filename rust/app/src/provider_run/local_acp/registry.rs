@@ -79,8 +79,15 @@ pub(super) fn command(
         }
         Err(_) => Err("Could not open the cached ACP Registry index".into()),
     }?;
-    resolve(base, config, &index, &turn.executable, &turn.environment, active)
-        .map(|(_, command)| command)
+    resolve(
+        base,
+        config,
+        &index,
+        &turn.executable,
+        &turn.environment,
+        active,
+    )
+    .map(|(_, command)| command)
 }
 
 pub(crate) fn read_index(reader: impl Read) -> Result<Value, String> {
@@ -217,7 +224,9 @@ fn resolve(
 fn package_runner(kind: &str, environment: &[(String, String)]) -> Result<Command, String> {
     let binary = |name: &str| {
         let path = provider_run::binary_on_instance_path(
-            provider_run::Provider::LocalAcp, name.into(), environment,
+            provider_run::Provider::LocalAcp,
+            name.into(),
+            environment,
         )?;
         provider_run::binary(&path)
     };
@@ -252,8 +261,10 @@ mod tests {
         ] {
             let index = json!({"agents":[{"id":"fixture","version":"1.2.3",
                 "distribution":{"npx":{"package":package}}}]});
-            let error =
-                resolve(Path::new("."), &config, &index, Path::new(""), &[], &|| true).unwrap_err();
+            let error = resolve(Path::new("."), &config, &index, Path::new(""), &[], &|| {
+                true
+            })
+            .unwrap_err();
             assert_eq!(error, "ACP Registry requires an exact package version");
         }
     }

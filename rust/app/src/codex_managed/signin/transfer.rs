@@ -171,7 +171,8 @@ impl SignIn {
             save_registration(home.path(), &request.instance, registration)?;
         }
         sign_in.begin(home.path(), &request.instance, &request.owner, Some("chatgpt"), Some(&request.return_url), false,
-            Some(request.environment_id), hint)?;
+            // The handoff signs in to its own temporary store, so no session uses it yet.
+            Some(request.environment_id), hint, || Ok(()))?;
         Ok(Handoff { sign_in, home, instance: request.instance, owner: request.owner })
     }
 }

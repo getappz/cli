@@ -654,6 +654,9 @@ impl Authority {
     pub fn dir(&self) -> &Path {
         self.path.parent().expect("database parent")
     }
+    pub(crate) fn close_idle_terminals(&self, thread: &str) {
+        self.terminals.close_on_settle(thread);
+    }
     pub fn redeem(
         &self,
         code: &str,

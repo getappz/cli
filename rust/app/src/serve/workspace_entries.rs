@@ -792,9 +792,10 @@ mod tests {
         for path in ["..", ".git", "missing"] {
             assert_eq!(list(path).unwrap_err()["failure"], "directory_list_failed");
         }
+        // A folder holding nothing but ignored files is one `src/` entry to git, so it drops out.
         assert_eq!(
             list_ignored_files(&json!({"cwd":root})).unwrap(),
-            json!({"files":[{"path":"a.env","byteLength":2},{"path":"src/b.env","byteLength":1}],"truncated":false})
+            json!({"files":[{"path":"a.env","byteLength":2}],"truncated":false})
         );
         assert_eq!(
             list_ignored_files(&json!({"cwd":root.join("gone")})).unwrap_err()["failure"],

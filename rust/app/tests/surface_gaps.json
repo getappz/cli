@@ -198,7 +198,6 @@
       "device.shutdown",
       "device.simlockIdentity",
       "device.testHost",
-      "filesystem.browse",
       "guestShare.create",
       "issueTrackers.bindProject",
       "issueTrackers.connect",
@@ -256,11 +255,6 @@
       "projects.createFromThread",
       "projects.createNew",
       "projects.ensureScratch",
-      "projects.listEntries",
-      "projects.listIgnoredFiles",
-      "projects.searchContents",
-      "projects.searchEntries",
-      "projects.writeFile",
       "provider.auth.cancel",
       "provider.auth.complete",
       "provider.auth.logout",
@@ -445,5 +439,27 @@
       "subscribeWorktreeSetup",
       "vcs.refreshBranch"
     ]
+  },
+  {
+    "surface": "rpc",
+    "name": "projects.listEntries",
+    "relatedNames": ["filesystem.browse", "projects.listIgnoredFiles", "projects.searchContents", "projects.writeFile"],
+    "status": "implemented",
+    "nodeSource": "apps/server/src/ws.ts",
+    "nodeDispatch": "WorkspaceEntries / WorkspaceFileSystem handlers",
+    "rustSource": "rust/app/src/serve/workspace_entries.rs",
+    "rustDispatch": "socket.rs -> workspace_entries::handle",
+    "evidence": "workspace_files_parity.mjs pairs success and refusal cases over one disposable git folder against Node, run on Windows only. Rust walks the folder for each request (reused for 2 s) instead of keeping a watched index, lists links to folders only in a single folder listing, and does not watch for changes."
+  },
+  {
+    "surface": "rpc",
+    "name": "projects.searchEntries",
+    "relatedNames": [],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/ws.ts",
+    "nodeDispatch": "WorkspaceEntries / WorkspaceFileSystem handlers",
+    "rustSource": "rust/app/src/serve/workspace_entries.rs",
+    "rustDispatch": "socket.rs -> workspace_entries::handle",
+    "evidence": "workspace_files_parity.mjs checks that Rust's matches are among Node's and share the best match. Node's fff matcher also accepts typos and glob words and ranks ties by its own rules."
   }
 ]

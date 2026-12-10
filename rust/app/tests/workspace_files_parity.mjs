@@ -24,8 +24,12 @@ NodeAssert.ok(
 const root =
   process.env.T3_NODE_SOURCE ?? NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
 const source = NodePath.join(root, "apps/server/src/bin.ts");
-const read = "orchestration:read";
-const operate = "orchestration:operate";
+const scopes = [
+  "orchestration:read",
+  "orchestration:operate",
+  "filesystem:read",
+  "filesystem:write",
+];
 const devCredential = "workspace-files-parity-disposable-credential";
 // Both servers see the same folder at the same path, built afresh for each.
 const workspace = NodePath.join(
@@ -120,7 +124,7 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              ["pair", "--base-dir", home, ...scopes.flatMap((scope) => ["--scope", scope])],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
               .match(/^Token: (.+)$/m)[1]
@@ -266,7 +270,25 @@ NodeTest.test("Node and Rust answered alike", { skip: selected !== undefined }, 
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");
   NodeAssert.ok(node && rust, "both servers must have run");
+  // Node's matcher also accepts typos and orders ties its own way, so Rust's path matches only
+  // have to be among Node's.
+  const paths = (answer) => answer.value.entries.map((entry) => entry.path);
+  for (const label of Object.keys(node).filter((name) => name.startsWith("find "))) {
+    const found = paths(rust[label]);
+    const known = paths(node[label]);
+    NodeAssert.ok(found.length > 0 || known.length === 0, label + " found nothing");
+    NodeAssert.deepEqual(
+      found.filter((path) => !known.includes(path)),
+      [],
+      label,
+    );
+  }
+  NodeAssert.equal(paths(rust["find app"])[0], paths(node["find app"])[0]);
+  // Node caps each file's matches at the limit and so can miss that more matched.
+  NodeAssert.equal(rust["grep limit"].value.truncated, true);
+  NodeAssert.deepEqual(rust["grep limit"].value.matches, node["grep limit"].value.matches);
   const differences = Object.keys(node)
+    .filter((label) => !label.startsWith("find ") && label !== "grep limit")
     .filter((label) => !NodeUtil.isDeepStrictEqual(node[label], rust[label]))
     .map((label) => ({ label, node: node[label], rust: rust[label] }));
   NodeAssert.deepEqual(differences, []);

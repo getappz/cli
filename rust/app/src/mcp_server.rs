@@ -1114,6 +1114,8 @@ mod workflow_tests {
             thread_id: None,
             scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
             runtime_mode_ceiling: "full-access".into(),
+            schedule_write: true,
+            plan_only: false,
         }
     }
 

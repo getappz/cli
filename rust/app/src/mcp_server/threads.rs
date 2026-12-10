@@ -637,8 +637,30 @@ fn list(db: &Connection, env: &str, args: &Value) -> Result<Value> {
 fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<Value>> {
     let Some(raw)=db.query_row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",[id],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
     let t: Value = serde_json::from_str(&raw)?;
-    let run=db.query_row("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND NOT(status='queued' AND json_extract(payload_json,'$.queueHeld') IS 1) ORDER BY ordinal DESC LIMIT 1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-    let active=db.query_row("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('preparing','starting','running','waiting') ORDER BY ordinal DESC LIMIT 1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    let run = db
+        .query_row(
+            &format!(
+                "SELECT latest.run_id,latest.status FROM orchestration_v2_projection_threads t
+                 JOIN orchestration_v2_projection_runs latest ON latest.run_id={}
+                 WHERE t.thread_id=?1",
+                crate::serve::shell::latest::run_id()
+            ),
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let active = db
+        .query_row(
+            &format!(
+                "SELECT run_id,status FROM orchestration_v2_projection_runs AS runs
+                 WHERE thread_id=?1 AND status IN ('preparing','starting','running','waiting')
+                   AND NOT {} ORDER BY ordinal DESC LIMIT 1",
+                crate::serve::shell::latest::silent("runs")
+            ),
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
     let count:i64=db.query_row("SELECT COALESCE((SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id=?1),0)",[id],|r|r.get(0))?;
     let settled = t["settledOverride"] == "settled";
     let snoozed = t["snoozedUntil"]

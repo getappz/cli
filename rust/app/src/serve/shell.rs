@@ -99,7 +99,8 @@ fn read_threads(
     family_of: Option<&str>,
     for_activity: bool,
 ) -> Result<Vec<Value>> {
-    let mut query = db.prepare_cached(
+    let visibility = crate::thread_history::LOCAL_VISIBILITY;
+    let mut query = db.prepare_cached(&format!(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
                 latest.requested_at AS run_requested_at, latest.completed_at AS run_completed_at,
                 json_extract(latest.payload_json, '$.startedAt') AS run_started_at,
@@ -109,13 +110,14 @@ fn read_threads(
                  WHERE thread_id=t.thread_id AND status IN ('preparing', 'starting', 'running')
                  ORDER BY ordinal DESC LIMIT 1) AS active_run,
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
-                 WHERE m.thread_id=t.thread_id AND m.role='user') AS latest_user_at,
+                 WHERE m.thread_id=t.thread_id AND m.role='user' AND {published_message}) AS latest_user_at,
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
-                 WHERE m.thread_id=t.thread_id AND m.role='user'
+                 WHERE m.thread_id=t.thread_id AND m.role='user' AND {published_message}
                    AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user')='user') AS latest_authored_at,
                 (SELECT count(*) FROM orchestration_v2_projection_turn_items i
                  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
-                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back') AS item_count,
+                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back' AND {visibility}
+                   AND (i.turn_item_id NOT GLOB 'migration:v1:turn-item:*' OR {published_item})) AS item_count,
                 EXISTS(SELECT 1 FROM orchestration_v2_projection_plans p
                   WHERE p.thread_id=t.thread_id AND p.kind='proposed_plan' AND p.status='active') AS proposed_plan,
                 (SELECT json_object('id', q.runtime_request_id, 'kind', q.kind,
@@ -169,23 +171,48 @@ fn read_threads(
                  FROM orchestration_v2_projection_threads member WHERE member.thread_id=?2))
          ORDER BY CASE WHEN ?2 IS NOT NULL THEN t.updated_at END ASC,
                   t.updated_at DESC, t.thread_id ASC",
-    )?;
+        published_message = crate::legacy_history::published_message(),
+        published_item = crate::legacy_history::published_event("i.thread_id", "i.turn_item_id"),
+    ))?;
     let mut rows = query.query(rusqlite::params![archived, family_of, for_activity])?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;
+        if value["forkedFrom"]["type"] == "run" {
+            let id: String = row.get("thread_id")?;
+            value["visibleItemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
+        }
         if family_of.is_some() {
             let saved: Value = serde_json::from_str(&row.get::<_, String>("payload_json")?)?;
-            value["latestUserAuthoredMessageAt"] = row.get::<_, Option<String>>("latest_authored_at")?.into();
-            value["pullRequests"] = saved.get("pullRequests").cloned().unwrap_or_else(|| json!([]));
+            value["latestUserAuthoredMessageAt"] =
+                row.get::<_, Option<String>>("latest_authored_at")?.into();
+            value["pullRequests"] = saved
+                .get("pullRequests")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
             value["pendingGuestMessageCount"] = json!(0);
-            for field in ["latestRunBackgroundWake", "latestRunStopRequested", "blockedOnThreadWait"] {
+            for field in [
+                "latestRunBackgroundWake",
+                "latestRunStopRequested",
+                "blockedOnThreadWait",
+            ] {
                 value[field] = json!(false);
             }
             for field in [
-                "autoSettleDisabledAt", "lastError", "lastErrorClass", "lastErrorCode",
-                "lastTitleRegeneration", "lastVisitedAt", "limitRecovery", "opens", "pinOrderKey",
-                "pinnedAt", "snoozedAt", "snoozedUntil", "titleRegeneration", "unsettledAt",
+                "autoSettleDisabledAt",
+                "lastError",
+                "lastErrorClass",
+                "lastErrorCode",
+                "lastTitleRegeneration",
+                "lastVisitedAt",
+                "limitRecovery",
+                "opens",
+                "pinOrderKey",
+                "pinnedAt",
+                "snoozedAt",
+                "snoozedUntil",
+                "titleRegeneration",
+                "unsettledAt",
                 "usageLimitResetAt",
             ] {
                 value[field] = saved[field].clone();

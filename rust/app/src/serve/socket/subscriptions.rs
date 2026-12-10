@@ -1,6 +1,6 @@
 use super::{
-    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, json, missing_thread, read_denied, reply_frame,
-    rpc_config, scheduled_tasks, shell, thread_detail, thread_id,
+    Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, failure, json, missing_thread, read_denied, reply_frame,
+    lifecycle::Lifecycle, rpc_config, scheduled_tasks, shell, thread_detail, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,6 +30,8 @@ enum Kind {
 struct Subscription {
     kind: Kind,
     thread: Option<thread_detail::Selection>,
+    thread_encoding: thread_detail::Encoding,
+    thread_bodies: Option<thread_detail::BodyDeduper>,
     waiting_for_ack: bool,
     previous: Option<Arc<Value>>,
     dirty: bool,
@@ -47,19 +49,19 @@ pub(super) struct Subscriptions {
     threads: thread_detail::Feed,
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
-    lifecycle: Arc<Value>,
+    lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
 }
 
 impl Subscriptions {
-    pub(super) fn new(lifecycle: Arc<Value>, http_sources: bool) -> Self {
+    pub(super) fn new(lifecycle: Lifecycle, http_sources: bool) -> Self {
         Self {
             feed: WorkflowFeed::default(),
             shell: shell::Feed::default(),
             threads: thread_detail::Feed::default(),
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
-            lifecycle,
+            lifecycle: lifecycle.subscribe(),
             http_sources,
         }
     }
@@ -113,6 +115,7 @@ impl Subscriptions {
                 thread = Some(thread_detail::Selection {
                     id: id.to_owned(),
                     bounded: input["payload"]["acceptBoundedSnapshot"] == true,
+                    deferred: input["payload"]["acceptDeferredWork"] == true,
                 });
                 Kind::Thread {
                     completion: input["payload"]["requestCompletionMarker"] == true,
@@ -122,11 +125,19 @@ impl Subscriptions {
             Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeVcsStatus" | "subscribeWorktreeSetup") => Kind::Idle,
             _ => Kind::Runs { changes },
         };
+        let thread_encoding = thread_detail::Encoding {
+            compact_turn_items: input["payload"]["acceptCompactTurnItems"] == true,
+            dedupe_bodies: input["payload"]["acceptDedupedBodies"] == true,
+            compact_ids: input["payload"]["acceptCompactIds"] == true,
+        };
         self.active.insert(
             id.clone(),
             Subscription {
                 kind,
-                dirty: thread.is_some(),
+                dirty: thread.is_some() || matches!(kind, Kind::Lifecycle),
+                thread_bodies: (thread.is_some() && thread_encoding.dedupe_bodies)
+                    .then(thread_detail::BodyDeduper::default),
+                thread_encoding,
                 thread,
                 waiting_for_ack: false,
                 previous: None,
@@ -163,6 +174,16 @@ impl Subscriptions {
 
     pub(super) fn needs_refresh(&self) -> bool {
         self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
+    }
+
+    pub(super) async fn lifecycle_changed(&mut self) -> bool {
+        if self.lifecycle.changed().await.is_err() {
+            return false;
+        }
+        for stream in self.active.values_mut().filter(|stream| matches!(stream.kind, Kind::Lifecycle)) {
+            stream.dirty = true;
+        }
+        true
     }
 
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
@@ -293,7 +314,7 @@ impl Subscriptions {
                 Kind::Shell { .. } => snapshot.is_err(),
                 Kind::ScheduledTasks => tasks.is_err(),
                 Kind::Thread { .. } => match &details {
-                    Ok(details) => details.get(*id).is_some_and(Option::is_none),
+                    Ok(details) => details.get(*id).is_some_and(|update| !matches!(update, Ok(Some(_)))),
                     Err(()) => true,
                 },
                 Kind::Config | Kind::Lifecycle | Kind::Idle => false,
@@ -303,6 +324,10 @@ impl Subscriptions {
             .collect();
         for id in failed {
             let reply = match self.active.remove(&id).and_then(|stream| stream.thread) {
+                Some(thread) if details.as_ref().ok().and_then(|details| details.get(&id)).is_some_and(Result::is_err) => {
+                    failure(&id, json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread.id,
+                        "message":format!("Failed while replaying orchestration V2 thread {}", thread.id)}))
+                }
                 Some(thread) => missing_thread(&id, &thread.id),
                 None => exit(&id, None),
             };
@@ -311,7 +336,7 @@ impl Subscriptions {
             }
         }
         let values = values.unwrap_or([None, None]);
-        let lifecycle = Some(self.lifecycle.clone());
+        let lifecycle = Some(self.lifecycle.borrow().clone());
         let snapshot = snapshot.unwrap_or_default();
         let tasks = tasks.unwrap_or_default();
         let mut details = details.unwrap_or_default();
@@ -323,11 +348,11 @@ impl Subscriptions {
             .iter_mut()
             .filter(|(_, stream)| !stream.waiting_for_ack)
         {
-            if dirty_only && !details.contains_key(id) {
+            if dirty_only && !matches!(stream.kind, Kind::Lifecycle) && !details.contains_key(id) {
                 continue;
             }
             let (thread_snapshot, replay) =
-                details.remove(id).flatten().map_or((None, None), |update| {
+                details.remove(id).and_then(Result::ok).flatten().map_or((None, None), |update| {
                     (Some(update.snapshot), update.replay)
                 });
             let value = match stream.kind {
@@ -366,11 +391,12 @@ impl Subscriptions {
             let caught_up = initial
                 && matches!(stream.kind, Kind::Thread { after_sequence: Some(sequence), .. }
                     if value["snapshotSequence"].as_u64() == Some(sequence));
+            let replayed = replay.is_some() || matches!(stream.kind, Kind::Lifecycle);
             let mut items = match stream.kind {
-                Kind::Lifecycle => value.as_array().cloned().unwrap_or_default(),
+                Kind::Lifecycle => lifecycle_items(value, stream.previous.as_deref()),
                 _ => replay.unwrap_or_default(),
             };
-            if !caught_up && items.is_empty() && (!unchanged || probed || commands_changed) {
+            if !caught_up && !replayed && items.is_empty() && (!unchanged || probed || commands_changed) {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
                     (_, Kind::Config) => {
@@ -388,6 +414,16 @@ impl Subscriptions {
                     (_, Kind::Shell { .. }) => json!({"kind":"snapshot","snapshot":value.as_ref()}),
                     _ => value.as_ref().clone(),
                 });
+            }
+            if stream.thread.is_some() {
+                for item in &mut items {
+                    if let Some(bodies) = &mut stream.thread_bodies {
+                        bodies.apply(item);
+                    }
+                    if item["kind"] == "snapshot" {
+                        stream.thread_encoding.snapshot(item);
+                    }
+                }
             }
             if initial
                 && matches!(
@@ -418,13 +454,25 @@ impl Subscriptions {
     }
 }
 
+fn lifecycle_items(snapshot: &Value, previous: Option<&Value>) -> Vec<Value> {
+    let after = previous
+        .and_then(Value::as_array)
+        .and_then(|events| events.last())
+        .and_then(|event| event["sequence"].as_u64())
+        .unwrap_or(0);
+    snapshot.as_array().into_iter().flatten()
+        .filter(|event| event["sequence"].as_u64().is_some_and(|sequence| sequence > after))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_changed_threads_refresh_when_ready() {
-        let mut subscriptions = Subscriptions::new(Arc::new(Value::Null), false);
+        let mut subscriptions = Subscriptions::new(Lifecycle::default(), false);
         let id = RpcId::Text("request".into());
         let input = json!({
             "tag": "orchestration.subscribeThread",
@@ -447,7 +495,7 @@ mod tests {
 
     #[test]
     fn allows_more_than_eight_concurrent_subscriptions_like_node() {
-        let mut subs = Subscriptions::new(Arc::new(json!({})), false);
+        let mut subs = Subscriptions::new(Lifecycle::default(), false);
         let tags = [
             "subscribeServerConfig",
             "orchestration.subscribeShell",
@@ -473,6 +521,39 @@ mod tests {
         });
         assert!(subs.start(&thread_id, &thread_input));
         assert_eq!(subs.active.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn migration_completion_survives_ack_and_replaces_running_for_new_subscribers() {
+        let lifecycle = Lifecycle::default();
+        lifecycle.publish("legacyThreadMigration", json!({"status":"running","totalThreadCount":2}));
+        lifecycle.publish("welcome", json!({}));
+        lifecycle.publish("ready", json!({}));
+        let mut subscriptions = Subscriptions::new(lifecycle.clone(), false);
+        let id = RpcId::Text("early".to_owned());
+        assert!(subscriptions.start(&id, &json!({"tag":"subscribeServerLifecycle","payload":{}})));
+
+        let running = subscriptions.lifecycle.borrow().clone();
+        let initial = lifecycle_items(&running, None);
+        assert_eq!(initial[0]["payload"], json!({"status":"running","totalThreadCount":2}));
+        assert_eq!(initial[0]["sequence"], 1);
+        let stream = subscriptions.active.get_mut(&id).unwrap();
+        stream.dirty = false;
+        stream.waiting_for_ack = true;
+        stream.previous = Some(running.clone());
+
+        let complete = json!({"status":"complete","totalThreadCount":2});
+        lifecycle.publish("legacyThreadMigration", complete.clone());
+        assert!(subscriptions.lifecycle_changed().await);
+        assert!(!subscriptions.needs_refresh());
+        subscriptions.ack(&id);
+        assert!(subscriptions.needs_refresh());
+
+        let latest = subscriptions.lifecycle.borrow().clone();
+        let completion = json!({"version":1,"sequence":4,"type":"legacyThreadMigration","payload":complete});
+        assert_eq!(lifecycle_items(&latest, Some(&running)), [completion.clone()]);
+        assert_eq!(lifecycle_items(&latest, None), [initial[1].clone(), initial[2].clone(), completion]);
+        assert!(lifecycle_items(&latest, Some(&latest)).is_empty());
     }
 }
 

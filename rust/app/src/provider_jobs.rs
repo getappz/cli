@@ -1102,17 +1102,36 @@ fn quota_fallback(
     dir: &Path, policy: &ExecutionPolicy, overrides: &Value, preferred: &Value,
     provider: Provider, refresh_limits: bool,
 ) -> Result<Option<(Value, Provider)>> {
+    let settings = &policy.settings;
+    let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
+
     if provider != Provider::Codex {
+        let exhausted = usage::instance_usage_percent(dir, instance, &settings["providerInstances"][instance])
+            .is_some_and(|(used, _)| used >= 98.0)
+            || crate::auto_router::cooldowns().active_reason(instance).is_some();
+        if !exhausted {
+            return Ok(None);
+        }
+        let plan = crate::auto_router::plan_for_settings(
+            dir,
+            settings,
+            Some(overrides),
+            "",
+            false,
+            Some(instance),
+            &std::collections::HashMap::new(),
+        );
+        if let Some(candidate) = plan.candidates.into_iter().find(|c| c.instance_id != instance) {
+            return Ok(Some((candidate.selection, candidate.provider)));
+        }
         return Ok(None);
     }
-    let settings = &policy.settings;
     let exhausted = |instance: &str| {
         if refresh_limits {
             usage::refresh_codex_limits(dir, Some(instance), || true);
         }
         usage::exhausted_codex_window(dir, instance, &settings["providerInstances"][instance])
     };
-    let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
     let Some(window) = exhausted(instance) else {
         return Ok(None);
     };
@@ -1123,6 +1142,18 @@ fn quota_fallback(
     let error = describe(instance, &window);
     let fallback = overrides.get("fallbackModelSelection").unwrap_or(&settings["fallbackModelSelection"]);
     let Some(fallback_id) = fallback["instanceId"].as_str() else {
+        let plan = crate::auto_router::plan_for_settings(
+            dir,
+            settings,
+            Some(overrides),
+            "",
+            false,
+            Some(instance),
+            &std::collections::HashMap::new(),
+        );
+        if let Some(candidate) = plan.candidates.into_iter().find(|c| c.instance_id != instance) {
+            return Ok(Some((candidate.selection, candidate.provider)));
+        }
         return Err(error.into());
     };
     if overrides["providerInstances"][fallback_id]["enabled"] == false {

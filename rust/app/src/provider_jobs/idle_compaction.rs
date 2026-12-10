@@ -63,6 +63,11 @@ impl Timers {
     }
 
     pub(super) fn dispatch_due(&mut self, dir: &Path) {
+        if crate::auto_router::SystemResources::sample(0).pressure
+            != crate::auto_router::SystemPressure::Normal
+        {
+            return;
+        }
         self.dispatch_at(dir, SystemTime::now());
     }
 

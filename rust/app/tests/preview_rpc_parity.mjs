@@ -109,11 +109,12 @@ try {
   }
 
   if (native) {
-    const paired = NodeChildProcess.execFileSync(
-      native,
-      ["pair", "--base-dir", base],
-      { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
-    );
+    const paired = NodeChildProcess.execFileSync(native, ["pair", "--base-dir", base], {
+      encoding: "utf8",
+      env,
+      windowsHide: true,
+      timeout: 15_000,
+    });
     credential = /^Token: (.+)$/m.exec(paired)?.[1];
     NodeAssert.default.ok(credential, "missing pair token");
   }
@@ -152,7 +153,6 @@ try {
       waitingForEvents?.();
     }
   });
-  let request = 0;
   const send = (tag, payload) => {
     const id = String(++request);
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
@@ -191,8 +191,19 @@ try {
     zoomFactor: 1.25,
     reveal: true,
   });
-  const hosted = await ok("preview.open", { threadId, runtime: "server", url: "example.com" });
-  results.opened = [blank, local, hosted];
+  results.opened = [blank, local];
+  // Tabs without a server runtime stay unloaded, so these reach no network.
+  results.normalized = [];
+  for (const url of [
+    "example.com",
+    "example.com:8080/x?y#z",
+    "app.localhost:3000/a",
+    "127.1:443",
+    "http:/example.com",
+    "https:example.com",
+  ]) {
+    results.normalized.push((await ok("preview.open", { threadId: "other", url })).navStatus.url);
+  }
   results.badUrls = [];
   for (const url of ["file:///etc/hosts", "gopher://example.com", "http://[bad"]) {
     results.badUrls.push(await failed("preview.open", { threadId, url }));
@@ -220,13 +231,6 @@ try {
       }),
     );
   }
-  results.serverTab = await failed("preview.reportStatus", {
-    threadId,
-    tabId: hosted.tabId,
-    navStatus: { _tag: "Idle" },
-    canGoBack: false,
-    canGoForward: false,
-  });
   results.missingTab = await failed("preview.resize", {
     threadId,
     tabId: "tab_missing",
@@ -269,7 +273,19 @@ try {
       setTimeout(resolve, 100);
     });
   }
-  results.events = events;
+  results.events = events.filter((event) => event.revision <= results.afterAll.revision);
+
+  // Last, because Node's server browser loads this tab and publishes its own events for it.
+  const hosted = await ok("preview.open", { threadId, runtime: "server", url: "localhost:1" });
+  results.hosted = hosted;
+  results.serverTab = await failed("preview.reportStatus", {
+    threadId,
+    tabId: hosted.tabId,
+    navStatus: { _tag: "Idle" },
+    canGoBack: false,
+    canGoForward: false,
+  });
+  await ok("preview.close", { threadId });
 
   const epoch = results.afterAll.serverEpoch;
   const output = JSON.parse(

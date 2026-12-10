@@ -108,7 +108,7 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(candidate("device.action").status, "absent");
   NodeAssert.equal(reviewed("t3_background_wait"), undefined);
   NodeAssert.equal(candidate("t3_background_wait").status, "unverified");
-  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 21);
+  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 20);
   NodeAssert.ok(withoutMappedCases.rpc.includes("terminal.open"));
   NodeAssert.ok(withoutRustRpcLiteral.includes("terminal.open"));
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.getThreadFamily"));

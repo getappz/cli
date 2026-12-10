@@ -61,7 +61,10 @@ const NON_WEB_SCHEMES: &[&str] = &[
 pub(super) fn scope(method: &str) -> Option<&'static str> {
     match method {
         "preview.list" => Some(super::READ_SCOPE),
-        "preview.open" | "preview.resize" | "preview.adjust" | "preview.close"
+        "preview.open"
+        | "preview.resize"
+        | "preview.adjust"
+        | "preview.close"
         | "preview.reportStatus" => Some("preview:operate"),
         _ => None,
     }
@@ -170,7 +173,11 @@ impl Sessions {
         // Decode the whole payload before looking the tab up, as the RPC layer does.
         let change = Change::decode(method, payload)?;
         let mut state = self.state();
-        let Some(at) = state.tabs.iter().position(|s| matches(s, thread, Some(tab))) else {
+        let Some(at) = state
+            .tabs
+            .iter()
+            .position(|s| matches(s, thread, Some(tab)))
+        else {
             return Err(json!({"_tag":"PreviewSessionLookupError","threadId":thread,"tabId":tab}));
         };
         let mut snapshot = state.tabs[at].clone();
@@ -266,7 +273,9 @@ impl Sessions {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -426,6 +435,9 @@ fn normalize_url(raw: &str) -> Result<String, Value> {
         error["cause"] = json!({"name":"PreviewUrlNormalizationError","message":format!(
             "Invalid preview URL ({reason}{detail}; input length {}). Use an http(s) URL or a schemeless host such as localhost:5173. With preview_open, omit url when creating a new tab to open a blank tab.",
             units(raw))});
+        if reason == "parse" {
+            error["cause"]["cause"] = json!({"name":"TypeError","message":"Invalid URL"});
+        }
         error
     };
     let explicit = scheme(raw);
@@ -525,7 +537,9 @@ mod tests {
     use super::*;
 
     fn open(sessions: &Sessions, thread: &str) -> String {
-        let opened = sessions.call("preview.open", &json!({"threadId":thread})).unwrap();
+        let opened = sessions
+            .call("preview.open", &json!({"threadId":thread}))
+            .unwrap();
         opened["tabId"].as_str().unwrap().to_owned()
     }
 
@@ -564,7 +578,9 @@ mod tests {
                 .map(|(kind, revision)| ((*kind).to_owned(), revision))
                 .collect::<Vec<_>>()
         );
-        let left = sessions.call("preview.list", &json!({"threadId":"b"})).unwrap();
+        let left = sessions
+            .call("preview.list", &json!({"threadId":"b"}))
+            .unwrap();
         assert_eq!(left["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(left["revision"], 6);
     }
@@ -579,13 +595,19 @@ mod tests {
                     "navStatus":{"_tag":"Idle"}}),
             )
         };
-        assert_eq!(status("gone").unwrap_err()["_tag"], "PreviewSessionLookupError");
+        assert_eq!(
+            status("gone").unwrap_err()["_tag"],
+            "PreviewSessionLookupError"
+        );
         let opened = sessions
             .call("preview.open", &json!({"threadId":"a","runtime":"server"}))
             .unwrap();
         let tab = opened["tabId"].as_str().unwrap();
         assert!(tab.starts_with("tab_1_"));
-        assert_eq!(status(tab).unwrap_err()["_tag"], "PreviewControlRequiredError");
+        assert_eq!(
+            status(tab).unwrap_err()["_tag"],
+            "PreviewControlRequiredError"
+        );
     }
 
     #[test]

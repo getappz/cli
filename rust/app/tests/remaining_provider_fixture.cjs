@@ -45,7 +45,8 @@ if (mode === "opencode") {
           reply.writeHead(200, { "content-type": "text/event-stream" });
           reply.write(": ready\n\n");
           streams.add(reply);
-          return request.on("close", () => streams.delete(reply));
+          // The request closes once its empty body is read; the response closes with the client.
+          return reply.on("close", () => streams.delete(reply));
         case "POST /session":
           sessions.set("fixture-session", { permission: input.permission });
           return json({ id: "fixture-session", directory, permission: input.permission });

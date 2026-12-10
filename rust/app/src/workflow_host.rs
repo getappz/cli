@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bridge::{LocalModules, TypeScript, finish, sqlite};
+use bridge::{LocalModules, TypeScript, finish, install_commonjs, sqlite};
 use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Module, Promise, Runtime, function::Func,
 };
@@ -201,8 +201,8 @@ fn run(
     let interrupt_at = deadline.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= interrupt_at.get())));
     let resolver = LocalModules(root);
+    runtime.set_loader(resolver, TypeScript(files.to_vec()));
     let files = serde_json::to_string(files).map_err(|error| error.to_string())?;
-    runtime.set_loader(resolver, TypeScript);
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     let db = Connection::open_with_flags(
         dir.join("statev2.sqlite"),
@@ -286,6 +286,7 @@ fn run(
                 "workflowHostLog",
                 Func::from(|line: String| eprintln!("Workflow engine: {line}")),
             )?;
+            install_commonjs(&ctx)?;
             ctx.eval::<(), _>(include_str!("workflow_host/prelude.mjs"))?;
             globals.set("workflowHostFiles", files)?;
             let (_, loaded) =

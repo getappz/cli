@@ -1054,6 +1054,7 @@ mod tests {
                 request.extend_from_slice(&chunk[..read]);
             }
             let body = serde_json::json!({
+                "error": "invalid_client_metadata",
                 "error_description": "Off \u{202e}gnp\u{200b}.exe \u{2066}x\u{2069}\u{feff}\u{61c}\u{1b}\u{7} in Settings → Labs"
             })
             .to_string();

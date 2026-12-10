@@ -446,15 +446,22 @@ fn rewind_conversation(
     tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [thread])?;
     if let Some((session, cursor, instance)) = boundary {
         let settings_lock = crate::serve::provider_configuration::lock_settings();
-        let config = settings(dir)?;
-        let (provider, executable) = driver(&config, &instance)?;
+        // Node resolves the thread's runtime policy and opens the instance as the registry hydrates
+        // it, so the policy's mode ceiling, driver allow-list and pins apply as they do at dispatch.
+        let policy = ExecutionPolicy::read(dir)?;
+        let mode: String = tx.query_row(
+            "SELECT runtime_mode FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            [thread],
+            |row| row.get(0),
+        )?;
+        policy
+            .check_mode(&mode)
+            .map_err(|error| format!("{error} Switch this thread's mode to continue."))?;
+        let (provider, executable, item) = policy.driver(&instance)?;
         match provider {
             Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => return Err("Conversation rollback is unavailable for this provider".into()),
             Provider::Codex => {
-                if crate::policy_cli::installed_policy()?.is_some() {
-                    return Err("Managed provider execution is unavailable".into());
-                }
-                let item = &config["providerInstances"][&instance];
+                let item = &item;
                 let environment = crate::serve::provider_configuration::environment(dir, &instance, item)?;
                 drop(settings_lock);
                 let broker = crate::codex_managed::Broker::default();

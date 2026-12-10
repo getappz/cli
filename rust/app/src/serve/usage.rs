@@ -14,7 +14,7 @@ mod antigravity;
 mod cache;
 mod consent;
 mod cursor;
-pub(crate) use cursor::stored_key as stored_cursor_key;
+pub(crate) use cursor::{credential_slot as cursor_credential_slot, stored_key as stored_cursor_key};
 mod dedupe;
 mod grok;
 mod limits;

@@ -6,20 +6,52 @@ fn setup_error(instance: &str, operation: &str, detail: &str) -> Value {
     json!({"_tag":"ProviderSetupError","instanceId":instance,"operation":operation,"detail":detail})
 }
 
-/// Only managed Codex instances have Appz Studio sign-in, as in Node's provider registry.
-fn require(authority: &auth::Authority, instance: &str, operation: &str) -> Result<(), Value> {
+enum Driver {
+    Codex,
+    Grok,
+}
+
+/// Managed Codex and Grok Build have Appz Studio sign-in, as in Node's provider registry.
+fn require(authority: &auth::Authority, instance: &str, operation: &str) -> Result<Driver, Value> {
     let settings = rpc_config::get_settings(authority.dir());
     let entry = &settings["providerInstances"][instance];
-    let codex = entry["driver"] == "codex" || (instance == "codex" && entry["driver"].is_null());
-    if !codex || !crate::codex_managed::managed(entry) {
-        return Err(setup_error(instance, operation, "This provider does not support sign-in in Appz Studio."));
+    let driver = |name: &str| entry["driver"] == name || (instance == name && entry["driver"].is_null());
+    if driver("codex") && crate::codex_managed::managed(entry) {
+        return Ok(Driver::Codex);
     }
-    Ok(())
+    if driver("cursor") {
+        return Ok(Driver::Grok);
+    }
+    Err(setup_error(instance, operation, "This provider does not support sign-in in Appz Studio."))
+}
+
+/// What Node's Cursor driver reads from the instance settings and its environment.
+fn grok<'a>(
+    authority: &'a auth::Authority,
+    instance: &'a str,
+    settings: &'a Value,
+) -> crate::provider_run::cursor::signin::Instance<'a> {
+    let entry = &settings["providerInstances"][instance];
+    let configured_key = crate::serve::provider_configuration::environment(authority.dir(), instance, entry)
+        .is_ok_and(|environment| {
+            environment
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("CURSOR_API_KEY") && !value.trim().is_empty())
+        });
+    crate::provider_run::cursor::signin::Instance {
+        dir: authority.dir(),
+        id: instance,
+        display_name: entry["displayName"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or("Grok Build"),
+        enabled: entry["enabled"] != false,
+        configured_key,
+    }
 }
 
 pub(super) fn watch(authority: &auth::Authority, sid: &str, instance: &str) -> Result<Value, Value> {
-    require(authority, instance, "subscribe")?;
-    Ok(authority.codex_signin.watch(authority.dir(), instance, sid))
+    Ok(match require(authority, instance, "subscribe")? {
+        Driver::Codex => authority.codex_signin.watch(authority.dir(), instance, sid),
+        Driver::Grok => authority.grok_signin.watch(instance, sid),
+    })
 }
 
 fn operation_id(value: &Value) -> Option<&str> {
@@ -34,8 +66,16 @@ pub(super) fn mutate(authority: &auth::Authority, sid: &str, request: &RpcId, pa
         return exit(request, None);
     };
     let operation = method.strip_prefix("provider.auth.").unwrap_or(method);
-    if let Err(error) = require(authority, instance, operation) {
-        return failure(request, error);
+    match require(authority, instance, operation) {
+        Ok(Driver::Codex) => {}
+        Ok(Driver::Grok) => {
+            return match grok_mutate(authority, sid, payload, instance, operation) {
+                Ok(Some(state)) => exit(request, Some(state)),
+                Ok(None) => exit(request, None),
+                Err((operation, detail)) => failure(request, setup_error(instance, operation, detail)),
+            };
+        }
+        Err(error) => return failure(request, error),
     }
     let (sign_in, dir) = (&authority.codex_signin, authority.dir());
     let result = match operation {
@@ -81,6 +121,43 @@ pub(super) fn mutate(authority: &auth::Authority, sid: &str, request: &RpcId, pa
     }
 }
 
+/// Node's Cursor controller; `None` is a malformed request.
+fn grok_mutate(
+    authority: &auth::Authority,
+    sid: &str,
+    payload: &Value,
+    instance: &str,
+    operation: &str,
+) -> Result<Option<Value>, crate::provider_run::cursor::signin::Failure> {
+    let settings = rpc_config::get_settings(authority.dir());
+    let sign_in = &authority.grok_signin;
+    let flow = || operation_id(&payload["flowId"]);
+    Ok(Some(match operation {
+        "start" => {
+            if payload.get("methodId").is_some_and(|id| operation_id(id).is_none())
+                || payload.get("callbackMode").is_some_and(|mode| mode != "server" && mode != "client")
+            {
+                return Ok(None);
+            }
+            sign_in.start(grok(authority, instance, &settings), sid, || Ok(()))?
+        }
+        "logout" => sign_in.logout(grok(authority, instance, &settings), || Ok(()))?,
+        "removeMethod" => {
+            return Err(("removeMethod", "This provider does not support removing saved sign-in methods."));
+        }
+        "cancel" => {
+            let Some(flow) = flow() else { return Ok(None) };
+            sign_in.cancel(instance, sid, flow)?
+        }
+        _ => {
+            if flow().is_none() {
+                return Ok(None);
+            }
+            sign_in.complete()?
+        }
+    }))
+}
+
 /// `provider.chatgpt.reconnect-profile` and `provider.chatgpt.import-profile`.
 pub(super) fn transfer(authority: &auth::Authority, sid: &str, request: &RpcId, payload: &Value, method: &str) -> Value {
     if !authority.has_scope(sid, MANAGE) {
@@ -90,8 +167,13 @@ pub(super) fn transfer(authority: &auth::Authority, sid: &str, request: &RpcId, 
         return exit(request, None);
     };
     let operation = if method == "provider.chatgpt.import-profile" { "import" } else { "export" };
-    if let Err(error) = require(authority, instance, operation) {
-        return failure(request, error);
+    match require(authority, instance, operation) {
+        Ok(Driver::Codex) => {}
+        Ok(Driver::Grok) => {
+            let detail = "This provider does not support ChatGPT profile transfer.";
+            return failure(request, setup_error(instance, operation, detail));
+        }
+        Err(error) => return failure(request, error),
     }
     let dir = authority.dir();
     let result = if operation == "export" {

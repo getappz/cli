@@ -1182,8 +1182,9 @@ fn submit_tx(
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     if let Some(title) = &title {
-        let workflow_workspace = if browser.is_some_and(|browser| browser.workflow_origin.is_some()) {
-            Some(workflow::prepare_workspace(tx, dir, &project, &tid, &args["workspaceStrategy"])?)
+        let workflow = browser.is_some_and(|browser| browser.workflow_origin.is_some());
+        let workflow_workspace = if workflow {
+            workflow::prepare_workspace(tx, dir, &project, &args["workspaceStrategy"])?
         } else {
             None
         };
@@ -1201,6 +1202,13 @@ fn submit_tx(
                 tx, dir, &project, root, strategy,
                 browser.is_some_and(|b| b.scheduled.is_some()), authorized,
             )?);
+            // A fetched base can bring submodules the project checkout doesn't have.
+            if workflow
+                && let Some(checkout) = checkout.as_ref()
+                && checkout.location().0.join(".gitmodules").try_exists()?
+            {
+                return Err("Workflow worktrees with submodules require server workspace preparation".into());
+            }
         }
         let (worktree, branch) = existing.or_else(|| workspace.as_deref().and_then(Option::as_ref)
             .map(launch_worktree::Checkout::location)).unzip();

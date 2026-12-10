@@ -268,6 +268,19 @@ export function inventory() {
         "force-stop settles background work after a completed run",
         "Codex force-stop preserves the sibling and queued follow-up",
       ],
+      // scheduled_tasks_parity.mjs --peer-links (peer_link_rpc_cases.mjs)
+      "peerLinks.list": ["empty list", "listed", "empty again"],
+      "peerLinks.link": [
+        "not http",
+        "plain http elsewhere",
+        "not T3 Code",
+        "nothing listening",
+        "expected environment on loopback",
+        "self",
+        "unknown pairing code",
+        "link",
+      ],
+      "peerLinks.unlink": ["unlink", "unlink again"],
     },
     mcp: {
       t3_thread_search: [

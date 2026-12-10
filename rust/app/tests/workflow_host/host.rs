@@ -1,7 +1,7 @@
 #[path = "../../src/workflow_host/bridge.rs"]
 mod bridge;
 
-use bridge::{LocalModules, TypeScript, finish, sqlite};
+use bridge::{LocalModules, TypeScript, finish, install_commonjs, sqlite};
 use rquickjs::{
     CatchResultExt, Context, Ctx, Error, Exception, Module, Promise, Runtime, function::Func,
 };
@@ -41,7 +41,7 @@ fn execute() -> Result<String, Box<dyn std::error::Error>> {
     runtime.set_memory_limit(128 * 1024 * 1024);
     runtime.set_max_stack_size(4 * 1024 * 1024);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-    runtime.set_loader(LocalModules(root), TypeScript);
+    runtime.set_loader(LocalModules(root), TypeScript(vec![file.clone()]));
     let context = Context::full(&runtime)?;
     let db = std::rc::Rc::new(Connection::open_in_memory()?);
     let transaction_db = db.clone();
@@ -79,6 +79,7 @@ fn execute() -> Result<String, Box<dyn std::error::Error>> {
                     }
                 }),
             )?;
+            install_commonjs(&ctx)?;
             ctx.eval::<(), _>(include_str!("../../src/workflow_host/prelude.mjs"))?;
             ctx.globals().set(
                 "workflowDefinitionPath",

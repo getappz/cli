@@ -97,7 +97,7 @@ pub(super) fn codex_callback_url(value: &str, redirect_uri: &str, state: &str) -
     Ok(callback)
 }
 
-fn client_pattern() -> regex::Regex {
+pub(super) fn client_pattern() -> regex::Regex {
     regex::Regex::new(r"^oaiapp_[\w-]+$").unwrap()
 }
 
@@ -193,7 +193,7 @@ fn random(size: usize) -> Result<String, Failure> {
     Ok(B64.encode(bytes))
 }
 
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
 }
 
@@ -253,6 +253,7 @@ pub(super) struct Context<'a> {
     pub(super) return_url: Option<String>,
     pub(super) client_callback: bool,
     pub(super) environment_id: String,
+    pub(super) id_token_hint: Option<String>,
     pub(super) discovery: &'a str,
     pub(super) keys: &'a Mutex<Option<(Value, Instant)>>,
     /// Applies a state patch while this flow is still the instance's active one.
@@ -301,7 +302,7 @@ pub(super) fn authenticate(dir: &Path, instance: &str, method: &str, context: Co
         port
     };
     let redirect_uri = format!("http://127.0.0.1:{port}/auth/callback");
-    let id_token_hint = tokens.and_then(|account| account.id_token());
+    let id_token_hint = tokens.and_then(|account| account.id_token()).or(context.id_token_hint.as_deref());
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let mut url = url::Url::parse(endpoints["authorization_endpoint"].as_str().unwrap_or_default())
         .map_err(|_| ("discover", "Could not reach ChatGPT sign-in. Try again."))?;

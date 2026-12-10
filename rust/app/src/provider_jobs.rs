@@ -19,6 +19,7 @@ use std::{
 };
 mod catalog;
 mod control;
+mod interactive;
 mod checkpoint;
 mod citations;
 mod context;
@@ -37,6 +38,7 @@ pub(crate) mod approvals;
 mod provider_turn;
 mod queue_steer;
 pub(crate) mod settlement;
+mod title;
 mod visit;
 mod worker;
 pub(crate) mod workflow;
@@ -292,7 +294,6 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         reuse_existing_thread: Option<bool>,
         project_id: String,
         title: String,
-        // shortcut: use the supplied title until automatic title generation is ported.
         #[serde(rename = "generateTitle")]
         _generate_title: Option<bool>,
         model_selection: Value,
@@ -356,7 +357,12 @@ pub(crate) fn dispatch_browser_command(
     authorized: impl Fn() -> bool,
 ) -> Result<Value> {
     if input["type"] == "runtime-request.respond" {
-        return approvals::dispatch(dir, input, authorized);
+        // Codex requests carry a native reference; other providers wait on the projection.
+        return if interactive::owns(dir, input)? {
+            interactive::respond(dir, input, authorized)
+        } else {
+            approvals::dispatch(dir, input, authorized)
+        };
     }
     if input["type"] == "thread.visit" {
         return visit::dispatch(dir, input, authorized);
@@ -412,8 +418,6 @@ pub(crate) fn dispatch_browser_command(
     }
 
     let command: Dispatch = serde_json::from_value(input.clone())?;
-    // shortcut: steering and restarting a running turn are not ported, so those sends queue
-    // behind the active run instead of failing.
     if command.kind != "message.dispatch"
         || command.created_by != "user"
         || !matches!(command.creation_source.as_str(), "web" | "mobile")
@@ -430,12 +434,22 @@ pub(crate) fn dispatch_browser_command(
     {
         return Err("Invalid message or thread identifier".into());
     }
-    let mode = if command.dispatch_mode == json!({"type":"queue_after_active"}) {
-        "queue"
-    } else if command.dispatch_mode == json!({"type":"start_immediately"}) {
-        if matches!(command.delivery_intent.as_deref(), Some("steer" | "restart")) { "queue" } else { "auto" }
-    } else {
-        return Err("Only starting a turn or queueing a message is supported".into());
+    let requested_mode = match command.dispatch_mode["type"].as_str() {
+        Some("start_immediately") if command.dispatch_mode == json!({"type":"start_immediately"}) => "auto",
+        Some("queue_after_active") if command.dispatch_mode == json!({"type":"queue_after_active"}) => "queue",
+        Some(kind @ ("steer_active" | "restart_active"))
+            if command.dispatch_mode.as_object().is_some_and(|object| object.len() == 2)
+                && command.dispatch_mode["targetRunId"].as_str().is_some_and(valid_browser_id) =>
+        {
+            if kind == "steer_active" { "steer" } else { "restart" }
+        }
+        _ => return Err("Unsupported message dispatch mode".into()),
+    };
+    let mode = match command.delivery_intent.as_deref() {
+        Some("restart") => "restart",
+        Some("steer") => "steer",
+        Some("auto") if command.manual_continuation_of_run_id.is_none() => "steer",
+        _ => requested_mode,
     };
     if let Some(stopped_run) = &command.manual_continuation_of_run_id {
         if mode != "auto" || !command.attachments.is_empty() {
@@ -620,7 +634,7 @@ fn model_options(selection: &Value) -> Result<Option<Value>> {
 }
 
 /// The string value of option `id`; stored selections may predate validation, so check again.
-fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
+pub(crate) fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
     selection["options"].as_array()?.iter()
         .find(|item| item["id"] == id)?["value"].as_str()
         .filter(|value| option_ident(value) && !value.starts_with('-'))
@@ -846,7 +860,7 @@ fn prepare_submission(
                         | "interactionMode"
                         | "workspaceStrategy"
                 ))
-            || (!launch && matches!(k.as_str(), "threadId" | "mode"));
+            || (!launch && matches!(k.as_str(), "threadId" | "mode" | "freshContext"));
         if !supported {
             return Err(format!("Standalone provider execution does not support {k}").into());
         }
@@ -882,11 +896,17 @@ fn prepare_submission(
         None if launch => None,
         None => return Err("Missing message".into()),
     };
-    if args["mode"]
-        .as_str()
-        .is_some_and(|s| !matches!(s, "auto" | "queue"))
+    if !args["mode"].is_null()
+        && !matches!(args["mode"].as_str(), Some("auto" | "queue" | "steer" | "restart"))
     {
-        return Err("This provider supports queue and idle auto send".into());
+        return Err("Send mode must be auto, queue, steer, or restart".into());
+    }
+    if args.get("freshContext").is_some_and(|value| !value.is_boolean()) {
+        return Err("freshContext must be a boolean".into());
+    }
+    if let Some(schema) = args.get("outputSchema") {
+        let message = prompt.ok_or("An output schema needs a message")?;
+        run_output::validate_request(schema, message, attachments.is_empty())?;
     }
     if let Some(schema) = args.get("outputSchema") {
         let message = prompt.ok_or("An output schema needs a message")?;
@@ -1030,9 +1050,6 @@ fn prepare_submission(
     let mut active = false;
     if let Some(text) = prompt {
         active=db.query_row("SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE thread_id=?1 AND state IN ('queued','running'))",[&thread],|r|r.get(0))?;
-        if active && args["mode"] != "queue" {
-            return Err("Send with queue mode while a native provider turn is active".into());
-        }
         if provider == "claudeAgent" && attachments.iter().any(|attachment| attachment["type"] == "image") {
             provider_run::check_claude_image_budget(text, image_sizes(attachments))?;
         }
@@ -1206,9 +1223,8 @@ fn submit_tx(
         let rid = id();
         let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);
         claimed.publish()?;
-        // shortcut: use the seed as the title until automatic title generation is ported.
         if let Some(seed) = browser.and_then(|b| b.title_seed).filter(|_| title.is_none()) {
-            projection::seed_title(tx, &tid, seed, &at)?;
+            projection::seed_title(tx, &tid, &rid, seed, &at)?;
         }
         let context = browser.map(|b| message_context(b, &claimed.metadata)).transpose()?.flatten();
         let prompt = context::provider_text(text, records(context.as_ref()));
@@ -1217,23 +1233,74 @@ fn submit_tx(
             let (prompt, _) = provider_inputs(dir, &tid, prompt.clone(), &claimed.metadata, None)?;
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
-        projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, args.get("outputSchema"), &at)?;
-        projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
-        tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
-        if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {
-            tx.execute("INSERT INTO native_provider_fresh_sessions(run_id) VALUES(?1)", [&rid])?;
+        let source = browser.map_or("mcp", |b| b.source);
+        let fresh = args["freshContext"] == true;
+        let output_schema = args.get("outputSchema");
+        let requested = args["mode"].as_str().unwrap_or("auto");
+        let send_mode = if fresh || output_schema.is_some() { "queue" } else { requested };
+        let restart = send_mode == "restart";
+        let steer = send_mode == "steer" || (browser.is_none() && send_mode == "auto");
+        let target = if active && args["design"] != true && (restart || steer) {
+            control::active_codex(tx, &tid)?.filter(|(_, current)| {
+                browser.is_none() || current == &selection
+                    || (restart && current["instanceId"] == selection["instanceId"])
+            })
+        } else {
+            None
+        };
+        if browser.is_none() && matches!(send_mode, "steer" | "restart") && target.is_none() {
+            return Err(format!("No active provider turn available for {send_mode}").into());
         }
-        if args["design"] == true && !text.trim_start().starts_with('/') {
-            let selected = crate::design::selection(dir, &project)?
-                .ok_or("Select a design system for this project before sending a design turn.")?;
-            tx.execute("INSERT INTO native_provider_design(run_id,selection) VALUES (?1,?2)",
-                params![rid, serde_json::to_string(&selected)?])?;
+        let delivery = target.filter(|_| restart || !text.trim_start().starts_with('/'));
+        // A browser command can arrive after its target has settled.
+        if let Some(target) = browser.filter(|browser| browser.input["deliveryIntent"].is_null())
+            .and_then(|browser| browser.input["dispatchMode"]["targetRunId"].as_str())
+            && delivery.as_ref().is_none_or(|(rid, _)| rid != target)
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+                 WHERE thread_id=?1 AND run_id=?2 AND
+                   (status='completed' OR (?3 AND status NOT IN ('preparing','starting','running','waiting'))))",
+                params![tid, target, restart], |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err("The requested run is no longer available for active delivery".into());
         }
-        out["runId"] = rid.into();
-        out["status"] = status.into();
-        if title.is_none() {
+        if let Some((target, current)) = delivery {
+            projection::message(tx, &tid, &target, &mid, "user", source, text,
+                &claimed.metadata, context.as_ref(), None, &at)?;
+            if restart {
+                let replacement = if browser.is_none() { &current } else { &selection };
+                tx.execute("INSERT INTO native_provider_restarts(run_id,message_id,prompt,selection)
+                            VALUES (?1,?2,?3,?4)",params![target, mid, prompt, replacement.to_string()])?;
+            } else {
+                control::enqueue_steer(tx, &tid, &target, &mid, &prompt, &at)?;
+            }
+            out["runId"] = target.into();
+            out["status"] = "running".into();
             out["messageId"] = mid.into();
-            out["delivery"] = if active { "queued" } else { "started" }.into();
+            out["delivery"] = if restart { "restarted" } else { "steered" }.into();
+        } else {
+            projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, fresh, output_schema, &at)?;
+            projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
+            if title.is_some() && browser.is_some_and(|browser| browser.input["generateTitle"] == true) {
+                title::begin(tx, &tid, &rid, &at)?;
+            }
+            tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
+            if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {
+                tx.execute("INSERT INTO native_provider_fresh_sessions(run_id) VALUES(?1)", [&rid])?;
+            }
+            if args["design"] == true && !text.trim_start().starts_with('/') {
+                let selected = crate::design::selection(dir, &project)?
+                    .ok_or("Select a design system for this project before sending a design turn.")?;
+                tx.execute("INSERT INTO native_provider_design(run_id,selection) VALUES (?1,?2)",
+                    params![rid, serde_json::to_string(&selected)?])?;
+            }
+            out["runId"] = rid.into();
+            out["status"] = status.into();
+            if title.is_none() {
+                out["messageId"] = mid.into();
+                out["delivery"] = if status == "queued" { "queued" } else { "started" }.into();
+            }
         }
     }
     if title.is_some() {

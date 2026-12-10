@@ -54,7 +54,8 @@ pub(crate) fn submit_output(dir: &Path, principal: &McpPrincipal, args: &Value) 
          WHERE a.session_id=?1 AND a.thread_id=?2 AND s.revoked_at IS NULL
            AND julianday(s.expires_at)>julianday('now') AND j.state='running'
            AND r.status IN ('preparing','starting','running','waiting')
-           AND t.archived_at IS NULL AND t.deleted_at IS NULL",
+           AND t.archived_at IS NULL AND t.deleted_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM native_provider_restarts x WHERE x.run_id=r.run_id)",
             params![principal.session_id, thread],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

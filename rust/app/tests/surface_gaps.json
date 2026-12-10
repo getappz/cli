@@ -322,7 +322,6 @@
       "server.commitDesktopUpdate",
       "server.deleteAcpRegistrySession",
       "server.disableAcpRegistryProvider",
-      "server.getDatabaseStorage",
       "server.getNpmRelease",
       "server.getStorageCleanupReport",
       "server.importAcpRegistrySession",

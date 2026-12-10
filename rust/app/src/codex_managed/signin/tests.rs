@@ -275,7 +275,8 @@ fn openid(issuer: Arc<Issuer>, token: Arc<Mutex<Option<Value>>>, requests: usize
                 _ => token.lock().unwrap().clone().unwrap().to_string(),
             };
             sender.send(format!("{path} {}", String::from_utf8(content).unwrap())).unwrap();
-            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let status = if body.contains("\"error\"") { "400 Bad Request" } else { "200 OK" };
+            write!(reader.get_mut(), "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
         }
     });
     (base, received)
@@ -369,4 +370,49 @@ fn a_pasted_redirect_completes_and_cancel_ends_the_flow() {
     assert_eq!((cancelled["phase"].as_str(), cancelled["message"].as_str()), (Some("cancelled"), Some("Sign-in cancelled.")));
     thread::sleep(Duration::from_millis(300));
     assert_eq!(sign_in.watch(dir, "codex", "client")["phase"], "cancelled");
+}
+
+/// Starts a loopback sign-in and returns its redirect URI and state once it is waiting.
+fn redirect_for(sign_in: &Arc<SignIn>, dir: &Path) -> (String, String) {
+    sign_in.start(dir, "codex", "client", None, None, false).unwrap();
+    let waiting = wait_for(sign_in, dir, "client", "waiting");
+    let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
+    let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();
+    (param("redirect_uri"), param("state"))
+}
+
+#[test]
+fn an_expired_initial_code_keeps_the_issued_client_for_the_next_attempt() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let token = Arc::new(Mutex::new(Some(json!({"error":"invalid_grant"}))));
+    let (base, _requests) = openid(Arc::new(Issuer::new()), token, 2);
+    let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
+    let (redirect, state) = redirect_for(&sign_in, dir);
+    ureq::get(&format!("{redirect}?code=old&state={state}&client_id=oaiapp_new")).call().unwrap();
+    let failed = wait_for(&sign_in, dir, "client", "failed");
+    assert_eq!(failed["message"], "This sign-in code expired. Reconnect the saved ChatGPT profile to start a fresh sign-in.");
+    let saved = registrations(dir, "codex").unwrap();
+    assert_eq!((saved.profiles[0]["clientId"].as_str(), saved.profiles[0]["redirectUri"].as_str()), (Some("oaiapp_new"), Some(redirect.as_str())));
+    assert!(account::inspect(&account::slot(dir, "codex")).is_err());
+}
+
+#[test]
+fn an_id_token_for_another_nonce_saves_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let token = Arc::new(Mutex::new(None));
+    let (base, _requests) = openid(issuer.clone(), token.clone(), 3);
+    let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
+    let (redirect, state) = redirect_for(&sign_in, dir);
+    *token.lock().unwrap() = Some(json!({
+        "access_token":"access","refresh_token":"refresh","token_type":"Bearer","expires_in":3600,
+        "scope":"openid chatgpt.tokens.use.direct",
+        "id_token":issuer.token(json!({"iss":base,"aud":"oaiapp_new","sub":"user-1","exp":seconds() + 600.0,"nonce":"replayed"}))
+    }));
+    ureq::get(&format!("{redirect}?code=c&state={state}&client_id=oaiapp_new")).call().unwrap();
+    let failed = wait_for(&sign_in, dir, "client", "failed");
+    assert!(failed["message"].as_str().unwrap().contains("could not be verified"));
+    assert!(account::inspect(&account::slot(dir, "codex")).is_err());
 }

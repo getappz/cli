@@ -74,6 +74,10 @@ impl Subscriptions {
         self.desktop.insert(id.clone(), desktop::Subscription::terminal(stream, scope));
     }
 
+    pub(super) fn start_handoff(&mut self, id: &RpcId, handoff: crate::codex_managed::signin::Handoff) {
+        self.desktop.insert(id.clone(), desktop::Subscription::handoff(handoff));
+    }
+
     pub(super) fn start_desktop(&mut self, id: &RpcId, input: &Value) -> bool {
         let Some(stream) = desktop::Subscription::new(input) else {
             return false;

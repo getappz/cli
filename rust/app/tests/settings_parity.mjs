@@ -34,6 +34,7 @@ NodeAssert.ok(
     "model-preferences",
     "text-generators",
     "offered-source-control-providers",
+    "keybindings",
   ].includes(scenario),
 );
 const repo = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
@@ -458,6 +459,105 @@ try {
       NodeAssert.equal(storage.storageCleanup.logsAfterDays, 30);
       NodeAssert.equal(storage.storageCleanup.browserArtifactsAfterDays, 15);
     }
+  } else if (scenario === "keybindings") {
+    const file = NodePath.join(base, "userdata", "keybindings.json");
+    const edit = async (method, payload) => {
+      const exit = await rpc(`server.${method}Keybinding`, payload);
+      const error = exit.cause?.[0]?.error;
+      return {
+        tag: exit._tag,
+        cause: exit.cause?.[0]?._tag,
+        error: error && [error._tag, error.configPath, error.detail],
+        value: exit.value && {
+          custom: exit.value.keybindings.filter((rule) =>
+            /^(script\.|chat\.new$|workspace\.focus|terminal\.next$)/.test(rule.command),
+          ),
+          total: exit.value.keybindings.length,
+          issues: exit.value.issues.map(({ kind, index }) => ({ kind, index })),
+        },
+        file: await NodeFSP.readFile(file, "utf8").catch(() => null),
+      };
+    };
+    // Node saves every default into the file at startup and Rust does not, so both start empty.
+    await NodeFSP.writeFile(file, "[]\n");
+    const steps = {};
+    steps.create = await edit("upsert", { key: "  mod+shift+9 ", command: "script.build.run" });
+    steps.inherit = await edit("upsert", { key: "mod+shift+8", command: "workspace.focusNext" });
+    steps.replaceDefault = await edit("upsert", {
+      key: "mod+shift+7",
+      command: "workspace.focusPrevious",
+      replace: { key: "Shift+F6", command: "workspace.focusPrevious" },
+    });
+    steps.invalidPayload = await edit("upsert", { key: "mod+k", command: "no.such.command" });
+    await NodeFSP.writeFile(
+      file,
+      `// hand edited
+[
+  {"key":"cmd+shift+u","command":"script.test.run","when":"a&&b","extra":1},
+  {"key":"mod+u","command":"future.command"},
+  {"key":"a+b","command":"chat.new"},
+  "junk",
+]
+`,
+    );
+    steps.replaceCustom = await edit("upsert", {
+      key: "mod+shift+u",
+      command: "script.test.run",
+      when: "a && b",
+      replace: { key: "meta+shift+u", command: "script.test.run", when: "a && b" },
+    });
+    steps.removeOther = await edit("remove", { key: "mod+shift+u", command: "script.test.run" });
+    steps.remove = await edit("remove", {
+      key: "shift+mod+u",
+      command: "script.test.run",
+      when: "(a&&b)",
+    });
+    await NodeFSP.writeFile(file, "{}\n");
+    steps.notArray = await edit("upsert", { key: "mod+k", command: "script.build.run" });
+    await NodeFSP.rm(file);
+    steps.removeMissing = await edit("remove", { key: "mod+k", command: "script.build.run" });
+
+    // A keybinding edit reaches config subscribers as its own event.
+    const id = String(++request);
+    const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(30_000) });
+    socket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id,
+        tag: "subscribeServerConfig",
+        headers: [],
+        payload: {},
+      }),
+    );
+    let edited = false;
+    subscription: for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame.requestId !== id) continue;
+      NodeAssert.equal(frame._tag, "Chunk", JSON.stringify(frame));
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      if (!edited && frame.values.some(({ type }) => type === "snapshot")) {
+        edited = true;
+        socket.send(
+          JSON.stringify({
+            _tag: "Request",
+            id: String(++request),
+            tag: "server.upsertKeybinding",
+            headers: [],
+            payload: { key: "mod+shift+6", command: "script.lint.run" },
+          }),
+        );
+        continue;
+      }
+      for (const value of frame.values) {
+        if (!edited || value.type !== "keybindingsUpdated") continue;
+        steps.event = value.payload.keybindings.filter(({ command }) =>
+          command.startsWith("script."),
+        );
+        break subscription;
+      }
+    }
+    result = steps;
   }
   let output = JSON.stringify(result).replaceAll(JSON.stringify(base).slice(1, -1), "<BASE>");
   if (modelOrigin) output = output.replaceAll(modelOrigin, "<MODEL_ORIGIN>");

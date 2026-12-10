@@ -191,7 +191,7 @@ fn project_id(client: &mut Client, identifier: &str) -> Result<String, String> {
     }
     let not_found = || {
         format!(
-            "No T3 Code project matches '{identifier}'. Pass a project id or a path inside a project."
+            "No Appz Studio project matches '{identifier}'. Pass a project id or a path inside a project."
         )
     };
     let cwd = target

@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(providers[1]["status"], "disabled");
         assert_eq!(
             providers[1]["message"],
-            "Claude is disabled in T3 Code settings."
+            "Claude is disabled in Appz Studio settings."
         );
         assert_eq!(providers[0]["status"], "warning");
         assert_eq!(
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(disabled["installed"], false);
         assert_eq!(
             disabled["message"],
-            "Codex is disabled in T3 Code settings."
+            "Codex is disabled in Appz Studio settings."
         );
         let provider = &providers[4];
         assert_eq!(provider["enabled"], true);
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(slugs, ["default", "mine"]);
         // fx is off unless enabled.
         assert_eq!(providers[3]["status"], "disabled");
-        assert_eq!(providers[3]["message"], "fx is disabled in T3 Code settings.");
+        assert_eq!(providers[3]["message"], "fx is disabled in Appz Studio settings.");
     }
 
     #[test]
@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(ag["models"], json!([]));
         assert_eq!(ag["continuation"]["groupKey"], "antigravity:instance:ag");
         assert_eq!(providers[2]["status"], "disabled");
-        assert_eq!(providers[2]["message"], "Antigravity is disabled in T3 Code settings.");
+        assert_eq!(providers[2]["message"], "Antigravity is disabled in Appz Studio settings.");
     }
 
     #[test]

@@ -344,7 +344,7 @@ fn publish(settings: &Path, dir: &Path, source: &Path, explicit: Option<&str>) -
     }
     let contents = read_guarded(&source.canonicalize().map_err(|_| unreadable())?)
         .map_err(|_| unreadable())?;
-    let v:Value=serde_json::from_str(&contents).ok().filter(validate).ok_or_else(||format!("{label} is not a valid theme file. Use a theme exported from T3 Code, or a seeded file with name, appearance, canvas, and accent."))?;
+    let v:Value=serde_json::from_str(&contents).ok().filter(validate).ok_or_else(||format!("{label} is not a valid theme file. Use a theme exported from Appz Studio, or a seeded file with name, appearance, canvas, and accent."))?;
     if !has_colors(&v) {
         return Err(format!("{label} has no colors to publish."));
     }

@@ -276,7 +276,7 @@ fn interrupt(dir: &Path, input: &Value) -> Result<Value> {
     if !active {
         return Ok(json!("ended"));
     }
-    control::interrupt_run(&tx, turn, &now())?;
+    control::interrupt_run(&tx, thread, turn, &now())?;
     tx.commit()?;
     publish_projection(thread);
     worker::notify();

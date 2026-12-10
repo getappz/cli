@@ -31,6 +31,7 @@ mod projection;
 mod run_output;
 pub(crate) use run_output::submit_output;
 mod provider_turn;
+mod queue_steer;
 mod settlement;
 mod visit;
 mod worker;
@@ -68,7 +69,7 @@ fn open(dir: &Path) -> Result<Connection> {
     )?;
     Ok(db)
 }
-fn rank(mode: &str) -> Result<usize> {
+pub(crate) fn rank(mode: &str) -> Result<usize> {
     [
         "approval-required",
         "auto-accept-edits",
@@ -148,6 +149,7 @@ fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result
             .into(),
     ))
 }
+pub(crate) use control::force_stop;
 pub(crate) use worker::{prepare, settled_epoch, wait_settled};
 
 static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
@@ -327,6 +329,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if input["type"] == "queued-run.edit" {
         return edit::dispatch(dir, input, authorized);
+    }
+    if input["type"] == "queued-message.promote-to-steer" {
+        return queue_steer::dispatch(dir, input, authorized);
     }
     if input["type"] == "thread.merge_back" {
         return merge_back::dispatch(dir, input, authorized);

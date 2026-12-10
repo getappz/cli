@@ -12,12 +12,16 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
+mod queue;
+mod search;
 mod threads;
 
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
     ("t3_thread_list", "List threads in a project."),
     ("t3_thread_read", "Read a thread and its timeline."),
+    ("t3_thread_search", "Search active threads by metadata and message text."),
+    ("t3_queue", "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn."),
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
@@ -84,8 +88,24 @@ fn tool_schema(name: &str) -> Value {
             required.extend([key,"message"]);
         }
         "t3_submit_output" => {
-            props["json"] = string;
+            props["json"] = string.clone();
             required.push("json");
+        }
+        "t3_thread_search" => {
+            props["projectId"] = string.clone();
+            props["query"] = json!({"type":"string","minLength":2,"maxLength":200});
+            props["limit"] = json!({"type":"integer","minimum":1,"maximum":50});
+            required.push("query");
+        }
+        "t3_queue" => {
+            props["action"] = json!({"type":"string","enum":queue::ACTIONS});
+            for key in ["threadId", "queuedRunId", "targetRunId", "text"] {
+                props[key] = string.clone();
+            }
+            props["beforeRunId"] = json!({"type":["string","null"]});
+            props["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
+            props["cursor"] = json!({"type":"integer","minimum":0});
+            required.push("action");
         }
         "t3_thread_wait" => {
             props["threadId"] = string.clone();
@@ -183,6 +203,12 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 if matches!(tool.as_str(),"t3_thread_launch"|"t3_thread_send"){
                     if !principal.scopes.iter().any(|s|s=="orchestration:operate"){return Err("Access denied.".into())}
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
+                }
+                if tool == "t3_thread_search" {
+                    return search::call(&dir, &principal, &args).map_err(|e| e.to_string());
+                }
+                if tool == "t3_queue" {
+                    return queue::call(&dir, &principal, &args).map_err(|e| e.to_string());
                 }
                 if tool == "t3_thread_wait" {
                     return threads::wait(&dir, &principal, &args).map_err(|e| e.to_string());

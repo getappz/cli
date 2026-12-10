@@ -316,7 +316,7 @@ fn connected(dir: &Path) -> Vec<String> {
     };
     ask().unwrap_or_else(|_| {
         eprintln!(
-            "Could not ask the T3 Code server which sessions are connected; listing every session as disconnected."
+            "Could not ask the Appz Studio server which sessions are connected; listing every session as disconnected."
         );
         Vec::new()
     })

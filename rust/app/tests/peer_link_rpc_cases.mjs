@@ -37,7 +37,12 @@ export async function peerLinkRpcCases({ base, env, origin, repo, rpc, start, su
   const output = [];
   try {
     await start(
-      { base: peerBase, workspace: NodePath.join(peerBase, "workspace"), env: peerEnv, native: peerNative },
+      {
+        base: peerBase,
+        workspace: NodePath.join(peerBase, "workspace"),
+        env: peerEnv,
+        native: peerNative,
+      },
       peer,
       false,
     );

@@ -634,9 +634,7 @@ try {
     }
     output.push(...(await scheduledPlanCases({ base, rpc, success, workspace, managed })));
   } else if (peerLinks) {
-    output.push(
-      ...(await peerLinkRpcCases({ base, env, origin, repo, rpc, start, success })),
-    );
+    output.push(...(await peerLinkRpcCases({ base, env, origin, repo, rpc, start, success })));
   } else if (linkedSchedules) {
     output.push(
       ...(await linkedScheduleCases({ base, env, native, origin, repo, start, success })),

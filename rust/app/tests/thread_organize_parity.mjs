@@ -1,0 +1,519 @@
+// Paired Node/Rust cases for `t3_thread_organize` and the browser commands behind it, over
+// disposable state. No provider runs.
+//
+//   node rust/app/tests/thread_organize_parity.mjs <Rust binary> [node|rust]
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeTest from "node:test";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
+
+const [binary, selected] = process.argv.slice(2);
+NodeAssert.ok(
+  binary,
+  "Usage: node rust/app/tests/thread_organize_parity.mjs <Rust binary> [node|rust]",
+);
+const root = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
+const source = NodePath.join(root, "apps/server/src/bin.ts");
+const tool = "t3_thread_organize";
+const read = "orchestration:read";
+const operate = "orchestration:operate";
+const devCredential = "thread-organize-parity-disposable-credential";
+
+async function withServer(native, run) {
+  const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
+  await NodeEvents.once(reservation, "listening");
+  const { port } = reservation.address();
+  await new Promise((done) => reservation.close(done));
+  const origin = "http://127.0.0.1:" + port;
+  const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-organize-"));
+  const fallback = NodePath.join(home, "fallback.log");
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key),
+    ),
+  );
+  Object.assign(env, {
+    HOME: home,
+    USERPROFILE: home,
+    T3CODE_HOME: home,
+    T3CODE_TELEMETRY_ENABLED: "false",
+    T3CODE_DEV_AUTH_TOKEN: devCredential,
+    RUST_ANYTHING_FALLBACK_LOG: fallback,
+    CI: "1",
+  });
+  const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
+  argv.push("--no-browser", "--dev-url", "http://127.0.0.1:1");
+  const child = NodeChildProcess.spawn(
+    native ?? process.execPath,
+    native ? argv : [source, ...argv],
+    { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+  const closed = NodeEvents.once(child, "close");
+  void closed.catch(() => {});
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.setEncoding("utf8").on("data", (chunk) => {
+      output = (output + chunk).slice(-4096);
+    });
+  }
+  const request = (path, options) =>
+    fetch(origin + path, { signal: AbortSignal.timeout(10_000), ...options });
+  try {
+    const deadline = Date.now() + 300_000;
+    for (;;) {
+      await Promise.race([
+        NodeTimersPromises.setTimeout(100),
+        closed.then(([code, signal]) => {
+          throw new Error(`Organize fixture server exited (${code ?? signal})\n${output}`);
+        }),
+      ]);
+      try {
+        const response = await request("/.well-known/t3/environment", {
+          signal: AbortSignal.timeout(1000),
+        });
+        await response.body?.cancel();
+        if (response.ok) break;
+        throw new Error("Readiness response: " + response.status);
+      } catch (error) {
+        if (Date.now() >= deadline) {
+          throw new Error("Organize fixture server did not start\n" + output, { cause: error });
+        }
+      }
+    }
+    const browser = await request("/api/auth/browser-session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        credential: native
+          ? NodeChildProcess.execFileSync(
+              native,
+              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
+            )
+              .match(/^Token: (.+)$/m)[1]
+              .trim()
+          : devCredential,
+      }),
+    });
+    NodeAssert.equal(browser.status, 200, await browser.text());
+    await run({
+      state: NodePath.join(home, "userdata"),
+      origin,
+      request,
+      cookie: browser.headers.getSetCookie()[0].split(";", 1)[0],
+    });
+    if (native) {
+      NodeAssert.equal(
+        await NodeFSP.readFile(fallback, "utf8").catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+          return "";
+        }),
+        "",
+      );
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed.catch(() => {});
+    await NodeFSP.rm(home, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+  }
+}
+
+function open(state) {
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000");
+  return db;
+}
+
+async function credential(state, access, thread) {
+  const sid = NodeCrypto.randomUUID();
+  // Rust takes only the exact scopes of an access level.
+  const scopes = access === "read-only" ? [read] : [read, operate];
+  if (access === "full-access") scopes.push("settings:write", "source-control:write");
+  const iat = Date.now();
+  const exp = iat + 120_000;
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO auth_sessions
+      (session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at)
+      VALUES (?,'mcp-client',?,'bearer-access-token','Organize fixture','bot',?,?)`,
+  ).run(sid, JSON.stringify(scopes), new Date(iat).toISOString(), new Date(exp).toISOString());
+  if (thread) {
+    // Rust only: the rows that bind an MCP session to the thread whose turn issued it.
+    db.exec(`CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(
+      session_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL)`);
+    db.prepare(`INSERT OR IGNORE INTO native_provider_jobs
+      (run_id,thread_id,project_id,selection,mode,prompt,state)
+      VALUES (?,?,'organize-project','{}','full-access','','running')`).run(thread, thread);
+    db.prepare("INSERT INTO native_agent_mcp_sessions VALUES (?,?,?)").run(sid, thread, thread);
+  }
+  const key = await NodeFSP.readFile(NodePath.join(state, "secrets/server-signing-key.bin"));
+  const claims = {
+    v: 1,
+    kind: "session",
+    sid,
+    sub: "mcp-client",
+    scopes,
+    method: "bearer-access-token",
+    rtc: access === "read-only" ? undefined : access,
+    // A limited access level below full needs the OAuth grant marker.
+    ...(access === "approval-required" ? { mcp: 1 } : {}),
+    iat,
+    exp,
+  };
+  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+  return payload + "." + NodeCrypto.createHmac("sha256", key).update(payload).digest("base64url");
+}
+
+async function mcp(request, token, method, params, sessionId) {
+  const response = await request("/mcp", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer " + token,
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-06-18",
+      ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const text = await response.text();
+  NodeAssert.equal(response.status, 200, text);
+  const data = response.headers.get("content-type").startsWith("text/event-stream")
+    ? JSON.parse(
+        text
+          .split("\n")
+          .find((line) => line.startsWith("data: "))
+          .slice(6),
+      )
+    : JSON.parse(text);
+  if (data.error) return { rpcError: data.error };
+  return method === "initialize" ? response.headers.get("mcp-session-id") : data.result;
+}
+
+async function client(request, token) {
+  const sessionId = await mcp(request, token, "initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "organize parity", version: "1" },
+  });
+  return {
+    tools: async () => (await mcp(request, token, "tools/list", {}, sessionId)).tools,
+    call: (args) => mcp(request, token, "tools/call", { name: tool, arguments: args }, sessionId),
+  };
+}
+
+async function dispatch({ origin, request, cookie }, payload) {
+  const ticketResponse = await request("/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  NodeAssert.equal(ticketResponse.status, 200);
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    await NodeEvents.once(socket, "open", { signal });
+    const messages = NodeEvents.on(socket, "message", { signal });
+    socket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id: "1",
+        tag: "orchestration.dispatchCommand",
+        headers: [],
+        payload,
+      }),
+    );
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame._tag === "Exit" && frame.requestId === "1") return frame.exit;
+    }
+  } finally {
+    socket.close();
+  }
+}
+
+// Recent, so that Node does not settle the seeded threads as inactive.
+const seededAt = new Date(Date.now() - 120_000).toISOString();
+const completedAt = new Date(Date.now() - 60_000).toISOString();
+
+function seedThread(state, threadId, thread = {}) {
+  using db = open(state);
+  db.prepare(
+    `INSERT OR IGNORE INTO projection_projects
+      (project_id,title,workspace_root,scripts_json,created_at,updated_at)
+      VALUES ('organize-project','Organize fixture',?,'[]',?,?)`,
+  ).run(NodePath.dirname(state), seededAt, seededAt);
+  const payload = {
+    id: threadId,
+    projectId: "organize-project",
+    title: threadId,
+    modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    providerInstanceId: "codex",
+    createdBy: "user",
+    creationSource: "web",
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    forkedFrom: null,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+    archivedAt: null,
+    deletedAt: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    ...thread,
+  };
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_threads
+      (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,
+       interaction_mode,created_at,updated_at,archived_at,payload_json)
+      VALUES (?,'organize-project',?,'codex','codex','full-access','default',?,?,?,?)`,
+  ).run(threadId, threadId, seededAt, seededAt, payload.archivedAt, JSON.stringify(payload));
+}
+
+function seedRun(state, threadId, status, runId = threadId + "-run") {
+  using db = open(state);
+  const done = status === "completed" ? completedAt : null;
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_runs
+      (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+      VALUES (?,?,1,'codex','codex',?,?,?,?)`,
+  ).run(
+    runId,
+    threadId,
+    status,
+    seededAt,
+    done,
+    JSON.stringify({
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      providerThreadId: null,
+      userMessageId: runId + "-message",
+      rootNodeId: null,
+      activeAttemptId: null,
+      status,
+      requestedAt: seededAt,
+      startedAt: seededAt,
+      completedAt: done,
+      checkpointId: null,
+      contextHandoffId: null,
+    }),
+  );
+}
+
+function row(state, threadId) {
+  using db = open(state);
+  const stored = db
+    .prepare(
+      "SELECT payload_json, archived_at FROM orchestration_v2_projection_threads WHERE thread_id=?",
+    )
+    .get(threadId);
+  return { ...JSON.parse(stored.payload_json), archivedColumn: stored.archived_at };
+}
+
+/** What a command decided, without the clock readings that differ between servers. */
+function shape(state, threadId) {
+  const thread = row(state, threadId);
+  const set = (value) => value !== undefined && value !== null;
+  return {
+    pinned: set(thread.pinnedAt),
+    pinOrderKey: thread.pinOrderKey ?? null,
+    snoozedUntil: thread.snoozedUntil ?? null,
+    snoozed: set(thread.snoozedAt),
+    woke: set(thread.lastSnoozeWakeAt),
+    settledOverride: thread.settledOverride ?? null,
+    settled: set(thread.settledAt),
+    archived: set(thread.archivedAt),
+    archivedColumn: set(thread.archivedColumn),
+    lastVisitedAt: thread.lastVisitedAt ?? null,
+    touched: thread.updatedAt !== seededAt,
+  };
+}
+
+const outcome = (result) => {
+  if (result.rpcError) return { rpcError: result.rpcError.code };
+  const content = result.structuredContent;
+  if (content?.code) return { code: content.code, message: content.message };
+  if (content?.sequence !== undefined) return { ok: "sequence" };
+  if (content) return content;
+  // Refusals arrive as JSON text. Node tags them; the escalation sentence is Node's own.
+  const { code, message } = JSON.parse(result.content[0].text);
+  return code === "runtime_mode_escalation_denied" ? { code } : { code, message };
+};
+
+const outcomes = new Map();
+const wake = "2030-01-01T00:00:00.000Z";
+
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread organize", (test) =>
+    withServer(native, async (context) => {
+      const { state, request } = context;
+      const seen = {};
+      outcomes.set(name, seen);
+      seedThread(state, "pinned-first", { pinnedAt: seededAt, pinOrderKey: "n" });
+      seedThread(state, "main");
+      seedRun(state, "main", "completed");
+      seedThread(state, "fresh");
+      seedThread(state, "parent");
+      seedThread(state, "side", {
+        lineage: {
+          rootThreadId: "parent",
+          parentThreadId: "parent",
+          relationshipToParent: "fork",
+          sideChat: true,
+        },
+      });
+      {
+        using db = open(state);
+        db.prepare(
+          `INSERT INTO orchestration_v2_projection_context_transfers
+            (context_transfer_id,source_thread_id,target_thread_id,type,status,updated_at,payload_json)
+            VALUES ('side-transfer','parent','side','fork','consumed',?,?)`,
+        ).run(
+          seededAt,
+          JSON.stringify({
+            id: "side-transfer",
+            type: "fork",
+            sourceThreadId: "parent",
+            targetThreadId: "side",
+            sourcePoint: { threadId: "parent" },
+            basePoint: null,
+            sourceProviderInstanceId: "codex",
+            targetProviderInstanceId: "codex",
+            targetRunId: null,
+            status: "consumed",
+            resolution: null,
+            error: null,
+            consumedAt: seededAt,
+            createdBy: "user",
+            createdAt: seededAt,
+            updatedAt: seededAt,
+          }),
+        );
+      }
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === tool),
+        tool + " must be listed",
+      );
+
+      const step = async (label, args, thread = "main", who = full) => {
+        seen[label] = { result: outcome(await who.call(args)), thread: shape(state, thread) };
+      };
+      const on = (action, extra = {}) => ({ action, threadId: "main", ...extra });
+      await step("no target", { action: "pin" });
+      await step("unknown thread", { action: "pin", threadId: "nope" });
+      await step("above ceiling", on("pin"), "main", low);
+      await step("read only", on("pin"), "main", readOnly);
+      await step("unknown argument", on("pin", { threadIds: ["main"] }));
+      await step("pin", on("pin"));
+      await step("pin again", on("pin"));
+      await step("unpin", on("unpin"));
+      await step("unpin again", on("unpin"));
+      await step("snooze without time", on("snooze"));
+      await step("snooze in the past", on("snooze", { snoozedUntil: seededAt }));
+      await step("snooze", on("snooze", { snoozedUntil: wake }));
+      await step("unsnooze", on("unsnooze"));
+      await step("unsnooze again", on("unsnooze"));
+      await step("settle", on("settle"));
+      await step("pin settled", on("pin"));
+      await step("settle pinned", on("settle"));
+      await step("unsettle", on("unsettle"));
+      await step("mark unread", on("mark_unread"));
+      await step("mark unread without run", { action: "mark_unread", threadId: "fresh" }, "fresh");
+      await step("archive", on("archive"));
+      await step("archive again", on("archive"));
+      await step("pin archived", on("pin"));
+      await step("snooze archived", on("snooze", { snoozedUntil: wake }));
+      await step("unarchive", on("unarchive"));
+      await step("unarchive again", on("unarchive"));
+      await step("archive parent", { action: "archive", threadId: "parent" }, "side");
+      await step("unarchive parent", { action: "unarchive", threadId: "parent" }, "side");
+
+      // The same commands as a browser sends them.
+      for (const [label, command] of [
+        ["browser pin", { type: "thread.pin", orderKey: "g" }],
+        ["browser unpin", { type: "thread.unpin" }],
+        ["browser snooze", { type: "thread.snooze", snoozedUntil: wake }],
+        ["browser unsnooze", { type: "thread.unsnooze", reason: "user" }],
+        ["browser archive", { type: "thread.archive" }],
+        ["browser unarchive", { type: "thread.unarchive" }],
+        ["browser mark unread", { type: "thread.mark-unread" }],
+      ]) {
+        const payload = { commandId: "browser:" + label, threadId: "main", ...command };
+        const exit = await dispatch(context, payload);
+        seen[label] = { result: exit._tag, thread: shape(state, "main") };
+        NodeAssert.equal(exit._tag, "Success", label + " " + JSON.stringify(exit));
+      }
+
+      if (native) {
+        // Node binds a thread credential only to a live provider session, so this is Rust only.
+        for (const [label, ending, settles] of [
+          ["completed", "completed", true],
+          ["failed", "failed", false],
+        ]) {
+          await test.test(
+            "settling the calling thread waits for a " + label + " turn",
+            async () => {
+              const threadId = "own-" + label;
+              seedThread(state, threadId);
+              seedRun(state, threadId, "running", threadId);
+              const own = await client(request, await credential(state, "full-access", threadId));
+              const result = await own.call({ action: "settle" });
+              NodeAssert.deepEqual(result.structuredContent, { settlesWhenTurnEnds: true });
+              NodeAssert.equal(shape(state, threadId).settled, false);
+              {
+                using db = open(state);
+                db.prepare(
+                  "UPDATE orchestration_v2_projection_runs SET status=?,completed_at=? WHERE run_id=?",
+                ).run(ending, completedAt, threadId);
+                db.prepare("UPDATE native_provider_jobs SET state=? WHERE run_id=?").run(
+                  ending,
+                  threadId,
+                );
+              }
+              const deadline = Date.now() + 5_000;
+              while (!shape(state, threadId).settled && Date.now() < deadline) {
+                await NodeTimersPromises.setTimeout(100);
+              }
+              NodeAssert.equal(shape(state, threadId).settled, settles);
+            },
+          );
+        }
+      }
+    }),
+  );
+}
+
+NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
+  const node = outcomes.get("node");
+  const rust = outcomes.get("rust");
+  NodeAssert.ok(node && rust, "both servers must have run");
+  const differences = Object.keys(node)
+    .filter((label) => JSON.stringify(node[label]) !== JSON.stringify(rust[label]))
+    .map((label) => ({ label, node: node[label], rust: rust[label] }));
+  NodeAssert.deepEqual(differences, []);
+});

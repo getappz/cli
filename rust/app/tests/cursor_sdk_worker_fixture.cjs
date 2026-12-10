@@ -5,7 +5,7 @@ const path = require("node:path");
 const readline = require("node:readline");
 
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
-assert.equal(process.argv[2], "__cursor-sdk-worker");
+assert.equal(path.basename(process.argv[1]), "__cursor-sdk-worker");
 assert.equal(process.env.CURSOR_API_KEY, undefined);
 const agentId = "fixture-sdk-agent";
 
@@ -16,6 +16,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     case "open":
       assert.equal(req.options.apiKey, "fixture-cursor-key");
       assert.equal(req.options.local.autoReview, true);
+      assert.notEqual(process.cwd(), req.options.local.cwd);
       assert.equal(req.options.local.sandboxOptions.enabled, os.platform() !== "win32");
       assert.equal(req.options.local.settingSources.includes("project"), false);
       assert.equal(req.options.model.id, "default");

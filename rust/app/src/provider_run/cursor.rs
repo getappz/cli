@@ -73,13 +73,29 @@ impl Launch {
     }
 }
 
+fn packaged_worker() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    if executable.file_stem()? != "t3-native" {
+        return None;
+    }
+    // CLI archives put the Node executable beside the native runtime.
+    let worker = executable.with_file_name(format!("t3{}", std::env::consts::EXE_SUFFIX));
+    (worker.canonicalize().ok()? == worker && worker.is_file()).then_some(worker)
+}
+
 fn worker_command() -> Result<Command, String> {
-    let path = std::env::var_os("T3CODE_CURSOR_SDK_WORKER")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_file())
-        .ok_or(
-            "Set T3CODE_CURSOR_SDK_WORKER to the absolute path of the Node T3 SDK worker entry.",
-        )?;
+    let path = match std::env::var_os("T3CODE_CURSOR_SDK_WORKER") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() || !path.is_file() {
+                return Err("T3CODE_CURSOR_SDK_WORKER must be an absolute path to a file.".into());
+            }
+            path
+        }
+        None => packaged_worker().ok_or(
+            "Grok Build SDK worker is missing. Use the CLI archive or set T3CODE_CURSOR_SDK_WORKER.",
+        )?,
+    };
     let mut command = if matches!(
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "mjs" | "cjs" | "js")

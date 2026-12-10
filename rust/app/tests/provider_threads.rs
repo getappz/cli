@@ -37,7 +37,10 @@ fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session()
     assert_eq!(db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE role='assistant' AND json_extract(payload_json,'$.text')='Scheduled report checked'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
 }
 fn cli(home:&Path,bin:&Path)->Command{
-    let mut cmd=Command::new(env!("CARGO_BIN_EXE_appz-code"));
+    cli_with_executable(home, bin, Path::new(env!("CARGO_BIN_EXE_appz-code")))
+}
+fn cli_with_executable(home: &Path, bin: &Path, executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
     cmd.env("T3CODE_HOME",home).env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }
@@ -183,7 +186,7 @@ fn managed_codex_turn_uses_private_broker_and_node_account_store() {
 }
 
 #[test]
-fn cursor_turns_use_the_sdk_worker_and_instance_credentials() {
+fn cursor_turns_discover_the_packaged_sdk_worker_and_use_instance_credentials() {
     use sha2::{Digest, Sha256};
 
     let temp = tempfile::tempdir().unwrap();
@@ -211,11 +214,30 @@ fn cursor_turns_use_the_sdk_worker_and_instance_credentials() {
             "cursor-expired":{"driver":"cursor","enabled":true}
         }
     }).to_string()).unwrap();
-    let mut host = cli(&home, &bin);
-    host.env("PATH", std::env::var_os("PATH").unwrap())
+    let native = Path::new(env!("CARGO_BIN_EXE_appz-code"));
+    let package = temp.path().join("package");
+    fs::create_dir(&package).unwrap();
+    let packaged_native = package.join(format!("t3-native{}", std::env::consts::EXE_SUFFIX));
+    if fs::hard_link(native, &packaged_native).is_err() {
+        fs::copy(native, &packaged_native).unwrap();
+    }
+    // Node stands in for the single executable and treats the private subcommand as its script.
+    let node = Command::new("node").args(["-p", "process.execPath"]).output().unwrap();
+    assert!(node.status.success());
+    let node = String::from_utf8(node.stdout).unwrap();
+    let worker_name = format!("t3{}", std::env::consts::EXE_SUFFIX);
+    let fixture = include_str!("cursor_sdk_worker_fixture.cjs");
+    for directory in [&package, &project] {
+        let worker = directory.join(&worker_name);
+        if fs::hard_link(node.trim(), &worker).is_err() {
+            fs::copy(node.trim(), &worker).unwrap();
+        }
+        fs::write(directory.join("__cursor-sdk-worker"), fixture).unwrap();
+    }
+    let mut host = cli_with_executable(&home, &project, &packaged_native);
+    host.current_dir(&project)
         .env("CURSOR_API_KEY", "ambient-cursor-key")
-        .env("T3CODE_CURSOR_SDK_WORKER", Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/cursor_sdk_worker_fixture.cjs"));
+        .env_remove("T3CODE_CURSOR_SDK_WORKER");
     let _server = server_with_command(&home, host);
     let db = Connection::open(state.join("statev2.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -245,7 +267,11 @@ fn cursor_turns_use_the_sdk_worker_and_instance_credentials() {
     for (provider, prompt, expected) in [
         ("cursor-expired", "no valid credential", "Sign in with Grok Build"),
         ("cursor-fixture", "worker error", "Grok Build SDK worker rejected"),
+        ("cursor-fixture", "missing worker", "Grok Build SDK worker is missing"),
     ] {
+        if prompt == "missing worker" {
+            fs::remove_file(package.join(&worker_name)).unwrap();
+        }
         let run = start(provider, prompt);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

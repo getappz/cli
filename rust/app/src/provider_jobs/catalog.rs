@@ -381,7 +381,7 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
                 let installed = provider_run::cursor::worker_available();
                 json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
                     "status":if !enabled {"disabled"} else if installed {"ready"} else {"error"},
-                    "message":if installed {None} else {Some("Configure the Grok Build SDK worker with T3CODE_CURSOR_SDK_WORKER.")},
+                    "message":if installed {None} else {Some("Grok Build SDK worker is unavailable. Use the CLI archive or check T3CODE_CURSOR_SDK_WORKER.")},
                     "checkedAt":checked_at})
             }
             Provider::LocalAcp | Provider::OpenCode | Provider::Pi | Provider::Muse => {

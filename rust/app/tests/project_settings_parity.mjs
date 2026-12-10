@@ -40,6 +40,15 @@ async function seedWorkspace() {
     await NodeFSP.mkdir(at(name), { recursive: true });
   }
   await NodeFSP.writeFile(at("file.txt"), "x");
+  // A folder holding only a bare repository and its worktree.
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, { cwd: at("container"), encoding: "utf8" }).trim();
+  await NodeFSP.mkdir(at("container"));
+  git("init", "-q", "--bare", ".bare");
+  await NodeFSP.writeFile(at("container/.git"), "gitdir: ./.bare\n");
+  const tree = git("mktree");
+  const commit = git("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "x");
+  git("worktree", "add", "-q", "--detach", "main", commit);
 }
 
 async function withServer(native, run) {
@@ -201,6 +210,7 @@ const cases = () => [
     }),
   ],
   ["create duplicate", create({ projectId: "p2", title: "B", workspaceRoot: project })],
+  ["create container", create({ projectId: "p4", title: "C", workspaceRoot: at("container") })],
   ["create second", create({ projectId: "p3", title: "Second", workspaceRoot: at("second") })],
   [
     "pin and icon",

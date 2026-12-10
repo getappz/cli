@@ -1,50 +1,19 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import { build } from "vite-plus";
+import { bundleWorkflowHost } from "./build_workflow_host.mjs";
 
 const entry = NodeURL.fileURLToPath(new URL("./workflow_host/runtime.mjs", import.meta.url));
-const app = NodeURL.fileURLToPath(
-  new URL("../../../apps/server/src/workflows/api.ts", import.meta.url),
-);
-const result = await build({
-  configFile: false,
-  logLevel: "error",
-  build: {
-    target: "esnext",
-    minify: false,
-    write: false,
-    lib: { entry, formats: ["es"] },
-    rolldownOptions: { external: NodeModule.isBuiltin },
-  },
-  plugins: [
-    {
-      name: "resolve-pinned-effect-from-server",
-      resolveId(id) {
-        if (id.startsWith("effect/")) return this.resolve(id, app, { skipSelf: true });
-      },
-    },
-  ],
-});
-const chunks = [result]
-  .flat()
-  .flatMap(({ output }) => output ?? [])
-  .filter(({ type }) => type === "chunk");
-const externals = [
-  ...new Set(chunks.flatMap(({ imports, dynamicImports }) => [...imports, ...dynamicImports])),
-].sort();
-NodeAssert.deepEqual(externals, [], "The embedded workflow bundle needs host imports");
-NodeAssert.deepEqual(chunks.length, 1);
+const code = await bundleWorkflowHost(entry, false);
 
 const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-workflow-host-"));
 try {
   const bundle = NodePath.join(directory, "runtime.mjs");
   const definition = NodePath.join(directory, "definition.ts");
-  await NodeFSP.writeFile(bundle, chunks[0].code);
+  await NodeFSP.writeFile(bundle, code);
   await NodeFSP.writeFile(
     NodePath.join(directory, "helper.ts"),
     'export const marker: string = "imported";\n',

@@ -26,7 +26,7 @@ import {
   type AgentResult,
   WorkflowAgents,
 } from "../../apps/server/src/workflows/WorkflowAgents.ts";
-import * as WorkflowEngine from "../../apps/server/src/workflows/WorkflowEngine.ts";
+import * as WorkflowEngine from "../../apps/server/src/workflows/WorkflowEngineLive.ts";
 import { loadDefinitions } from "../../apps/server/src/workflows/WorkflowRuntime.ts";
 import * as Workflows from "../../apps/server/src/workflows/Workflows.ts";
 import type { WorkflowRun } from "../../apps/server/src/workflows/WorkflowStore.ts";

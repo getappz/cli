@@ -53,6 +53,7 @@ mod thread_cli;
 mod trace_cli;
 mod triage_cli;
 mod workflow_cli;
+mod workflow_host;
 
 use std::ffi::OsString;
 use std::process::ExitCode;

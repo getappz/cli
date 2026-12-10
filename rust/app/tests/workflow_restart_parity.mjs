@@ -10,9 +10,11 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
-// node rust/app/tests/workflow_restart_parity.mjs [--compare|--native|--cutover <appz-code>]
+// node rust/app/tests/workflow_restart_parity.mjs [--compare|--native|--cutover|--incompatible <appz-code>]
 const [mode, binary] = process.argv.slice(2);
-NodeAssert.ok(!mode || (["--native", "--compare", "--cutover"].includes(mode) && binary));
+NodeAssert.ok(
+  !mode || (["--native", "--compare", "--cutover", "--incompatible"].includes(mode) && binary),
+);
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 if (mode === "--compare") {
   const script = NodeURL.fileURLToPath(import.meta.url);
@@ -37,21 +39,25 @@ Object.assign(env, {
   T3CODE_WORKFLOWS: mode === "--native" ? NodePath.join(definitions, "restart.ts") : definitions,
   T3CODE_DEV_AUTH_TOKEN: "workflow-restart-parity-dev-credential",
   T3CODE_TELEMETRY_ENABLED: "false",
-  RUST_ANYTHING_FALLBACK_LOG: fallbackLog,
   CI: "1",
   NO_COLOR: "1",
 });
-const options = { env, cwd: home, windowsHide: true };
+const options = () => ({
+  env: native ? { ...env, RUST_ANYTHING_FALLBACK_LOG: fallbackLog } : env,
+  cwd: home,
+  windowsHide: true,
+});
 const location = ["--base-dir", home];
 let stopServer;
 let socket;
 let frames;
+let logs = "";
 
 async function cli(...args) {
   const command = native || process.execPath;
   const prefix = native ? [] : [entry];
   const { stdout } = await run(command, [...prefix, ...args, ...location], {
-    ...options,
+    ...options(),
     timeout: 60_000,
   });
   return stdout;
@@ -79,10 +85,10 @@ async function start() {
       "--dev-url",
       "http://127.0.0.1:1",
     ],
-    { ...options, stdio: ["ignore", "pipe", "pipe"] },
+    { ...options(), stdio: ["ignore", "pipe", "pipe"] },
   );
   const closed = new Promise((done) => child.once("close", done));
-  let logs = "";
+  logs = "";
   child.on("error", (error) => {
     logs += error.message;
   });
@@ -193,10 +199,12 @@ try {
 export default T3.workflow("restart-probe", {
   version: 1,
   payload: Schema.Struct({ name: Schema.String }),
+  resumeAfter: ["Infinity"],
   returns: Schema.String,
   onEnd: (input, end) => T3.store.entry("cleanup/" + input.name, Schema.String).set(end.outcome),
 }, Effect.fn(function* (input) {
-  const value = yield* T3.step("prepare", { returns: Schema.String }, Effect.succeed(marker + ":" + input.name));
+  const value = yield* T3.step("prepare", { returns: Schema.String },
+    input.name === "retry" ? Effect.fail("retry probe") : Effect.succeed(marker + ":" + input.name));
   const answer = yield* T3.ask("review", { title: "Continue?", choices: ["Yes", "No"] });
   return value + ":" + Option.match(answer, { onNone: () => "withdrawn", onSome: (it) => it.choice });
 }));
@@ -229,9 +237,9 @@ export default T3.workflow("restart-probe", {
   await ready(runId);
   result["definition-executes"] = true;
   await stopServer();
-  if (mode === "--cutover") {
+  if (mode === "--cutover" || mode === "--incompatible") {
     const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"), {
-      readOnly: true,
+      readOnly: mode !== "--incompatible",
     });
     try {
       const journal = db
@@ -243,6 +251,9 @@ export default T3.workflow("restart-probe", {
         .get(runId, "Workflow/restart-probe@1");
       NodeAssert.ok(journal.messages > 0 && journal.replies > 0, JSON.stringify(journal));
       console.error(`Node journal for the waiting run: ${JSON.stringify(journal)}`);
+      if (mode === "--incompatible") {
+        db.exec("ALTER TABLE cluster_messages ADD COLUMN future_format TEXT");
+      }
     } finally {
       db.close();
     }
@@ -250,52 +261,114 @@ export default T3.workflow("restart-probe", {
   }
   await start();
   await ready(runId);
-  if (mode !== "--cutover") {
-    NodeAssert.equal(await launch("continue"), runId, "restart must preserve the idempotency key");
-  }
-  await workflow(
-    mode === "--cutover" ? "cutover-withdraw" : "restart-withdraw",
-    "withdraw",
-    "--run",
-    runId,
-    "--wait",
-    "review",
-    "--reason",
-    "probe",
-  );
-  await snapshot(
-    (state) => state.runs.some((run) => run.runId === runId && run.status === "completed"),
-    "restart-withdraw",
-  );
-  const ended = await workflow("restart-withdraw", "show", runId);
-  NodeAssert.equal(ended.run.result, "imported:continue:withdrawn");
-  NodeAssert.equal(ended.steps.find((step) => step.name === "prepare")?.attempts, 1);
-  NodeAssert.equal(ended.steps.find((step) => step.name === "onEnd")?.status, "completed");
-  result["restart-withdraw"] = ended.run.result;
-  if (mode === "--cutover") {
-    NodeAssert.equal(await launch("continue"), runId, "cutover must preserve the idempotency key");
-  }
+  if (mode === "--incompatible") {
+    const readBefore = await workflow("incompatible-read", "show", runId);
+    await NodeAssert.rejects(
+      () => workflow("incompatible-withdraw", "withdraw", "--run", runId, "--wait", "review"),
+      /incompatible cluster_messages schema/,
+    );
+    await NodeAssert.rejects(
+      () => workflow("incompatible-cancel", "cancel", runId),
+      /incompatible cluster_messages schema/,
+    );
+    NodeAssert.deepEqual(await workflow("incompatible-read", "show", runId), readBefore);
+    console.log(JSON.stringify({ "incompatible-journal-preserved": true }));
+  } else {
+    if (mode !== "--cutover") {
+      NodeAssert.equal(
+        await launch("continue"),
+        runId,
+        "restart must preserve the idempotency key",
+      );
+    }
+    await workflow(
+      mode === "--cutover" ? "cutover-withdraw" : "restart-withdraw",
+      "withdraw",
+      "--run",
+      runId,
+      "--wait",
+      "review",
+      "--reason",
+      "probe",
+    );
+    await snapshot(
+      (state) => state.runs.some((run) => run.runId === runId && run.status === "completed"),
+      "restart-withdraw",
+    );
+    const ended = await workflow("restart-withdraw", "show", runId);
+    NodeAssert.equal(ended.run.result, "imported:continue:withdrawn");
+    NodeAssert.equal(ended.steps.find((step) => step.name === "prepare")?.attempts, 1);
+    NodeAssert.equal(ended.steps.find((step) => step.name === "onEnd")?.status, "completed");
+    result["restart-withdraw"] = ended.run.result;
+    if (mode === "--cutover") {
+      NodeAssert.equal(
+        await launch("continue"),
+        runId,
+        "cutover must preserve the idempotency key",
+      );
+    }
 
-  const cancelId = await launch("cancel");
-  await ready(cancelId);
-  const cancelled = await workflow("cancel-cleanup", "cancel", cancelId, "--reason", "probe");
-  NodeAssert.equal(cancelled.run.status, "cancelled");
-  NodeAssert.equal(cancelled.run.detail, "probe");
-  NodeAssert.equal(cancelled.steps.find((step) => step.name === "onEnd")?.status, "completed");
-  const entries = await workflow("cancel-cleanup", "store", "list", "cleanup/");
-  NodeAssert.deepEqual(entries, [
-    { key: "cleanup/cancel", value: "cancelled" },
-    { key: "cleanup/continue", value: "completed" },
-  ]);
-  result["cancel-cleanup"] = entries;
-  if (native) {
-    const fallback = await NodeFSP.readFile(fallbackLog, "utf8").catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      return "";
-    });
-    NodeAssert.equal(fallback, "", "The native server must execute the workflow itself");
+    const cancelId = await launch("cancel");
+    await ready(cancelId);
+    const cancelled = await workflow("cancel-cleanup", "cancel", cancelId, "--reason", "probe");
+    NodeAssert.equal(cancelled.run.status, "cancelled");
+    NodeAssert.equal(cancelled.run.detail, "probe");
+    NodeAssert.equal(cancelled.steps.find((step) => step.name === "onEnd")?.status, "completed");
+    const entries = await workflow("cancel-cleanup", "store", "list", "cleanup/");
+    NodeAssert.deepEqual(entries, [
+      { key: "cleanup/cancel", value: "cancelled" },
+      { key: "cleanup/continue", value: "completed" },
+    ]);
+    result["cancel-cleanup"] = entries;
+    const signalId = await launch("signal");
+    await ready(signalId);
+    await cli(
+      "workflow",
+      "signal",
+      '{"choice":"Yes"}',
+      "--run",
+      signalId,
+      "--wait",
+      "review",
+      "--id",
+      "probe-signal",
+    );
+    await snapshot(
+      (state) => state.runs.some((run) => run.runId === signalId && run.status === "completed"),
+      "signal-answer",
+    );
+    NodeAssert.equal(
+      (await workflow("signal-answer", "show", signalId)).run.result,
+      "imported:signal:Yes",
+    );
+
+    const pausedId = await launch("retry");
+    await snapshot(
+      (state) => state.runs.some((run) => run.runId === pausedId && run.status === "paused"),
+      "resume-paused",
+    );
+    await workflow("resume-paused", "resume", pausedId);
+    await snapshot(
+      (state) =>
+        state.runs.some(
+          (run) => run.runId === pausedId && run.status === "paused" && run.pauses === 2,
+        ),
+      "resume-paused",
+    );
+    const paused = await workflow("resume-paused", "show", pausedId);
+    NodeAssert.equal(paused.steps.find((step) => step.name === "prepare")?.attempts, 2);
+    if (native) {
+      const fallback = await NodeFSP.readFile(fallbackLog, "utf8").catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        return "";
+      });
+      NodeAssert.equal(fallback, "", "The native server must execute the workflow itself");
+    }
+    console.log(JSON.stringify(result));
   }
-  console.log(JSON.stringify(result));
+} catch (error) {
+  if (logs) console.error(logs);
+  throw error;
 } finally {
   await stopServer?.();
   await NodeFSP.rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

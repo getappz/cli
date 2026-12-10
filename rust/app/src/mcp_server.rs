@@ -1,4 +1,7 @@
-use crate::serve::auth::McpPrincipal;
+use crate::{
+    serve::auth::{Authority, McpPrincipal},
+    workflow_host::Host,
+};
 use axum::{
     Json,
     body::to_bytes,
@@ -104,7 +107,8 @@ fn tool_schema(name: &str) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
 
-pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request) -> Response {
+pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, request: Request) -> Response {
+    let dir = authority.dir();
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -163,7 +167,7 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                     return Err("Linked environment routing is unavailable.".into());
                 }
                 if tool == "t3_workflow" {
-                    return workflow(&dir, &principal, &args);
+                    return workflow_call(&dir, &principal, &args, Some(&authority.workflows));
                 }
                 if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task") {
                     return crate::serve::scheduled_tasks::mcp::call(&dir,&principal,&tool,&args);
@@ -217,7 +221,11 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Response {
 }
 
 pub(crate) const WORKFLOWS_OFF: &str = "Workflows are off on this server. Turn them on in its Settings → Labs → Workflows, or without a desktop, set \"workflowsEnabled\": true in userdata/settings.json in its T3 home (~/.t3 by default).";
+#[cfg(test)]
 fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, String> {
+    workflow_call(dir, user, args, None)
+}
+fn workflow_call(dir: &Path, user: &McpPrincipal, args: &Value, host: Option<&Host>) -> Result<Value, String> {
     let action = args["action"].as_str().ok_or("Missing workflow action")?;
     let read = matches!(action, "store" | "read" | "list" | "questions");
     if !user.scopes.iter().any(|s| s == "orchestration:read")
@@ -274,10 +282,68 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
             )
             .map_err(|e| e.to_string())?;
         if open {
+            drop(tx);
+            if let Some(host) = host
+                && let Some(result) = host.call(dir, json!({
+                    "action": action, "runId": id, "wait": wait,
+                    "reason": args.get("reason"), "by": "a person",
+                }))?
+            {
+                let mut detail = workflow_run_detail(dir, id)?;
+                detail["withdrawal"] = result["withdrawal"].clone();
+                return Ok(detail);
+            }
             return Err("Withdrawing an open question requires the workflow engine to wake its run.".into());
         }
         detail["withdrawal"] = "not_open".into();
         return Ok(detail);
+    }
+    if let Some(host) = host {
+        let required = |key: &str, trim: bool| {
+            args[key].as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| if trim { value.trim() } else { value })
+                .ok_or_else(|| format!("This action needs `{key}`."))
+        };
+        let call = match action {
+            "start" => Some(json!({
+                "action": action, "workflow": required("workflow", true)?,
+                "idempotencyKey": required("idempotencyKey", true)?,
+                "input": args.get("input").cloned().unwrap_or_else(|| json!({})),
+            })),
+            "cancel" | "resume" => {
+                let id = required("runId", true)?;
+                let reason = args.get("reason").map(|value| value.as_str().ok_or("Invalid workflow reason")).transpose()?;
+                Some(json!({"action": action, "runId": id, "reason": reason}))
+            }
+            "signal" => {
+                let by_run = args.get("runId").is_some() || args.get("wait").is_some();
+                let by_channel = args.get("workflow").is_some() || args.get("channel").is_some();
+                let address = match (by_run, by_channel) {
+                    (true, false) => json!({"runId": required("runId", true)?, "wait": required("wait", false)?}),
+                    (false, true) => json!({"workflow": required("workflow", true)?, "channel": required("channel", false)?}),
+                    _ => return Err("Address a signal with `runId` and `wait`, or with `workflow` and `channel`.".into()),
+                };
+                let signal_id = if args.get("signalId").is_some() {
+                    required("signalId", true)?.to_owned()
+                } else {
+                    uuid::Uuid::new_v4().to_string()
+                };
+                Some(json!({"action": action, "address": address, "signalId": signal_id,
+                    "value": args.get("value").ok_or("This action needs `value`.")?}))
+            }
+            _ => None,
+        };
+        if let Some(call) = call
+            && let Some(result) = host.call(dir, call.clone())?
+        {
+            if action == "signal" {
+                return Ok(result);
+            }
+            let id = result["runId"].as_str().or_else(|| call["runId"].as_str())
+                .ok_or("Workflow engine returned no run ID")?;
+            return workflow_run_detail(dir, id);
+        }
     }
     let kept: bool = db
         .query_row("SELECT EXISTS(SELECT 1 FROM workflow_runs)", [], |r| {
@@ -297,17 +363,12 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
         cancel_workflow_tree(&mut db, id, reason)?;
         return workflow_run_detail(dir, id);
     }
-    if !kept {
-        let definitions = std::env::var_os("T3CODE_WORKFLOWS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| dir.parent().unwrap_or(dir).join("workflows"));
-        if !has_workflow_definitions(&definitions).map_err(|e| e.to_string())? {
-            return match action {
-            "store"=>Ok(json!({"entries":[]})), "hooks"=>Ok(json!({"hooks":[]})),
-            _=>Err("This server defines no workflows yet. Add a file to the workflows folder of its T3 home.".into())
+    if !kept && crate::workflow_host::definitions(dir).map_err(|e| e.to_string())?.1.is_empty() {
+        return match action {
+            "store" => Ok(json!({"entries": []})),
+            "hooks" => Ok(json!({"hooks": []})),
+            _ => Err("This server defines no workflows yet. Add a file to the workflows folder of its T3 home.".into()),
         };
-        }
-        return Err("The standalone workflow engine cannot yet load workflow definitions.".into());
     }
     if !matches!(action, "store" | "store_set" | "store_delete") {
         return Err(format!(
@@ -349,29 +410,17 @@ fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, Stri
     Ok(json!({"entries":entries}))
 }
 
-fn has_workflow_definitions(path: &Path) -> std::io::Result<bool> {
-    let is_definition = |path: &Path| {
-        static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(ts|mts|js|mjs)$").unwrap()
-        });
-        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| NAME.is_match(name))
-    };
-    let entries = match fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::read_dir(path)?,
-        Ok(metadata) => return Ok(metadata.is_file() && is_definition(path)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if is_definition(&path) && path.is_file() {
-            return Ok(true);
-        }
+pub(crate) fn workflow_cancel(
+    dir: &Path,
+    id: &str,
+    reason: Option<&str>,
+    host: Option<&Host>,
+) -> Result<(), String> {
+    if let Some(host) = host
+        && host.call(dir, json!({"action": "cancel", "runId": id, "reason": reason}))?.is_some()
+    {
+        return Ok(());
     }
-    Ok(false)
-}
-
-pub(crate) fn workflow_cancel(dir: &Path, id: &str, reason: Option<&str>) -> Result<(), String> {
     let mut db = workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     cancel_workflow_tree(&mut db, id, reason)
 }
@@ -459,7 +508,7 @@ fn cancel_workflow_tree(db: &mut Connection, id: &str, reason: Option<&str>) -> 
     tx.commit().map_err(|e| e.to_string())
 }
 
-fn workflows_enabled(dir: &Path) -> bool {
+pub(crate) fn workflows_enabled(dir: &Path) -> bool {
     fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|s| crate::theme_cli::parse_settings(&s))
@@ -946,11 +995,11 @@ mod workflow_tests {
         fs::write(dir.path().join(".draft.ts"), "").unwrap();
         fs::write(dir.path().join("draft copy.js"), "").unwrap();
         fs::create_dir(dir.path().join("folder.ts")).unwrap();
-        assert!(!has_workflow_definitions(dir.path()).unwrap());
-        assert!(!has_workflow_definitions(&definition).unwrap());
+        assert!(crate::workflow_host::definition_files(dir.path()).unwrap().1.is_empty());
+        assert!(crate::workflow_host::definition_files(&definition).unwrap().1.is_empty());
         fs::write(&definition, "").unwrap();
-        assert!(has_workflow_definitions(dir.path()).unwrap());
-        assert!(has_workflow_definitions(&definition).unwrap());
+        assert!(!crate::workflow_host::definition_files(dir.path()).unwrap().1.is_empty());
+        assert!(!crate::workflow_host::definition_files(&definition).unwrap().1.is_empty());
     }
 
     fn add(db: &Connection, id: &str, status: &str, parent: Option<&str>, started: &str) {
@@ -1042,7 +1091,7 @@ mod workflow_tests {
 
         let request = json!({"action":"cancel","runId":"parent"});
         assert!(workflow(dir.path(), &operator(), &request).unwrap_err().contains("journal"));
-        assert!(workflow_cancel(dir.path(), "parent", Some("obsolete")).unwrap_err().contains("journal"));
+        assert!(workflow_cancel(dir.path(), "parent", Some("obsolete"), None).unwrap_err().contains("journal"));
         for run_id in ["parent", "child"] {
             assert_eq!(workflow_run_detail(dir.path(), run_id).unwrap()["run"]["status"], "waiting");
         }
@@ -1050,7 +1099,7 @@ mod workflow_tests {
 
         // Other journal entities must not break cancellation of projection-only runs.
         add(&db, "other", "paused", None, "2026-01-01");
-        workflow_cancel(dir.path(), "other", None).unwrap();
+        workflow_cancel(dir.path(), "other", None, None).unwrap();
         assert_eq!(workflow_run_detail(dir.path(), "other").unwrap()["run"]["status"], "cancelled");
     }
 
@@ -1093,7 +1142,10 @@ mod workflow_tests {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
-        let response = handle(dir.path(), operator(), request).await;
+        let authority = Arc::new(
+            Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
+        );
+        let response = handle(authority, operator(), request).await;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");

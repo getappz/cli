@@ -206,7 +206,7 @@ fn workflow_cancel(authority: &auth::Authority, session: &str, id: &RpcId, paylo
     if reason.is_none() && payload.get("reason").is_some() {
         return exit(id, None);
     }
-    match crate::mcp_server::workflow_cancel(authority.dir(), run, reason) {
+    match crate::mcp_server::workflow_cancel(authority.dir(), run, reason, Some(&authority.workflows)) {
         Ok(()) => exit(id, Some(Value::Null)),
         Err(message) => failure(id, json!({"_tag":"WorkflowRequestError","message":message})),
     }

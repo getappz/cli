@@ -289,6 +289,7 @@ fn local_session(
 }
 
 pub(crate) struct Authority {
+    pub(crate) workflows: crate::workflow_host::Host,
     pub(super) activity: super::activity::Activity,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
@@ -348,6 +349,7 @@ impl Authority {
         }
         Ok(Self {
             path: dir.join("statev2.sqlite"),
+            workflows: Default::default(),
             state_reads: Mutex::default(),
             key: fs::read(key_path)?
                 .try_into()

@@ -417,7 +417,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             let expires = principal.link_expires_at.take();
             let mut response =
-                crate::mcp_server::handle(authority.dir(), principal, request).await;
+                crate::mcp_server::handle(authority.clone(), principal, request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }
@@ -1094,6 +1094,9 @@ async fn run(config: Config) -> Result<()> {
     if local_pairing {
         // The catalog lists each Codex instance as pending until its probe has answered.
         crate::provider_status::start(dir.clone());
+    }
+    if let Some(authority) = &authority {
+        authority.workflows.warm(&dir);
     }
     println!("T3 Code listening at {origin}");
     if config.browser {

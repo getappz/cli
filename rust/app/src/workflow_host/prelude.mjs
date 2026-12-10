@@ -19,7 +19,22 @@ globalThis.TextDecoder = class TextDecoder {
   }
 };
 
+const randomBytes = globalThis.workflowHostRandom;
+const hostLog = globalThis.workflowHostLog;
+delete globalThis.workflowHostRandom;
+delete globalThis.workflowHostLog;
+
+if (hostLog !== undefined) {
+  const log = (...values) => hostLog(values.map(String).join(" "));
+  globalThis.console = { log, debug: log, info: log, warn: log, error: log };
+}
+
 globalThis.crypto = {
+  getRandomValues(array) {
+    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+    bytes.set(randomBytes(bytes.byteLength));
+    return array;
+  },
   subtle: {
     async digest(algorithm, bytes) {
       if (algorithm !== "SHA-256") throw new Error(`Unsupported digest: ${algorithm}`);

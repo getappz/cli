@@ -101,6 +101,43 @@ INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,role,strea
     assert_eq!(db.query_row("SELECT count(*) FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH 'sentinel'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }
 #[test]
+fn compaction_keeps_migration_events_of_pending_legacy_transcripts() {
+    let f = Fixture::new();
+    f.init();
+    let old = Connection::open(f.dir.join("state.sqlite")).unwrap();
+    old.execute_batch("CREATE TABLE projection_threads(thread_id,deleted_at);CREATE TABLE projection_projects(project_id,deleted_at);").unwrap();
+    drop(old);
+    let db = Connection::open(&f.path).unwrap();
+    let rows = [
+        ("P", "thread.created", "migration:v1:thread:P:created"),
+        ("P", "message.updated", "migration:v1:message:a"),
+        ("P", "turn-item.updated", "migration:v1:turn-item:a"),
+        (
+            "P",
+            "thread.metadata-updated",
+            "migration:v1:thread:P:shell",
+        ),
+        ("D", "thread.created", "migration:v1:thread:D:created"),
+        ("D", "message.updated", "migration:v1:message:b"),
+        (
+            "D",
+            "thread.metadata-updated",
+            "migration:v1:thread:D:shell",
+        ),
+    ];
+    for (i, (stream, kind, id)) in rows.iter().enumerate() {
+        let n = (i + 1) as i64;
+        db.execute("INSERT INTO orchestration_events(sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES(?1,?2,'thread',?3,?1,?4,'2000-01-01','server','{}','{}',2)",rusqlite::params![n,id,stream,kind]).unwrap();
+    }
+    db.execute_batch("INSERT OR REPLACE INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at) VALUES('thread-projections',2,7,'2000-01-01'),('event-log-prune-mark',2,7,'2000-01-01');
+INSERT INTO orchestration_v2_legacy_imports(thread_id,source_updated_at,shell_imported_at,transcript_imported_at,imported_message_count) VALUES('P','2000','2000',NULL,1),('D','2000','2000','2000',1);").unwrap();
+    drop(db);
+    let text = ok(f.run(&["--fix"]));
+    assert!(text.contains("1 superseded event removed."), "{text}");
+    let db = Connection::open(&f.path).unwrap();
+    assert_eq!(db.query_row("SELECT group_concat(sequence) FROM (SELECT sequence FROM orchestration_events ORDER BY sequence)",[],|r|r.get::<_,String>(0)).unwrap(),"1,2,3,4,5,7");
+}
+#[test]
 fn refuses_an_existing_home_owner_or_open_database() {
     let f = Fixture::new();
     f.init();

@@ -76,10 +76,15 @@ pub(super) fn prune(db: &mut Connection) -> Result<usize> {
             tx.execute(META, params!["event-log-pruned-through", through])?;
         }
         // Doctor holds the exclusive server and SQLite locks for this entire pass.
+        // Preserve pending import events for preview visibility and idempotent resume.
         // Materialize stream heads and prompt anchors before removing older rows.
         deleted+=tx.execute("WITH heads(seq) AS MATERIALIZED (SELECT max(sequence) FROM orchestration_events GROUP BY aggregate_kind,stream_id),
           anchors(seq) AS MATERIALIZED (SELECT json_extract(payload_json,'$.promptSequence') FROM orchestration_events WHERE (sequence>?1 OR sequence IN(SELECT seq FROM heads)) AND event_type IN('subagent.updated','turn-item.updated') AND json_type(payload_json,'$.promptSequence')='integer')
-          DELETE FROM orchestration_events WHERE sequence>0 AND sequence<=?1 AND application_event_version<>1 AND event_type<>'thread.created' AND NOT(event_type='run.updated' AND json_extract(payload_json,'$.status') IS 'running') AND sequence NOT IN(SELECT seq FROM heads) AND sequence NOT IN(SELECT seq FROM anchors)",[through])?;
+          DELETE FROM orchestration_events WHERE sequence>0 AND sequence<=?1 AND application_event_version<>1 AND event_type<>'thread.created' AND NOT(event_type='run.updated' AND json_extract(payload_json,'$.status') IS 'running') AND sequence NOT IN(SELECT seq FROM heads) AND sequence NOT IN(SELECT seq FROM anchors)
+          AND NOT (aggregate_kind='thread' AND event_id GLOB 'migration:v1:*' AND EXISTS(
+            SELECT 1 FROM orchestration_v2_legacy_imports i
+            WHERE i.thread_id=orchestration_events.stream_id AND i.transcript_imported_at IS NULL
+          ))",[through])?;
     }
     if mark.is_none_or(|(_, due)| due) {
         tx.execute(META, params!["event-log-prune-mark", head])?;

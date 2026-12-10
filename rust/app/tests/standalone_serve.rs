@@ -789,11 +789,18 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(stream["values"][0]["projection"], *projection);
     assert_eq!(stream["values"][1]["kind"], "synchronized");
     shell_db.execute_batch("BEGIN; UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='shell-run';
-        INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version) VALUES ('shell-test-3','thread','shell-thread',2,'run.updated','2026-12-05T01:02:05.000Z','server','{}','{}',2); COMMIT;").unwrap();
+        INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+        SELECT 'shell-test-3','thread',thread_id,2,'run.updated','2026-12-05T01:02:05.000Z','server',
+            json_set(payload_json,'$.id',run_id,'$.threadId',thread_id,'$.ordinal',ordinal,
+                '$.requestedAt',requested_at,'$.status',status,'$.providerInstanceId',provider_instance_id,
+                '$.providerThreadId',NULL,'$.rootNodeId',NULL,'$.activeAttemptId',NULL,'$.checkpointId',NULL,
+                '$.contextHandoffId',NULL,'$.completedAt','2026-12-05T01:02:05.000Z'),'{}',2
+        FROM orchestration_v2_projection_runs WHERE run_id='shell-run'; COMMIT;").unwrap();
     ws.send(Message::Text(r#"{"_tag":"Ack","requestId":"104"}"#.into())).unwrap();
     let update: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(update["values"][0]["projection"]["runs"][0]["status"], "completed");
-    assert!(update["values"][0]["snapshotSequence"].as_u64() > stream["values"][0]["snapshotSequence"].as_u64());
+    assert_eq!(update["values"][0]["event"]["type"], "run.updated");
+    assert_eq!(update["values"][0]["event"]["payload"]["status"], "completed");
+    assert!(update["values"][0]["sequence"].as_u64() > stream["values"][0]["snapshotSequence"].as_u64());
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"104"}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
@@ -812,15 +819,41 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
            (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
          SELECT 'message-'||n,thread_id,run_id,role,streaming,created_at,updated_at,
            json_set(payload_json,'$.id','message-'||n)
-         FROM orchestration_v2_projection_messages, ord WHERE message_id='message-1';"
+         FROM orchestration_v2_projection_messages, ord WHERE message_id='message-1';
+         INSERT INTO orchestration_v2_projection_messages
+           (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+         SELECT 'detached-answer',thread_id,run_id,'assistant',0,created_at,updated_at,
+           json_set(payload_json,'$.id','detached-answer','$.role','assistant','$.text','Saved answer')
+         FROM orchestration_v2_projection_messages WHERE message_id='message-1';
+         INSERT INTO orchestration_v2_projection_runtime_requests
+           (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+         VALUES ('unrelated-closed-request','shell-thread','old-node','auth_refresh','resolved',
+           '2026-12-05T01:02:03.000Z','{\"id\":\"unrelated-closed-request\"}');"
     ).unwrap();
     let path = "/api/orchestration/threads/shell-thread";
     let (status, _, bounded) = auth_request(port, &format!("{path}/bounded"), "GET", &header, "");
     assert_eq!(status, 200);
     assert_eq!(bounded["latestLocalTurnOrdinal"], 152);
-    assert_eq!(bounded["projection"]["turnItems"].as_array().unwrap().len(), 75);
-    assert_eq!(bounded["projection"]["messages"].as_array().unwrap().len(), 76);
-    assert_eq!(bounded["projection"]["visibleTurnItems"][0]["sourceItemId"], "item-78");
+    assert_eq!(bounded["projection"]["turnItems"].as_array().unwrap().len(), 10);
+    let retained_messages: std::collections::BTreeSet<_> = bounded["projection"]["messages"].as_array().unwrap()
+        .iter().map(|message| message["id"].as_str().unwrap().to_owned()).collect();
+    let expected_messages = (1..=152).map(|ordinal| format!("message-{ordinal}"))
+        .chain(["detached-answer".to_owned()]).collect();
+    assert_eq!(retained_messages, expected_messages);
+    assert_eq!(bounded["projection"]["runtimeRequests"], serde_json::json!([]));
+    assert_eq!(bounded["projection"]["visibleTurnItems"][0]["sourceItemId"], "item-143");
+    let compact_query = "compactTurnItems=1&dedupeBodies=1&compactIds=1";
+    let (status, _, compact) = auth_request(
+        port, &format!("{path}/bounded?{compact_query}"), "GET", &header, "",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(compact["turnItemsOmitLocalVisible"], true);
+    assert_eq!(compact["projection"]["turnItems"], serde_json::json!([]));
+    let row = &compact["projection"]["visibleTurnItems"][0];
+    assert_eq!(compact["ids"][row["sourceItemId"].as_u64().unwrap() as usize], "item-143");
+    assert_eq!(row["item"]["textOmitted"], true);
+    assert_eq!(row["item"]["text"], "");
+
     let mut cursor = bounded["historyCursor"].as_str().unwrap().to_owned();
     let initial_cursor = cursor.clone();
     let wrong_thread = format!("/api/orchestration/threads/archive-thread/history?cursor={cursor}");
@@ -830,7 +863,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let (status, _, error) = auth_request(port, &invalid, "GET", &header, "");
     assert_eq!(status, 400);
     assert_eq!(error["reason"], "invalid_history_cursor");
-    for (first, last) in [(3, 77), (1, 2)] {
+    for last in (2..=142).rev().step_by(20) {
+        let first = (last - 1_usize).saturating_sub(19) + 1;
         let history = format!("{path}/history?cursor={cursor}&compactIds=1&deferWork=1");
         let (status, _, page) = auth_request(port, &history, "GET", &header, "");
         assert_eq!(status, 200);
@@ -840,7 +874,8 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         assert_eq!(items.len(), last - first + 1);
         for (position, item) in items.iter().enumerate() {
             assert_eq!(item["position"], position);
-            assert_eq!(item["sourceItemId"], format!("item-{}", first + position));
+            let id = item["sourceItemId"].as_u64().unwrap() as usize;
+            assert_eq!(page["ids"][id], format!("item-{}", first + position));
         }
         if first > 1 {
             cursor = page["nextCursor"].as_str().unwrap().to_owned();
@@ -848,6 +883,192 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
             assert!(page["nextCursor"].is_null());
         }
     }
+    shell_db.execute_batch(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.forkedFrom',
+           json_object('type','run','threadId','shell-thread','runId','shell-run')),
+           fork_run_ids_json='[\"shell-run\"]'
+         WHERE thread_id='archive-thread';
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'parent-tool',thread_id,run_id,153,'dynamic_tool',status,updated_at,
+           json_set(json_remove(payload_json,'$.inputIntent','$.messageId','$.text','$.attachments'),
+             '$.id','parent-tool','$.ordinal',153,'$.type','dynamic_tool',
+             '$.toolName','lookup','$.input',json_object('query','needle'),
+              '$.output',json_object('body','result','structuredContent',json_object(
+                'thread',json_object('threadId','target-thread','title','Private title'),
+                'taskId','target-task',
+                'htmlRender',json_object('attachmentId','html-id','title','Report','height',120),
+                't3McpApp',json_object('attachmentId','app-id','server','example',
+                  'tool','lookup','resourceUri','ui://example/report')),
+                'content',json_array(
+               json_object('type','image','mimeType','image/png','data','AA=='))))
+         FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-1';
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'child-note','archive-thread',NULL,1,'system_notice',status,updated_at,
+           json_set(json_remove(payload_json,'$.inputIntent','$.messageId','$.text','$.attachments'),
+             '$.id','child-note','$.threadId','archive-thread','$.runId',NULL,
+             '$.type','system_notice','$.message','Child only')
+         FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-1';
+         INSERT INTO orchestration_v2_projection_runs
+           (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+         SELECT 'later-run',thread_id,2,provider,provider_instance_id,status,requested_at,payload_json
+           FROM orchestration_v2_projection_runs WHERE run_id='shell-run';
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'later-tool',thread_id,'later-run',154,type,status,updated_at,
+           json_set(payload_json,'$.id','later-tool','$.runId','later-run','$.ordinal',154)
+         FROM orchestration_v2_projection_turn_items WHERE turn_item_id='parent-tool';"
+    ).unwrap();
+    let child = "/api/orchestration/threads/archive-thread";
+    let (status, _, page) = auth_request(port, &format!("{child}/bounded"), "GET", &header, "");
+    assert_eq!(status, 200);
+    let rows = page["projection"]["visibleTurnItems"].as_array().unwrap();
+    assert_eq!(rows.last().unwrap()["sourceItemId"], "child-note");
+    assert_eq!(rows[rows.len() - 2]["visibility"], "synthetic");
+    let tool = &rows[rows.len() - 3];
+    assert_eq!(tool["visibility"], "inherited");
+    assert_eq!(tool["sourceItemId"], "parent-tool");
+    assert_eq!(tool["item"]["input"]["query"], "needle");
+    assert_eq!(tool["item"]["outputOmitted"], true);
+    let compact_output = serde_json::json!({
+        "thread":{"threadId":"target-thread"},
+        "taskId":"target-task",
+        "htmlRender":{"attachmentId":"html-id","title":"Report","height":120},
+        "t3McpApp":{"attachmentId":"app-id","server":"example","tool":"lookup",
+            "resourceUri":"ui://example/report"},
+    });
+    assert_eq!(tool["item"]["output"], compact_output);
+    assert_eq!(page["projection"]["turnItems"].as_array().unwrap().len(), 1);
+    let detail = rpc(&mut ws, "290", "orchestration.getTurnItem",
+        serde_json::json!({"threadId":"shell-thread","itemId":"parent-tool"}));
+    let output = &detail["exit"]["value"]["item"]["output"];
+    assert_eq!(output["body"], "result");
+    assert_eq!(output["content"][0], serde_json::json!({"type":"image","mimeType":"image/png"}));
+
+    let work_cursor = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({
+            "v":1,"seq":page["snapshotSequence"],"st":"shell-thread",
+            "si":"parent-tool","p":153,"inclusive":true
+        }).to_string())
+    };
+    let (status, _, work) = auth_request(port,
+        &format!("{child}/history?view=work&throughEntryId=parent-tool&cursor={work_cursor}"),
+        "GET", &header, "");
+    assert_eq!(status, 200);
+    assert_eq!(work["items"].as_array().unwrap().len(), 1);
+    assert_eq!(work["items"][0]["sourceItemId"], "parent-tool");
+    assert_eq!(work["items"][0]["item"]["output"], compact_output);
+    assert_eq!(work["items"][0]["item"]["outputOmitted"], true);
+    let hidden = rpc(&mut ws, "291", "orchestration.getTurnItem",
+        serde_json::json!({"threadId":"archive-thread","itemId":"later-tool"}));
+    assert!(hidden["exit"]["value"]["item"].is_null());
+    let inherited_detail = rpc(&mut ws, "295", "orchestration.getTurnItem",
+        serde_json::json!({"threadId":"archive-thread","itemId":"parent-tool"}));
+    assert!(inherited_detail["exit"]["value"]["item"].is_null());
+    let cursor = page["historyCursor"].as_str().unwrap();
+    let (status, _, older) = auth_request(
+        port, &format!("{child}/history?cursor={cursor}"), "GET", &header, "",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(older["items"][0]["sourceThreadId"], "shell-thread");
+    let shown = Command::new(executable)
+        .args(["thread", "show", "archive-thread", "--json", "--messages", "2", "--base-dir"])
+        .arg(base)
+        .env("PATH", "")
+        .env("HOME", base)
+        .env("USERPROFILE", base)
+        .output().unwrap();
+    assert!(shown.status.success(), "{}", String::from_utf8_lossy(&shown.stderr));
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["thread"]["itemCount"], 155);
+    assert_eq!(shown["messages"][0]["messageId"], "message-151");
+    assert_eq!(shown["messages"][1]["messageId"], "message-152");
+    let archive = rpc(&mut ws, "292", "orchestration.getArchivedShellSnapshot", serde_json::json!({}));
+    assert_eq!(archive["exit"]["value"]["threads"][0]["itemCount"], 1);
+    assert_eq!(archive["exit"]["value"]["threads"][0]["visibleItemCount"], 155);
+    shell_db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.forkedFrom.runId','missing-run')
+         WHERE thread_id='archive-thread'",
+        [],
+    ).unwrap();
+    let (status, _, missing_source_run) = auth_request(port, &format!("{child}/bounded"), "GET", &header, "");
+    assert_eq!(status, 200);
+    let rows = missing_source_run["projection"]["visibleTurnItems"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["visibility"], "synthetic");
+    assert_eq!(rows[1]["sourceItemId"], "child-note");
+    shell_db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.forkedFrom.runId','shell-run')
+         WHERE thread_id='archive-thread'",
+        [],
+    ).unwrap();
+    shell_db.execute_batch(
+        "WITH RECURSIVE ord(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ord WHERE n<151)
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'deferred-tool-'||n,thread_id,run_id,154+n,type,status,updated_at,
+           json_set(payload_json,'$.id','deferred-tool-'||n,'$.ordinal',154+n)
+         FROM orchestration_v2_projection_turn_items, ord WHERE turn_item_id='parent-tool';"
+    ).unwrap();
+    let (status, _, folded) = auth_request(
+        port, &format!("{child}/bounded?deferWork=1"), "GET", &header, "",
+    );
+    assert_eq!(status, 200);
+    let folded = folded["projection"]["visibleTurnItems"].as_array().unwrap();
+    let anchor = folded.iter().find(|row| row["sourceItemId"] == "parent-tool").unwrap();
+    assert_eq!(anchor["item"]["deferredWork"]["itemCount"], 152);
+    let cursor = anchor["item"]["deferredWork"]["cursor"].as_str().unwrap();
+    let (status, _, expanded) = auth_request(
+        port, &format!("{child}/history?view=work&throughEntryId=parent-tool&cursor={cursor}"),
+        "GET", &header, "",
+    );
+    assert_eq!(status, 200);
+    let work = expanded["items"].as_array().unwrap();
+    assert_eq!(work.len(), 75);
+    assert_eq!(work.last().unwrap()["sourceItemId"], "deferred-tool-151");
+    assert!(expanded["hasMoreHistory"].as_bool().unwrap());
+    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id LIKE 'deferred-tool-%'", []).unwrap();
+    shell_db.execute_batch(
+        "WITH RECURSIVE ord(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ord WHERE n<201)
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'child-checkpoint',thread_id,NULL,2,'checkpoint',status,updated_at,
+           json_set(payload_json,'$.id','child-checkpoint','$.type','checkpoint','$.files',
+             json((SELECT json_group_array(json_object('path','file-'||n,'additions',1,'deletions',0)) FROM ord)))
+         FROM orchestration_v2_projection_turn_items WHERE turn_item_id='child-note';"
+    ).unwrap();
+    let (status, _, checkpoint) = auth_request(port, child, "GET", &header, "");
+    assert_eq!(status, 200);
+    let checkpoint = &checkpoint["projection"]["turnItems"][1];
+    assert_eq!(checkpoint["files"].as_array().unwrap().len(), 200);
+    assert_eq!(checkpoint["filesTotal"]["count"], 201);
+    assert_eq!(checkpoint["filesTotal"]["additions"], 201);
+    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id='child-checkpoint'", []).unwrap();
+
+
+    shell_db.execute(
+        "UPDATE orchestration_v2_projection_threads
+         SET payload_json=json_set(payload_json,'$.lineage.sideChat',json('true'))
+         WHERE thread_id='archive-thread'", [],
+    ).unwrap();
+    let (status, _, side_chat) = auth_request(port, child, "GET", &header, "");
+    assert_eq!(status, 200);
+    let local = side_chat["projection"]["visibleTurnItems"].as_array().unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["sourceItemId"], "child-note");
+    shell_db.execute_batch(
+        "UPDATE orchestration_v2_projection_threads SET payload_json=json_remove(payload_json,'$.forkedFrom','$.lineage.sideChat'),
+          fork_run_ids_json=NULL WHERE thread_id='archive-thread';
+         DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id IN ('child-note','later-tool','parent-tool');
+         DELETE FROM orchestration_v2_projection_runs WHERE run_id='later-run';"
+    ).unwrap();
     shell_db.execute_batch(
         "INSERT INTO orchestration_v2_projection_turn_items
            (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
@@ -863,6 +1084,14 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(snapshot, bounded);
     ws.send(Message::Text(r#"{"_tag":"Request","id":"106","tag":"orchestration.subscribeThread","payload":{"threadId":"shell-thread","acceptBoundedSnapshot":true,"requestCompletionMarker":true},"headers":[]}"#.into())).unwrap();
     let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    ws.send(Message::Text(r#"{"_tag":"Request","id":"114","tag":"orchestration.subscribeThread","payload":{"threadId":"shell-thread","acceptBoundedSnapshot":true,"acceptCompactTurnItems":true,"acceptDedupedBodies":true,"acceptCompactIds":true},"headers":[]}"#.into())).unwrap();
+    let compact_frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    let mut compact_expected = compact;
+    compact_expected["kind"] = "snapshot".into();
+    assert_eq!(compact_frame["values"][0], compact_expected);
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"114"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
     let mut expected = bounded;
     expected["kind"] = "snapshot".into();
     assert_eq!(frame["values"][0], expected);
@@ -900,7 +1129,7 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         "BEGIN;
          UPDATE orchestration_v2_projection_threads SET title='Renamed again' WHERE thread_id='shell-thread';
          INSERT INTO orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
-         VALUES ('shell-test-4','thread','shell-thread',3,'thread.updated','2026-12-05T01:02:05.000Z','user','{}','{}',2);
+         VALUES ('shell-test-4','thread','shell-thread',3,'thread.created','2026-12-05T01:02:05.000Z','user','{}','{}',2);
          COMMIT;"
     ).unwrap();
     let updated: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
@@ -929,7 +1158,9 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     let tx = shell_db.unchecked_transaction().unwrap();
     for (version, id, text) in [(4, "message-151", "First edit"), (5, "message-152", "Second edit")] {
         tx.execute(
-            "UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.text',?2)
+            "UPDATE orchestration_v2_projection_messages SET payload_json=json_set(payload_json,'$.text',?2,
+               '$.attachments',json_array(json_object('type','image','id','attachment-id',
+                   'name','capture.png','mimeType','image/png','sizeBytes',42)))
              WHERE message_id=?1",
             rusqlite::params![id, text],
         ).unwrap();
@@ -941,11 +1172,68 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
             rusqlite::params![id, version, at],
         ).unwrap();
     }
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         SELECT 'shell-test-tool','thread',thread_id,6,'turn-item.updated',?1,'server',
+           json_set(json_remove(payload_json,'$.inputIntent','$.messageId','$.text','$.attachments'),
+             '$.id','replayed-tool','$.ordinal',153,'$.type','dynamic_tool',
+              '$.toolName','send_to_user','$.input',json_object('message','hello'),
+              '$.output',json_object('content',json_array(json_object('type','text','text',
+                json_object('text',printf('%s',json_object('is_error',json('true'),'sentMessage','hello','body','full body'))))))),
+           '{}',2 FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-1'",
+        [at],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items
+         (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'replayed-tool',stream_id,'shell-run',153,'dynamic_tool','completed',occurred_at,payload_json
+         FROM orchestration_events WHERE event_id='shell-test-tool'",
+        [],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         SELECT 'shell-test-reasoning','thread',stream_id,7,'turn-item.updated',?1,'server',
+           json_set(json_remove(payload_json,'$.toolName','$.input','$.output'),
+             '$.id','replayed-reasoning','$.ordinal',154,'$.type','reasoning',
+             '$.text','Checking the result','$.streaming',json('false')), '{}',2
+           FROM orchestration_events WHERE event_id='shell-test-tool'",
+        [at],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         VALUES ('shell-test-unknown','thread','shell-thread',8,'future.event',?1,'server','{}','{}',2)",
+        [at],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         SELECT 'shell-test-message-item','thread',thread_id,9,'turn-item.updated',?1,'server',
+           json_set(payload_json,'$.text','First edit'), '{}',2
+           FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-151'",
+        [at],
+    ).unwrap();
+    let files: Vec<_> = (0..201).map(|index| serde_json::json!({
+        "path":format!("file-{index}"),"kind":"modified","additions":1,"deletions":0
+    })).collect();
+    let checkpoint = serde_json::json!({
+        "id":"replay-checkpoint","threadId":"shell-thread","scopeId":"scope","runId":"shell-run",
+        "nodeId":"node","parentCheckpointId":null,"ordinalWithinScope":1,"appRunOrdinal":1,
+        "ref":"checkpoint-ref","status":"ready","files":files,"capturedAt":at
+    });
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         VALUES ('shell-test-checkpoint','thread','shell-thread',10,'checkpoint.captured',?1,'server',?2,'{}',2)",
+        rusqlite::params![at, checkpoint.to_string()],
+    ).unwrap();
     tx.commit().unwrap();
     let live: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(live["requestId"], "111");
     let events = live["values"].as_array().unwrap();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 6);
     for (index, text) in ["First edit", "Second edit"].into_iter().enumerate() {
         assert_eq!(events[index]["kind"], "event");
         assert_eq!(events[index]["sequence"], latest_sequence + index as u64 + 1);
@@ -953,17 +1241,41 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
         assert_eq!(events[index]["event"]["threadId"], "shell-thread");
         assert_eq!(events[index]["event"]["runId"], "shell-run");
         assert_eq!(events[index]["event"]["payload"]["text"], text);
+        assert_eq!(events[index]["event"]["payload"]["attachments"][0]["id"], "attachment-id");
     }
+    assert_eq!(events[2]["event"]["type"], "turn-item.updated");
+    assert_eq!(events[2]["event"]["payload"]["toolName"], "send_to_user");
+    assert_eq!(events[2]["event"]["payload"]["input"]["message"], "hello");
+    assert_eq!(events[2]["event"]["payload"]["outputOmitted"], true);
+    assert_eq!(
+        events[2]["event"]["payload"]["output"],
+        serde_json::json!({"isError":true,"sentMessage":"hello"})
+    );
+    assert_eq!(events[3]["event"]["payload"]["type"], "reasoning");
+    assert_eq!(events[3]["event"]["payload"]["text"], "Checking the result");
+    assert_eq!(events[4]["event"]["payload"]["text"], "First edit");
+    assert_eq!(events[4]["sequence"], latest_sequence + 6);
+    assert_eq!(events[5]["event"]["payload"]["files"].as_array().unwrap().len(), 200);
+    assert_eq!(events[5]["event"]["payload"]["filesTotal"]["count"], 201);
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"111"}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
-    ws.send(resume("112", latest_sequence)).unwrap();
+    ws.send(Message::Text(serde_json::json!({
+        "_tag":"Request","id":"112","tag":"orchestration.subscribeThread","headers":[],
+        "payload":{"threadId":"shell-thread","afterSequence":latest_sequence,
+            "acceptBoundedSnapshot":true,"acceptDedupedBodies":true,"requestCompletionMarker":true}
+    }).to_string().into())).unwrap();
     let replay: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(replay["requestId"], "112");
-    assert_eq!(replay["values"].as_array().unwrap().len(), 3);
+    assert_eq!(replay["values"].as_array().unwrap().len(), 7);
     assert_eq!(replay["values"][0], events[0]);
     assert_eq!(replay["values"][1], events[1]);
-    assert_eq!(replay["values"][2]["kind"], "synchronized");
+    assert_eq!(replay["values"][2], events[2]);
+    assert_eq!(replay["values"][3], events[3]);
+    assert_eq!(replay["values"][4]["event"]["payload"]["textOmitted"], true);
+    assert_eq!(replay["values"][4]["event"]["payload"]["text"], "");
+    assert_eq!(replay["values"][5], events[5]);
+    assert_eq!(replay["values"][6]["kind"], "synchronized");
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"112"}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
@@ -978,13 +1290,32 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     assert_eq!(pruned["requestId"], "113");
     assert_eq!(pruned["values"].as_array().unwrap().len(), 2);
     assert_eq!(pruned["values"][0]["kind"], "snapshot");
-    assert_eq!(pruned["values"][0]["snapshotSequence"], latest_sequence + 2);
+    assert_eq!(pruned["values"][0]["snapshotSequence"], latest_sequence + 7);
+    let sent_message = pruned["values"][0]["projection"]["visibleTurnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sourceItemId"] == "replayed-tool")
+        .unwrap();
+    assert_eq!(sent_message["item"]["output"], serde_json::json!({"isError":true,"sentMessage":"hello"}));
     assert_eq!(pruned["values"][1]["kind"], "synchronized");
     ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"113"}"#.into())).unwrap();
     let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
     shell_db.execute("DELETE FROM orchestration_v2_projection_metadata WHERE projection_name='event-log-pruned-through'", []).unwrap();
-    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-78'", []).unwrap();
+    shell_db.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         VALUES ('shell-test-corrupt','thread','shell-thread',11,'message.updated',?1,'user','{}','{}',2)",
+        [at],
+    ).unwrap();
+    ws.send(resume("116", latest_sequence + 7)).unwrap();
+    let malformed: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(malformed["requestId"], "116");
+    assert_eq!(malformed["exit"]["cause"][0]["error"]["_tag"], "OrchestrationV2GetThreadProjectionError");
+    assert_eq!(malformed["exit"]["cause"][0]["error"]["message"], "Failed while replaying orchestration V2 thread shell-thread");
+
+    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id IN ('item-143','replayed-tool')", []).unwrap();
     shell_db.execute(
         "INSERT INTO orchestration_v2_projection_turn_items
          (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
@@ -994,14 +1325,74 @@ fn paired_workflow(executable: &Path, base: &Path, port: u16, descriptor: &Value
     ).unwrap();
     let (status, _, page) = auth_request(port, &format!("{path}/history?cursor={initial_cursor}"), "GET", &header, "");
     assert_eq!(status, 200);
-    assert_eq!(page["items"][74]["sourceItemId"], "item-77");
+    assert_eq!(page["items"][19]["sourceItemId"], "item-142");
     shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='item-153'", []).unwrap();
+    shell_db.execute_batch(
+        "WITH RECURSIVE ord(n) AS (VALUES(153) UNION ALL SELECT n+1 FROM ord WHERE n<1250)
+         INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         SELECT 'item-'||n,thread_id,run_id,n,type,status,updated_at,
+           json_set(payload_json,'$.id','item-'||n,'$.ordinal',n,'$.messageId','message-'||n)
+         FROM orchestration_v2_projection_turn_items,ord WHERE turn_item_id='item-152';"
+    ).unwrap();
+    let (_, _, recent) = auth_request(port, &format!("{path}/bounded"), "GET", &header, "");
+    let cursor = recent["historyCursor"].as_str().unwrap();
+    let (status, _, detached) = auth_request(port,
+        &format!("{path}/history?cursor={cursor}&throughEntryId=message-20&detach=1"), "GET", &header, "");
+    assert_eq!(status, 200);
+    assert_eq!(detached["detached"], true);
+    let items = detached["items"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    assert_eq!(items[0]["sourceItemId"], "item-17");
+    assert_eq!(items[19]["sourceItemId"], "item-36");
+    assert!(detached["nextCursor"].is_string());
+    let (status, _, nearby) = auth_request(port,
+        &format!("{path}/history?cursor={cursor}&throughEntryId=message-1230&detach=1"), "GET", &header, "");
+    assert_eq!(status, 200);
+    assert!(nearby.get("detached").is_none());
+    assert_eq!(nearby["items"][0]["sourceItemId"], "item-1230");
+    shell_db.execute("DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal>152 AND thread_id='shell-thread'", []).unwrap();
+
     ws.send(Message::Text(serde_json::json!({"_tag":"Request","id":"91","tag":"peerLinks.names","payload":{},"headers":[]}).to_string().into())).unwrap();
     let result: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(
         result,
         serde_json::json!({"_tag":"Exit","requestId":"91","exit":{"_tag":"Success","value":{"links":[]}}})
     );
+    let tx = shell_db.unchecked_transaction().unwrap();
+    tx.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=?1
+        WHERE thread_id='archive-thread'", [at]).unwrap();
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         SELECT 'archive-old-event','thread','archive-thread',1,'message.updated',?1,'server',
+            json_set(payload_json,'$.id','archive-message','$.threadId','archive-thread',
+                '$.runId',NULL,'$.text','Deleted conversation content'),'{}',2
+         FROM orchestration_v2_projection_messages WHERE message_id='message-1'",
+        [at],
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO orchestration_events
+         (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+         SELECT 'archive-deleted','thread',thread_id,2,'thread.deleted',?1,'server',
+            json_set(payload_json,'$.id',thread_id,'$.projectId',project_id,'$.title',title,
+                '$.createdAt',created_at,'$.updatedAt',updated_at,'$.deletedAt',deleted_at), '{}',2
+         FROM orchestration_v2_projection_threads WHERE thread_id='archive-thread'",
+        [at],
+    ).unwrap();
+    tx.commit().unwrap();
+    ws.send(Message::Text(serde_json::json!({
+        "_tag":"Request","id":"115","tag":"orchestration.subscribeThread","headers":[],
+        "payload":{"threadId":"archive-thread","afterSequence":0,"requestCompletionMarker":true}
+    }).to_string().into())).unwrap();
+    let replay: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(replay["requestId"], "115");
+    assert_eq!(replay["values"].as_array().unwrap().len(), 2);
+    assert_eq!(replay["values"][0]["event"]["type"], "thread.deleted");
+    assert_eq!(replay["values"][1]["kind"], "synchronized");
+    ws.send(Message::Text(r#"{"_tag":"Interrupt","requestId":"115"}"#.into())).unwrap();
+    let ended: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ended["exit"]["cause"][0]["_tag"], "Interrupt");
     let workflow_request = |run_id| {
         Message::Text(serde_json::json!({"_tag":"Request","id":"93","tag":"workflows.get","payload":{"runId":run_id},"headers":[]}).to_string().into())
     };

@@ -82,6 +82,16 @@
   },
   {
     "surface": "mcp",
+    "name": "t3_thread_organize",
+    "status": "implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
+    "nodeDispatch": "t3_thread_organize -> thread.pin/unpin/snooze/unsnooze/settle/unsettle/archive/unarchive/mark-unread",
+    "rustSource": "rust/app/src/provider_jobs/organize.rs",
+    "rustDispatch": "mcp_server::handle -> organize::mcp_call; browser commands -> organize::dispatch",
+    "evidence": "thread_organize_parity.mjs pairs each action, its refusals and the browser commands against Node and Rust. Settling the calling thread at turn end is covered on Rust only. Rust differs on purpose: it refuses linked callers, and a message held behind a provider usage limit still blocks snooze."
+  },
+  {
+    "surface": "mcp",
     "name": "tool_search",
     "status": "unverified",
     "nodeSource": "apps/server/src/mcp/McpHttpServer.ts",
@@ -387,7 +397,6 @@
       "t3_thread_handoff",
       "t3_thread_import",
       "t3_thread_interrupt",
-      "t3_thread_organize",
       "t3_thread_transfer",
       "t3_thread_update",
       "t3_workflow_stop",

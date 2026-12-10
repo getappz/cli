@@ -413,14 +413,18 @@ async fn process(
                     });
                     continue;
                 }
-                if let Some(method @ ("provider.install.start" | "provider.install.cancel")) = input["tag"].as_str() {
+                if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
                     let payload = input["payload"].clone();
-                    let start = method == "provider.install.start";
+                    let operation = match method {
+                        "provider.install.start" => "install",
+                        "provider.install.remove" => "remove-install",
+                        _ => "cancel",
+                    };
                     tokio::task::spawn_blocking(move || {
-                        provider_install::mutate(&a, &session, &request_id, &payload, start)
+                        provider_install::mutate(&a, &session, &request_id, &payload, operation)
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "server.reportClientActivity" {
                     if !authority.has_scope(&sid, READ_SCOPE) {

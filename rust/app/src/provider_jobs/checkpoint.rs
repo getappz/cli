@@ -458,12 +458,12 @@ fn rewind_conversation(
                 let environment = crate::serve::provider_configuration::environment(dir, &instance, item)?;
                 drop(settings_lock);
                 let broker = crate::codex_managed::Broker::default();
-                let (executable, environment, launch_args) = if crate::codex_managed::managed(item) {
+                let (executable, environment, launch_args, _runtime_lease) = if crate::codex_managed::managed(item) {
                     let launch = broker.prepare(dir, &instance, item, environment)?;
-                    (launch.executable, launch.environment, launch.launch_args)
+                    (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
                 } else {
                     let args = provider_run::launch_args(provider, &item["config"], &environment, true)?;
-                    (executable, environment, args)
+                    (executable, environment, args, None)
                 };
                 provider_run::rewind_codex(&executable, workspace, &environment, &launch_args, &session, &cursor)?;
                 return Ok(true);

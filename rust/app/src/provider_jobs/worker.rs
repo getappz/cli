@@ -512,12 +512,12 @@ fn execute(
         inputs?
     };
     let item = &cfg["providerInstances"][instance];
-    let (executable, environment, launch_args) = if provider == Provider::Codex && crate::codex_managed::managed(item) {
+    let (executable, environment, launch_args, _runtime_lease) = if provider == Provider::Codex && crate::codex_managed::managed(item) {
         let launch = codex.managed.prepare(dir, instance, item, environment)?;
-        (launch.executable, launch.environment, launch.launch_args)
+        (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
     } else {
         let args = provider_run::launch_args(provider, &item["config"], &environment, compact || mode != "full-access")?;
-        (executable, environment, args)
+        (executable, environment, args, None)
     };
     let mut turn = Turn {
         provider,

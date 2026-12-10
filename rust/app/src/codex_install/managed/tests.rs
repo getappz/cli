@@ -1,6 +1,60 @@
 use super::*;
 use std::{io::BufRead, net::TcpListener};
 
+#[test]
+fn active_runtime_lease_blocks_pruning_and_removal() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("userdata");
+    let root = root(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for version in ["0.166.0", "0.167.0", "0.168.0"] {
+        fs::create_dir_all(root.join(version)).unwrap();
+    }
+    fs::write(root.join("active.json"), r#"{"version":"0.168.0"}"#).unwrap();
+    let configured = root.join("0.166.0").join("codex");
+    fs::write(
+        dir.join("settings.json"),
+        json!({"providerInstances":{"custom":{"driver":"codex","config":{"binaryPath":configured}}}}).to_string(),
+    ).unwrap();
+    let manager = Manager::default();
+    let runtime = lease(&dir).unwrap();
+    assert_eq!(manager.state(&dir)["canRemove"], true);
+    prune(&dir);
+    assert!(root.join("0.167.0").exists());
+    assert_eq!(manager.remove(&dir, || true), Err(RUNTIME_IN_USE));
+    drop(runtime);
+    prune(&dir);
+    assert!(!root.join("0.167.0").exists());
+    assert!(root.join("0.166.0").exists());
+    assert!(root.join("0.168.0").exists());
+    assert!(manager.remove(&dir, || true).unwrap_err().contains("custom path"));
+    fs::remove_file(dir.join("settings.json")).unwrap();
+    assert!(manager.remove(&dir, || false).is_err());
+    assert!(root.exists());
+    assert_eq!(manager.remove(&dir, || true).unwrap()["canRemove"], false);
+    assert!(!root.exists());
+}
+
+#[test]
+fn pooled_executable_lease_blocks_removal() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("userdata");
+    let root = root(&dir);
+    let executable = root.join("0.168.0").join("codex");
+    fs::create_dir_all(root.join("0.168.0")).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    assert!(executable_lease(&executable).unwrap().is_none());
+    drop(lease(&dir).unwrap());
+    let pooled = executable_lease(&executable).unwrap();
+    assert!(pooled.is_some());
+    assert!(executable_lease(&home.path().join("bin").join("codex")).unwrap().is_none());
+    let manager = Manager::default();
+    assert_eq!(manager.remove(&dir, || true), Err(RUNTIME_IN_USE));
+    drop(pooled);
+    assert_eq!(manager.remove(&dir, || true).unwrap()["canRemove"], false);
+    assert!(!root.exists());
+}
+
 fn http(responses: Vec<(String, Vec<u8>)>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -156,12 +210,17 @@ fn loopback_install_and_update_validate_before_activating() {
     let update = upstream(&release, &format!("{base}/latest"), &base).unwrap();
     let chosen = offer(Some(&previous), Some(&update)).unwrap();
     assert_eq!(chosen.version, next);
+    let session = lease(&dir).unwrap();
     let manager = queued(&dir, &chosen, Some(&previous));
     let state = manager.state(&dir);
     assert_eq!(state["phase"], "succeeded", "{state}");
     assert_eq!(state["installedVersion"], next);
     assert_eq!(saved(&dir).unwrap().version, next);
+    // Like Node, a running session keeps its release until a later prune.
     assert!(previous.path.exists());
+    drop(session);
+    prune(&dir);
+    assert!(!previous.path.exists());
     assert!(offer(saved(&dir).as_ref(), Some(&update)).is_none());
     server.join().unwrap();
 }

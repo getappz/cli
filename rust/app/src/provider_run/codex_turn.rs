@@ -22,6 +22,8 @@ struct Idle {
     session: String,
     unsubscribe: u64,
     since: Instant,
+    // Declared after `server` so the process stops before managed Codex can be pruned.
+    _runtime_lease: Option<std::fs::File>,
 }
 
 impl Idle {
@@ -78,6 +80,9 @@ impl Pool {
     }
 
     fn put(&self, key: Key, mut server: AppServer, session: String) {
+        let Ok(runtime_lease) = crate::codex_install::managed::executable_lease(&key.executable) else {
+            return;
+        };
         let unsubscribe = server.next_id();
         // A cold resume inside the warm process applies the next run's MCP configuration.
         if server.send(json!({"id":unsubscribe,"method":"thread/unsubscribe","params":{"threadId":session}})).is_err() {
@@ -86,7 +91,9 @@ impl Pool {
         let evicted = {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
-            idle.push_back(Idle { key, server, session, unsubscribe, since: Instant::now() });
+            idle.push_back(Idle {
+                key, server, session, unsubscribe, since: Instant::now(), _runtime_lease: runtime_lease,
+            });
             evicted
         };
         drop(evicted);

@@ -61,7 +61,7 @@ pub(super) fn mutate(
     sid: &str,
     request: &RpcId,
     payload: &Value,
-    start: bool,
+    operation: &str,
 ) -> Value {
     let permitted = || authority.has_scope(sid, MANAGE);
     if !permitted() {
@@ -70,8 +70,7 @@ pub(super) fn mutate(
     let Some(instance) = instance_id(&payload["instanceId"]) else {
         return exit(request, None);
     };
-    let operation = if start { "install" } else { "cancel" };
-    if let Err(error) = require(authority, instance, operation, start) {
+    if let Err(error) = require(authority, instance, operation, operation != "cancel") {
         return failure(request, error);
     }
     if !matches!(crate::policy_cli::installed_policy(), Ok(None)) {
@@ -84,21 +83,23 @@ pub(super) fn mutate(
             ),
         );
     }
-    let result = if start {
-        authority
+    let result = match operation {
+        "install" => authority
             .codex_install
-            .start(authority.dir().to_owned(), permitted)
-    } else {
-        let Some(id) = payload["operationId"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 128 && id.trim() == *id)
-        else {
-            return exit(request, None);
-        };
-        if !permitted() {
-            return scope_denied(request, MANAGE);
+            .start(authority.dir().to_owned(), permitted),
+        "remove-install" => authority.codex_install.remove(authority.dir(), permitted),
+        _ => {
+            let Some(id) = payload["operationId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128 && id.trim() == *id)
+            else {
+                return exit(request, None);
+            };
+            if !permitted() {
+                return scope_denied(request, MANAGE);
+            }
+            authority.codex_install.cancel(id)
         }
-        authority.codex_install.cancel(id)
     };
     if !permitted() {
         return scope_denied(request, MANAGE);

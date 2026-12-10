@@ -77,7 +77,7 @@ fn rank(mode: &str) -> Result<usize> {
     .position(|&s| s == mode)
     .ok_or_else(|| "Unsupported runtime mode".into())
 }
-fn settings(dir: &Path) -> Result<Value> {
+pub(crate) fn settings(dir: &Path) -> Result<Value> {
     match fs::read(dir.join("settings.json")) {
         Ok(b) => crate::theme_cli::parse_settings(std::str::from_utf8(&b)?).ok_or_else(|| "Invalid settings file".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),

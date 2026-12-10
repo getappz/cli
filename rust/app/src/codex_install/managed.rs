@@ -26,6 +26,7 @@ const STORAGE: &str =
     "Could not write the managed Codex installation. Check disk space and directory access.";
 const PACKAGE: &str = "The Codex package does not match the expected runtime.";
 const MISSING: &str = "Set up managed Codex before starting a session.";
+const RUNTIME_IN_USE: &str = "Stop Codex sessions and sign-in flows before removing its managed runtime.";
 
 #[derive(Clone)]
 struct Release {
@@ -88,6 +89,108 @@ pub(crate) fn default_binary(instance: &Value) -> bool {
 
 fn root(dir: &Path) -> PathBuf {
     dir.parent().unwrap_or(dir).join("tools/codex")
+}
+
+fn lifecycle_lock(dir: &Path, name: &str) -> Result<File, &'static str> {
+    let tools = dir.parent().unwrap_or(dir).join("tools");
+    fs::create_dir_all(&tools).map_err(|_| STORAGE)?;
+    OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(tools.join(name)).map_err(|_| STORAGE)
+}
+
+pub(crate) fn lease(dir: &Path) -> Result<File, &'static str> {
+    shared_lease(lifecycle_lock(dir, ".codex-runtime.lock")?)
+}
+
+fn shared_lease(lock: File) -> Result<File, &'static str> {
+    lock.try_lock_shared().map_err(|_| "Managed Codex is being cleaned up. Retry the session.")?;
+    Ok(lock)
+}
+
+/// A lease for a process that outlives its turn, such as a pooled app server. `None` means
+/// the executable is not under a managed runtime root.
+pub(crate) fn executable_lease(executable: &Path) -> Result<Option<File>, &'static str> {
+    let Some(tools) = executable.ancestors().find_map(|ancestor| {
+        let tools = ancestor.parent()?;
+        (ancestor.file_name()? == "codex" && tools.file_name()? == "tools").then_some(tools)
+    }) else {
+        return Ok(None);
+    };
+    match OpenOptions::new().read(true).write(true).open(tools.join(".codex-runtime.lock")) {
+        Ok(lock) => shared_lease(lock).map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+fn install_lock(dir: &Path) -> Result<File, &'static str> {
+    let lock = lifecycle_lock(dir, ".codex-install.lock")?;
+    lock.try_lock().map_err(|_| "Another Codex installation is already running.")?;
+    Ok(lock)
+}
+
+fn protected_paths(dir: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let settings = crate::provider_jobs::settings(dir).map_err(|_| STORAGE)?;
+    let mut paths = Vec::new();
+    for (id, instance) in settings["providerInstances"].as_object().into_iter().flatten() {
+        let Some(binary) = instance["config"]["binaryPath"].as_str().map(str::trim).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let path = PathBuf::from(binary);
+        paths.push(std::path::absolute(&path).map_err(|_| STORAGE)?);
+        let env = if path.components().count() == 1 {
+            crate::serve::provider_configuration::path_environment(dir, id, instance)
+                .map_err(|_| "Could not check a provider instance's configured executable path.")?
+        } else {
+            None
+        };
+        let provider = if instance["driver"] == "pi" {
+            provider_run::Provider::Pi
+        } else {
+            provider_run::Provider::Codex
+        };
+        if let Ok(candidate) = provider_run::binary_on_instance_path(
+            provider, path, env.as_slice(),
+        ) && let Ok(resolved) = provider_run::binary(&candidate) {
+            paths.push(resolved);
+        }
+    }
+    Ok(paths)
+}
+
+fn contains_path(directory: &Path, paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| {
+        let candidate = path.ancestors().find_map(|ancestor| {
+            let real = ancestor.canonicalize().ok()?;
+            let relative = path.strip_prefix(ancestor).ok()?;
+            Some(real.join(relative))
+        }).unwrap_or_else(|| path.clone());
+        candidate.starts_with(directory) || (cfg!(windows)
+            && candidate.components().zip(directory.components()).all(|(a, b)| {
+                a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            })
+            && candidate.components().count() >= directory.components().count())
+    })
+}
+
+fn prune(dir: &Path) {
+    let _settings = crate::serve::provider_configuration::lock_settings();
+    let Ok(lock) = lifecycle_lock(dir, ".codex-runtime.lock") else { return };
+    if lock.try_lock().is_err() { return; }
+    let directory = root(dir);
+    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) { return; }
+    let Some(active) = read_record(&directory.join("active.json")) else { return };
+    let Some(version) = active["version"].as_str().filter(|version| valid_version(version)) else { return };
+    let Ok(paths) = protected_paths(dir) else { return };
+    let Ok(entries) = fs::read_dir(&directory) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| valid_version(name)) else { continue };
+        if name == version || !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        let path = entry.path();
+        if path.canonicalize().is_ok_and(|real| !contains_path(&real, &paths)) {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 fn valid_version(version: &str) -> bool {
@@ -410,15 +513,7 @@ fn install(
     }
     let directory = root(dir);
     fs::create_dir_all(&directory).map_err(|_| STORAGE)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(".install.lock"))
-        .map_err(|_| STORAGE)?;
-    lock.try_lock()
-        .map_err(|_| "Another Codex installation is already running.")?;
+    let lock = install_lock(dir)?;
     let version = &release.version;
     if saved(dir).is_some_and(|current| semver(&current.version) > semver(version)) {
         return Err("A newer managed Codex runtime is already active.");
@@ -563,10 +658,12 @@ fn snapshot(installed: Option<&Runtime>, upstream: Option<&Release>) -> Value {
 impl Manager {
     pub(crate) fn state(&self, dir: &Path) -> Value {
         let inner = self.inner.lock().unwrap();
-        inner
+        let mut state = inner
             .state
             .clone()
-            .unwrap_or_else(|| snapshot(saved(dir).as_ref(), inner.upstream.as_ref()))
+            .unwrap_or_else(|| snapshot(saved(dir).as_ref(), inner.upstream.as_ref()));
+        state["canRemove"] = json!(can_remove(dir));
+        state
     }
 
     pub(crate) fn watch(self: &Arc<Self>, dir: PathBuf, check_updates: bool) {
@@ -584,6 +681,9 @@ impl Manager {
         }
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
+            if root(&dir).is_dir() && let Ok(_lock) = install_lock(&dir) {
+                prune(&dir);
+            }
             let local = local(&dir);
             let update = if local.is_none() && check_updates {
                 pinned().and_then(|pin| upstream(&pin, STABLE_METADATA, RELEASES))
@@ -634,7 +734,8 @@ impl Manager {
             return Ok(inner.state.clone().unwrap());
         }
         if let Some(local) = local {
-            let state = snapshot(Some(&local), None);
+            let mut state = snapshot(Some(&local), None);
+            state["canRemove"] = json!(can_remove(&dir));
             inner.state = Some(state.clone());
             return Ok(state);
         }
@@ -644,6 +745,7 @@ impl Manager {
             return Err("OpenAI does not publish a managed Codex runtime for this platform.");
         }
         let mut state = snapshot(previous.as_ref(), inner.upstream.as_ref());
+        state["canRemove"] = json!(can_remove(&dir));
         let id = uuid::Uuid::new_v4().to_string();
         state["operationId"] = json!(id);
         state["phase"] = json!(if release.is_some() {
@@ -712,6 +814,7 @@ impl Manager {
         let result = result.and_then(|(runtime, lock)| {
             if let Some(_lock) = lock {
                 activate(dir, &runtime.version)?;
+                prune(dir);
             }
             Ok(runtime)
         });
@@ -748,6 +851,54 @@ impl Manager {
         }
         Ok(state.clone())
     }
+
+    pub(crate) fn remove(
+        &self,
+        dir: &Path,
+        permitted: impl Fn() -> bool,
+    ) -> Result<Value, &'static str> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.operation_running {
+            return Err(RUNTIME_IN_USE);
+        }
+        let _install = install_lock(dir)?;
+        {
+            let _settings = crate::serve::provider_configuration::lock_settings();
+            let lock = lifecycle_lock(dir, ".codex-runtime.lock")?;
+            lock.try_lock().map_err(|_| RUNTIME_IN_USE)?;
+            let directory = root(dir);
+            if !permitted() {
+                return Err("Provider installation permission was revoked.");
+            }
+            match fs::symlink_metadata(&directory) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(STORAGE),
+                Ok(metadata) => {
+                if !metadata.is_dir() {
+                    return Err(STORAGE);
+                }
+                let real = directory.canonicalize().map_err(|_| STORAGE)?;
+                if contains_path(&real, &protected_paths(dir)?) {
+                    return Err("A provider instance uses a custom path inside managed Codex. Clear that path before removing it.");
+                }
+                fs::remove_dir_all(directory).map_err(|_| {
+                    "Could not remove the managed Codex runtime. Check for open processes and try again."
+                })?;
+                }
+            }
+        }
+        let runtime = local(dir);
+        let state = snapshot(runtime.as_ref(), inner.upstream.as_ref());
+        inner.state = Some(state.clone());
+        crate::provider_status::managed_codex_install_changed(dir);
+        Ok(state)
+    }
+}
+
+// Matches Node: an existing root is removable when it has entries or cannot be read.
+fn can_remove(dir: &Path) -> bool {
+    let directory = root(dir);
+    directory.exists() && fs::read_dir(directory).map_or(true, |mut entries| entries.next().is_some())
 }
 
 fn activate(dir: &Path, version: &str) -> Result<(), &'static str> {

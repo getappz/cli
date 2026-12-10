@@ -32,6 +32,7 @@ pub(crate) struct Launch {
     pub(crate) environment: Vec<(String, String)>,
     pub(crate) launch_args: Vec<String>,
     pub(crate) profile: String,
+    pub(crate) runtime_lease: std::fs::File,
 }
 
 #[derive(Default)]
@@ -181,6 +182,7 @@ impl Broker {
         if !matches!(crate::policy_cli::installed_policy(), Ok(None)) {
             return Err("Managed provider execution is unavailable".into());
         }
+        let runtime_lease = crate::codex_install::managed::lease(dir)?;
         let (executable, _) = installed(dir)?;
         let environment_id =
             crate::environment_id::load(&dir.join("environment-id")).map_err(|_| IPC_ERROR)?;
@@ -238,6 +240,7 @@ impl Broker {
             environment,
             launch_args,
             profile,
+            runtime_lease,
         })
     }
 }

@@ -333,6 +333,7 @@ pub(crate) struct Authority {
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
     pub(super) terminals: super::terminal::Manager,
+    pub(super) mcp_uploads: super::attachments::McpUploads,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
     key: [u8; 32],
@@ -362,6 +363,7 @@ pub(crate) struct McpPrincipal {
     /// When a peer link now ends, for the linking side to record.
     pub link_expires_at: Option<String>,
     pub session_id: String,
+    pub thread_id: Option<String>,
     pub scopes: Vec<String>,
     pub runtime_mode_ceiling: String,
 }
@@ -403,6 +405,7 @@ impl Authority {
             git_refs: Default::default(),
             workspace_heads: Default::default(),
             terminals: super::terminal::Manager::new(dir),
+            mcp_uploads: Default::default(),
         })
     }
     fn sockets(&self) -> MutexGuard<'_, Vec<String>> {
@@ -634,6 +637,7 @@ impl Authority {
             plan_only: false,
             link_expires_at,
             session_id: sid.to_owned(),
+            thread_id: agent.map(|(thread, _, _)| thread),
             scopes,
             runtime_mode_ceiling: ceiling.into(),
         })

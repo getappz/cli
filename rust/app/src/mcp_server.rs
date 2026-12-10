@@ -1,4 +1,7 @@
-use crate::serve::auth::McpPrincipal;
+use crate::serve::{
+    attachments,
+    auth::{Authority, McpPrincipal},
+};
 use axum::{
     Json,
     body::to_bytes,
@@ -22,6 +25,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
+    ("t3_attachment_prepare_upload", "Get a signed URL and POST the exact attachment bytes to it."),
+    ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
     ("t3_workflow", "Read and change durable workflows."),
     ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
@@ -35,6 +40,31 @@ fn tool_schema(name: &str) -> Value {
     let mut props = json!({});
     let mut required = vec![];
     match name {
+        "t3_attachment_prepare_upload" => {
+            let upload = |kind, mime, max| json!({
+                "type":"object",
+                "properties":{
+                    "type":{"const":kind},
+                    "name":{"type":"string","minLength":1,"maxLength":255},
+                    "mimeType":mime,
+                    "sizeBytes":{"type":"integer","minimum":1,"maximum":max}
+                },
+                "required":if kind == "file" {
+                    vec!["type", "name", "mimeType", "sizeBytes"]
+                } else {
+                    vec!["name", "mimeType", "sizeBytes"]
+                }
+            });
+            props["upload"] = json!({"oneOf":[
+                upload("image", json!({"enum":["image/gif","image/jpeg","image/png","image/webp"]}), attachments::MAX_IMAGE_BYTES),
+                upload("file", json!({"type":"string","minLength":1,"maxLength":100}), attachments::MAX_FILE_BYTES)
+            ]});
+            required.push("upload");
+        }
+        "t3_attachment_discard" => {
+            props["attachmentId"] = json!({"type":"string","minLength":1,"maxLength":256});
+            required.push("attachmentId");
+        }
         "t3_workflow" => {
             for k in [
                 "action",
@@ -125,7 +155,10 @@ fn tool_schema(name: &str) -> Value {
     json!({"type":"object","properties":props,"required":required})
 }
 
-pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request) -> Response {
+const READ_ONLY_ATTACHMENT: &str =
+    "This tool changes the environment, and this MCP client was approved for read-only access.";
+
+pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, request: Request) -> Response {
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -139,6 +172,7 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
     if media != Some("application/json") {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
+    let origin = crate::serve::mcp_public_origin(request.headers());
     let Ok(bytes) = to_bytes(request.into_body(), 4 * 1024 * 1024).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -180,7 +214,6 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                 );
             }
             let args = params["arguments"].clone();
-            let dir = dir.to_owned();
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -189,11 +222,20 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                     return Err("Access denied.".into());
                 }
                 if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {
-                    return crate::serve::scheduled_tasks::mcp::route(&dir,&principal,&tool,&args);
+                    return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
                 if args.get("environmentId").is_some_and(|v| !v.is_null()) {
                     return Err("Linked environment routing is unavailable.".into());
                 }
+                if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    return attachments::mcp_call(
+                        &authority, &principal, tool == "t3_attachment_prepare_upload", &args, origin.as_deref(),
+                    );
+                }
+                let dir = authority.dir().to_owned();
                 if tool == "t3_workflow" {
                     return workflow(&dir, &principal, &args);
                 }
@@ -241,7 +283,8 @@ pub(crate) async fn handle(dir: &Path, principal: McpPrincipal, request: Request
                     json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
                 }
                 Ok(Err(e)) => {
-                    json!({"isError":true,"content":[{"type":"text","text":json!({"code":"invalid_request","message":e}).to_string()}]})
+                    let code = if e == READ_ONLY_ATTACHMENT { "capability_denied" } else { "invalid_request" };
+                    json!({"isError":true,"content":[{"type":"text","text":json!({"code":code,"message":e}).to_string()}]})
                 }
                 Err(_) => return rpc_error(id, -32603, "Internal error"),
             }

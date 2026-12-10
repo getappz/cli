@@ -26,7 +26,13 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
     p.scopes.iter().any(|s| s == "orchestration:read")
         && (matches!(
             tool,
-            "t3_project_list" | "t3_thread_list" | "t3_thread_read" | "t3_thread_wait" | "list_scheduled_tasks"
+            "t3_project_list"
+                | "t3_thread_list"
+                | "t3_thread_read"
+                | "t3_thread_wait"
+                | "list_scheduled_tasks"
+                | "t3_attachment_prepare_upload"
+                | "t3_attachment_discard"
         ) || (p.schedule_write
             && matches!(tool, "schedule_task" | "delete_scheduled_task" | "run_scheduled_task_now")))
         && args.get("environmentId").is_none()

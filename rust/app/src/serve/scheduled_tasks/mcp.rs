@@ -357,6 +357,7 @@ mod tests {
             plan_only: false,
             link_expires_at: None,
             session_id: "fixture".into(),
+            thread_id: None,
             scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
             runtime_mode_ceiling: mode.into(),
         }

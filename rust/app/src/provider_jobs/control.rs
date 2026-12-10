@@ -134,10 +134,7 @@ fn dispatch_command(
             if !interruptible {
                 return Err("Run is not interruptible in this thread".into());
             }
-            // Running jobs keep their slot until the worker has reaped the provider process.
-            tx.execute("UPDATE native_provider_jobs SET state='interrupted' WHERE run_id=?1 AND state='queued'", [run_id])?;
-            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
-            projection::status(&tx, run_id, "interrupted", &at)?;
+            interrupt_run(&tx, run_id, &at)?;
             hold_queue.then_some(true)
         }
         Command::Resume { .. } => {
@@ -206,6 +203,13 @@ fn dispatch_command(
         projection::status(&tx, run_id, "preparing", &at)?;
     }
     commit(tx, thread_id, &key, input)
+}
+
+pub(super) fn interrupt_run(tx: &Transaction, run_id: &str, at: &str) -> Result<()> {
+    // Running jobs keep their slot until the worker has reaped the provider process.
+    tx.execute("UPDATE native_provider_jobs SET state='interrupted' WHERE run_id=?1 AND state='queued'", [run_id])?;
+    tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
+    projection::status(tx, run_id, "interrupted", at)
 }
 
 pub(super) fn set_queue_held(tx: &Transaction, thread_id: &str, hold: bool, at: &str) -> Result<()> {

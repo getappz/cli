@@ -17,14 +17,25 @@ import { Workflows } from "../../../../apps/server/src/workflows/Workflows.ts";
 import * as WorkflowStore from "../../../../apps/server/src/workflows/WorkflowStore.ts";
 import { database } from "./sqlite.mjs";
 
-const refuseAgent = () =>
-  Effect.fail(
-    new WorkflowAgentError({
-      reason:
-        "Agent activities require the T3 workflow agent service, which is unavailable in the standalone host.",
-      final: true,
-    }),
-  );
+const hostAgent = globalThis.workflowHostAgent;
+delete globalThis.workflowHostAgent;
+const agent = (action, input) =>
+  Effect.try({
+    try: () => JSON.parse(hostAgent(action, JSON.stringify(input))),
+    catch: (error) => new WorkflowAgentError({ reason: String(error.message ?? error) }),
+  });
+
+const agents = WorkflowAgents.of({
+  start: (input) => agent("start", input),
+  interrupt: (target) => agent("interrupt", target),
+  result: Effect.fnUntraced(function* (turn) {
+    while (true) {
+      const result = yield* agent("result", turn);
+      if (result !== null) return result;
+      yield* Effect.sleep(250);
+    }
+  }),
+});
 
 async function boot(files) {
   const { Effect, Schema, Option, Duration, Schedule, ...t3 } = api;
@@ -72,13 +83,7 @@ async function boot(files) {
       Effect.succeed(DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT),
     ).pipe(
       Layer.provide(MilestoneHub.layer),
-      Layer.provide(
-        Layer.succeed(WorkflowAgents, {
-          start: refuseAgent,
-          interrupt: refuseAgent,
-          result: refuseAgent,
-        }),
-      ),
+      Layer.provide(Layer.succeed(WorkflowAgents, agents)),
       Layer.provide([Digest.layerWebCrypto, SecureRandom.layerWebCrypto]),
       Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
       Layer.provide(database),
@@ -142,13 +147,18 @@ function checkJournal(tags) {
       const [active] = yield* sql`
       SELECT EXISTS(
         SELECT 1 FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id
-        WHERE (s.kind = 'agent' OR s.thread_id IS NOT NULL) AND s.status = 'running'
+        WHERE s.thread_id IS NOT NULL AND s.status = 'running'
           AND (r.ended_at IS NULL OR r.status = 'cancelled')
+          AND (s.environment_id IS NOT NULL OR NOT EXISTS(
+            SELECT 1 FROM native_provider_jobs j JOIN orchestration_v2_projection_runs p
+              USING (thread_id, run_id)
+            WHERE j.thread_id = s.thread_id AND j.run_id = s.turn_id
+          ))
       ) AS present
     `;
       if (active.present)
         throw new Error(
-          "Workflow journal requires an executor that can recover active agent turns",
+          "Workflow journal contains active agent turns outside the native provider queue",
         );
     }).pipe(Effect.provide(database)),
   );

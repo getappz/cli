@@ -68,6 +68,8 @@ export const database = Layer.effect(
     }),
     compiler: Statement.makeCompilerSqlite(),
     driver: "sqlite",
+    // As with the Node writer, reserve the write lock before reading in a transaction.
+    beginTransaction: "BEGIN IMMEDIATE",
     spanAttributes: [["db.system.name", "sqlite"]],
     releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
   }),

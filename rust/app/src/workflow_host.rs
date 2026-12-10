@@ -235,6 +235,19 @@ fn run(
                 "workflowHostInTransaction",
                 Func::from(move || !transaction_db.is_autocommit()),
             )?;
+            let agent_dir = dir.to_owned();
+            globals.set(
+                "workflowHostAgent",
+                Func::from(move |ctx: Ctx<'_>, action: String, input: String| {
+                    let result = (|| {
+                        let input = serde_json::from_str(&input)?;
+                        crate::provider_jobs::workflow::call(&agent_dir, &action, &input)
+                    })();
+                    result
+                        .map(|value| value.to_string())
+                        .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
+                }),
+            )?;
             globals.set(
                 "workflowProbeSha256",
                 Func::from(|data: Vec<u8>| Sha256::digest(data).to_vec()),

@@ -6,6 +6,193 @@ use serde_json::{Value,json};
 use std::{fs,io::Write,net::TcpListener,path::Path,process::{Child,Command,Stdio},thread,time::{Duration,Instant}};
 struct Server(Child);
 impl Drop for Server{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+
+#[test]
+fn workflow_agents_use_native_jobs_across_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({
+            "workflowsEnabled": true,
+            "providerInstances": {"codex": {"config": {"binaryPath": provider}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        definitions.join("agents.ts"),
+        r#"
+export default T3.workflow("agent-restart", {
+  version: 1,
+  payload: Schema.Struct({ project: Schema.String, gate: Schema.Boolean, useDefault: Schema.Boolean }),
+  returns: Schema.String,
+}, Effect.fn(function* ({ project, gate, useDefault }) {
+  const first = yield* T3.agent("launch", {
+    project, brief: "fixture first", runtimeMode: "approval-required",
+    model: useDefault ? undefined : { instanceId: "codex", model: "fixture-model" },
+  });
+  const next = yield* T3.agent.try("continue", {
+    thread: first.thread, brief: gate ? "fixture design gate" : "fixture continuation",
+  });
+  return next.outcome === "done" ? first.value + "/" + next.value : next.reason;
+}));
+"#,
+    )
+    .unwrap();
+    let start = || {
+        server_with_command(home, {
+            let mut host = cli(home, &bin);
+            host.env("T3CODE_WORKFLOWS", &definitions);
+            host
+        })
+    };
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let launch = |key: &str, gate| {
+        let request = json!({"project": project, "gate": gate, "useDefault": key == "missing-model"}).to_string();
+        let out = command(
+            home,
+            &bin,
+            &[
+                "workflow",
+                "start",
+                "agent-restart",
+                "--key",
+                key,
+                "--input",
+                &request,
+                "--json",
+            ],
+        );
+        let out: Value = serde_json::from_str(&out).unwrap();
+        out["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    let until = |check: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !check() {
+            assert!(Instant::now() < end, "workflow agent state did not settle");
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let show = |run: &str| -> Value {
+        serde_json::from_str(&command(home, &bin, &["workflow", "show", run, "--json"])).unwrap()
+    };
+    let status = |run: &str| {
+        db.query_row(
+            "SELECT status FROM workflow_runs WHERE run_id=?1",
+            [run],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let active_turn = |run: &str| {
+        let mut turn = None;
+        until(&mut || {
+            if home.join("design-gate-ready").exists() {
+                turn = db.query_row(
+                    "SELECT s.thread_id, s.turn_id
+                     FROM workflow_steps s JOIN native_provider_jobs j ON j.run_id=s.turn_id
+                     JOIN workflow_waits w ON w.run_id=s.run_id AND w.signalled_at IS NULL
+                     WHERE s.run_id=?1 AND s.name='continue' AND j.state='running' AND w.watch_json IS NOT NULL",
+                    [run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                ).ok();
+            }
+            turn.is_some()
+        });
+        turn.unwrap()
+    };
+    let host = start();
+    let completed = launch("complete", false);
+    until(&mut || {
+        let current = status(&completed);
+        assert_ne!(current, "paused", "{}", show(&completed));
+        current == "completed"
+    });
+    assert_eq!(
+        show(&completed)["run"]["result"],
+        "Codex response/Codex response"
+    );
+
+    let missing_model = launch("missing-model", false);
+    until(&mut || status(&missing_model) == "paused");
+    assert!(show(&missing_model)["run"]["detail"].as_str().unwrap().contains("no default model"));
+
+    let cancelled = launch("cancel", true);
+    let (thread, turn) = active_turn(&cancelled);
+    let sibling: Value = serde_json::from_str(&command(
+        home,
+        &bin,
+        &["thread", "send", &thread, "fixture continuation", "--json"],
+    ))
+    .unwrap();
+    command(
+        home,
+        &bin,
+        &["workflow", "cancel", &cancelled, "--json"],
+    );
+    wait(&db, &turn, "interrupted");
+    wait(&db, sibling["runId"].as_str().unwrap(), "completed");
+    assert_eq!(status(&cancelled), "cancelled");
+
+    fs::remove_file(home.join("design-gate-ready")).unwrap();
+    let recovering = launch("recover", true);
+    let (_, turn) = active_turn(&recovering);
+    drop(host);
+    fs::write(home.join("design-gate-open"), "").unwrap();
+
+    // A turn owned by another executor must still block replay and mutating actions.
+    let update_turn = |turn: &str| {
+        db.execute(
+            "UPDATE workflow_steps SET turn_id=?2 WHERE run_id=?1 AND name='continue'",
+            params![recovering, turn],
+        )
+        .unwrap();
+    };
+    update_turn("foreign-turn");
+    let host = start();
+    let refused = cli(home, &bin)
+        .args(["workflow", "cancel", &recovering, "--json"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("active agent turns outside the native provider queue")
+    );
+    assert_eq!(status(&recovering), "waiting");
+    assert_eq!(show(&recovering)["run"]["status"], "waiting");
+    drop(host);
+    update_turn(&turn);
+
+    let _host = start();
+    until(&mut || status(&recovering) == "completed");
+    assert!(
+        show(&recovering)["run"]["result"]
+            .as_str()
+            .unwrap()
+            .contains("was stopped")
+    );
+    let turns: (i64, i64) = db
+        .query_row(
+            "SELECT count(*), count(DISTINCT thread_id) FROM native_provider_jobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(turns, (7, 3));
+}
+
 #[test]
 fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session() {
     let temp=tempfile::tempdir().unwrap();let home=temp.path().join("home");let bin=temp.path().join("bin");let project=temp.path().join("project");

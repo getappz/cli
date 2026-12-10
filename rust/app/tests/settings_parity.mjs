@@ -196,7 +196,12 @@ try {
     const status = await firstValue("server.getDatabaseStorage");
     NodeAssert.ok(status.databaseBytes > status.reclaimableBytes, JSON.stringify(status));
     NodeAssert.match(status.compactCommand, / doctor "?--base-dir"? /);
-    const { databaseBytes, reclaimableBytes, compactCommand, ...rest } = status;
+    const {
+      databaseBytes: _bytes,
+      reclaimableBytes: _free,
+      compactCommand: _command,
+      ...rest
+    } = status;
     const refused = await rpc("server.reclaimDatabaseSpace", {});
     const { reason, ...error } = refused.cause[0].error;
     NodeAssert.match(reason, /^Stop .+ on this machine, then run: .+ doctor /);

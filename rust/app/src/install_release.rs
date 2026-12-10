@@ -296,14 +296,14 @@ fn check_update_policy(policy: Option<&Value>, channel: &str) -> Result<()> {
     if let Some(doc) = policy {
         let organization = doc["organization"].as_str().unwrap_or("Your organization");
         if doc.pointer("/limits/updates/mode").is_some_and(|mode| mode == "off") {
-            return Err(format!("{organization} manages T3 Code updates.").into());
+            return Err(format!("{organization} manages Appz Studio updates.").into());
         }
         if channel != "stable"
             && doc
                 .pointer("/limits/updates/allowNightly")
                 .is_some_and(|allow| allow == false)
         {
-            return Err(format!("{organization} manages T3 Code updates. Only stable releases can be installed.").into());
+            return Err(format!("{organization} manages Appz Studio updates. Only stable releases can be installed.").into());
         }
     }
     Ok(())

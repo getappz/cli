@@ -69,6 +69,6 @@ async fn desktop_activation_runs_with_no_node_and_validates_the_request_id() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().trim_end(),
-        format!("Opened {} in T3 Code.", workspace.display())
+        format!("Opened {} in Appz Studio.", workspace.display())
     );
 }

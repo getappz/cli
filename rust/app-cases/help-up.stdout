@@ -1,11 +1,11 @@
 DESCRIPTION
-  Set up remote access and the T3 Code background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.
+  Set up remote access and the Appz Studio background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.
 
 USAGE
   t3 up [flags]
 
 FLAGS
-  --base-dir string    Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
+  --base-dir string    Explicit Appz Studio data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
   --connect            Allow access through T3 Connect with your T3 account. Turn off with --no-connect.
   --lan                Allow LAN and tailnet connections. Anyone there can reach the port; a pairing code is the only lock. Turn off with --no-lan.
   --yes                Ask nothing. Keep the access settings; a new machine gets T3 Connect. A restart stops running agent turns.

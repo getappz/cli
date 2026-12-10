@@ -1636,6 +1636,25 @@ async function runHydrationContention() {
         socket.send(JSON.stringify({ _tag: "Interrupt", requestId: "shell" }));
         break;
       }
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "family",
+          tag: "orchestration.getThreadFamily",
+          headers: [],
+          payload: { threadId: thread },
+        }),
+      );
+      for await (const [message] of frames) {
+        const frame = JSON.parse(message.data);
+        if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+        if (frame.requestId !== "family") continue;
+        NodeAssert.equal(frame._tag, "Exit", JSON.stringify(frame).slice(0, 2000));
+        const member = frame.exit.value.threads.find(({ id }) => id === thread);
+        NodeAssert.equal(member?.itemCount, 2);
+        NodeAssert.equal(member?.visibleItemCount, 2);
+        break;
+      }
       interrupted = await waitFor(db, server, (row) => row.error);
       NodeAssert.equal(interrupted.completed, null);
       NodeAssert.equal(interrupted.written, 9_002);

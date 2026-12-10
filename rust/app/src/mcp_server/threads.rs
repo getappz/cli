@@ -2,7 +2,7 @@ use super::*;
 use rusqlite::OptionalExtension;
 use std::sync::LazyLock;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-static WEBHOOK: LazyLock<regex::Regex> = LazyLock::new(|| {
+pub(super) static WEBHOOK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(/(?:v1/hooks/[0-9a-f]{16}|api/hooks)/[^/\s"'\\]+/)[A-Za-z0-9_-]+"#)
         .unwrap()
 });
@@ -649,13 +649,7 @@ fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<
                 > chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
                     .timestamp_millis()
         });
-    const SEGMENT: &percent_encoding::AsciiSet =
-        &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_');
-    let link = format!(
-        "https://app.t3.codes/threads/{}/{}",
-        percent_encoding::utf8_percent_encode(env, SEGMENT),
-        percent_encoding::utf8_percent_encode(id, SEGMENT)
-    );
+    let link = hosted_link(env, id);
     let mut v = json!({"threadId":id,"projectId":t["projectId"],"title":t["title"],"link":link.as_str(),"createdBy":t["createdBy"],"creationSource":t["creationSource"],"status":active.as_ref().or(run.as_ref()).map_or("idle",|r|r.1.as_str()),"latestRunId":run.as_ref().map(|r|&r.0),"providerInstanceId":t["modelSelection"]["instanceId"],"model":t["modelSelection"]["model"],"runtimeMode":t["runtimeMode"],"interactionMode":t["interactionMode"],"linkedPullRequest":t["linkedPullRequest"],"pullRequests":[],"pullRequestCount":0,"openPullRequestCount":0,"settled":settled,"settledAt":if settled{&t["settledAt"]}else{&Value::Null},"snoozed":snoozed,"snoozedUntil":if snoozed{&t["snoozedUntil"]}else{&Value::Null},"pinned":!t["pinnedAt"].is_null(),"blockedOnThreadWait":false,"pendingBackgroundTasks":[],"parentThreadId":t["lineage"]["parentThreadId"],"relationshipToParent":t["lineage"]["relationshipToParent"],"itemCount":count,"createdAt":t["createdAt"],"updatedAt":t["updatedAt"]});
     if !t["delegatedFrom"].is_null() {
         v["delegatedFrom"] = t["delegatedFrom"].clone()
@@ -681,4 +675,14 @@ fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<
         v["pendingRequestCount"]=db.query_row("SELECT count(*) FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?1 AND status='pending'",[id],|r|r.get::<_,i64>(0))?.into();
     }
     Ok(Some(v))
+}
+
+pub(super) fn hosted_link(env: &str, id: &str) -> String {
+    const SEGMENT: &percent_encoding::AsciiSet =
+        &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+    format!(
+        "https://app.t3.codes/threads/{}/{}",
+        percent_encoding::utf8_percent_encode(env, SEGMENT),
+        percent_encoding::utf8_percent_encode(id, SEGMENT)
+    )
 }

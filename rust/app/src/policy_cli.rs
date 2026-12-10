@@ -46,7 +46,7 @@ fn invalid(path: &Path, why: impl std::fmt::Display) -> (u8, String) {
     (
         77,
         format!(
-            "T3 Code cannot use the managed policy at {}: {why}. It will not start until an administrator fixes this.",
+            "Appz Studio cannot use the managed policy at {}: {why}. It will not start until an administrator fixes this.",
             path.display()
         ),
     )
@@ -186,13 +186,13 @@ fn templates(dir: &str, doc: Value) -> Result<()> {
     }
     plist(&doc, 0, &mut vec![])?;
     let id = uuid::Uuid::new_v4().to_string();
-    let mut payload = json!({"PayloadDisplayName":"T3 Code policy","PayloadIdentifier":format!("com.t3tools.t3code.policy.{id}"),"PayloadType":"com.t3tools.t3code","PayloadUUID":id,"PayloadVersion":1});
+    let mut payload = json!({"PayloadDisplayName":"Appz Studio policy","PayloadIdentifier":format!("com.t3tools.t3code.policy.{id}"),"PayloadType":"com.t3tools.t3code","PayloadUUID":id,"PayloadVersion":1});
     payload
         .as_object_mut()
         .unwrap()
         .extend(doc.as_object().unwrap().clone());
     let org = doc["organization"].as_str().unwrap();
-    let profile = json!({"PayloadContent":[payload],"PayloadDescription":"Configures T3 Code for every user on this Mac.","PayloadDisplayName":format!("T3 Code policy for {org}"),"PayloadIdentifier":"com.t3tools.t3code.policy","PayloadOrganization":org,"PayloadScope":"System","PayloadType":"Configuration","PayloadUUID":uuid::Uuid::new_v4().to_string(),"PayloadVersion":1});
+    let profile = json!({"PayloadContent":[payload],"PayloadDescription":"Configures Appz Studio for every user on this Mac.","PayloadDisplayName":format!("Appz Studio policy for {org}"),"PayloadIdentifier":"com.t3tools.t3code.policy","PayloadOrganization":org,"PayloadScope":"System","PayloadType":"Configuration","PayloadUUID":uuid::Uuid::new_v4().to_string(),"PayloadVersion":1});
     let profile = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n{}\n</plist>\n",
         plist(&profile, 0, &mut vec![])?

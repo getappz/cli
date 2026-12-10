@@ -392,7 +392,7 @@ fn a_registered_server_without_its_database_does_not_get_a_new_one() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim_end(),
         format!(
-            "T3 Code's database is not at {}. The server may be restarting.",
+            "Appz Studio's database is not at {}. The server may be restarting.",
             database.display()
         )
     );

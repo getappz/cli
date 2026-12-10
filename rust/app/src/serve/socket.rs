@@ -30,6 +30,7 @@ pub(super) async fn upgrade(
     authority: Arc<auth::Authority>,
     config: Arc<Value>,
     lifecycle: lifecycle::Lifecycle,
+    codex: Arc<crate::provider_run::CodexPool>,
     request: Request,
 ) -> Response {
     let deny = rejection(&request);
@@ -42,9 +43,14 @@ pub(super) async fn upgrade(
     {
         return deny;
     }
-    let http_sources = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-        .find(|(key, _)| key == "clientCapabilities")
-        .is_some_and(|(_, capabilities)| capabilities.split(',').any(|capability| capability == "httpUsageLimitSources"));
+    let http_sources =
+        url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+            .find(|(key, _)| key == "clientCapabilities")
+            .is_some_and(|(_, capabilities)| {
+                capabilities
+                    .split(',')
+                    .any(|capability| capability == "httpUsageLimitSources")
+            });
     let mut values =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .filter(|(k, _)| k == "wsTicket");
@@ -74,7 +80,17 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
             let _open = open;
-            process(authority, config, lifecycle, sid, socket, &span, http_sources).await;
+            process(
+                authority,
+                config,
+                lifecycle,
+                sid,
+                socket,
+                &span,
+                http_sources,
+                codex,
+            )
+            .await;
             span.set_attribute("http.response.status_code", 101);
             span.finish(Exit::Success);
         })
@@ -105,20 +121,28 @@ fn scope_denied(id: &RpcId, scope: &str) -> Value {
         "terminal:read" => "terminal:operate",
         _ => scope,
     };
-    failure(id, json!({
-        "_tag":"EnvironmentAuthorizationError",
-        "message":format!("The authenticated token is missing required scope: {scope}."),
-        "requiredScope":legacy_scope, "requiredPermission":scope
-    }))
+    failure(
+        id,
+        json!({
+            "_tag":"EnvironmentAuthorizationError",
+            "message":format!("The authenticated token is missing required scope: {scope}."),
+            "requiredScope":legacy_scope, "requiredPermission":scope
+        }),
+    )
 }
 
 fn missing_thread(id: &RpcId, thread_id: &str) -> Value {
-    failure(id, json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread_id,
-        "message":format!("Failed to load orchestration V2 thread {thread_id}")}))
+    failure(
+        id,
+        json!({"_tag":"OrchestrationV2GetThreadProjectionError","threadId":thread_id,
+        "message":format!("Failed to load orchestration V2 thread {thread_id}")}),
+    )
 }
 
 fn thread_id(input: &Value) -> Option<&str> {
-    input["payload"]["threadId"].as_str().filter(|id| !id.is_empty() && *id == id.trim())
+    input["payload"]["threadId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id == id.trim())
 }
 
 fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
@@ -136,11 +160,15 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
         authority.has_scope(session, OPERATE_SCOPE) && authority.has_scope(session, READ_SCOPE)
     });
     let result = launched.and_then(|launched| {
-        let thread_id = launched["threadId"].as_str().ok_or("Missing launched thread")?;
+        let thread_id = launched["threadId"]
+            .as_str()
+            .ok_or("Missing launched thread")?;
         let mut snapshot = thread_detail::snapshot(authority.dir(), thread_id, false)?
             .ok_or("Missing launched thread projection")?;
-        Ok(json!({"threadId":thread_id,"projection":snapshot["projection"].take(),
-            "resumed":false,"sequence":launched["sequence"]}))
+        Ok(
+            json!({"threadId":thread_id,"projection":snapshot["projection"].take(),
+            "resumed":false,"sequence":launched["sequence"]}),
+        )
     });
     if !authority.has_scope(session, READ_SCOPE) {
         return read_denied(id);
@@ -162,7 +190,13 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
 
 /// `scheduledTasks.upsert`, `setEnabled`, `delete`, `runNow`, `rotateWebhookToken`,
 /// `listWebhookDeliveries` and `getWebhookDelivery`: all need the operate scope.
-fn edit_automation(authority: &auth::Authority, session: &str, id: &RpcId, tag: &str, payload: &Value) -> Value {
+fn edit_automation(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    tag: &str,
+    payload: &Value,
+) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
@@ -173,7 +207,12 @@ fn edit_automation(authority: &auth::Authority, session: &str, id: &RpcId, tag: 
     }
 }
 
-fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
+fn dispatch_command(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    payload: &Value,
+) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
@@ -182,16 +221,52 @@ fn dispatch_command(authority: &auth::Authority, session: &str, id: &RpcId, payl
     else {
         return exit(id, None);
     };
-    let dispatched = crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, || {
-        authority.has_scope(session, OPERATE_SCOPE)
-    });
+    let dispatched =
+        crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, || {
+            authority.has_scope(session, OPERATE_SCOPE)
+        });
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
     match dispatched {
         Ok(value) => exit(id, Some(json!({"sequence":value["sequence"]}))),
-        Err(error) => failure(id, json!({"_tag":"OrchestrationV2DispatchCommandError",
-            "commandId":command_id,"commandType":command_type,"message":error.to_string()})),
+        Err(error) => failure(
+            id,
+            json!({"_tag":"OrchestrationV2DispatchCommandError",
+            "commandId":command_id,"commandType":command_type,"message":error.to_string()}),
+        ),
+    }
+}
+
+fn force_stop_thread(
+    authority: &auth::Authority,
+    session: &str,
+    id: &RpcId,
+    payload: &Value,
+    codex: &crate::provider_run::CodexPool,
+) -> Value {
+    let authorized = || authority.has_scope(session, OPERATE_SCOPE);
+    if !authorized() {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let result = crate::provider_jobs::force_stop(authority.dir(), payload, codex, authorized);
+    if !authorized() {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    match result {
+        Ok(Some(value)) => exit(id, Some(value)),
+        result => {
+            let mut error = json!({
+                "_tag": "OrchestrationV2ForceStopThreadError",
+                "threadId": payload["threadId"]
+            });
+            match result {
+                Ok(None) => error["reason"] = "superseded".into(),
+                Err(cause) => error["cause"] = cause.to_string().into(),
+                Ok(Some(_)) => unreachable!(),
+            }
+            failure(id, error)
+        }
     }
 }
 
@@ -214,7 +289,8 @@ fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Val
     match result {
         Ok(value) => exit(id, Some(value)),
         Err(message) => {
-            let message = if run.is_some_and(|run| message == format!("Workflow run {run} was not found."))
+            let message = if run
+                .is_some_and(|run| message == format!("Workflow run {run} was not found."))
                 || message == crate::mcp_server::WORKFLOWS_OFF
                 || message == crate::mcp_server::INVALID_WORKFLOW_SUBJECT
             {
@@ -254,6 +330,7 @@ async fn process(
     mut socket: WebSocket,
     connection: &Span,
     http_sources: bool,
+    codex: Arc<crate::provider_run::CodexPool>,
 ) {
     let activity = authority.activity.connect();
     let mut pending: Option<Pending> = None;
@@ -264,7 +341,10 @@ async fn process(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if streams.needs_refresh() {
-            if !streams.update(&authority, &config, &sid, &mut socket, true).await {
+            if !streams
+                .update(&authority, &config, &sid, &mut socket, true)
+                .await
+            {
                 break;
             }
         }
@@ -326,7 +406,13 @@ async fn process(
                     continue;
                 };
                 if let Some(reply) = streams.interrupt(&id) {
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                    if socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 if let Some(p) = &pending
                     && p.id == id
@@ -337,7 +423,9 @@ async fn process(
                     // Dropping the subscription leaves the accepted update running.
                     let update = updating.take().unwrap();
                     let reply = json!({"_tag":"Exit","requestId":update.id,"exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":null}]}});
-                    if socket.send(reply_frame(reply)).await.is_err() {break}
+                    if socket.send(reply_frame(reply)).await.is_err() {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -345,11 +433,18 @@ async fn process(
                 if let Some(id) = RpcId::parse(&input["requestId"]) {
                     streams.ack(&id);
                     if let Some(update) = &mut updating
-                        && update.id == id && update.acknowledge()
+                        && update.id == id
+                        && update.acknowledge()
                     {
                         updating = None;
                         let reply = exit(&id, Some(Value::Null));
-                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {break}
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 continue;
@@ -359,7 +454,8 @@ async fn process(
                     break;
                 };
                 let id = &id;
-                if streams.contains(id) || pending.as_ref().is_some_and(|p| &p.id == id)
+                if streams.contains(id)
+                    || pending.as_ref().is_some_and(|p| &p.id == id)
                     || updating.as_ref().is_some_and(|update| &update.id == id)
                 {
                     break;
@@ -403,9 +499,19 @@ async fn process(
                     let payload = input["payload"].clone();
                     let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let task = tokio::task::spawn_blocking(move || {
-                        let reply = edit_automation(&a, &session, &request_id, "scheduledTasks.runNow", &payload);
+                        let reply = edit_automation(
+                            &a,
+                            &session,
+                            &request_id,
+                            "scheduledTasks.runNow",
+                            &payload,
+                        );
                         // The run is already out; an answer is still only for a session that may operate.
-                        Some(if a.has_scope(&session, OPERATE_SCOPE) { reply } else { scope_denied(&request_id, OPERATE_SCOPE) })
+                        Some(if a.has_scope(&session, OPERATE_SCOPE) {
+                            reply
+                        } else {
+                            scope_denied(&request_id, OPERATE_SCOPE)
+                        })
                     });
                     pending = Some(Pending {
                         id: id.clone(),
@@ -425,8 +531,22 @@ async fn process(
                             None => exit(id, None),
                         }
                     }
-                } else if let Some(method @ ("filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders" | "server.getProviderRuntimeModeLimits" | "server.discoverSourceControl")) = input["tag"].as_str() {
-                    let scope = if matches!(method, "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders") { "filesystem:read" } else { READ_SCOPE };
+                } else if let Some(
+                    method @ ("filesystem.getMetadata"
+                    | "projects.readFile"
+                    | "workspace.listFolders"
+                    | "server.getProviderRuntimeModeLimits"
+                    | "server.discoverSourceControl"),
+                ) = input["tag"].as_str()
+                {
+                    let scope = if matches!(
+                        method,
+                        "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders"
+                    ) {
+                        "filesystem:read"
+                    } else {
+                        READ_SCOPE
+                    };
                     let a = authority.clone();
                     let session = sid.clone();
                     let payload = input["payload"].clone();
@@ -455,8 +575,13 @@ async fn process(
                             Err(error) => failure(&request_id, error),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
-                } else if matches!(input["tag"].as_str(), Some("server.updateServer" | "server.updateServerWithProgress")) {
-                    match update::Update::start(&authority, &sid, id, &input, updating.is_some()).await {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("server.updateServer" | "server.updateServerWithProgress")
+                ) {
+                    match update::Update::start(&authority, &sid, id, &input, updating.is_some())
+                        .await
+                    {
                         Ok((operation, initial)) => {
                             updating = Some(operation);
                             if let Some(frame) = initial {
@@ -468,22 +593,55 @@ async fn process(
                         }
                         Err(reply) => reply,
                     }
-                } else if matches!(input["tag"].as_str(), Some("workflows.subscribe" | "workflows.counts" | "subscribeServerConfig" | "subscribeServerLifecycle" | "subscribeResourceTelemetry" | "orchestration.subscribeShell" | "orchestration.subscribeThread" | "scheduledTasks.subscribe" | "pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeVcsStatus" | "subscribeWorktreeSetup")) {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "workflows.subscribe"
+                            | "workflows.counts"
+                            | "subscribeServerConfig"
+                            | "subscribeServerLifecycle"
+                            | "subscribeResourceTelemetry"
+                            | "orchestration.subscribeShell"
+                            | "orchestration.subscribeThread"
+                            | "scheduledTasks.subscribe"
+                            | "pullRequests.subscribeRefreshes"
+                            | "pullRequests.subscribeLinkedThreadRefreshes"
+                            | "subscribeVcsStatus"
+                            | "subscribeWorktreeSetup"
+                    )
+                ) {
                     if streams.start(id, &input) {
                         // A subscription runs on after this; its span records the request.
                         rpc.finish(Exit::Success);
                         continue;
                     }
                     exit(id, None)
-                } else if matches!(input["tag"].as_str(), Some("scheduledTasks.upsert" | "scheduledTasks.setEnabled" | "scheduledTasks.delete" | "scheduledTasks.runNow" | "scheduledTasks.rotateWebhookToken" | "scheduledTasks.listWebhookDeliveries" | "scheduledTasks.getWebhookDelivery")) {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "scheduledTasks.upsert"
+                            | "scheduledTasks.setEnabled"
+                            | "scheduledTasks.delete"
+                            | "scheduledTasks.runNow"
+                            | "scheduledTasks.rotateWebhookToken"
+                            | "scheduledTasks.listWebhookDeliveries"
+                            | "scheduledTasks.getWebhookDelivery"
+                    )
+                ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let tag = input["tag"].as_str().unwrap().to_owned();
                     let payload = input["payload"].clone();
-                    tokio::task::spawn_blocking(move || edit_automation(&a, &session, &request_id, &tag, &payload))
-                        .await.unwrap_or_else(|_| exit(id, None))
-                } else if matches!(input["tag"].as_str(), Some("orchestration.launchThread" | "orchestration.dispatchCommand")) {
+                    tokio::task::spawn_blocking(move || {
+                        edit_automation(&a, &session, &request_id, &tag, &payload)
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("orchestration.launchThread" | "orchestration.dispatchCommand")
+                ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -496,7 +654,19 @@ async fn process(
                             dispatch_command(&a, &session, &request_id, &payload)
                         }
                     })
-                        .await.unwrap_or_else(|_| exit(id, None))
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.forceStopThread" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    let codex = codex.clone();
+                    tokio::task::spawn_blocking(move || {
+                        force_stop_thread(&a, &session, &request_id, &payload, &codex)
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "assets.persistChatAttachments" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -508,10 +678,18 @@ async fn process(
                         }
                         match attachments::inline::persist(a.dir(), &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
-                            Err(message) => failure(&request_id, json!({"_tag":"PersistChatAttachmentsError","message":message})),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"PersistChatAttachmentsError","message":message}),
+                            ),
                         }
-                    }).await.unwrap_or_else(|_| exit(id, None))
-                } else if matches!(input["tag"].as_str(), Some("attachments.createUploadUrl" | "attachments.delete")) {
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("attachments.createUploadUrl" | "attachments.delete")
+                ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -528,7 +706,9 @@ async fn process(
                             Some(Value::Null)
                         };
                         exit(&request_id, value)
-                    }).await.unwrap_or_else(|_| exit(id, None))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "assets.createUrl" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -536,28 +716,37 @@ async fn process(
                     let resource = input["payload"]["resource"].clone();
                     tokio::task::spawn_blocking(move || {
                         let scope = attachments::asset_scope(&resource);
-                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
                         match attachments::create_url(&a, &session, &resource) {
                             Ok(asset) => exit(&request_id, Some(asset)),
                             Err(error) => failure(&request_id, error),
                         }
-                    }).await.unwrap_or_else(|_| exit(id, None))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getTurnItem" {
                     match (thread_id(&input), input["payload"]["itemId"].as_str()) {
                         (Some(thread_id), Some(item_id)) => {
                             let a = authority.clone();
                             let session = sid.clone();
-                            let (request_id, thread_id, item_id) = (id.to_owned(), thread_id.to_owned(), item_id.to_owned());
+                            let (request_id, thread_id, item_id) =
+                                (id.to_owned(), thread_id.to_owned(), item_id.to_owned());
                             tokio::task::spawn_blocking(move || {
                                 if !a.has_scope(&session, READ_SCOPE) {
                                     return read_denied(&request_id);
                                 }
                                 match thread_detail::turn_item(a.dir(), &thread_id, &item_id) {
-                                    Ok(item) if a.has_scope(&session, READ_SCOPE) => exit(&request_id, Some(item)),
+                                    Ok(item) if a.has_scope(&session, READ_SCOPE) => {
+                                        exit(&request_id, Some(item))
+                                    }
                                     Ok(_) => read_denied(&request_id),
                                     Err(_) => missing_thread(&request_id, &thread_id),
                                 }
-                            }).await.unwrap_or_else(|_| exit(id, None))
+                            })
+                            .await
+                            .unwrap_or_else(|_| exit(id, None))
                         }
                         _ => exit(id, None),
                     }
@@ -575,31 +764,51 @@ async fn process(
                                 return read_denied(&request_id);
                             }
                             match snapshot {
-                                Ok(Some(mut snapshot)) => exit(&request_id, Some(snapshot["projection"].take())),
+                                Ok(Some(mut snapshot)) => {
+                                    exit(&request_id, Some(snapshot["projection"].take()))
+                                }
                                 _ => missing_thread(&request_id, &thread_id),
                             }
-                        }).await.unwrap_or_else(|_| exit(id, None))
+                        })
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
                     } else {
                         exit(id, None)
                     }
-                } else if input["tag"] == "server.refreshProviders" && input["payload"]["limitsOnly"] == true {
+                } else if input["tag"] == "server.refreshProviders"
+                    && input["payload"]["limitsOnly"] == true
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
                     tokio::task::spawn_blocking(move || {
                         let permitted = || a.has_scope(&session, READ_SCOPE);
-                        if !permitted() { return read_denied(&request_id); }
+                        if !permitted() {
+                            return read_denied(&request_id);
+                        }
                         std::thread::scope(|scope| {
                             if instance.is_none() {
                                 scope.spawn(|| limit_sources::refresh(a.dir(), true, permitted));
                             }
-                            scope.spawn(|| super::usage::refresh_limits(a.dir(), instance.as_deref(), permitted));
+                            scope.spawn(|| {
+                                super::usage::refresh_limits(
+                                    a.dir(),
+                                    instance.as_deref(),
+                                    permitted,
+                                )
+                            });
                         });
-                        if !permitted() { return read_denied(&request_id); }
+                        if !permitted() {
+                            return read_denied(&request_id);
+                        }
                         exit(&request_id, Some(json!({"providers":[]})))
-                    }).await.unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "server.refreshProviders" && input["payload"]["modelCatalogOnly"] != true {
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.refreshProviders"
+                    && input["payload"]["modelCatalogOnly"] != true
+                {
                     // Only the status probe is refreshed: cwd, refreshModels and reloadSecrets
                     // concern workspace snapshots and model catalogs Rust does not probe.
                     let a = authority.clone();
@@ -609,23 +818,45 @@ async fn process(
                     let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
                     let usage_commands = input["payload"]["usageLimitsCommand"] == true;
                     tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
                         std::thread::scope(|scope| {
                             if instance.is_none() {
-                                scope.spawn(|| limit_sources::refresh(a.dir(), true, || a.has_scope(&session, READ_SCOPE)));
+                                scope.spawn(|| {
+                                    limit_sources::refresh(a.dir(), true, || {
+                                        a.has_scope(&session, READ_SCOPE)
+                                    })
+                                });
                             }
-                            scope.spawn(|| crate::provider_status::refresh(a.dir(), instance.as_deref()));
+                            scope.spawn(|| {
+                                crate::provider_status::refresh(a.dir(), instance.as_deref())
+                            });
                         });
                         let diagnostics = a.has_scope(&session, "diagnostics:read");
-                        let mut snapshot = rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), diagnostics));
+                        let mut snapshot = rpc_config::snapshot(
+                            a.dir(),
+                            &base,
+                            rpc_config::state(a.dir(), diagnostics),
+                        );
                         if usage_commands {
-                            let coverage = limit_sources::command_coverage(&limit_sources::current(a.dir()));
+                            let coverage =
+                                limit_sources::command_coverage(&limit_sources::current(a.dir()));
                             limit_sources::with_commands(&mut snapshot["providers"], coverage);
                         }
-                        if !a.has_scope(&session, READ_SCOPE) { return read_denied(&request_id); }
-                        exit(&request_id, Some(json!({"providers":snapshot["providers"].take()})))
-                    }).await.unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "provider.consumeResetCredit" && input["payload"].get("sourceId").is_some() {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        exit(
+                            &request_id,
+                            Some(json!({"providers":snapshot["providers"].take()})),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "provider.consumeResetCredit"
+                    && input["payload"].get("sourceId").is_some()
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -633,12 +864,16 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         const SCOPE: &str = "providers:manage";
                         let permitted = || a.has_scope(&session, SCOPE);
-                        if !permitted() { return scope_denied(&request_id, SCOPE); }
+                        if !permitted() {
+                            return scope_denied(&request_id, SCOPE);
+                        }
                         match limit_sources::consume(a.dir(), &payload, permitted) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(error) => failure(&request_id, error),
                         }
-                    }).await.unwrap_or_else(|_| exit(id, None))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "provider.consumeResetCredit" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -647,12 +882,16 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         const SCOPE: &str = "providers:manage";
                         let permitted = || a.has_scope(&session, SCOPE);
-                        if !permitted() { return scope_denied(&request_id, SCOPE); }
+                        if !permitted() {
+                            return scope_denied(&request_id, SCOPE);
+                        }
                         match super::usage::consume_reset_credit(a.dir(), &payload, &permitted) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(error) => failure(&request_id, error),
                         }
-                    }).await.unwrap_or_else(|_| exit(id, None))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "server.updateSettings" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -681,7 +920,11 @@ async fn process(
                             Err(cause) => failure(&request_id, cause),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
-                } else if matches!(input["tag"].as_str(), Some("server.getUsageSummary" | "server.refreshUsageRates")) && input["payload"].is_object() {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("server.getUsageSummary" | "server.refreshUsageRates")
+                ) && input["payload"].is_object()
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -704,41 +947,107 @@ async fn process(
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(cause) => failure(&request_id, cause),
                         }
-                    }).await.unwrap_or_else(|_| exit(id, None))
-                } else if matches!(input["tag"].as_str(), Some("server.getConfig" | "server.getSettings" | "server.probe" | "orchestration.getArchivedShellSnapshot")) && input["payload"].is_object() {
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getThreadFamily" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let thread_id = input["payload"]["threadId"].as_str().map(str::to_owned);
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        let Some(thread_id) = thread_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        else {
+                            return failure(
+                                &request_id,
+                                json!({
+                                    "_tag":"OrchestrationV2GetShellSnapshotError",
+                                    "message":"Invalid thread identifier"
+                                }),
+                            );
+                        };
+                        let result = shell::family(a.dir(), thread_id);
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(_) => failure(
+                                &request_id,
+                                json!({
+                                    "_tag":"OrchestrationV2GetShellSnapshotError",
+                                    "message":"Failed to load the thread family"
+                                }),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "server.getConfig"
+                            | "server.getSettings"
+                            | "server.probe"
+                            | "orchestration.getArchivedShellSnapshot"
+                    )
+                ) && input["payload"].is_object()
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let base = config.clone();
                     let tag = input["tag"].as_str().unwrap().to_owned();
                     let result = tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, READ_SCOPE) { return Ok(None); }
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return Ok(None);
+                        }
                         let value = match tag.as_str() {
                             "server.probe" => json!({"serverTime":rpc_config::server_time()}),
                             "server.getSettings" => rpc_config::get_settings(a.dir()),
-                            "orchestration.getArchivedShellSnapshot" => shell::snapshot(a.dir(), true).map_err(|_| ())?,
+                            "orchestration.getArchivedShellSnapshot" => {
+                                shell::snapshot(a.dir(), true).map_err(|_| ())?
+                            }
                             _ => {
-                                let mut state = rpc_config::state(a.dir(), a.has_scope(&session, "diagnostics:read"));
+                                let mut state = rpc_config::state(
+                                    a.dir(),
+                                    a.has_scope(&session, "diagnostics:read"),
+                                );
                                 limit_sources::shape_settings(&mut state["settings"], http_sources);
                                 rpc_config::snapshot(a.dir(), &base, state)
                             }
                         };
                         Ok(a.has_scope(&session, READ_SCOPE).then_some(value))
-                    }).await;
+                    })
+                    .await;
                     match result {
                         Ok(Ok(Some(value))) => exit(id, Some(value)),
                         Ok(Ok(None)) => read_denied(id),
-                        Ok(Err(())) => failure(id, json!({"_tag":"OrchestrationV2GetShellSnapshotError",
-                            "message":"Failed to load archived thread snapshot"})),
+                        Ok(Err(())) => failure(
+                            id,
+                            json!({"_tag":"OrchestrationV2GetShellSnapshotError",
+                            "message":"Failed to load archived thread snapshot"}),
+                        ),
                         Err(_) => exit(id, None),
                     }
-                } else if matches!(input["tag"].as_str(), Some("workflows.get" | "workflows.about")) {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("workflows.get" | "workflows.about")
+                ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let request = input.clone();
-                    tokio::task::spawn_blocking(move || workflow_read(&a, &session, &request_id, &request))
-                        .await
-                        .unwrap_or_else(|_| exit(id, None))
+                    tokio::task::spawn_blocking(move || {
+                        workflow_read(&a, &session, &request_id, &request)
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some(
@@ -814,7 +1123,10 @@ async fn process(
                         }
                         match crate::project_cli::mutate_request(a.dir(), &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
-                            Err(message) => failure(&request_id, json!({"_tag":"ProjectMutationError","message":message})),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"ProjectMutationError","message":message}),
+                            ),
                         }
                     })
                     .await
@@ -829,10 +1141,21 @@ async fn process(
                     let payload = input["payload"].clone();
                     let needs_operate = matches!(
                         tag.as_str(),
-                        "vcs.init" | "vcs.pull" | "vcs.createWorktree" | "vcs.removeWorktree" | "vcs.createRef" | "vcs.switchRef" | "git.runStackedAction" | "git.preparePullRequestThread"
+                        "vcs.init"
+                            | "vcs.pull"
+                            | "vcs.createWorktree"
+                            | "vcs.removeWorktree"
+                            | "vcs.createRef"
+                            | "vcs.switchRef"
+                            | "git.runStackedAction"
+                            | "git.preparePullRequestThread"
                     );
                     tokio::task::spawn_blocking(move || {
-                        let scope = if needs_operate { OPERATE_SCOPE } else { READ_SCOPE };
+                        let scope = if needs_operate {
+                            OPERATE_SCOPE
+                        } else {
+                            READ_SCOPE
+                        };
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
@@ -847,7 +1170,10 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("pullRequests.")) {
+                } else if let Some(tag) = input["tag"]
+                    .as_str()
+                    .filter(|t| t.starts_with("pullRequests."))
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -855,10 +1181,24 @@ async fn process(
                     let payload = input["payload"].clone();
                     let needs_operate = matches!(
                         tag.as_str(),
-                        "pullRequests.setFilesViewed" | "pullRequests.runAction" | "pullRequests.update" | "pullRequests.comment" | "pullRequests.updateComment" | "pullRequests.submitReview" | "pullRequests.replyToThread" | "pullRequests.setThreadResolution" | "pullRequests.setReaction" | "pullRequests.requestReviewers" | "pullRequests.setLabels"
+                        "pullRequests.setFilesViewed"
+                            | "pullRequests.runAction"
+                            | "pullRequests.update"
+                            | "pullRequests.comment"
+                            | "pullRequests.updateComment"
+                            | "pullRequests.submitReview"
+                            | "pullRequests.replyToThread"
+                            | "pullRequests.setThreadResolution"
+                            | "pullRequests.setReaction"
+                            | "pullRequests.requestReviewers"
+                            | "pullRequests.setLabels"
                     );
                     tokio::task::spawn_blocking(move || {
-                        let scope = if needs_operate { OPERATE_SCOPE } else { READ_SCOPE };
+                        let scope = if needs_operate {
+                            OPERATE_SCOPE
+                        } else {
+                            READ_SCOPE
+                        };
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
@@ -869,7 +1209,10 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("sourceControl.")) {
+                } else if let Some(tag) = input["tag"]
+                    .as_str()
+                    .filter(|t| t.starts_with("sourceControl."))
+                {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -877,10 +1220,16 @@ async fn process(
                     let payload = input["payload"].clone();
                     let needs_operate = matches!(
                         tag.as_str(),
-                        "sourceControl.cloneRepository" | "sourceControl.publishRepository" | "sourceControl.star"
+                        "sourceControl.cloneRepository"
+                            | "sourceControl.publishRepository"
+                            | "sourceControl.star"
                     );
                     tokio::task::spawn_blocking(move || {
-                        let scope = if needs_operate { OPERATE_SCOPE } else { READ_SCOPE };
+                        let scope = if needs_operate {
+                            OPERATE_SCOPE
+                        } else {
+                            READ_SCOPE
+                        };
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }

@@ -215,7 +215,11 @@ async function checkLivePolicyChanges({
       NodeAssert.equal(job.state, "queued");
       await writePolicy(next);
       const denied = await run(id);
-      NodeAssert.equal(denied.task.lastRunStatus, "failed");
+      NodeAssert.equal(
+        denied.task.lastRunStatus,
+        "failed",
+        id + ": " + JSON.stringify(denied.task),
+      );
       NodeAssert.match(denied.task.lastRunError, expected);
 
       // The repeat Run Now owns the schedule's latest status. Inspect the held job separately.

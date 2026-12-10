@@ -155,7 +155,18 @@ impl ExecutionPolicy {
             );
         }
         item.insert("config".into(), Value::Object(config));
-        resolve(&Value::Object(item))
+        let resolved = resolve(&Value::Object(item))?;
+        // Refuse pinned arguments the adapter would reject, before a job is queued.
+        let supervised = self
+            .ceiling()
+            .is_some_and(|ceiling| ceiling != "full-access");
+        if pin.get("launchArgs").is_some()
+            && crate::provider_run::launch_args(resolved.0, &resolved.2["config"], &[], supervised)
+                .is_err()
+        {
+            return Err("Managed provider configuration requires an unsupported option".into());
+        }
+        Ok(resolved)
     }
 }
 
@@ -202,6 +213,24 @@ mod tests {
         let config = &item["config"];
         assert_eq!(executable, Path::new("admin-binary"));
         assert_eq!(config["binaryPath"], "admin-binary");
+    }
+
+    #[test]
+    fn pinned_launch_args_the_adapter_rejects_are_refused() {
+        let mut policy = ExecutionPolicy {
+            document: json!({"limits": {"providers": {"instances": {"codex": {
+                "locked": true, "launchArgs": "--enable fixture"
+            }}}}}),
+            settings: json!({"providerInstances": {"codex": {"driver": "codex", "enabled": true}}}),
+        };
+        let (_, _, item) = policy.driver("codex").unwrap();
+        assert_eq!(item["config"]["launchArgs"], "--enable fixture");
+        policy.document["limits"]["providers"]["instances"]["codex"]["launchArgs"] =
+            json!("--fixture-unsupported");
+        assert_eq!(
+            policy.driver("codex").unwrap_err().to_string(),
+            "Managed provider configuration requires an unsupported option"
+        );
     }
 
     #[test]

@@ -64,3 +64,41 @@ globalThis.workflowProbeTick = () => {
   next.timer.callback(...next.timer.args);
   return 0;
 };
+
+// CommonJS as Node runs it: one module object per resolved file, shared by `require` and by
+// an `import` of the same file, and cached before it runs so a cycle sees partial exports.
+const resolveRequire = globalThis.workflowHostResolve;
+const compileCommonJs = globalThis.workflowHostCompile;
+delete globalThis.workflowHostResolve;
+delete globalThis.workflowHostCompile;
+const commonJsModules = new Map();
+const requireFrom = (from) => {
+  const resolve = (specifier) => resolveRequire(from, String(specifier));
+  const require = (specifier) => loadCommonJs(resolve(specifier)).exports;
+  require.resolve = resolve;
+  return require;
+};
+const loadCommonJs = (file) => {
+  let module = commonJsModules.get(file);
+  if (module !== undefined) return module;
+  const path = file.replace(/[\/][^\/]*$/, "");
+  module = { id: file, filename: file, path, exports: {}, loaded: false };
+  commonJsModules.set(file, module);
+  try {
+    const compiled = compileCommonJs(file);
+    if (typeof compiled === "function") {
+      module.require = requireFrom(file);
+      compiled.call(module.exports, module.exports, module.require, module, file, path);
+    } else {
+      module.exports = compiled;
+    }
+  } catch (error) {
+    commonJsModules.delete(file);
+    throw error;
+  }
+  module.loaded = true;
+  return module;
+};
+Object.defineProperty(globalThis, "workflowHostCommonJs", {
+  value: (file) => loadCommonJs(file).exports,
+});

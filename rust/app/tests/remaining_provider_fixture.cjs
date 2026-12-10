@@ -9,6 +9,77 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const response = (request, result) => send({ jsonrpc: "2.0", id: request.id, result });
 const notify = (method, params) => send({ jsonrpc: "2.0", method, params });
 const sessionFile = path.resolve("fixture-pi.jsonl");
+if (mode === "opencode") {
+  // A T3-started `opencode serve`: OpenCode 1 routes only, so the client falls back to them.
+  assert.equal(args.length, 3);
+  assert.deepEqual(args.slice(0, 2), ["serve", "--hostname=127.0.0.1"]);
+  const port = Number(args[2].replace(/^--port=/, ""));
+  const password = process.env.OPENCODE_SERVER_PASSWORD;
+  assert.ok(password && password.length >= 32, "a generated server password");
+  const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+  assert.deepEqual(config, {});
+  const directory = process.cwd();
+  const streams = new Set();
+  const event = (type, properties) => {
+    for (const stream of streams) stream.write(`data: ${JSON.stringify({ type, properties })}\n\n`);
+  };
+  const sessions = new Map([["fixture-session", { permission: [] }]]);
+  let parentID;
+  const server = require("node:http").createServer((request, reply) => {
+    const expected = "Basic " + Buffer.from(`opencode:${password}`).toString("base64");
+    if (request.headers.authorization !== expected) return reply.writeHead(401).end();
+    const url = new URL(request.url, "http://fixture");
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      const json = (value, status = 200) =>
+        reply.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+      const input = body ? JSON.parse(body) : undefined;
+      const route = `${request.method} ${url.pathname}`;
+      if (route !== "GET /api/event") assert.equal(url.searchParams.get("directory"), directory);
+      const id = url.pathname.split("/")[2];
+      switch (route) {
+        case "GET /api/event":
+          return reply.writeHead(404).end();
+        case "GET /event":
+          reply.writeHead(200, { "content-type": "text/event-stream" });
+          reply.write(": ready\n\n");
+          streams.add(reply);
+          return request.on("close", () => streams.delete(reply));
+        case "POST /session":
+          sessions.set("fixture-session", { permission: input.permission });
+          return json({ id: "fixture-session", directory, permission: input.permission });
+        case "GET /session/status":
+          return json({});
+        case `GET /session/${id}`:
+          assert.ok(sessions.has(id), "known session " + id);
+          return json({ id, directory });
+        case `PATCH /session/${id}`:
+          return json({ permission: input.permission });
+        case `POST /session/${id}/prompt_async`:
+          assert.deepEqual(input.parts, [{ type: "text", text: "question" }]);
+          parentID = input.messageID;
+          reply.writeHead(204).end();
+          event("message.updated", {
+            info: { sessionID: id, role: "assistant", id: "msg_answer", parentID },
+          });
+          return event("session.idle", { sessionID: id });
+        case `GET /session/${id}/message`:
+          return json([
+            {
+              info: { sessionID: id, role: "assistant", parentID, error: null },
+              parts: [{ type: "text", id: "prt_answer", text: "answer" }],
+            },
+          ]);
+      }
+      throw new Error("unexpected fixture request: " + route);
+    });
+  });
+  server.listen(port, "127.0.0.1", () => {
+    console.log(`opencode server listening on http://127.0.0.1:${port}`);
+  });
+  return;
+}
 const modeArgs =
   mode === "pi" ? ["--mode", "rpc"] : mode === "muse" ? ["serve", "--trust-workspace"] : ["acp"];
 assert.deepEqual(args.slice(0, modeArgs.length), modeArgs);

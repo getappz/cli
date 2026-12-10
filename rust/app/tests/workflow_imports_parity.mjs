@@ -33,7 +33,10 @@ try {
   await write("_helper.cjs", 'exports.name = "helper";\nexports.version = 3;\n');
   await write("_data.json", { value: "data" });
   await write("_typed.cts", 'const tag: string = "typed";\nmodule.exports = { tag };\n');
-  await write("_cycle-a.js", 'exports.early = "a";\nconst b = require("./_cycle-b.js");\nexports.seen = b.seen;\n');
+  await write(
+    "_cycle-a.js",
+    'exports.early = "a";\nconst b = require("./_cycle-b.js");\nexports.seen = b.seen;\n',
+  );
   await write("_cycle-b.js", 'exports.seen = require("./_cycle-a.js").early;\n');
   await write("node_modules/esm-pkg/package.json", {
     name: "esm-pkg",
@@ -53,7 +56,10 @@ try {
     "node_modules/cjs-pkg/lib/main.js",
     'exports.kind = "cjs";\nexports.named = "named";\nexports.self = typeof module + ":" + (this === module.exports);\n',
   );
-  await write("node_modules/@scope/pkg/package.json", { name: "@scope/pkg", exports: "./index.mjs" });
+  await write("node_modules/@scope/pkg/package.json", {
+    name: "@scope/pkg",
+    exports: "./index.mjs",
+  });
   await write("node_modules/@scope/pkg/index.mjs", 'export default "scoped";\n');
 
   const files = [

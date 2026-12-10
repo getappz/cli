@@ -9,7 +9,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
-import { checkQueueSteering } from "./queue_steering_cases.mjs";
+import { checkQueuePromotion, checkQueueSteering } from "./queue_steering_cases.mjs";
 
 const queue = process.argv.includes("--queue");
 const forceStop = process.argv.includes("--force-stop");
@@ -82,6 +82,11 @@ NodeFS.writeFileSync(
         return;
     }
     if args.first().map(String::as_str) == Some("exec") {
+        // A one-shot turn, which compaction uses, stays open until the server stops it.
+        if !args.iter().any(|arg| arg == "--output-last-message") {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
         let output = args.iter().position(|arg| arg == "--output-last-message").unwrap();
         assert!(args.iter().any(|arg| arg == "--ephemeral"));
         assert!(args.iter().any(|arg| arg == "read-only"));
@@ -324,7 +329,9 @@ try {
     }
   }
   if (queue) {
-    await checkQueueSteering({ build, cli, cwd, gate, home, status, trace, waitFor });
+    const context = { build, cli, cwd, gate, home, status, trace, waitFor };
+    await checkQueueSteering(context);
+    await checkQueuePromotion({ ...context, origin, rpc: rpcOnce });
     if (build) NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "");
   } else if (forceStop) {
     await checkForceStop(db, status, waitFor);

@@ -432,7 +432,7 @@ impl SignIn {
         client_callback: bool,
         stop_sessions: impl FnOnce() -> Result<(), Failure> + Send + 'static,
     ) -> Result<Value, Failure> {
-        self.begin(dir, instance, owner, method, return_url, client_callback, None, None)
+        self.begin(dir, instance, owner, method, return_url, client_callback, None, None, stop_sessions)
     }
 
     /// Starts a flow; a handoff supplies the destination environment and a saved ID token hint.
@@ -447,6 +447,7 @@ impl SignIn {
         client_callback: bool,
         environment_id: Option<String>,
         id_token_hint: Option<String>,
+        stop_sessions: impl FnOnce() -> Result<(), Failure> + Send + 'static,
     ) -> Result<Value, Failure> {
         let mut slots = self.slots.lock().unwrap();
         let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot::new(dir, instance));

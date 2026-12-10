@@ -26,6 +26,19 @@ fn operation_id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| !id.is_empty() && id.len() <= 128 && id.trim() == *id)
 }
 
+/// Node's `ProviderAuthService.stopSessions`, run before a credential change.
+fn stop_sessions(
+    dir: &std::path::Path,
+    instance: &str,
+    codex: &std::sync::Arc<crate::provider_run::CodexPool>,
+) -> impl FnOnce() -> Result<(), (&'static str, &'static str)> + Send + 'static {
+    let (dir, instance, codex) = (dir.to_owned(), instance.to_owned(), codex.clone());
+    move || {
+        crate::provider_jobs::stop_instance_sessions(&dir, &instance, &codex)
+            .map_err(|_| ("stopSessions", "Could not stop all sessions for this provider. Try again."))
+    }
+}
+
 pub(super) fn mutate(
     authority: &auth::Authority,
     sid: &str,
@@ -45,13 +58,7 @@ pub(super) fn mutate(
         return failure(request, error);
     }
     let (sign_in, dir) = (&authority.codex_signin, authority.dir());
-    let stop_sessions = {
-        let (dir, instance, codex) = (dir.to_owned(), instance.to_owned(), codex.clone());
-        move || {
-            crate::provider_jobs::stop_instance_sessions(&dir, &instance, &codex)
-                .map_err(|_| ("stopSessions", "Could not stop all sessions for this provider. Try again."))
-        }
-    };
+    let stop_sessions = stop_sessions(dir, instance, codex);
     let result = match operation {
         "logout" => sign_in.logout(dir, instance, stop_sessions),
         "removeMethod" => {
@@ -96,7 +103,14 @@ pub(super) fn mutate(
 }
 
 /// `provider.chatgpt.reconnect-profile` and `provider.chatgpt.import-profile`.
-pub(super) fn transfer(authority: &auth::Authority, sid: &str, request: &RpcId, payload: &Value, method: &str) -> Value {
+pub(super) fn transfer(
+    authority: &auth::Authority,
+    sid: &str,
+    request: &RpcId,
+    payload: &Value,
+    method: &str,
+    codex: &std::sync::Arc<crate::provider_run::CodexPool>,
+) -> Value {
     if !authority.has_scope(sid, MANAGE) {
         return scope_denied(request, MANAGE);
     }
@@ -115,7 +129,7 @@ pub(super) fn transfer(authority: &auth::Authority, sid: &str, request: &RpcId, 
         if !crate::codex_managed::signin::valid_transfer(&payload["profile"]) {
             return exit(request, None);
         }
-        authority.codex_signin.import_profile(dir, instance, &payload["profile"], || Ok(()))
+        authority.codex_signin.import_profile(dir, instance, &payload["profile"], stop_sessions(dir, instance, codex))
     };
     match result {
         Ok(value) => exit(request, Some(value)),

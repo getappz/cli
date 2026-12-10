@@ -573,8 +573,9 @@ async fn process(
                     let request_id = id.clone();
                     let payload = input["payload"].clone();
                     let method = method.to_owned();
+                    let codex = codex.clone();
                     tokio::task::spawn_blocking(move || {
-                        provider_auth::transfer(&a, &session, &request_id, &payload, &method)
+                        provider_auth::transfer(&a, &session, &request_id, &payload, &method, &codex)
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "provider.chatgpt.handoff.subscribe" {
                     if !authority.has_scope(&sid, provider_auth::MANAGE) {

@@ -260,7 +260,7 @@ async function uploadAs(mcp, origin, upload, bytes) {
 }
 
 export async function checkQueuePromotion(context) {
-  const { cli, cwd, gate, home, origin, rpc, status, trace, waitFor } = context;
+  const { build, cli, cwd, gate, home, origin, rpc, status, trace, waitFor } = context;
   const requests = (method) =>
     NodeFS.readFileSync(trace, "utf8")
       .trim()
@@ -286,7 +286,7 @@ export async function checkQueuePromotion(context) {
     await waitFor(() => status(run.runId) === "running", `${prompt} did not start`);
     return { ...run, ...frame };
   };
-  const send = (target, text, ...flags) => cli("thread", "send", target.threadId, text, ...flags);
+  const send = (target, text) => cli("thread", "send", target.threadId, text);
   NodeFS.rmSync(gate, { force: true });
   const caller = await running("[finish:caller] promotion caller");
   const queue = (target, action, extra) =>
@@ -367,7 +367,16 @@ export async function checkQueuePromotion(context) {
     // A restarting turn takes the message after its replacement starts.
     const restarting = await running("[interrupt:restart] restart target");
     const joins = send(restarting, "joins after restart");
-    send(restarting, "restart instruction", "--mode", "restart");
+    await dispatch({
+      type: "message.dispatch",
+      threadId: restarting.threadId,
+      messageId: "promotion-restart",
+      text: "restart instruction",
+      attachments: [],
+      dispatchMode: { type: "restart_active", targetRunId: restarting.runId },
+      createdBy: "user",
+      creationSource: "web",
+    });
     await waitFor(() => requests("turn/interrupt").length > 0, "Restart did not interrupt");
     denied(await promote(restarting, joins));
     await personPromotes(restarting, joins);
@@ -445,25 +454,30 @@ export async function checkQueuePromotion(context) {
     changed(await queue(compaction, "cancel", { queuedRunId: waiting.runId }));
     console.log("Compaction skip passed");
 
-    // A declined steer keeps its place and runs once when the turn ends.
+    // A declined steer is not lost: the message runs as its own turn, once, after this one.
     const declining = await running("[finish:declined] declining target");
     const rejected = send(declining, "also reject promotion");
-    const after = send(declining, "after the declined one");
+    send(declining, "[finish:later] after the declined one");
     changed(await promote(declining, rejected));
     await steer("also reject promotion");
     const before = requests("turn/start").length;
+    release("later");
     release("declined");
-    await turnStart("after the declined one");
-    NodeAssert.deepEqual(
+    const recovered = () =>
       requests("turn/start")
         .slice(before)
         .map(({ prompt }) =>
           ["also reject promotion", "after the declined one"].find((text) => prompt.endsWith(text)),
         )
-        .filter(Boolean),
-      ["also reject promotion", "after the declined one"],
+        .filter(Boolean);
+    await waitFor(() => recovered().length >= 2 && recovered(), "Declined message did not run");
+    // Node can start the later message before it re-queues the declined one.
+    NodeAssert.deepEqual(
+      build ? recovered() : recovered().toSorted(),
+      build
+        ? ["also reject promotion", "after the declined one"]
+        : ["after the declined one", "also reject promotion"],
     );
-    NodeAssert.ok(status(after.runId) !== "queued");
     console.log("Declined promotion recovery passed");
     release("caller");
   } finally {

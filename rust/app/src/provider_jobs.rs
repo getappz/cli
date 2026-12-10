@@ -32,6 +32,7 @@ mod managed;
 mod merge_back;
 pub(crate) mod organize;
 mod projection;
+pub(crate) mod pull_request_links;
 mod run_output;
 pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
@@ -402,6 +403,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
+    }
+    if pull_request_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
+        return pull_request_links::dispatch(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);

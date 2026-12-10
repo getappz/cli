@@ -16,6 +16,7 @@ mod doctor_cli;
 mod environment_cli;
 mod codex_managed;
 mod environment_id;
+mod forge_urls;
 mod feedback_cli;
 mod install_cli;
 mod mcp_client;

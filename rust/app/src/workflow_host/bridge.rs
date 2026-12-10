@@ -101,7 +101,7 @@ pub(super) enum Mode {
     Require,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Esm,
     CommonJs,
@@ -552,5 +552,91 @@ pub(super) fn finish(
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, name: &str, text: &str) -> PathBuf {
+        let path = join(root, name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn packages_resolve_through_exports_main_and_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let importer = write(&root, "defs/release.ts", "");
+        write(
+            &root,
+            "node_modules/dual/package.json",
+            r#"{"exports":{".":{"import":"./esm.js","require":"./cjs.js"},"./parts/*":"./lib/*.js","./hidden":null}}"#,
+        );
+        for name in ["esm.js", "cjs.js", "lib/one.js"] {
+            write(&root, &format!("node_modules/dual/{name}"), "");
+        }
+        write(&root, "node_modules/legacy/package.json", r#"{"main":"lib/main"}"#);
+        write(&root, "node_modules/legacy/lib/main.js", "");
+        write(&root, "node_modules/@scope/pkg/index.js", "");
+        let found = |specifier, mode| resolve(&importer, specifier, mode).map(|path| path.strip_prefix(&root).unwrap().to_owned());
+        assert_eq!(found("dual", Mode::Import).unwrap(), join(Path::new(""), "node_modules/dual/esm.js"));
+        assert_eq!(found("dual", Mode::Require).unwrap(), join(Path::new(""), "node_modules/dual/cjs.js"));
+        assert_eq!(found("dual/parts/one", Mode::Import).unwrap(), join(Path::new(""), "node_modules/dual/lib/one.js"));
+        assert!(found("dual/hidden", Mode::Import).unwrap_err().contains("not defined by \"exports\""));
+        assert!(found("dual/esm.js", Mode::Import).is_err());
+        assert_eq!(found("legacy", Mode::Import).unwrap(), join(Path::new(""), "node_modules/legacy/lib/main.js"));
+        assert_eq!(found("@scope/pkg", Mode::Require).unwrap(), join(Path::new(""), "node_modules/@scope/pkg/index.js"));
+        assert!(found("node:fs", Mode::Import).unwrap_err().contains("built-in"));
+        assert!(found("fs/promises", Mode::Require).unwrap_err().contains("built-in"));
+        assert!(found("missing", Mode::Import).unwrap_err().contains("Cannot find module"));
+    }
+
+    #[test]
+    fn relative_requires_probe_extensions_but_imports_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let importer = write(&root, "release.ts", "");
+        write(&root, "helper.js", "");
+        write(&root, "lib/index.json", "{}");
+        assert!(resolve(&importer, "./helper", Mode::Require).is_ok());
+        assert!(resolve(&importer, "./lib", Mode::Require).unwrap().ends_with("index.json"));
+        assert!(resolve(&importer, "./helper", Mode::Import).is_err());
+        assert!(resolve(&importer, "./helper.js", Mode::Import).is_ok());
+    }
+
+    #[test]
+    fn module_kind_follows_extension_package_type_then_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let plain = write(&root, "plain.ts", "");
+        assert!(kind(&plain, "module.exports = 1;").unwrap() == Kind::CommonJs);
+        assert!(kind(&plain, "T3.workflow('x');").unwrap() == Kind::CommonJs);
+        assert!(kind(&plain, "export {};").unwrap() == Kind::Esm);
+        assert!(kind(&plain, "await Promise.resolve();").unwrap() == Kind::Esm);
+        assert!(kind(&plain, "console.log(import.meta.url);").unwrap() == Kind::Esm);
+        assert!(kind(&write(&root, "a.cts", ""), "export {};").unwrap() == Kind::CommonJs);
+        let typed = write(&root, "typed/x.js", "");
+        write(&root, "typed/package.json", r#"{"type":"module"}"#);
+        assert!(kind(&typed, "module.exports = 1;").unwrap() == Kind::Esm);
+        let packaged = write(&root, "node_modules/p/x.ts", "");
+        assert!(kind(&packaged, "").unwrap_err().contains("node_modules"));
+    }
+
+    #[test]
+    fn commonjs_modules_name_the_exports_a_lexer_finds() {
+        let module = commonjs_module(
+            "C:/x.js",
+            "exports.a = 1; module.exports.b = 2; exports['c-d'] = 3; Object.defineProperty(exports, 'e', {}); exports.f === 1; module.exports = { g, h: 1 };",
+            true,
+        );
+        for name in ["\"a\"", "\"b\"", "\"c-d\"", "\"e\"", "\"g\"", "\"h\""] {
+            assert!(module.contains(&format!("as {name}")), "{name} in {module}");
+        }
+        assert!(!module.contains("as \"f\""));
+        assert!(module.contains("Object.keys(exported).length === 0 ? undefined"));
     }
 }

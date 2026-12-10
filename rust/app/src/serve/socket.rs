@@ -566,6 +566,32 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         provider_auth::mutate(&a, &session, &request_id, &payload, &method)
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.chatgpt.reconnect-profile" | "provider.chatgpt.import-profile")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        provider_auth::transfer(&a, &session, &request_id, &payload, &method)
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "provider.chatgpt.handoff.subscribe" {
+                    if !authority.has_scope(&sid, provider_auth::MANAGE) {
+                        scope_denied(id, provider_auth::MANAGE)
+                    } else {
+                        let a = authority.clone();
+                        let session = sid.clone();
+                        let payload = input["payload"].clone();
+                        match tokio::task::spawn_blocking(move || provider_auth::handoff(&a, &session, &payload)).await {
+                            Ok(Ok(handoff)) => {
+                                streams.start_handoff(id, handoff);
+                                rpc.finish(Exit::Success);
+                                continue;
+                            }
+                            Ok(Err(Some(error))) => failure(id, error),
+                            _ => exit(id, None),
+                        }
+                    }
                 } else if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();

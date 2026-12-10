@@ -7,7 +7,7 @@ use std::{collections::VecDeque, sync::Mutex};
 const IDLE_LIMIT: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 struct Key {
     instance: String,
     preview_thread_id: Option<String>,
@@ -15,6 +15,15 @@ struct Key {
     executable: PathBuf,
     environment: Vec<(String, String)>,
     launch_args: Vec<String>,
+}
+
+mod elicitation;
+
+struct PendingRequest {
+    wire_id: Value,
+    kind: &'static str,
+    method: &'static str,
+    params: Value,
 }
 
 struct Idle {
@@ -62,6 +71,7 @@ impl Idle {
 #[derive(Default)]
 pub(crate) struct Pool {
     idle: Mutex<VecDeque<Idle>>,
+    approvals: Mutex<HashMap<(Key, String), (String, std::collections::HashSet<&'static str>)>>,
     pub(crate) managed: crate::codex_managed::Broker,
 }
 
@@ -87,6 +97,10 @@ impl Pool {
             }
             released
         };
+        let mut approvals = self.approvals.lock().unwrap();
+        for entry in &released {
+            approvals.remove(&(entry.key.clone(), entry.session.clone()));
+        }
         drop(released);
     }
 
@@ -124,8 +138,9 @@ pub(super) fn run(
     turn: &Turn,
     mut active: impl FnMut() -> bool,
     force_stopped: impl Fn() -> bool,
+    response: impl FnMut(&str) -> Result<Option<Value>, String>,
+    steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
-    steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -169,9 +184,19 @@ pub(super) fn run(
             (server, session)
         }
     };
-    let result = run_on(&mut server, turn, session, sandbox, startup, active, &force_stopped, emit, steering);
-    if let Ok(completed) = &result && !force_stopped() {
-        pool.put(key, server, completed.session_id.clone(), thread_id, ordinal);
+    let approval_key = (key.clone(), session.clone());
+    let mut approvals = pool.approvals.lock().unwrap().remove(&approval_key)
+        .filter(|(mode, _)| mode == &turn.runtime_mode).map(|(_, kinds)| kinds).unwrap_or_default();
+    let result = run_on(&mut server, turn, &session, sandbox, startup, active, &force_stopped, response, steer, &mut approvals, emit);
+    // A force stop ends the provider session, along with what it was allowed to do.
+    if force_stopped() {
+        return result;
+    }
+    if !approvals.is_empty() {
+        pool.approvals.lock().unwrap().insert(approval_key, (turn.runtime_mode.clone(), approvals));
+    }
+    if result.is_ok() {
+        pool.put(key, server, session, thread_id, ordinal);
     }
     result
 }
@@ -189,7 +214,7 @@ fn open_thread(
     if let Some(preview) = &turn.preview {
         config.insert("mcp_servers.t3-preview".into(), preview.codex_server());
     }
-    let mut params = json!({"cwd":turn.cwd,"approvalPolicy":"never","config":config,"sandbox":match sandbox {
+    let mut params = json!({"cwd":turn.cwd,"approvalPolicy":approval_policy(&turn.runtime_mode),"config":config,"sandbox":match sandbox {
         "workspaceWrite" => "workspace-write",
         "dangerFullAccess" => "danger-full-access",
         _ => "read-only",
@@ -226,13 +251,15 @@ fn open_thread(
 fn run_on(
     server: &mut AppServer,
     turn: &Turn,
-    session: String,
+    session: &str,
     sandbox: &str,
     startup: Instant,
     mut active: impl FnMut() -> bool,
     force_stopped: impl Fn() -> bool,
+    mut response: impl FnMut(&str) -> Result<Option<Value>, String>,
+    mut steer: impl FnMut() -> Result<Option<Steer>, String>,
+    approvals: &mut std::collections::HashSet<&'static str>,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
-    mut steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -245,7 +272,9 @@ fn run_on(
         input.push(json!({"type":"localImage","path":path}));
     }
     let mut params = json!({"threadId":session,"input":input,"cwd":turn.cwd,
-        "approvalPolicy":"never","sandboxPolicy":{"type":sandbox}});
+        "approvalPolicy":approval_policy(&turn.runtime_mode),
+        "approvalsReviewer":if turn.runtime_mode == "auto" { "auto_review" } else { "user" },
+        "sandboxPolicy":{"type":sandbox}});
     if let Some(model) = turn.model.as_deref().filter(|model| *model != "default") {
         params["model"] = json!(model);
         params["collaborationMode"] = json!({
@@ -274,8 +303,9 @@ fn run_on(
     let mut read_id = None;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
-    let mut pending_steer: Option<(u64, String)> = None;
-    let mut next_steer_poll = Instant::now();
+    let mut steering = None::<(u64, String)>;
+    let mut next_steer = Instant::now();
+    let mut requests = HashMap::<String, PendingRequest>::new();
     loop {
         let now = Instant::now();
         if !active() {
@@ -294,25 +324,39 @@ fn run_on(
         } else if now >= end || (turn_id.is_none() && now >= startup) {
             return Err("Provider turn timed out".into());
         }
-        if cancel_deadline.is_none() && pending_steer.is_none() && now >= next_steer_poll
-            && let (Some(native_turn), Some(control)) = (&turn_id, &mut steering)
-        {
-            next_steer_poll = now + Duration::from_millis(200);
-            if let Some((queued_run, text)) = control(super::SteerEvent::Poll)? {
-                let id = server.next_id();
-                server.send(json!({"id":id,"method":"turn/steer","params":{
-                    "threadId":session,"expectedTurnId":native_turn,
-                    "input":[{"type":"text","text":text,"text_elements":[]}]
-                }}))?;
-                pending_steer = Some((id, queued_run));
-            }
-        }
         if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
             let id = server.next_id();
             server.send(json!({"id":id,"method":"thread/read","params":{"threadId":session,"includeTurns":true}}))?;
             read_id = Some(id);
             // Allow a slow history read to finish before retrying a lost request.
             next_read = now + Duration::from_secs(120);
+        }
+        if cancel_deadline.is_none() {
+            if steering.is_none() && now >= next_steer && let Some(turn_id) = &turn_id {
+                next_steer = now + Duration::from_millis(250);
+                if let Some((message, input)) = steer()? {
+                    let id = server.next_id();
+                    server.send(json!({"id":id,"method":"turn/steer","params":{
+                        "threadId":session,"expectedTurnId":turn_id,"input":input
+                    }}))?;
+                    steering = Some((id, message));
+                }
+            }
+            let mut answered = Vec::new();
+            for (id, request) in &requests {
+                if let Some(answer) = response(id)? {
+                    server.send(json!({"id":request.wire_id,"result":request.result(&answer)}))?;
+                    if matches!(request.method, "legacy" | "approval")
+                        && matches!(answer["decision"].as_str(), Some("acceptForSession" | "acceptAlways"))
+                    {
+                        approvals.insert(request.kind);
+                    }
+                    answered.push(id.clone());
+                }
+            }
+            for id in answered {
+                requests.remove(&id);
+            }
         }
         let mut frame = match server.receive() {
             Ok(Some(frame)) => frame,
@@ -321,13 +365,15 @@ fn run_on(
             Err(error) => return Err(error),
         };
         if frame["method"].is_null()
-            && pending_steer.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
-            && let Some((_, queued_run)) = pending_steer.take()
-            && let Some(control) = &mut steering
+            && steering.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
         {
-            let accepted = AppServer::result(frame).ok()
-                .and_then(|result| result["turnId"].as_str().map(str::to_owned)) == turn_id;
-            control(super::SteerEvent::Acknowledged { queued_run: &queued_run, accepted })?;
+            let (_, id) = steering.take().unwrap();
+            let error = match AppServer::result(frame) {
+                Ok(result) if result["turnId"].as_str() == turn_id.as_deref() => None,
+                Ok(_) => Some("Codex acknowledged a different turn".into()),
+                Err(error) => Some(error),
+            };
+            emit(&Event::SteerFinished { id, error })?;
             continue;
         }
         if read_id.is_some() && read_id == frame["id"].as_u64() && frame["method"].is_null() {
@@ -358,17 +404,93 @@ fn run_on(
             } else {
                 turn_id = Some(id.into());
                 if cancel_deadline.is_none() {
-                    emit(&Event::Started(session.clone()))?;
+                    emit(&Event::Started(session.to_owned()))?;
                 }
             }
             continue;
         }
         let method = frame["method"].as_str().unwrap_or("");
+        let params = &frame["params"];
         if !method.is_empty() && !frame["id"].is_null() {
-            server.send(json!({"id":frame["id"],"error":{"code":-32601,"message":"Interactive Codex requests are unsupported"}}))?;
+            let request = match method {
+                "item/commandExecution/requestApproval" => Some(("command", "approval")),
+                "item/fileChange/requestApproval" => Some(("file-change", "approval")),
+                "item/tool/requestUserInput" => Some(("user_input", "input")),
+                "item/permissions/requestApproval" if params["permissions"].is_object() =>
+                    Some((permission_kind(&params["permissions"]), "permissions")),
+                "execCommandApproval" => Some(("command", "legacy")),
+                "applyPatchApproval" => Some(("file-change", "legacy")),
+                "mcpServer/elicitation/request" => Some(("mcp-elicitation", "elicitation")),
+                _ => None,
+            };
+            if requests.values().any(|request| request.wire_id == frame["id"]) {
+                continue;
+            }
+            if let Some((kind, protocol)) = request
+                && turn_id.is_some() && cancel_deadline.is_none()
+                && if protocol == "legacy" {
+                    params["conversationId"] == session
+                } else {
+                    params["threadId"] == session
+                        && ((protocol == "elicitation" && params["turnId"].is_null())
+                            || params["turnId"].as_str() == turn_id.as_deref())
+                }
+            {
+                if matches!(protocol, "legacy" | "approval") && approvals.contains(kind) {
+                    let decision = if protocol == "legacy" { "approved_for_session" } else { "acceptForSession" };
+                    server.send(json!({"id":frame["id"],"result":{"decision":decision}}))?;
+                    continue;
+                }
+                let mut projection = params.clone();
+                if protocol == "elicitation" {
+                    let acceptance = elicitation::result(params, "accept");
+                    // Keep requests under T3's own MCP names interactive without an ownership lookup.
+                    let t3_server = matches!(params["serverName"].as_str(), Some("t3-code" | "t3-code-direct"));
+                    if acceptance["action"] != "accept" || (turn.runtime_mode == "full-access" && !t3_server) {
+                        server.send(json!({"id":frame["id"],"result":acceptance}))?;
+                        continue;
+                    }
+                    elicitation::describe(params, &mut projection);
+                } else if protocol == "legacy" {
+                    projection["itemId"] = params["callId"].clone();
+                    if let Some(command) = params["command"].as_array() {
+                        projection["command"] = command.iter().filter_map(Value::as_str)
+                            .collect::<Vec<_>>().join(" ").into();
+                    }
+                    if kind == "file-change" {
+                        let changes = params["fileChanges"].as_object()
+                            .or_else(|| params["changes"].as_object());
+                        let mut operations: Vec<_> = changes.into_iter().flatten().map(|(path, change)| {
+                            let mut operation = change["type"].as_str()
+                                .map_or_else(|| path.clone(), |kind| format!("{kind} {path}"));
+                            if change["type"] == "update"
+                                && let Some(destination) = change["move_path"].as_str().filter(|path| !path.is_empty())
+                            {
+                                operation.push_str(&format!(" -> {destination}"));
+                            }
+                            operation
+                        }).collect();
+                        if let Some(root) = params["grantRoot"].as_str().map(str::trim).filter(|root| !root.is_empty()) {
+                            operations.push(format!("write {root}"));
+                        }
+                        projection["command"] = operations.join("\n").into();
+                    }
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                emit(&Event::Request { id: id.clone(), kind, params: projection })?;
+                requests.insert(id, PendingRequest {
+                    wire_id: frame["id"].clone(),
+                    kind,
+                    method: protocol,
+                    params: params.clone(),
+                });
+            } else if method == "mcpServer/elicitation/request" {
+                server.send(json!({"id":frame["id"],"result":{"action":"cancel"}}))?;
+            } else {
+                server.send(json!({"id":frame["id"],"error":{"code":-32601,"message":"Request is unsupported or does not belong to the active Codex turn"}}))?;
+            }
             continue;
         }
-        let params = &frame["params"];
         if params["threadId"] != session {
             continue;
         }
@@ -379,7 +501,7 @@ fn run_on(
         {
             turn_id = Some(id.into());
             if cancel_deadline.is_none() {
-                emit(&Event::Started(session.clone()))?;
+                emit(&Event::Started(session.to_owned()))?;
             }
         }
         let Some(id) = turn_id.as_deref() else {
@@ -417,7 +539,7 @@ fn run_on(
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             return Ok(Completed {
                 completed_at,
-                session_id: session,
+                session_id: session.to_owned(),
                 cursor: uuid::Uuid::parse_str(id).is_ok().then(|| id.to_owned()),
                 text: messages
                     .into_iter()
@@ -494,6 +616,67 @@ fn run_on(
             }
             _ => {}
         }
+    }
+}
+
+fn approval_policy(mode: &str) -> Value {
+    match mode {
+        "approval-required" => json!("untrusted"),
+        "auto-accept-edits" | "auto" => json!("on-request"),
+        _ => json!("never"),
+    }
+}
+
+fn permission_kind(permissions: &Value) -> &'static str {
+    let filesystem = &permissions["fileSystem"];
+    let requests = |access: &str| {
+        filesystem[access].as_array().is_some_and(|paths| !paths.is_empty())
+            || filesystem["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| entry["access"] == access)
+            })
+    };
+    match (requests("write"), requests("read")) {
+        (true, _) => "file-change",
+        (_, true) => "file-read",
+        _ => "command",
+    }
+}
+
+impl PendingRequest {
+    fn result(&self, answer: &Value) -> Value {
+        let decision = answer["decision"].as_str();
+        if self.method == "elicitation" {
+            return elicitation::result(&self.params, decision.unwrap_or("cancel"));
+        }
+        if self.method == "legacy" {
+            let decision = match decision {
+                Some("accept") => json!("approved"),
+                Some("acceptForSession" | "acceptAlways") => json!("approved_for_session"),
+                Some("decline") => json!({"denied":{"rejection":"User declined the request."}}),
+                _ => json!("abort"),
+            };
+            return json!({"decision":decision});
+        }
+        if self.method == "permissions" {
+            let permissions = &self.params["permissions"];
+            return match decision {
+                Some("accept") => json!({"permissions":permissions,"scope":"turn"}),
+                Some("acceptForSession") => json!({"permissions":permissions,"scope":"session"}),
+                _ => json!({"permissions":{},"scope":"turn"}),
+            };
+        }
+        if self.kind == "user_input" {
+            let answers: Map<_, _> = answer["answers"].as_object().into_iter().flatten()
+                .map(|(id, value)| (id.clone(), json!({"answers":value})))
+                .collect();
+            return json!({"answers":answers});
+        }
+        let decision = match decision {
+            Some("acceptAlways") => "acceptForSession",
+            Some(decision) => decision,
+            None => "cancel",
+        };
+        json!({"decision":decision})
     }
 }
 

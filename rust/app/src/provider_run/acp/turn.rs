@@ -281,6 +281,7 @@ mod tests {
         let mut events = Vec::new();
         let mut emit = |event: &Event| {
             events.push(match event {
+                Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                 Event::Started(_) => json!("started"),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),
                 Event::Item(item) => item.clone(),

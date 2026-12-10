@@ -1,5 +1,6 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
@@ -8,9 +9,10 @@ import {
   ProviderTurnId,
   RunAttemptId,
   ThreadId,
+  TurnItemId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -483,21 +485,85 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
-              Effect.catchTags({
-                ProviderAdapterSteerDeclinedError: (cause) =>
-                  Effect.fail(
-                    new ProviderTurnControlError({
+              Effect.catch((cause) =>
+                Effect.gen(function* () {
+                  // Codex projects a steer before its RPC replies. A failed reply after Stop
+                  // confirms only that delivery was unconfirmed, and must never trigger a replay.
+                  if (
+                    loaded.providerThread.driver === "codex" &&
+                    message.delegatedCompletion === undefined &&
+                    message.notification === undefined &&
+                    (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
+                  ) {
+                    const { turnItems } = yield* projections.getThreadRecords(
+                      input.threadId,
+                      ["turnItems"],
+                      { turnItemRunIds: [run.id], turnItemTypes: ["user_message"] },
+                    );
+                    const item = turnItems.find(
+                      (candidate) =>
+                        candidate.type === "user_message" &&
+                        candidate.messageId === message.id &&
+                        candidate.providerTurnId === input.providerTurnId,
+                    );
+                    if (item === undefined || item.status === "cancelled") return;
+                    const now = yield* DateTime.now;
+                    const noticeId = `steer-stop:${item.id}`;
+                    const event = {
+                      type: "turn-item.updated" as const,
+                      threadId: input.threadId,
+                      runId: run.id,
+                      ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: now,
+                    };
+                    yield* eventSink.write({
+                      events: [
+                        {
+                          ...event,
+                          id: EventId.make(`${noticeId}:cancelled`),
+                          payload: {
+                            ...item,
+                            status: "cancelled",
+                            completedAt: now,
+                            updatedAt: now,
+                          },
+                        },
+                        {
+                          ...event,
+                          id: EventId.make(noticeId),
+                          payload: {
+                            id: TurnItemId.make(noticeId),
+                            threadId: item.threadId,
+                            runId: run.id,
+                            nodeId: item.nodeId,
+                            providerThreadId: item.providerThreadId ?? null,
+                            providerTurnId: input.providerTurnId,
+                            nativeItemRef: null,
+                            parentItemId: null,
+                            ordinal: item.ordinal,
+                            type: "system_notice",
+                            status: "completed",
+                            title: "Steer delivery not confirmed",
+                            message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
+                            startedAt: now,
+                            completedAt: now,
+                            updatedAt: now,
+                          },
+                        },
+                      ],
+                    });
+                    return;
+                  }
+                  if (cause._tag === "ProviderAdapterSteerDeclinedError") {
+                    return yield* new ProviderTurnControlError({
                       threadId: input.threadId,
                       operation: "steer",
                       providerTurnId: input.providerTurnId,
                       steerDeclined: true,
                       cause,
-                    }),
-                  ),
-              }),
-              Effect.catch((cause) =>
-                Effect.gen(function* () {
-                  if (isProviderTurnControlError(cause)) return yield* cause;
+                    });
+                  }
                   const current = yield* projections.getProviderControlContext(
                     input.threadId,
                     input,

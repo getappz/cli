@@ -54,6 +54,14 @@ impl Account {
         self.id_token.as_deref()
     }
 
+    pub(super) fn expires_at(&self) -> f64 {
+        self.expires_at
+    }
+
+    pub(super) fn issuer(&self) -> Option<&str> {
+        self.issuer.as_deref()
+    }
+
     pub(super) fn refresh_token(&self) -> Option<&str> {
         self.refresh_token.as_deref().filter(|token| !token.is_empty())
     }
@@ -179,7 +187,8 @@ impl Sessions {
         write_slot(path, self).map_err(|_| SAVE_ERROR)
     }
 
-    fn disconnect(&mut self, index: usize, path: &Path) -> Result<Account, &'static str> {
+    fn disconnect(&mut self, index: usize, path: &Path, remember: impl FnOnce(&Account)) -> Result<Account, &'static str> {
+        remember(&self.sessions[index]);
         self.sessions.remove(index);
         self.active_client_id = None;
         self.save(path)?;
@@ -256,6 +265,7 @@ pub(super) fn access(
     path: &Path,
     expected_profile: Option<&str>,
     renew: impl FnOnce(&str, &str) -> Result<Renewed, RenewalError>,
+    remember: impl FnOnce(&Account),
 ) -> Result<Account, &'static str> {
     if !path.parent().is_some_and(Path::is_dir) {
         return Err(SIGN_IN);
@@ -287,7 +297,7 @@ pub(super) fn access(
         .filter(|value| !value.is_empty())
     else {
         lease.check()?;
-        return saved.disconnect(index, path);
+        return saved.disconnect(index, path, remember);
     };
     let renewed = match renew(&account.client_id, refresh) {
         Ok(renewed)
@@ -301,7 +311,7 @@ pub(super) fn access(
         Ok(_) => return Err("ChatGPT returned an invalid renewal. Sign in again."),
         Err(RenewalError::Disconnected) => {
             lease.check()?;
-            return saved.disconnect(index, path);
+            return saved.disconnect(index, path, remember);
         }
         Err(RenewalError::InvalidClient) => {
             return Err("OpenAI rejected this app's client registration. Reconnect in Appz Studio.");

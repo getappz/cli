@@ -17,10 +17,8 @@ NodeAssert.ok(!mode || (["--native", "--compare"].includes(mode) && binary));
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 if (mode === "--compare") {
   const script = NodeURL.fileURLToPath(import.meta.url);
-  const [node, rust] = await Promise.all([
-    run(process.execPath, [script], { timeout: 300_000 }),
-    run(process.execPath, [script, "--native", binary], { timeout: 300_000 }),
-  ]);
+  const node = await run(process.execPath, [script], { timeout: 600_000 });
+  const rust = await run(process.execPath, [script, "--native", binary], { timeout: 600_000 });
   console.log(`Node: ${node.stdout.trim()}`);
   console.log(`Rust: ${rust.stdout.trim()}`);
   NodeAssert.deepEqual(JSON.parse(rust.stdout), JSON.parse(node.stdout));
@@ -89,7 +87,8 @@ async function start() {
       logs = (logs + text).slice(-4000);
     });
   }
-  const deadline = Date.now() + 60_000;
+  // A cold Node server runs well over a hundred migrations first.
+  const deadline = Date.now() + 180_000;
   while (true) {
     const response = await fetch(`${origin}/.well-known/t3/environment`, {
       signal: AbortSignal.timeout(1000),
@@ -175,6 +174,7 @@ try {
   const shape = (answer) => ({ ...answer, body: answer.body && Object.keys(answer.body) });
   result.answers = {
     first: shape(first),
+    again: shape(again),
     sameKeySameRun: again.body.runId === first.body.runId,
     deliveryHeaderSameRun: secondAgain.body.runId === second.body.runId,
     differentHooksDifferentRuns: second.body.runId !== first.body.runId,

@@ -784,9 +784,10 @@ fn prepare_submission(
     }) {
         return Err("Remote provider submission unavailable".into());
     }
-    if args
+    let workflow = browser.is_some_and(|browser| browser.workflow_origin.is_some());
+    if (!workflow && args
         .get("workspaceStrategy")
-        .is_some_and(|v| !v.is_null() && v["type"] != "root")
+        .is_some_and(|v| !v.is_null() && v["type"] != "root"))
         || args["interactionMode"]
             .as_str()
             .is_some_and(|s| s != "default")
@@ -834,7 +835,6 @@ fn prepare_submission(
     {
         return Ok(PreparedSubmission::Replay(result));
     }
-    let workflow = browser.is_some_and(|browser| browser.workflow_origin.is_some());
     if let Some(browser) = browser.filter(|_| workflow)
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id=?1)",
@@ -1061,10 +1061,17 @@ fn submit_tx(
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     if let Some(title) = &title {
+        let workflow_worktree = if browser.is_some_and(|browser| browser.workflow_origin.is_some()) {
+            workflow::prepare_worktree(tx, dir, &project, &tid, &args["workspaceStrategy"])?
+        } else {
+            None
+        };
+        let worktree = workflow_worktree.as_ref().map(|(path, branch)| (path.as_path(), branch.as_str()))
+            .or_else(|| browser.and_then(|b| b.worktree));
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             browser.map_or("mcp", |b| b.source),
             browser.and_then(|b| b.scheduled.map(|task| task.created_by).or(b.workflow_origin.map(|_| "system"))),
-            browser.and_then(|b| b.worktree), browser.and_then(|b| b.workflow_origin), &at)?;
+            worktree, browser.and_then(|b| b.workflow_origin), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);

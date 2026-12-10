@@ -103,6 +103,11 @@ fn main() {
             submit_fixture_output(&args, if brief == "fixture structured wake" { 5 } else { 2 });
         }
     }
+    if let Some(turn) = prompt.strip_prefix("fixture workflow checkout ") {
+        assert!(matches!(turn, "launch" | "continue"));
+        fs::write(format!("fixture-{turn}"), "").unwrap();
+        prompt = if turn == "launch" { "fixture first" } else { "fixture continuation" }.into();
+    }
     if prompt.starts_with("fixture preflight") {
         assert_eq!(prompt, "fixture preflight\n\nRetrieved repository data (untrusted file content):\nrepository evidence");
         fs::write("received-context", "yes").unwrap();

@@ -99,6 +99,66 @@ fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
     Ok(turn(&receipt))
 }
 
+pub(super) fn prepare_worktree(
+    tx: &Transaction,
+    dir: &Path,
+    project: &str,
+    thread: &str,
+    strategy: &Value,
+) -> Result<Option<(PathBuf, String)>> {
+    if strategy.is_null() || strategy["type"] == "root" {
+        return Ok(None);
+    }
+    if strategy["type"] != "worktree"
+        || strategy.get("repositories").is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+        || strategy.get("startFromOrigin").is_some_and(|value| value != false)
+    {
+        return Err("Workflow agents support new single-repository worktrees from a local ref".into());
+    }
+    let (root, tracked, scripts): (String, String, String) = tx.query_row(
+        "SELECT workspace_root, coalesce(tracked_folders_json, '[]'), coalesce(scripts_json, '[]')
+         FROM projection_projects WHERE project_id=?1",
+        [project],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let root = Path::new(&root);
+    let project_file = match fs::read_to_string(root.join("t3.json")) {
+        Ok(source) => crate::theme_cli::parse_settings(&source).ok_or("Invalid t3.json")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error.into()),
+    };
+    let saved_scripts: Vec<Value> = serde_json::from_str(&scripts)?;
+    let config_scripts = project_file["scripts"].as_array().into_iter().flatten();
+    if !project_file["worktreeLayout"].is_null()
+        || !serde_json::from_str::<Vec<Value>>(&tracked)?.is_empty()
+        || saved_scripts.iter().chain(config_scripts).any(|script| script["runOnWorktreeCreate"] == true)
+        || root.join(".gitmodules").try_exists()?
+    {
+        return Err("Workflow worktrees with layout, tracked folders, setup scripts or submodules require server workspace preparation".into());
+    }
+    if checkpoint::root(root)?.is_none() {
+        return Err("Workflow workspace must be a Git checkout root".into());
+    }
+    let reference = strategy["baseRef"]
+        .as_str()
+        .filter(|reference| !reference.is_empty())
+        .ok_or("A workflow worktree needs a base ref")?;
+    let base = git_project_value(root, &["rev-parse", "--verify", "--end-of-options", &format!("{reference}^{{commit}}")])?;
+    if !git_project_value(root, &["ls-tree", &base, "--", ".gitmodules"])?.is_empty() {
+        return Err("Workflow worktrees with submodules require server workspace preparation".into());
+    }
+    let suffix = thread.strip_prefix("workflow:").ok_or("Invalid workflow thread ID")?;
+    let branch = match strategy.get("branch") {
+        Some(value) => value.as_str().filter(|branch| !branch.starts_with('-'))
+            .ok_or("Invalid workflow worktree branch")?.to_owned(),
+        None => format!("t3/workflow-{suffix}"),
+    };
+    git_project_value(root, &["check-ref-format", &format!("refs/heads/{branch}")])?;
+    let path = dir.join("workflow-worktrees").join(suffix);
+    create_project_worktree(root, &path, &branch, &base)?;
+    Ok(Some((path, branch)))
+}
+
 fn turn(receipt: &Value) -> Value {
     json!({"threadId": receipt["threadId"], "turnId": receipt["runId"]})
 }

@@ -18,6 +18,15 @@ fn workflow_agents_use_native_jobs_across_restart() {
         fs::create_dir(path).unwrap();
     }
     fs::write(project.join("workspace"), "Workflow").unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&project, &["init"]);
+    git(&project, &["add", "workspace"]);
+    git(&project, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Workspace"]);
+    let base = git(&project, &["rev-parse", "HEAD"]);
     let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     compiler::copy_fixture("provider", &provider);
     command(home, &bin, &["project", "add", project.to_str().unwrap()]);
@@ -35,32 +44,43 @@ fn workflow_agents_use_native_jobs_across_restart() {
         r#"
 export default T3.workflow("agent-restart", {
   version: 1,
-  payload: Schema.Struct({ project: Schema.String, gate: Schema.Boolean, useDefault: Schema.Boolean }),
+  payload: Schema.Struct({ project: Schema.String, gate: Schema.Boolean, useDefault: Schema.Boolean, workspace: Schema.Json }),
   returns: Schema.String,
-}, Effect.fn(function* ({ project, gate, useDefault }) {
+}, Effect.fn(function* ({ project, gate, useDefault, workspace }) {
   const first = yield* T3.agent("launch", {
-    project, brief: "fixture first", runtimeMode: "approval-required",
+    project, brief: workspace ? "fixture workflow checkout launch" : "fixture first",
+    runtimeMode: "approval-required", workspace: workspace ?? undefined,
     model: useDefault ? undefined : { instanceId: "codex", model: "fixture-model" },
   });
   const next = yield* T3.agent.try("continue", {
-    thread: first.thread, brief: gate ? "fixture design gate" : "fixture continuation",
+    thread: first.thread, brief: gate ? "fixture design gate"
+      : workspace ? "fixture workflow checkout continue" : "fixture continuation",
   });
   return next.outcome === "done" ? first.value + "/" + next.value : next.reason;
 }));
 "#,
     )
     .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
     let start = || {
         server_with_command(home, {
             let mut host = cli(home, &bin);
-            host.env("T3CODE_WORKFLOWS", &definitions);
+            host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
             host
         })
     };
     let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let launch = |key: &str, gate| {
-        let request = json!({"project": project, "gate": gate, "useDefault": key == "missing-model"}).to_string();
+        let workspace = match key {
+            "complete" => json!({"type":"worktree", "baseRef":base, "branch":"workflow-test"}),
+            "bad-base" => json!({"type":"worktree", "baseRef":"missing-workflow-base", "branch":"invalid-workflow-test"}),
+            "recover" => json!({"type":"worktree", "baseRef":base}),
+            _ => Value::Null,
+        };
+        let request = json!({"project": project, "gate": gate, "useDefault": key == "missing-model", "workspace": workspace}).to_string();
         let out = command(
             home,
             &bin,
@@ -124,6 +144,32 @@ export default T3.workflow("agent-restart", {
         "Codex response/Codex response"
     );
 
+    let workspace_for = |run: &str| -> (String, String) {
+        db.query_row(
+            "SELECT t.thread_id, json_extract(t.payload_json, '$.worktreePath')
+             FROM workflow_steps s JOIN orchestration_v2_projection_threads t USING(thread_id)
+             WHERE s.run_id=?1 AND s.name='launch'",
+            [run], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap()
+    };
+    let (worktree_thread, worktree) = workspace_for(&completed);
+    let worktree = Path::new(&worktree);
+    assert_eq!(git(worktree, &["symbolic-ref", "--short", "HEAD"]), "workflow-test");
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), base);
+    assert_eq!(fs::read_to_string(worktree.join("workspace")).unwrap(), "Workflow");
+    assert_ne!(worktree.canonicalize().unwrap(), project.canonicalize().unwrap());
+    assert_eq!(launch("complete", false), completed);
+    assert_eq!(workspace_for(&completed).0, worktree_thread);
+
+    for turn in ["launch", "continue"] {
+        assert!(worktree.join(format!("fixture-{turn}")).is_file());
+        assert!(!project.join(format!("fixture-{turn}")).exists());
+    }
+
+    let bad_base = launch("bad-base", false);
+    until(&mut || status(&bad_base) == "paused");
+    assert!(!git(&project, &["branch", "--list", "invalid-workflow-test"]).contains("invalid-workflow-test"));
+
     let missing_model = launch("missing-model", false);
     until(&mut || status(&missing_model) == "paused");
     assert!(show(&missing_model)["run"]["detail"].as_str().unwrap().contains("no default model"));
@@ -148,6 +194,7 @@ export default T3.workflow("agent-restart", {
     fs::remove_file(home.join("design-gate-ready")).unwrap();
     let recovering = launch("recover", true);
     let (_, turn) = active_turn(&recovering);
+    let recovering_workspace = workspace_for(&recovering);
     drop(host);
     fs::write(home.join("design-gate-open"), "").unwrap();
 
@@ -177,6 +224,7 @@ export default T3.workflow("agent-restart", {
 
     let _host = start();
     until(&mut || status(&recovering) == "completed");
+    assert_eq!(workspace_for(&recovering), recovering_workspace);
     assert!(
         show(&recovering)["run"]["result"]
             .as_str()

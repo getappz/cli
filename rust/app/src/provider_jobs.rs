@@ -394,7 +394,7 @@ pub(crate) fn dispatch_browser_command(
     if input["type"] == "checkpoint.rollback" {
         return checkpoint::rollback(dir, input, authorized);
     }
-    if input["type"] == "thread.model-selection.set" {
+    if matches!(input["type"].as_str(), Some("thread.model-selection.set" | "provider.switch")) {
         return select_model(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {

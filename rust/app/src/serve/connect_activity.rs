@@ -13,8 +13,17 @@ struct Publisher {
     link: Option<ActivityLink>,
     feed: shell::Feed,
     published: HashMap<String, Value>,
-    waiting: HashMap<String, (Value, Instant)>,
+    waiting: HashMap<String, Hold>,
 }
+
+/// A deferred tombstone or completion, as Node's publishConfirmDeadlines and heldCompletions.
+struct Hold {
+    deadline: Instant,
+    /// The hold covered a completion, so a thread that settles during it still alerts.
+    completion: bool,
+}
+
+const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 
 fn epoch(value: &Value) -> Option<i64> {
     Some(
@@ -92,20 +101,30 @@ fn state(
         .as_str()
         .filter(|kind| *kind != "auth_refresh")
         .or_else(|| child.and_then(|child| child["pendingRuntimeRequest"]["kind"].as_str()));
-    let awaiting_background = thread["pendingBackgroundTasks"]
+    let tasks = thread["pendingBackgroundTasks"]
         .as_array()
-        .is_some_and(|tasks| {
-            tasks.iter().any(|task| {
-                task["awaited"] == true
-                    || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
-            })
+        .map_or(&[][..], Vec::as_slice);
+    // Node's backgroundWorkHoldsCompletion: commands and monitors hold only when awaited.
+    let background_holds = tasks.iter().any(|task| {
+        task["awaited"] == true
+            || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
+    });
+    // Node's monitorHoldsWakeCompletion: a monitor's progress wake run waits for the monitor.
+    let monitor_holds = thread["latestRunBackgroundWake"] == true
+        && tasks.iter().any(|task| {
+            task["kind"] == "monitor"
+                && !task["taskId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("pull-request-watch:"))
         });
     let (phase, headline, detail) = match (pending, run) {
         (Some("user_input"), _) => ("waiting_for_input", "Waiting for input", None),
         (Some(_), _) => ("waiting_for_approval", "Approval needed", None),
         (_, Some("preparing" | "starting")) => ("starting", "Starting agent", None),
         (_, Some("running" | "waiting")) => ("running", "Agent is working", None),
-        (_, Some("completed")) if awaiting_background => ("running", "Agent is working", None),
+        (_, Some("completed")) if background_holds || monitor_holds => {
+            ("running", "Agent is working", None)
+        }
         (_, Some("completed")) => (
             "completed",
             "Agent finished",
@@ -114,15 +133,21 @@ fn state(
         (_, Some("failed")) => ("failed", "Agent failed", Some("The agent run failed.")),
         _ => return None,
     };
-    if matches!(phase, "completed" | "failed")
-        && (thread["settledOverride"] == "settled" || !thread["delegatedFrom"].is_null())
+    if phase == "completed" && thread["latestRunStopRequested"] == true {
+        return None;
+    }
+    if matches!(phase, "completed" | "failed") && !thread["delegatedFrom"].is_null() {
+        return None;
+    }
+    // Resolved after the phase so live or waiting work stays visible after settlement.
+    if thread["settledOverride"] == "settled"
+        && (matches!(phase, "completed" | "failed")
+            || (phase == "running" && run == Some("completed")))
+        && !background_holds
     {
         return None;
     }
     if phase == "completed" {
-        if thread["latestRunStopRequested"] == true {
-            return None;
-        }
         if let (Some(completed), Some(until)) = (
             epoch(&thread["latestRunCompletedAt"]),
             epoch(&thread["snoozedUntil"]),
@@ -185,23 +210,56 @@ impl Publisher {
             self.waiting.clear();
             self.link = link;
         }
-        let Some(link) = &self.link else {
+        if self.link.is_none() {
             return Duration::from_secs(5);
-        };
+        }
         let Ok(snapshot) = self.feed.read_with_activity(dir, true) else {
             return Duration::from_secs(5);
         };
+        let link = self.link.take();
+        let outcome = link.as_ref().and_then(|link| {
+            self.reconcile(
+                environment,
+                started,
+                &snapshot,
+                Instant::now(),
+                cancel,
+                &mut |id, state| matches!(link.publish(dir, environment, id, state), Ok(true)),
+            )
+        });
+        self.link = link;
+        match outcome {
+            Some(true) => Duration::from_secs(1),
+            _ => Duration::from_secs(5),
+        }
+    }
+
+    /// Publishes the snapshot's changes; `None` when the snapshot is unreadable, else whether
+    /// every due publish landed.
+    fn reconcile(
+        &mut self,
+        environment: &str,
+        started: i64,
+        snapshot: &Value,
+        now: Instant,
+        cancel: &CancellationToken,
+        publish: &mut dyn FnMut(&str, &Value) -> bool,
+    ) -> Option<bool> {
         let (Some(projects), Some(threads)) = (
             snapshot["projects"].as_array(),
             snapshot["threads"].as_array(),
         ) else {
-            return Duration::from_secs(5);
+            return None;
         };
         let projects: HashMap<_, _> = projects
             .iter()
             .filter_map(|project| Some((project["id"].as_str()?, project)))
             .collect();
         let requests = child_requests(threads);
+        let by_id: HashMap<_, _> = threads
+            .iter()
+            .filter_map(|thread| Some((thread["id"].as_str()?, thread)))
+            .collect();
         let desired: HashMap<String, (Value, Option<&Value>)> = threads
             .iter()
             .filter_map(|thread| {
@@ -225,15 +283,18 @@ impl Publisher {
                 Some((id.to_owned(), (state, child_request)))
             })
             .collect();
-        self.waiting
-            .retain(|id, _| desired.contains_key(id) || self.published.contains_key(id));
-        let clears: Vec<_> = self
+        self.waiting.retain(|id, hold| {
+            hold.completion || desired.contains_key(id) || self.published.contains_key(id)
+        });
+        let mut clears: Vec<_> = self
             .published
             .keys()
+            .chain(self.waiting.keys())
             .filter(|id| !desired.contains_key(*id))
             .cloned()
             .collect();
-        let now = Instant::now();
+        clears.sort();
+        clears.dedup();
         let mut failed = false;
         for (id, (state, child_request)) in desired
             .into_iter()
@@ -249,20 +310,51 @@ impl Publisher {
                 self.waiting.remove(&id);
                 continue;
             }
+            // Confirm tombstones and completions: a run can end moments before its continuation
+            // starts. Like Node, the window opens once and does not restart while it is held.
             if state.is_null() || state["phase"] == "completed" {
-                let (pending, confirm) = self
-                    .waiting
-                    .entry(id.clone())
-                    .or_insert_with(|| (identity.clone(), now + Duration::from_secs(5)));
-                if *pending != identity {
-                    *pending = identity.clone();
-                    *confirm = now + Duration::from_secs(5);
-                }
-                if now < *confirm {
+                let hold = self.waiting.entry(id.clone()).or_insert(Hold {
+                    deadline: now + CONFIRM_WINDOW,
+                    completion: false,
+                });
+                hold.completion |= !state.is_null();
+                if now < hold.deadline {
                     continue;
                 }
+                // Settled during the hold, not resumed: alert the completion, then clear the card
+                // on a new window. Only settlement may hide it.
+                if state.is_null()
+                    && hold.completion
+                    && let Some(completion) = by_id
+                        .get(id.as_str())
+                        .filter(|thread| thread["settledOverride"] == "settled")
+                        .and_then(|thread| {
+                            let project = projects.get(thread["projectId"].as_str()?)?;
+                            let mut thread = (*thread).clone();
+                            thread["settledOverride"] = Value::Null;
+                            self::state(environment, project, &thread, None)
+                        })
+                        .filter(|state| state["phase"] == "completed")
+                {
+                    if publish(&id, &completion) {
+                        self.published
+                            .insert(id.clone(), self::identity(&completion));
+                        self.waiting.insert(
+                            id,
+                            Hold {
+                                deadline: now + CONFIRM_WINDOW,
+                                completion: false,
+                            },
+                        );
+                    } else {
+                        failed = true;
+                    }
+                    continue;
+                }
+            } else {
+                self.waiting.remove(&id);
             }
-            if matches!(link.publish(dir, environment, &id, &state), Ok(true)) {
+            if publish(&id, &state) {
                 self.waiting.remove(&id);
                 if state.is_null() {
                     self.published.remove(&id);
@@ -273,7 +365,7 @@ impl Publisher {
                 failed = true;
             }
         }
-        Duration::from_secs(if failed { 5 } else { 1 })
+        Some(!failed)
     }
 }
 
@@ -344,5 +436,134 @@ mod tests {
         );
         thread["settledOverride"] = "settled".into();
         assert!(state("env", &project, &thread, None).is_none());
+    }
+
+    fn phase(thread: &Value) -> Option<String> {
+        state("env", &json!({"title":"Project"}), thread, None)
+            .map(|state| state["phase"].as_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn background_work_and_monitor_wakes_hold_completion_like_node() {
+        let mut thread = json!({
+            "id":"thread", "title":"Task", "modelSelection":{"model":"fixture"},
+            "updatedAt":"2026-12-10T00:00:00.000Z", "status":"completed",
+            "pendingBackgroundTasks":[{"taskId":"tool-1","kind":"background_task"}],
+        });
+        assert_eq!(phase(&thread).as_deref(), Some("running"));
+        // Settlement does not hide work that still holds completion.
+        thread["settledOverride"] = "settled".into();
+        assert_eq!(phase(&thread).as_deref(), Some("running"));
+
+        // A monitor holds only its own progress wake run, and settlement hides that run.
+        thread["pendingBackgroundTasks"] = json!([{"taskId":"cmd-1","kind":"monitor"}]);
+        thread["settledOverride"] = Value::Null;
+        assert_eq!(phase(&thread).as_deref(), Some("completed"));
+        thread["latestRunBackgroundWake"] = true.into();
+        assert_eq!(phase(&thread).as_deref(), Some("running"));
+        thread["settledOverride"] = "settled".into();
+        assert_eq!(phase(&thread), None);
+
+        // A pull request watch never holds a wake run.
+        thread["settledOverride"] = Value::Null;
+        thread["pendingBackgroundTasks"] =
+            json!([{"taskId":"pull-request-watch:github.com/o/r#1","kind":"monitor"}]);
+        assert_eq!(phase(&thread).as_deref(), Some("completed"));
+
+        // A failed run with held work stays visible after settlement.
+        thread["status"] = "failed".into();
+        thread["settledOverride"] = "settled".into();
+        thread["pendingBackgroundTasks"] = json!([{"taskId":"s","kind":"subagent"}]);
+        assert_eq!(phase(&thread).as_deref(), Some("failed"));
+
+        thread["status"] = "completed".into();
+        thread["pendingBackgroundTasks"] = Value::Null;
+        thread["settledOverride"] = Value::Null;
+        thread["latestRunStopRequested"] = true.into();
+        assert_eq!(phase(&thread), None);
+    }
+
+    #[test]
+    fn completion_that_settles_during_confirmation_still_alerts_then_clears() {
+        let mut snapshot = json!({
+            "projects":[{"id":"p","title":"Project"}],
+            "threads":[{
+                "id":"thread", "projectId":"p", "title":"Task", "modelSelection":{"model":"m"},
+                "updatedAt":"2026-12-10T00:00:00.000Z", "status":"completed",
+                "latestRunCompletedAt":"2026-12-10T00:00:00.000Z",
+            }],
+        });
+        let mut publisher = Publisher::default();
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let tick = |publisher: &mut Publisher, snapshot: &Value, seconds: u64| {
+            let mut sent = Vec::new();
+            let outcome = publisher.reconcile(
+                "env",
+                0,
+                snapshot,
+                start + Duration::from_secs(seconds),
+                &cancel,
+                &mut |_, state| {
+                    sent.push(state["phase"].clone());
+                    true
+                },
+            );
+            assert_eq!(outcome, Some(true));
+            sent
+        };
+        assert!(tick(&mut publisher, &snapshot, 0).is_empty());
+        snapshot["threads"][0]["settledOverride"] = "settled".into();
+        assert!(tick(&mut publisher, &snapshot, 2).is_empty());
+        assert_eq!(tick(&mut publisher, &snapshot, 5), [json!("completed")]);
+        assert!(tick(&mut publisher, &snapshot, 6).is_empty());
+        assert_eq!(tick(&mut publisher, &snapshot, 10), [Value::Null]);
+        assert!(tick(&mut publisher, &snapshot, 20).is_empty());
+        assert!(publisher.waiting.is_empty() && publisher.published.is_empty());
+    }
+
+    #[test]
+    fn confirmation_window_does_not_restart_and_resumed_work_cancels_it() {
+        let mut snapshot = json!({
+            "projects":[{"id":"p","title":"Project"}],
+            "threads":[{
+                "id":"thread", "projectId":"p", "title":"Task", "modelSelection":{"model":"m"},
+                "updatedAt":"2026-12-10T00:00:00.000Z", "status":"running",
+            }],
+        });
+        let mut publisher = Publisher::default();
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let tick = |publisher: &mut Publisher, snapshot: &Value, seconds: u64| {
+            let mut sent = Vec::new();
+            publisher.reconcile(
+                "env",
+                0,
+                snapshot,
+                start + Duration::from_secs(seconds),
+                &cancel,
+                &mut |_, state| {
+                    sent.push(state["phase"].clone());
+                    true
+                },
+            );
+            sent
+        };
+        assert_eq!(tick(&mut publisher, &snapshot, 0), [json!("running")]);
+        let thread = &mut snapshot["threads"][0];
+        thread["status"] = "completed".into();
+        thread["latestRunCompletedAt"] = "2026-12-10T00:00:01.000Z".into();
+        assert!(tick(&mut publisher, &snapshot, 1).is_empty());
+        // A continuation resumes inside the window: nothing is sent and the hold ends.
+        snapshot["threads"][0]["status"] = "running".into();
+        assert!(tick(&mut publisher, &snapshot, 2).is_empty());
+        assert!(publisher.waiting.is_empty());
+        // A new completion opens a new window that a later change does not restart.
+        snapshot["threads"][0]["status"] = "completed".into();
+        assert!(tick(&mut publisher, &snapshot, 3).is_empty());
+        snapshot["threads"][0]["updatedAt"] = "2026-12-10T00:00:05.000Z".into();
+        snapshot["threads"][0]["title"] = "Renamed".into();
+        assert!(tick(&mut publisher, &snapshot, 7).is_empty());
+        assert_eq!(tick(&mut publisher, &snapshot, 8), [json!("completed")]);
     }
 }

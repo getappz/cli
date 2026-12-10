@@ -146,14 +146,67 @@ fn read_threads(
                        AND m.updated_at > coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at)
                    )))
                  ORDER BY card.updated_at DESC, card.turn_item_id DESC LIMIT 1) AS waiting_card,
-                CASE WHEN ?3 AND latest.status='completed' AND activity.run_id IS NULL THEN
-                  (SELECT json_group_array(json(task.value))
+                CASE WHEN ?3 AND activity.run_id IS NULL
+                  AND latest.status IN ('cancelled', 'completed', 'failed', 'interrupted', 'waiting') THEN
+                  json_object('provider', json((SELECT json_group_array(json(task.value))
                    FROM orchestration_v2_projection_provider_threads p,
                         json_each(p.payload_json, '$.pendingBackgroundTasks') task
                    WHERE p.thread_id=t.thread_id AND
                      (t.active_provider_thread_id IS NULL OR p.provider_thread_id=t.active_provider_thread_id)
-                     AND json_extract(task.value,'$.taskId') <> '')
-                END AS pending_background_tasks
+                     AND json_extract(task.value,'$.taskId') <> '')),
+                  -- Mirrors Node's selectShellPendingTurnItemRows: live background items, then
+                  -- finished app-owned delegates whose completion delivery is still owed.
+                  'items', json((SELECT json_group_array(json_object(
+                       'taskId', coalesce(nullif(json_extract(item.payload_json, '$.nativeItemRef.nativeId'), ''),
+                                          item.turn_item_id),
+                       'kind', CASE WHEN item.type='subagent' THEN 'subagent'
+                                    WHEN item.type='dynamic_tool' THEN 'background_task'
+                                    WHEN json_extract(item.payload_json, '$.monitor') IS 1 THEN 'monitor'
+                                    ELSE 'command' END))
+                   FROM (SELECT i.turn_item_id, i.type, i.payload_json, i.ordinal
+                         FROM orchestration_v2_projection_turn_items i
+                         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
+                         WHERE i.thread_id=t.thread_id
+                           AND i.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                           AND i.status IN ('pending', 'running', 'waiting')
+                           AND (i.run_id IS NULL OR r.status <> 'rolled_back')
+                           AND NOT (i.type='dynamic_tool'
+                             AND json_extract(i.payload_json, '$.input.persistent') IS 1)
+                         UNION ALL
+                         SELECT i.turn_item_id, i.type, i.payload_json, i.ordinal
+                         FROM orchestration_v2_projection_subagents task
+                         JOIN orchestration_v2_projection_runs r ON r.run_id=task.run_id
+                         JOIN orchestration_v2_projection_turn_items i
+                           ON i.node_id=task.subagent_id AND i.thread_id=task.thread_id AND i.type='subagent'
+                         WHERE task.thread_id=t.thread_id
+                           AND task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+                           AND r.status <> 'rolled_back'
+                           AND task.completion_delivery_state IN ('claimed', 'pending')
+                           AND task.origin='app_owned'
+                           AND i.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+                           AND json_extract(r.payload_json, '$.delegatedCompletion.disposition')='open'
+                           AND json_extract(r.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
+                         ORDER BY 4) item)))
+                END AS pending_background_tasks,
+                -- Mirrors Node's isBackgroundWakeShellRun for the latest run.
+                ?3 AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages wake
+                  WHERE wake.message_id = json_extract(latest.payload_json, '$.userMessageId')
+                    AND json_extract(wake.payload_json, '$.notification.source.kind')
+                      IN ('background_task', 'background_command', 'command', 'monitor')
+                    AND json_extract(wake.payload_json, '$.notification.source.work') IS NULL
+                    AND json_extract(wake.payload_json, '$.notification.outcome') = 'updated'
+                    AND json_extract(wake.payload_json, '$.delegatedCompletion') IS NULL
+                ) AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages steer
+                  WHERE steer.run_id = latest.run_id
+                    AND json_extract(steer.payload_json, '$.createdBy') = 'user'
+                ) AS latest_background_wake,
+                ?3 AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_turn_items stop_request
+                  WHERE stop_request.thread_id = t.thread_id AND stop_request.run_id = latest.run_id
+                    AND stop_request.type = 'run_interrupt_request' AND stop_request.status <> 'cancelled'
+                ) AS latest_stop_requested
          FROM orchestration_v2_projection_threads t
          LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = (
              SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id
@@ -178,6 +231,15 @@ fn read_threads(
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;
+        if for_activity {
+            value["latestRunBackgroundWake"] = json!(row.get::<_, bool>("latest_background_wake")?);
+            value["latestRunStopRequested"] = json!(row.get::<_, bool>("latest_stop_requested")?);
+            if let Some(tasks) = row.get::<_, Option<String>>("pending_background_tasks")? {
+                let tasks: Value = serde_json::from_str(&tasks)?;
+                value["pendingBackgroundTasks"] =
+                    pending_background_tasks(&tasks, &value["pullRequests"]).into();
+            }
+        }
         if value["forkedFrom"]["type"] == "run" {
             let id: String = row.get("thread_id")?;
             value["visibleItemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
@@ -271,9 +333,6 @@ fn thread(row: &rusqlite::Row<'_>) -> Result<Value> {
         "archivedAt":text("archived_at")?, "deletedAt":text("deleted_at")?,
         "settledOverride":saved["settledOverride"], "settledAt":saved["settledAt"],
     });
-    if let Some(tasks) = text("pending_background_tasks")? {
-        thread["pendingBackgroundTasks"] = serde_json::from_str(&tasks)?;
-    }
     for field in [
         "pullRequests",
         "linkedPullRequest",
@@ -304,4 +363,138 @@ fn thread(row: &rusqlite::Row<'_>) -> Result<Value> {
         }
     }
     Ok(thread)
+}
+
+/// Node's derivePendingBackgroundWork for a settled latest run, keeping the fields activity reads.
+fn pending_background_tasks(tasks: &Value, pull_requests: &Value) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::new();
+    let sources = tasks["provider"]
+        .as_array()
+        .into_iter()
+        .chain(tasks["items"].as_array());
+    for task in sources.flatten() {
+        let Some(id) = task["taskId"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !merged.iter().any(|seen| seen["taskId"] == id) {
+            merged.push(task.clone());
+        }
+    }
+    for link in pull_requests.as_array().into_iter().flatten() {
+        let watch = &link["watch"];
+        if !watch.is_object() || link["source"] == "stack-dismissed" {
+            continue;
+        }
+        let id = format!(
+            "pull-request-watch:{}/{}#{}",
+            link["host"].as_str().unwrap_or_default().to_lowercase(),
+            link["repository"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase(),
+            link["number"],
+        );
+        let mut task = json!({"taskId": id, "kind": "monitor",
+            "description": format!("Watching pull request #{}", link["number"])});
+        if watch["checksPending"] != false
+            || watch["until"] == "merged"
+            || link["snapshot"]["state"] == "merged"
+        {
+            task["awaited"] = true.into();
+        }
+        merged.retain(|seen| seen["taskId"] != task["taskId"]);
+        merged.push(task);
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_reads_background_work_wake_and_stop_from_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        drop(Connection::open(&path).unwrap());
+        for id in 1..=400 {
+            let code = crate::migrations::apply(&path, std::ffi::OsStr::new(&id.to_string()));
+            assert!(
+                code == std::process::ExitCode::SUCCESS
+                    || code == std::process::ExitCode::from(3)
+                    || code == std::process::ExitCode::from(4),
+                "migration {id} failed"
+            );
+        }
+        let db = Connection::open(&path).unwrap();
+        let at = "2026-12-10T00:00:00.000Z";
+        db.execute_batch(&format!(
+            "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+               VALUES ('p','Project','/tmp','[]','{at}','{at}');
+             INSERT INTO orchestration_v2_projection_threads
+               (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+               VALUES ('t','p','Task','codex','full-access','default','{at}','{at}','{{\"modelSelection\":{{\"model\":\"m\"}}}}');
+             INSERT INTO orchestration_v2_projection_messages
+               (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+               VALUES ('wake','t',NULL,NULL,'user',0,'{at}','{at}',
+                 '{{\"notification\":{{\"source\":{{\"kind\":\"monitor\"}},\"outcome\":\"updated\"}}}}');
+             INSERT INTO orchestration_v2_projection_runs
+               (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+               VALUES ('r','t',1,'codex','completed','{at}','{at}','{{\"userMessageId\":\"wake\"}}');
+             INSERT INTO orchestration_v2_projection_provider_threads
+               (provider_thread_id,thread_id,provider,status,updated_at,payload_json)
+               VALUES ('pt','t','codex','idle','{at}',
+                 '{{\"pendingBackgroundTasks\":[{{\"taskId\":\"m\",\"kind\":\"monitor\"}}]}}');
+             INSERT INTO orchestration_v2_projection_turn_items
+               (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+               VALUES ('tool','t','r','n',1,'dynamic_tool','running','{at}','{{}}'),
+                      ('stop','t','r','n',2,'run_interrupt_request','completed','{at}','{{}}');"
+        ))
+        .unwrap();
+        drop(db);
+        let snapshot = Feed::default().read_with_activity(dir.path(), true).unwrap();
+        let thread = &snapshot["threads"][0];
+        assert_eq!(
+            thread["pendingBackgroundTasks"],
+            json!([{"taskId":"m","kind":"monitor"},{"taskId":"tool","kind":"background_task"}])
+        );
+        assert_eq!(thread["latestRunBackgroundWake"], true);
+        assert_eq!(thread["latestRunStopRequested"], true);
+        let plain = Feed::default().read(dir.path()).unwrap();
+        assert!(plain["threads"][0].get("pendingBackgroundTasks").is_none());
+        assert!(plain["threads"][0].get("latestRunBackgroundWake").is_none());
+    }
+
+    #[test]
+    fn merges_provider_turn_item_and_pull_request_background_work() {
+        let tasks = json!({
+            "provider": [{"taskId":"a","kind":"command"}, {"taskId":"","kind":"subagent"}],
+            "items": [{"taskId":"a","kind":"subagent"}, {"taskId":"b","kind":"background_task"}],
+        });
+        let pulls = json!([
+            {"host":"GitHub.com","repository":"O/R","number":7,"source":"agent",
+             "watch":{"checksPending":false},"snapshot":{"state":"open"}},
+            {"host":"github.com","repository":"o/r","number":8,"source":"stack-dismissed",
+             "watch":{"checksPending":true}},
+            {"host":"github.com","repository":"o/r","number":9,"source":"agent","watch":{"checksPending":true}},
+            {"host":"github.com","repository":"o/r","number":10},
+        ]);
+        let merged = pending_background_tasks(&tasks, &pulls);
+        let ids: Vec<_> = merged
+            .iter()
+            .map(|task| task["taskId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "a",
+                "b",
+                "pull-request-watch:github.com/o/r#7",
+                "pull-request-watch:github.com/o/r#9"
+            ]
+        );
+        assert_eq!(merged[0]["kind"], "command");
+        assert!(merged[2].get("awaited").is_none());
+        assert_eq!(merged[3]["awaited"], true);
+    }
 }

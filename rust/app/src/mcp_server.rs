@@ -31,6 +31,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("t3_attachment_prepare_upload", "Get a signed URL and POST the exact attachment bytes to it."),
     ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
+    ("t3_thread_send_attachments", "Send uploaded attachments as a new message to a thread. No retry key."),
     ("t3_workflow", "Read and change durable workflows."),
     ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
@@ -68,6 +69,19 @@ fn tool_schema(name: &str) -> Value {
         "t3_attachment_discard" => {
             props["attachmentId"] = json!({"type":"string","minLength":1,"maxLength":256});
             required.push("attachmentId");
+        }
+        "t3_thread_send_attachments" => {
+            props["threadId"] = string.clone();
+            props["message"] = json!({"type":"string","maxLength":120000});
+            props["attachments"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{
+                "type":"object",
+                "properties":{
+                    "type":{"enum":["image","file"]},"id":string,"name":string,"mimeType":string,
+                    "sizeBytes":integer
+                },
+                "required":["type","id","name","mimeType","sizeBytes"]
+            }});
+            required.push("attachments");
         }
         "t3_workflow" => {
             for k in [
@@ -226,6 +240,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 );
             }
             let args = params["arguments"].clone();
+            // This tool's refusals carry their own code.
+            let coded = tool == "t3_thread_send_attachments";
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -248,6 +264,16 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     );
                 }
                 let dir = authority.dir().to_owned();
+                if tool == "t3_thread_send_attachments" {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    if crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)? {
+                        return Err("Plan mode cannot use this native thread mutation.".into());
+                    }
+                    return crate::provider_jobs::send_attachments::send(&dir, &args, &principal)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
                 if tool == "t3_workflow" {
                     return workflow_call(&dir, &principal, &args, Some(&authority.workflows));
                 }
@@ -300,7 +326,12 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 Ok(Err(e)) => {
                     let code = if e == READ_ONLY_ATTACHMENT { "capability_denied" } else { "invalid_request" };
-                    json!({"isError":true,"content":[{"type":"text","text":json!({"code":code,"message":e}).to_string()}]})
+                    let error = coded
+                        .then(|| serde_json::from_str::<Value>(&e).ok())
+                        .flatten()
+                        .filter(|error| error["code"].is_string())
+                        .unwrap_or_else(|| json!({"code":code,"message":e}));
+                    json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
                 }
                 Err(_) => return rpc_error(id, -32603, "Internal error"),
             }

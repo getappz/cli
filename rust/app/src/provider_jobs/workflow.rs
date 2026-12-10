@@ -92,6 +92,7 @@ fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
         worktree: None,
         scheduled: None,
         workflow_origin: Some(&origin),
+        agent: None,
     };
     let receipt = submit_browser(dir, tool, &args, &request, || {
         crate::mcp_server::workflows_enabled(dir)

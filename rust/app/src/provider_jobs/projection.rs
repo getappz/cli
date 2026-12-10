@@ -334,15 +334,18 @@ pub(super) fn message(
     attachments: &[Value],
     context: Option<&Value>,
     scheduled: Option<&ScheduledDispatch>,
+    sender: Option<Option<&str>>,
     at: &str,
 ) -> Result<()> {
-    message_state(tx, tid, rid, mid, role, source, text, attachments, context, scheduled, at, false, None)
+    message_state(tx, tid, rid, mid, role, source, text, attachments, context, scheduled, at, false, None, sender)
 }
 
 pub(super) fn message_state(
     tx: &Transaction, tid: &str, rid: &str, mid: &str, role: &str, source: &str, text: &str,
     attachments: &[Value], context: Option<&Value>, scheduled: Option<&ScheduledDispatch>, at: &str,
     streaming: bool, idle_compaction: Option<&str>,
+    // An agent's own send, with the thread it sent from if it has one.
+    sender: Option<Option<&str>>,
 ) -> Result<()> {
     let status = if streaming { "running" } else { "completed" };
     let completed = (!streaming).then_some(at);
@@ -350,7 +353,7 @@ pub(super) fn message_state(
     let item = format!("item:{mid}");
     let user = role == "user";
     let created_by = scheduled.map_or(
-        if !user || idle_compaction.is_some() { "agent" } else if source == "server" { "system" } else { "user" },
+        if !user || idle_compaction.is_some() || sender.is_some() { "agent" } else if source == "server" { "system" } else { "user" },
         |task| task.created_by,
     );
 
@@ -360,6 +363,9 @@ pub(super) fn message_state(
     }
     if let Some(task) = scheduled {
         message["scheduledTaskId"] = task.task_id.into();
+    }
+    if let Some(sender) = sender.flatten() {
+        message["senderThreadId"] = sender.into();
     }
     if let Some(context) = context {
         message["context"] = context.clone();
@@ -392,6 +398,9 @@ pub(super) fn message_state(
         }
         if let Some(task) = scheduled {
             v["scheduledTaskId"] = task.task_id.into();
+        }
+        if let Some(sender) = sender.flatten() {
+            v["senderThreadId"] = sender.into();
         }
     } else {
         v["streaming"] = streaming.into();

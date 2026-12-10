@@ -179,6 +179,7 @@ fn enqueue(dir: &Path, tid: &str, rid: &str, clock: SystemTime) -> Result<bool> 
         &at,
         false,
         Some(MODE),
+        None,
     )?;
     tx.execute(
         "INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)

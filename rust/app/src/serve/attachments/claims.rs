@@ -73,6 +73,32 @@ fn check_file(path: &Path, size: u64) -> AttachmentResult<()> {
     Ok(())
 }
 
+pub(crate) fn thread_attachment_is_pending(item: &Value) -> bool {
+    item["id"]
+        .as_str()
+        .and_then(|id| attachment_id(id.trim()))
+        .is_some_and(|(segment, _)| segment == "pending")
+}
+
+/// Why a pending upload cannot be claimed, in Node's words.
+pub(crate) fn pending_upload_problem(dir: &Path, item: &Value) -> Option<String> {
+    if !thread_attachment_is_pending(item) {
+        return None;
+    }
+    let name = item["name"].as_str().unwrap_or_default();
+    let problem = |reason: &str| Some(format!("Attachment '{name}' cannot be sent: {reason}."));
+    let Some(attachment) = Attachment::parse(item) else {
+        return problem("attachment type does not match the upload");
+    };
+    let path = dir.join("attachments").join(format!("{}.{}", attachment.id, attachment.ext));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => problem("attachment not found"),
+        Ok(metadata) if metadata.len() != attachment.size => problem("stored size does not match"),
+        Ok(_) => None,
+        Err(_) => problem("attachment not found"),
+    }
+}
+
 pub(crate) struct ReferenceFile {
     pub(crate) path: PathBuf,
     pub(crate) name: String,

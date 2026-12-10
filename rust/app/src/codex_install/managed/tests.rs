@@ -261,3 +261,21 @@ fn loopback_install_and_update_validate_before_activating() {
     assert!(offer(saved(&dir).as_ref(), Some(&update)).is_none());
     server.join().unwrap();
 }
+
+#[test]
+fn startup_upgrades_only_an_active_runtime_older_than_the_pin() {
+    let Some(pin) = pinned() else { return };
+    let runtime = |version: &str| Runtime {
+        path: PathBuf::from("codex"),
+        version: version.into(),
+        source: "managed",
+    };
+    assert!(outdated(Some(&runtime("0.160.0")), Some(&pin)));
+    assert!(!outdated(Some(&runtime(PIN)), Some(&pin)));
+    assert!(!outdated(Some(&runtime("0.170.0")), Some(&pin)));
+    assert!(!outdated(None, Some(&pin)));
+    let temp = tempfile::tempdir().unwrap();
+    let manager = Arc::new(Manager::default());
+    assert!(!manager.upgrade_on_startup(temp.path().join("userdata")));
+    assert!(manager.state(&temp.path().join("userdata"))["operationId"].is_null());
+}

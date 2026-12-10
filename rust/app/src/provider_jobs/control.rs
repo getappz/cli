@@ -145,6 +145,27 @@ pub(crate) fn force_stop(
     })))
 }
 
+/// Node's `ProviderAuthService.stopSessions`: a credential change ends every running turn and
+/// warm process of the instance first, so none keeps using the replaced sign-in.
+pub(crate) fn stop_instance_sessions(
+    dir: &Path,
+    instance: &str,
+    codex: &provider_run::CodexPool,
+) -> Result<()> {
+    let runs = open(dir)?
+        .prepare(
+            "SELECT thread_id,run_id FROM orchestration_v2_projection_runs
+             WHERE provider_instance_id=?1 AND status IN ('preparing','starting','running','waiting')",
+        )?
+        .query_map([instance], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (thread_id, run_id) in runs {
+        force_stop(dir, &json!({"threadId":thread_id,"runId":run_id}), codex, || true)?;
+    }
+    codex.release_instance(instance);
+    Ok(())
+}
+
 fn stop_native_job(
     tx: &Transaction,
     thread_id: &str,
@@ -611,4 +632,49 @@ pub(super) fn reorder(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_change_interrupts_only_the_changed_instance() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        for (thread, instance) in [("changed", "codex"), ("other", "codex-work")] {
+            let selection = json!({"instanceId":instance,"model":"gpt-5","options":[]});
+            projection::create_thread(
+                &tx, thread, "project", "Thread", &selection, "codex", "approval-required",
+                "default", "web", None, None, None, None, &at,
+            )
+            .unwrap();
+            projection::create_run(
+                &tx, thread, &format!("{thread}-run"), &format!("{thread}-message"), &selection,
+                "codex", "running", false, None, &at,
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        stop_instance_sessions(dir, "codex", &provider_run::CodexPool::default()).unwrap();
+
+        let status = |run: &str| -> String {
+            db.query_row(
+                "SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                [run],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status("changed-run"), "interrupted");
+        assert_eq!(status("other-run"), "running");
+    }
 }

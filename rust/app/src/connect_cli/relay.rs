@@ -207,7 +207,10 @@ fn relay_post(
         .map_err(|error| -> Box<dyn std::error::Error> {
             match error {
                 ureq::Error::Status(status, response) => {
-                    let retry_after = response.header("retry-after").and_then(retry_after);
+                    // Node reads Retry-After only from unavailable responses, never from a 401.
+                    let retry_after = (status != 401)
+                        .then(|| response.header("retry-after").and_then(retry_after))
+                        .flatten();
                     let expired_proof = status == 401
                         && oauth::read_json(response).is_ok_and(|body| {
                             body["_tag"] == "RelayEnvironmentLinkProofExpiredError"
@@ -1318,7 +1321,7 @@ mod tests {
     fn status(status: u16, expired_proof: bool) -> RelayStatus {
         RelayStatus {
             status,
-            retry_after: Some(Duration::from_secs(7)),
+            retry_after: (status != 401).then_some(Duration::from_secs(7)),
             expired_proof,
         }
     }
@@ -1331,7 +1334,7 @@ mod tests {
             RecoveryFailure::Rejected => "rejected".to_owned(),
         };
         assert_eq!(class(status(401, false).into()), "revoked");
-        assert_eq!(class(status(401, true).into()), "retry Some(7s)");
+        assert_eq!(class(status(401, true).into()), "retry None");
         for unavailable in [302, 408, 429, 500, 503] {
             assert_eq!(class(status(unavailable, false).into()), "retry Some(7s)");
         }

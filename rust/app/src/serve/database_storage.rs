@@ -4,9 +4,14 @@
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
+    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+// The files Node's server uses, beside the database.
+const REQUEST: &str = "reclaim-requested";
+const FAILURE: &str = "reclaim-failed";
 
 // Bound each reclaim pass to one minute of churn.
 const RECLAIM_PAGES_PER_PASS: u32 = 1024;
@@ -34,12 +39,20 @@ fn pragma(db: &Connection, name: &str) -> rusqlite::Result<i64> {
     db.pragma_query_value(None, name, |row| row.get(0))
 }
 
+/// The background service starts the server again after it exits.
+pub(super) fn restartable() -> bool {
+    std::env::var_os(crate::service_state::LAUNCHER_ENV).is_some_and(|value| value == "1")
+}
+
+/// `doctor --base-dir` repairs `<base>/userdata`, so only that state directory has a base here.
+fn doctor_base(dir: &Path) -> Option<&Path> {
+    dir.parent()
+        .filter(|_| dir.file_name().is_some_and(|name| name == "userdata"))
+}
+
 /// The `server.getDatabaseStorage` value, or null where `doctor` would repair another database.
 pub(super) fn status(dir: &Path) -> rusqlite::Result<Value> {
-    let Some(base) = dir
-        .parent()
-        .filter(|_| dir.file_name().is_some_and(|name| name == "userdata"))
-    else {
+    let Some(base) = doctor_base(dir) else {
         return Ok(Value::Null);
     };
     let db = open(
@@ -47,14 +60,17 @@ pub(super) fn status(dir: &Path) -> rusqlite::Result<Value> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let page_size = pragma(&db, "page_size")?;
-    Ok(json!({
+    let mut status = json!({
         "databaseBytes": pragma(&db, "page_count")? * page_size,
         "reclaimableBytes": pragma(&db, "freelist_count")? * page_size,
         "incrementalVacuumEnabled": pragma(&db, "auto_vacuum")? == 2,
         "compactCommand": compact_command(base),
-        // The server cannot restart itself into the repair yet.
-        "canReclaim": false,
-    }))
+        "canReclaim": restartable(),
+    });
+    if let Ok(failure) = fs::read_to_string(dir.join(FAILURE)) {
+        status["reclaimFailure"] = failure.into();
+    }
+    Ok(status)
 }
 
 /// The offline repair for this server's own binary, quoted for the host shell as Node's is.
@@ -93,6 +109,98 @@ fn shell_word(value: &str) -> String {
         value.to_owned()
     } else {
         format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// Settings' Reclaim: checks that the offline repair can run and leaves it for the next start.
+pub(super) fn request_reclaim(dir: &Path, restartable: bool) -> Result<(), String> {
+    let Some(base) = doctor_base(dir).filter(|_| restartable) else {
+        let base = dir.parent().unwrap_or(dir);
+        return Err(format!(
+            "Stop Appz Studio on this machine, then run: {}",
+            compact_command(base)
+        ));
+    };
+    let unprepared = |_| "Could not prepare the repair. Try again.".to_owned();
+    let database = dir.join("statev2.sqlite");
+    let db = open(&database, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(unprepared)?;
+    // A stale dialog can ask after another client's repair.
+    if pragma(&db, "auto_vacuum").map_err(unprepared)? != 0 {
+        return Err("This database already shrinks on its own. Nothing to reclaim.".into());
+    }
+    let live_pages = pragma(&db, "page_count").map_err(unprepared)?
+        - pragma(&db, "freelist_count").map_err(unprepared)?;
+    let live_bytes = live_pages * pragma(&db, "page_size").map_err(unprepared)?;
+    drop(db);
+    let unprepared = |_: std::io::Error| "Could not prepare the repair. Try again.".to_owned();
+    if let Some(shortfall) =
+        crate::service_cli::reclaim_space_shortfall(&database, live_bytes.max(0) as u64)
+            .map_err(unprepared)?
+    {
+        let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / 1_073_741_824.0);
+        return Err(format!(
+            "Reclaiming needs {} of free disk space on this machine. {} is free.",
+            gib(shortfall.needed),
+            gib(shortfall.available)
+        ));
+    }
+    match fs::remove_file(dir.join(FAILURE)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(unprepared(error)),
+        _ => {}
+    }
+    let requested_at = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |since| since.as_millis());
+    fs::write(dir.join(REQUEST), requested_at.to_string()).map_err(unprepared)
+}
+
+/// Stops the server into the requested repair, once the reply that closes with it has gone out.
+pub(super) fn restart_soon() {
+    // fire-and-forget: the process exits when the stop it sends is handled.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        crate::service_update::stop();
+    });
+}
+
+/// Runs a requested repair. The server calls this before it opens its database, because it keeps
+/// writer connections open until it exits; Node repairs on the way out instead.
+pub(super) fn run_requested_reclaim(dir: &Path) {
+    let request = dir.join(REQUEST);
+    // One attempt per request, so a repair killed midway (it rolls back) cannot delay later starts.
+    if fs::remove_file(&request).is_err() {
+        return;
+    }
+    println!("Reclaiming database space before starting. This can take minutes.");
+    let database = dir.join("statev2.sqlite");
+    let mut attempts = 0;
+    let failure = loop {
+        match crate::doctor_cli::repair(&database) {
+            Ok(()) => break None,
+            // Agent processes can hold the file for a moment after the last server stopped.
+            Err(error) if error.to_string() == crate::doctor_cli::BUSY => {
+                if attempts == 10 {
+                    break Some(
+                        "Another program kept the database open. Close other Appz Studio apps and commands on this machine, then try again.",
+                    );
+                }
+                attempts += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(error) => {
+                eprintln!("Database space reclamation failed: {error}");
+                break Some(
+                    "Database compaction failed. Check that no other process has the database open and enough disk space is available.",
+                );
+            }
+        }
+    };
+    let kept = match failure {
+        Some(failure) => fs::write(dir.join(FAILURE), failure),
+        None => fs::remove_file(dir.join(FAILURE)).or(Ok(())),
+    };
+    if let Err(error) = kept {
+        eprintln!("Could not record the database repair result: {error}");
     }
 }
 
@@ -154,6 +262,80 @@ mod tests {
         let before = free_pages(&database);
         assert_eq!(reclaim(&database).unwrap(), 0);
         assert_eq!(free_pages(&database), before);
+    }
+
+    /// A migrated state directory whose database predates incremental auto_vacuum.
+    fn predates_auto_vacuum() -> (tempfile::TempDir, PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let userdata = base.path().join("userdata");
+        std::fs::create_dir(&userdata).unwrap();
+        crate::serve::bootstrap(&userdata).unwrap();
+        let db = Connection::open(userdata.join("statev2.sqlite")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA auto_vacuum=NONE; VACUUM; PRAGMA journal_mode=WAL")
+            .unwrap();
+        (base, userdata)
+    }
+
+    fn auto_vacuum(userdata: &Path) -> i64 {
+        let db = Connection::open(userdata.join("statev2.sqlite")).unwrap();
+        pragma(&db, "auto_vacuum").unwrap()
+    }
+
+    #[test]
+    fn reclaim_is_refused_without_a_supervisor_to_start_the_server_again() {
+        let (_base, userdata) = predates_auto_vacuum();
+        let reason = request_reclaim(&userdata, false).unwrap_err();
+        assert!(reason.starts_with("Stop Appz Studio on this machine, then run: "), "{reason}");
+        assert!(reason.contains(" doctor "), "{reason}");
+        assert!(!userdata.join("reclaim-requested").exists());
+    }
+
+    #[test]
+    fn reclaim_is_refused_when_the_database_already_shrinks() {
+        let base = tempfile::tempdir().unwrap();
+        let userdata = base.path().join("userdata");
+        std::fs::create_dir(&userdata).unwrap();
+        fragmented(&userdata, "INCREMENTAL");
+        assert_eq!(
+            request_reclaim(&userdata, true).unwrap_err(),
+            "This database already shrinks on its own. Nothing to reclaim."
+        );
+        assert!(!userdata.join("reclaim-requested").exists());
+    }
+
+    #[test]
+    fn a_requested_reclaim_repairs_the_database_once() {
+        let (_base, userdata) = predates_auto_vacuum();
+        std::fs::write(userdata.join("reclaim-failed"), "earlier").unwrap();
+        assert_eq!(status(&userdata).unwrap()["reclaimFailure"], "earlier");
+
+        request_reclaim(&userdata, true).unwrap();
+        assert!(!userdata.join("reclaim-failed").exists());
+        assert!(userdata.join("reclaim-requested").is_file());
+        assert_eq!(auto_vacuum(&userdata), 0);
+
+        run_requested_reclaim(&userdata);
+        assert_eq!(auto_vacuum(&userdata), 2);
+        assert!(!userdata.join("reclaim-requested").exists());
+        assert!(!userdata.join("reclaim-failed").exists());
+        assert_eq!(status(&userdata).unwrap().get("reclaimFailure"), None);
+    }
+
+    #[test]
+    fn a_failed_reclaim_is_kept_for_settings() {
+        let (_base, userdata) = predates_auto_vacuum();
+        request_reclaim(&userdata, true).unwrap();
+        // An open connection is what another Appz Studio process looks like to the repair.
+        let other = Connection::open(userdata.join("statev2.sqlite")).unwrap();
+        pragma(&other, "page_count").unwrap();
+        run_requested_reclaim(&userdata);
+        assert_eq!(
+            std::fs::read_to_string(userdata.join("reclaim-failed")).unwrap(),
+            "Another program kept the database open. Close other Appz Studio apps and commands on this machine, then try again."
+        );
+        // One attempt per request.
+        assert!(!userdata.join("reclaim-requested").exists());
+        assert_eq!(auto_vacuum(&userdata), 0);
     }
 
     #[test]

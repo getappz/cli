@@ -331,7 +331,6 @@
       "server.manageVault",
       "server.prepareAcpRegistryAgent",
       "server.prepareTriage",
-      "server.reclaimDatabaseSpace",
       "server.removeKeybinding",
       "server.runStorageCleanup",
       "server.searchAcpRegistry",

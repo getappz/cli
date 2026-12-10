@@ -1176,6 +1176,29 @@ async fn process(
                     tokio::task::spawn_blocking(move || workflow_cancel(&a, &session, &request_id, &payload))
                         .await
                         .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.reclaimDatabaseSpace" && input["payload"].is_object() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        const SCOPE: &str = "environment:maintain";
+                        if !a.has_scope(&session, SCOPE) {
+                            return scope_denied(&request_id, SCOPE);
+                        }
+                        let restartable = super::database_storage::restartable();
+                        match super::database_storage::request_reclaim(a.dir(), restartable) {
+                            Ok(()) => {
+                                super::database_storage::restart_soon();
+                                exit(&request_id, Some(Value::Null))
+                            }
+                            Err(reason) => failure(
+                                &request_id,
+                                json!({"_tag":"DatabaseReclaimError","reason":reason}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some("workflows.get" | "workflows.about")

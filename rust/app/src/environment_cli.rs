@@ -638,13 +638,9 @@ fn link(
     let (peer, urls) = match expected {
         Some((id, name)) => answering_as(addresses, id, name)?,
         None => {
-            let mut urls = Vec::new();
-            for raw in addresses {
-                let a = origin(raw)?;
-                if !urls.contains(&a) {
-                    urls.push(a)
-                }
-            }
+            // Kept as given, as Node does: only addresses checked against a picked
+            // environment are deduplicated.
+            let urls = addresses.iter().map(|raw| origin(raw)).collect::<Result<Vec<_>>>()?;
             let primary = urls.first().ok_or("Missing peer address.")?;
             (probe(primary)?, urls)
         }

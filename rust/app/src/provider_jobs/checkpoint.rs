@@ -445,13 +445,27 @@ fn rewind_conversation(
     tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [thread])?;
     tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [thread])?;
     if let Some((session, cursor, instance)) = boundary {
-        let (provider, executable) = driver(&settings(dir)?, &instance)?;
+        let settings_lock = crate::serve::provider_configuration::lock_settings();
+        let config = settings(dir)?;
+        let (provider, executable) = driver(&config, &instance)?;
         match provider {
+            Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => return Err("Conversation rollback is unavailable for this provider".into()),
             Provider::Codex => {
                 if crate::policy_cli::installed_policy()?.is_some() {
                     return Err("Managed provider execution is unavailable".into());
                 }
-                provider_run::rewind_codex(&executable, workspace, &session, &cursor)?;
+                let item = &config["providerInstances"][&instance];
+                let environment = crate::serve::provider_configuration::environment(dir, &instance, item)?;
+                drop(settings_lock);
+                let broker = crate::codex_managed::Broker::default();
+                let (executable, environment, launch_args, _runtime_lease) = if crate::codex_managed::managed(item) {
+                    let launch = broker.prepare(dir, &instance, item, environment)?;
+                    (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
+                } else {
+                    let args = provider_run::launch_args(provider, &item["config"], &environment, true)?;
+                    (executable, environment, args, None)
+                };
+                provider_run::rewind_codex(&executable, workspace, &environment, &launch_args, &session, &cursor)?;
                 return Ok(true);
             }
             // Node replaces an ACP session on rollback (`startReplacementAcpRuntime`): the next

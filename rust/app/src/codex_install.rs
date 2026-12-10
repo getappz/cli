@@ -1,3 +1,5 @@
+pub(crate) mod managed;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;

@@ -14,10 +14,7 @@ pub(super) fn load(dir: &Path, checked_at: &str) -> Vec<Value> {
         return Vec::new();
     };
     let claude = claude_models(chrono::Utc::now().timestamp_millis());
-    let mut providers = from_settings(dir, &settings, &claude, checked_at);
-    // An instance reports what its last probe found, and lists its models, once there is one.
-    provider_status::overlay(dir, &mut providers);
-    providers
+    from_settings(dir, &settings, &claude, checked_at)
 }
 
 /// An instance the catalog lists, as the status probe needs it.
@@ -27,26 +24,28 @@ pub(crate) struct Instance {
     pub enabled: bool,
     /// The configured executable name or path, not yet resolved.
     pub binary: String,
+    pub settings: Value,
 }
 
 pub(crate) fn instances(dir: &Path) -> Vec<Instance> {
     let Ok(settings) = settings(dir) else {
         return Vec::new();
     };
-    listed(&settings)
+    listed(dir, &settings)
         .into_iter()
         .map(|(id, provider, executable, enabled)| Instance {
             id: id.to_owned(),
             provider,
             enabled,
             binary: executable.to_string_lossy().into_owned(),
+            settings: settings["providerInstances"][id].clone(),
         })
         .collect()
 }
 
 /// Node's two default instances and the configured ones that have a usable id and a
 /// configuration Rust can run, with whether each is enabled.
-fn listed(settings: &Value) -> Vec<(&str, Provider, PathBuf, bool)> {
+fn listed<'a>(dir: &Path, settings: &'a Value) -> Vec<(&'a str, Provider, PathBuf, bool)> {
     let mut instances = BTreeSet::from(["codex", "claudeAgent"]);
     if let Some(configured) = settings["providerInstances"].as_object() {
         instances.extend(configured.keys().map(String::as_str));
@@ -56,7 +55,13 @@ fn listed(settings: &Value) -> Vec<(&str, Provider, PathBuf, bool)> {
         .filter(|id| valid_instance_id(id))
         .filter_map(|instance| {
             let (provider, executable) = resolve(settings, instance, true).ok()?;
-            let enabled = !super::disabled(&settings["providerInstances"][instance], provider);
+            let item = &settings["providerInstances"][instance];
+            if provider == Provider::Antigravity && !item["config"]["apiKey"].is_object() {
+                crate::serve::provider_configuration::antigravity_config(
+                    dir, instance, item["config"].clone(),
+                ).ok()?;
+            }
+            let enabled = !super::disabled(item, provider);
             Some((instance, provider, executable, enabled))
         })
         .collect()
@@ -284,12 +289,15 @@ pub(crate) fn with_custom_models(mut models: Vec<Value>, custom: &Value, fallbac
 }
 
 /// Node's continuation group: instances sharing a provider home can resume each other's sessions.
-/// `driver` refuses a `homePath`, so a listed instance always uses the default home.
-fn continuation_key(provider: Provider, instance: &str) -> Option<String> {
+/// Configured launch environments use an instance-specific group.
+fn continuation_key(provider: Provider, instance: &str, item: &Value) -> Option<String> {
+    if item.get("environment").is_some() || item["config"]["homePath"].as_str().is_some_and(|home| !home.is_empty()) {
+        return Some(format!("{}:instance:{instance}", provider.driver()));
+    }
     let home = env::home_dir()?;
     Some(match provider {
         // Kiro keeps its sessions per instance (`kiro:instance:<id>`).
-        Provider::Kiro | Provider::Fx | Provider::Antigravity => {
+        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => {
             format!("{}:instance:{instance}", provider.driver())
         }
         Provider::Codex => format!(
@@ -322,7 +330,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 
 fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &str) -> Vec<Value> {
     // An instance is always listed, to say why it cannot run.
-    listed(settings).into_iter().map(|(instance, provider, _, enabled)| {
+    listed(dir, settings).into_iter().map(|(instance, provider, executable, enabled)| {
         let kind = provider.driver();
         let name = match provider {
             Provider::Codex => "Codex",
@@ -330,9 +338,15 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Kiro => "Kiro",
             Provider::Fx => "fx",
             Provider::Antigravity => "Antigravity",
+            Provider::LocalAcp => "ACP Registry",
+            Provider::Cursor => "Grok Build",
+            Provider::OpenCode => "OpenCode",
+            Provider::Pi => "Pi",
+            Provider::Muse => "Muse Code",
         };
         let item = &settings["providerInstances"][instance];
         let custom = &item["config"]["customModels"];
+        let registry_agent = provider == Provider::LocalAcp && item["config"]["source"] != "local";
         let models = match provider {
             // Node's `emptyCodexModelsFromSettings`: Codex's own models come with its probe.
             Provider::Codex => with_custom_models(Vec::new(), custom, &Value::Null),
@@ -343,6 +357,12 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             Provider::Fx => FxStatus::pending(enabled).models(custom),
             // Its status brings the models sessions reported.
             Provider::Antigravity => Vec::new(),
+            Provider::LocalAcp if !registry_agent => with_custom_models(Vec::new(), custom, &Value::Null),
+            Provider::LocalAcp | Provider::Pi | Provider::Muse | Provider::Cursor | Provider::OpenCode => {
+                let default = json!({"slug":"default","name":"Provider default","isCustom":false,
+                    "isDefault":true,"capabilities":{"optionDescriptors":[]}});
+                with_custom_models(vec![default], custom, &Value::Null)
+            }
         };
         let mut entry = json!({
             "instanceId":instance,"driver":kind,
@@ -351,24 +371,60 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             "slashCommands":[],"skills":[],"showInteractionModeToggle":true,
             "reportsContextWindow":true,"setup":{"canAuthenticate":false,"canInstall":false}
         });
+        if provider == Provider::Codex && crate::codex_managed::managed(item) {
+            entry["setup"]["canInstall"] = json!(crate::codex_install::managed::default_binary(item)
+                && matches!(crate::policy_cli::installed_policy(), Ok(None)));
+        }
         let status = match provider {
             // Rust has not probed the instance yet; `provider_status::overlay` adds what it finds.
             Provider::Codex => Status::pending(enabled).fields(enabled, checked_at),
             Provider::Claude => ClaudeStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Kiro => KiroStatus::pending(enabled).fields(enabled, checked_at),
             Provider::Fx => FxStatus::pending(enabled).fields(enabled, checked_at),
-            Provider::Antigravity => AntigravityStatus::pending().fields(
-                dir,
-                instance,
-                &item["config"],
-                enabled,
-                checked_at,
-            ),
+            Provider::Cursor => {
+                let installed = provider_run::cursor::worker_available();
+                json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
+                    "status":if !enabled {"disabled"} else if installed {"ready"} else {"error"},
+                    "message":if installed {None} else {Some("Grok Build SDK worker is unavailable. Use the CLI archive or check T3CODE_CURSOR_SDK_WORKER.")},
+                    "checkedAt":checked_at})
+            }
+            Provider::LocalAcp | Provider::OpenCode | Provider::Pi | Provider::Muse => {
+                let remote = provider == Provider::OpenCode
+                    && item["config"]["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some();
+                let installed = remote || (!executable.as_os_str().is_empty()
+                    && crate::serve::provider_configuration::check_executable(
+                        dir, instance, item, provider, executable.clone(),
+                    ).is_ok());
+                json!({"installed":installed,"version":null,"auth":{"status":"unknown"},
+                    "status":if !enabled {"disabled"} else if installed {"ready"}
+                        else if registry_agent && executable.as_os_str().is_empty() {"warning"}
+                        else {"error"},
+                    "checkedAt":checked_at})
+            }
+            Provider::Antigravity => {
+                let config = crate::serve::provider_configuration::antigravity_config(
+                    dir, instance, item["config"].clone(),
+                ).unwrap_or_else(|_| item["config"].clone());
+                AntigravityStatus::pending().fields(dir, instance, &config, enabled, checked_at)
+            }
         };
-        if matches!(provider, Provider::Kiro | Provider::Fx | Provider::Antigravity) {
+        if matches!(provider, Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
             // Neither has a plan mode or reports a context window; fx's status brings its runtime
             // modes (`FX_SUPPORTED_RUNTIME_MODES`) and has no slash commands.
             entry["showInteractionModeToggle"] = false.into();
+            if matches!(provider, Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse) {
+                entry["supportedRuntimeModes"] = match provider {
+                    Provider::Pi => json!(["approval-required", "auto-accept-edits", "full-access"]),
+                    Provider::Muse => json!(["approval-required", "full-access"]),
+                    Provider::Cursor if cfg!(windows) => json!(["approval-required", "auto", "full-access"]),
+                    Provider::Cursor => json!(["approval-required", "auto", "auto-accept-edits", "full-access"]),
+                    Provider::OpenCode if item["config"]["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some() =>
+                        json!(["approval-required", "auto-accept-edits", "full-access"]),
+                    _ => json!(["approval-required"]),
+                };
+                entry["supportsConversationRollback"] = false.into();
+                entry["supportsTextGeneration"] = false.into();
+            }
             if provider == Provider::Kiro {
                 // `KIRO_SUPPORTED_RUNTIME_MODES`.
                 entry["supportedRuntimeModes"] = json!(provider_status::KIRO_RUNTIME_MODES);
@@ -381,7 +437,7 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
         if let (Some(entry), Some(status)) = (entry.as_object_mut(), status.as_object()) {
             entry.extend(status.clone());
         }
-        if let Some(key) = continuation_key(provider, instance) {
+        if let Some(key) = continuation_key(provider, instance, item) {
             entry["continuation"] = json!({"groupKey":key});
         }
         entry
@@ -412,9 +468,9 @@ mod tests {
             "custom":{"driver":"codex","displayName":"Local Codex","config":{
                 "binaryPath":exe,"customModels":["fixture-model",{"slug":"second","name":"Second"}]
             }},
-            "other":{"driver":"cursor","config":{"binaryPath":exe}},
+            "other":{"driver":"unknown","config":{"binaryPath":exe}},
             "3 invalid":{"driver":"codex","config":{"binaryPath":exe}},
-            "unsupported":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
+            "withEnv":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
         }});
         let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-07T00:00:00.000Z");
         // An instance is listed disabled or not runnable, to say so.
@@ -424,8 +480,9 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["claudeAgent", "claudeOff", "codex", "codexMissing", "custom"]
+            ["claudeAgent", "claudeOff", "codex", "codexMissing", "custom", "withEnv"]
         );
+        assert_eq!(providers[5]["continuation"]["groupKey"], "codex:instance:withEnv");
         // Claude says the same, and a missing binary is the probe's to report.
         assert_eq!(providers[1]["status"], "disabled");
         assert_eq!(

@@ -328,6 +328,7 @@ fn local_session(
 
 pub(crate) struct Authority {
     pub(super) activity: super::activity::Activity,
+    pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
@@ -394,6 +395,7 @@ impl Authority {
             origin,
             sockets: Mutex::default(),
             activity: Default::default(),
+            codex_install: Default::default(),
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),

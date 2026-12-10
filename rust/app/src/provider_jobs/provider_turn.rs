@@ -5,9 +5,9 @@
 use super::*;
 
 pub(super) struct Native {
-    thread: String,
-    turn: String,
-    driver: &'static str,
+    pub(super) thread: String,
+    pub(super) turn: String,
+    pub(super) driver: &'static str,
 }
 
 fn root(rid: &str) -> String {
@@ -99,10 +99,15 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
     let status = match item["status"].as_str() {
         Some("in_progress") | None => "running",
         Some("completed") => "completed",
+        Some("waiting") if item["type"] == "approval_request" => "waiting",
         Some(_) => "failed",
     };
     let mut entries: Vec<(String, &str, &str, Value)> = Vec::new();
     match item["type"].as_str() {
+        Some("approval_request") => {
+            entries.push((native_id.into(), "approval_request", "approval_request",
+                json!({"requestId":native_id,"requestKind":"permission","prompt":item["prompt"],"options":item["options"]})));
+        }
         Some("command_execution") => {
             let mut fields = json!({"input":item["command"].as_str().unwrap_or("")});
             if let Some(output) = item["aggregated_output"].as_str().filter(|o| !o.is_empty()) {
@@ -155,7 +160,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         _ => return Ok(()),
     }
     let tid: String = tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
-    let ended = (status != "running").then_some(at);
+    let ended = (!matches!(status, "running" | "waiting")).then_some(at);
     for (native_item, kind, node_kind, fields) in entries {
         let key = format!("{rid}:{native_item}");
         let node = format!("node:provider:{}:native-item:{key}", native.driver);
@@ -171,7 +176,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         };
         let node_payload = json!({"id":node,"threadId":tid,"runId":rid,"parentNodeId":root(rid),"rootNodeId":root(rid),
             "kind":node_kind,"status":status,"countsForRun":false,"providerThreadId":native.thread,"providerTurnId":native.turn,
-            "nativeItemRef":item_ref,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":started,"completedAt":ended});
+            "nativeItemRef":item_ref,"runtimeRequestId":fields["requestId"],"checkpointScopeId":null,"startedAt":started,"completedAt":ended});
         tx.execute("INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,
             completed_at=excluded.completed_at,payload_json=excluded.payload_json",
@@ -192,8 +197,17 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
     Ok(())
 }
 
+pub(super) fn approval_item(tx: &Transaction, rid: &str, native: &Native, request: &str, prompt: &str, options: &[Value], status: &str, at: &str) -> Result<String> {
+    item(tx, rid, native, &json!({
+        "id":request, "type":"approval_request", "status":status, "prompt":prompt, "options":options
+    }), at)?;
+    Ok(format!("node:provider:{}:native-item:{rid}:{request}", native.driver))
+}
+
 /// Ends the run's active attempt and its provider turn with the run, and idles the provider thread.
-pub(super) fn end(tx: &Transaction, rid: &str, status: &str, at: &str) -> Result<()> {
+pub(super) fn end(
+    tx: &Transaction, rid: &str, status: &str, at: &str, cache_usage: Option<&Value>,
+) -> Result<()> {
     // Work the provider never finished (a stop, a crash) ends with the run instead of spinning.
     let open: Vec<(String, String, String)> = tx.prepare(
         "SELECT 'node',node_id,payload_json FROM orchestration_v2_projection_nodes
@@ -232,6 +246,9 @@ pub(super) fn end(tx: &Transaction, rid: &str, status: &str, at: &str) -> Result
             let mut payload: Value = serde_json::from_str(&raw)?;
             payload["status"] = status.into();
             payload["completedAt"] = at.into();
+            if kind == "provider-turn.updated" && let Some(usage) = cache_usage {
+                payload["tokenUsage"] = usage.clone();
+            }
             tx.execute(update, params![id, status, payload.to_string(), at])?;
             projection::event(tx, &tid, Some(rid), kind, &payload, at)?;
             threads.extend(payload["providerThreadId"].as_str().map(str::to_owned));

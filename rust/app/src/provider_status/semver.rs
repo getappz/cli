@@ -11,14 +11,14 @@ enum Identifier {
 /// `parseSemver` and `compareSemverVersions`: build metadata is dropped, a short version is padded
 /// with zeros, and a prerelease sorts before its release.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Semver {
+pub(crate) struct Semver {
     core: (u64, u64, u64),
     /// A release sorts after every prerelease of its version.
     release: bool,
     prerelease: Vec<Identifier>,
 }
 
-pub(super) fn semver(text: &str) -> Option<Semver> {
+pub(crate) fn semver(text: &str) -> Option<Semver> {
     let text = text.trim().split('+').next().unwrap_or_default();
     let (main, prerelease) = text.split_once('-').unwrap_or((text, ""));
     let mut segments: Vec<&str> = main

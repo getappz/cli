@@ -273,7 +273,7 @@ fn dpop_authorization(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("DPoP").then(|| token.trim())
 }
 
-fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     if host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c)) {
         return None;
@@ -561,7 +561,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             let expires = principal.link_expires_at.take();
             let mut response =
-                crate::mcp_server::handle(authority.dir(), principal, request).await;
+                crate::mcp_server::handle(authority.clone(), principal, request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }

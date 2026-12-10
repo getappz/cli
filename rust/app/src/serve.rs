@@ -1202,6 +1202,7 @@ async fn run(config: Config) -> Result<()> {
     let (id, head, legacy_thread_count) =
         tokio::task::spawn_blocking(move || {
             crate::migrations::replace_stale(&data);
+            crate::codex_managed::signin::remove_stale_handoffs(&data);
             let mut count = 0;
             let (id, head) = bootstrap_before_reconcile(&data, |_| Ok(()), |db| {
                 count = crate::legacy_history::pending_thread_count(db).map_err(|e| e.to_string())?;

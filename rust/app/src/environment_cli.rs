@@ -361,18 +361,18 @@ fn signin_call(
             return Err(fail("unreachable", format!("{addr} stopped answering while linking.")));
         }
     };
+    let stopped = || fail("unreachable", format!("{addr} stopped answering while linking."));
     let status = reply.status();
-    let body: Value = serde_json::from_reader(reply.into_reader().take(1024 * 1024))
-        .map_err(|_| incompatible())?;
+    let body = serde_json::from_reader::<_, Value>(reply.into_reader().take(1024 * 1024));
     if ok {
-        return Ok(body);
+        return body.map_err(|_| incompatible());
     }
-    if status != 400 {
-        return Err(fail("unreachable", format!("{addr} stopped answering while linking.")));
-    }
+    // Node's client reads only the declared refusal; any other error answer is a failed
+    // request, not a shape it misread.
+    let why = body.ok().filter(|_| status == 400).and_then(|body| refusal(&body));
     // The peer's text can reach a terminal.
     let clean = |s: String| s.chars().filter(|c| printable(*c)).collect::<String>();
-    Err(refusal(&body).map_or_else(incompatible, |why| fail("pairing_rejected", clean(why))))
+    Err(why.map_or_else(stopped, |why| fail("pairing_rejected", clean(why))))
 }
 fn oauth_error(body: &Value, errors: &[&str]) -> Option<String> {
     errors.contains(&body["error"].as_str()?).then(|| body["error_description"].as_str().map(str::to_owned))?

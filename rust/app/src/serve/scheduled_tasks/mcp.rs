@@ -242,7 +242,6 @@ mod tests {
     }
     fn principal(mode: &str) -> McpPrincipal {
         McpPrincipal {
-            agent_thread: None,
             peer_link: false,
             link_expires_at: None,
             session_id: "fixture".into(),

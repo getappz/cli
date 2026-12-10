@@ -203,7 +203,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         "ping" => json!({}),
         "tools/list" => {
             json!({"tools":TOOLS.iter().filter(|(name,_)|
-                (*name != "t3_submit_output" || principal.agent_thread.is_some())
+                (*name != "t3_submit_output" || principal.thread_id.is_some())
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
@@ -1095,10 +1095,10 @@ mod workflow_tests {
 
     fn operator() -> McpPrincipal {
         McpPrincipal {
-            agent_thread: None,
             peer_link: false,
             link_expires_at: None,
             session_id: "test".into(),
+            thread_id: None,
             scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
             runtime_mode_ceiling: "full-access".into(),
         }

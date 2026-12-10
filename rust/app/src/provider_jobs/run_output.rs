@@ -36,7 +36,7 @@ pub(super) fn append_instructions(prompt: &mut String, schema: &Value) {
 
 pub(crate) fn submit_output(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result<Value> {
     let thread = principal
-        .agent_thread
+        .thread_id
         .as_deref()
         .ok_or("This tool requires an active T3 thread.")?;
     let text = args["json"].as_str().ok_or("Expected JSON text.")?;

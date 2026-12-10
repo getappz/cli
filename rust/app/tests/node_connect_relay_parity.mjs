@@ -19,6 +19,8 @@ const recoveryRetry = process.argv.includes("--runtime-recovery-retry");
 const recoveryOnly = recoveryRetry || process.argv.includes("--runtime-recovery");
 const upgradeOnly = process.argv.includes("--managed-upgrade");
 const reachabilityOnly = process.argv.includes("--reachability-only");
+// Startup registration of a stored tunnel while the relay is briefly unavailable.
+const registrationRetry = process.argv.includes("--startup-registration-retry");
 const exerciseManaged =
   supervisorOnly ||
   recoveryOnly ||
@@ -173,6 +175,7 @@ const tunnelConfig = {
 const replacementTunnel = { ...tunnelConfig, connectorToken: "fixture-replacement-token" };
 let onRuntimeRecovery;
 let failRecoveries = 0;
+let failRegistrations = 0;
 let recoveryAttempts = [];
 let onProvision;
 let managed = false;
@@ -295,6 +298,12 @@ const relay = NodeHttps.createServer(
           NodeAssert.default.equal(payload.tunnelId, tunnelConfig.tunnelId);
         }
         requests.push(registering ? "register" : "recover");
+        if (registering && failRegistrations > 0) {
+          failRegistrations -= 1;
+          response.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
+          response.end("{}");
+          return;
+        }
         if (!registering && failRecoveries > 0) {
           failRecoveries -= 1;
           recoveryAttempts.push(Date.now());
@@ -1544,6 +1553,7 @@ try {
     metrics.listen(0, "127.0.0.1");
     await NodeEvents.once(metrics, "listening");
     const expectedManaged = await run(process.execPath, [node], "node-managed", true);
+    const nodeLink = provisioned;
     console.log("Node reachability", expectedManaged.reachability);
     const result = await run(native, [], "rust-managed", true);
     NodeAssert.default.deepEqual(result.reachability, expectedManaged.reachability);
@@ -1561,6 +1571,24 @@ try {
       const recovered = await run(native, [], "rust-managed", true, true);
       NodeAssert.default.deepEqual(recovered.requests, ["register", "recover", "release"]);
       console.log("Rust managed recovery", recovered);
+      if (registrationRetry) {
+        // Both servers retry registration on the relay schedule, then recover the stored tunnel.
+        const rustLink = storedLink;
+        const sequences = {};
+        for (const [label, program, prefix, link] of [
+          ["node", process.execPath, [node], nodeLink],
+          ["rust", native, [], rustLink],
+        ]) {
+          storedLink = link;
+          failRegistrations = 2;
+          const started = Date.now();
+          const result = await run(program, prefix, `${label}-managed`, true, true);
+          sequences[label] = result.requests.filter((request) => request !== "release");
+          console.log(`${label} startup registration retry`, sequences[label], Date.now() - started);
+        }
+        NodeAssert.default.deepEqual(sequences.rust, ["register", "register", "register", "recover"]);
+        NodeAssert.default.deepEqual(sequences.rust, sequences.node);
+      }
     }
   }
 } finally {

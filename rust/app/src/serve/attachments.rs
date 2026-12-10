@@ -1,10 +1,11 @@
 use super::*;
 use axum::body::HttpBody;
 use std::{
+    collections::HashMap,
     future::poll_fn,
     io::Read,
     pin::Pin,
-    sync::atomic::{AtomicI64, Ordering},
+    sync::{Mutex, atomic::{AtomicI64, Ordering}},
 };
 use tokio::io::AsyncWriteExt;
 mod claims;
@@ -23,8 +24,10 @@ pub(super) use view::{VIEW_PREFIX, issue_reference_view, issue_view, reference_v
 
 pub(super) const UPLOAD_PREFIX: &str = "/api/attachments/upload/";
 const KIND: &str = "attachment-upload";
+const UPLOAD_TTL_MS: i64 = 10 * 60_000;
+const PENDING_TTL_SECS: u64 = 86_400;
 pub(crate) const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const IMAGE_TYPES: [(&str, &str); 4] = [
     ("image/gif", "gif"),
     ("image/jpeg", "jpg"),
@@ -133,7 +136,7 @@ pub(super) fn issue(authority: &auth::Authority, session: &str, input: &Value) -
     }
     let now = auth::millis();
     sweep(&authority.dir().join("attachments"), now);
-    let exp = now + 10 * 60_000;
+    let exp = now + UPLOAD_TTL_MS;
     let mut id = format!("pending-{}", Uuid::new_v4());
     if file {
         id.push('-');
@@ -168,7 +171,7 @@ fn sweep(dir: &Path, now: i64) {
             _ => false,
         };
         let max_age = if pending {
-            Duration::from_secs(86_400)
+            Duration::from_secs(PENDING_TTL_SECS)
         } else if ext == "part" && id.starts_with(PART_PREFIX) {
             Duration::from_secs(3_600)
         } else {
@@ -201,6 +204,68 @@ pub(super) fn delete(authority: &auth::Authority, input: &Value) {
     for (_, ext) in IMAGE_TYPES {
         let _ = fs::remove_file(dir.join(format!("{id}.{ext}")));
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum UploadOwner {
+    Thread(String),
+    Session(String),
+}
+
+struct OwnedUpload {
+    owner: UploadOwner,
+    discard_until: i64,
+}
+
+#[derive(Default)]
+pub(super) struct McpUploads(Mutex<HashMap<String, OwnedUpload>>);
+
+pub(crate) fn mcp_call(
+    authority: &auth::Authority,
+    principal: &auth::McpPrincipal,
+    prepare: bool,
+    input: &Value,
+    origin: Option<&str>,
+) -> std::result::Result<Value, String> {
+    let owner = match &principal.thread_id {
+        Some(thread) => UploadOwner::Thread(thread.clone()),
+        None => UploadOwner::Session(principal.session_id.clone()),
+    };
+    let mut uploads = authority
+        .mcp_uploads
+        .0
+        .lock()
+        .map_err(|_| "Pending uploads are unavailable.")?;
+    let now = auth::millis();
+    uploads.retain(|_, upload| upload.discard_until > now);
+    if prepare {
+        let mut result = issue(authority, &principal.session_id, &input["upload"])
+            .ok_or("Invalid attachment upload metadata.")?;
+        uploads.insert(
+            result["attachmentId"].as_str().expect("issued attachment ID").into(),
+            OwnedUpload {
+                owner,
+                // A pending file may arrive just before its signed URL expires.
+                discard_until: result["expiresAt"].as_i64().expect("issued expiry")
+                    + PENDING_TTL_SECS as i64 * 1000,
+            },
+        );
+        if let Some(origin) = origin {
+            let relative = result["relativeUrl"].as_str().expect("issued relative URL");
+            result["uploadUrl"] = json!(format!("{origin}{relative}"));
+        }
+        return Ok(result);
+    }
+    let id = input["attachmentId"].as_str().map(str::trim)
+        .filter(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
+        .ok_or("Invalid attachment ID.")?;
+    if !uploads.get(id).is_some_and(|upload| upload.owner == owner) {
+        return Err("Only the caller that prepared a pending upload can discard it.".into());
+    }
+    // Claiming copies to a thread-owned ID. Delete only the original pending path.
+    delete(authority, input);
+    uploads.remove(id);
+    Ok(json!({}))
 }
 
 pub(super) async fn receive(authority: Arc<auth::Authority>, request: Request) -> Response {

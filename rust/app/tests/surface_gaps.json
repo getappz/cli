@@ -72,12 +72,13 @@
   {
     "surface": "mcp",
     "name": "t3_attachment_prepare_upload",
-    "status": "absent",
+    "relatedNames": ["t3_attachment_discard"],
+    "status": "implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/attachment/handlers.ts",
     "nodeDispatch": "t3_attachment_prepare_upload -> writable attachment service",
     "rustSource": "rust/app/src/mcp_server.rs",
-    "rustDispatch": "No prepare-upload MCP tool registration",
-    "evidence": "The Rust WebSocket attachments.createUploadUrl arm and HTTP upload route are separate entry points. The MCP operation has no mapped runtime case."
+    "rustDispatch": "mcp_server::handle -> attachments::mcp_call",
+    "evidence": "attachment_mcp_parity.mjs pairs prepare, signed-URL expiry, upload, linked and read-only access, foreign discard and queued-edit claim against Node and Rust. Thread ownership across MCP sessions is covered on Rust only. t3_thread_send_attachments is not covered by this entry."
   },
   {
     "surface": "mcp",

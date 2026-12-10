@@ -18,9 +18,9 @@ const { responses, rootThreadId } = JSON.parse(
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const openCode2 = process.argv[2] === "opencode2-title";
 if (process.argv[2] === "opencode-title" || openCode2) {
-  if (!openCode2 && process.env.T3_FIXTURE_EXPECT_PRIVATE === "1") {
+  if (!openCode2) {
     NodeAssert.default.equal(process.env.T3_FIXTURE_PRIVATE_TITLE, "opencode private env");
-    NodeAssert.default.ok(process.env.OPENCODE_SERVER_PASSWORD === "fixture-password");
+    NodeAssert.default.equal(process.env.OPENCODE_SERVER_PASSWORD, "fixture-password");
   }
   const sessionId = "ses_fixture";
   const streams = new Set();

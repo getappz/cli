@@ -1074,15 +1074,19 @@ try {
       config: { binaryPath: opencode },
     };
     const checkPiShim = build && NodePath.sep === "\\";
+    const encode = (value) => Buffer.from(value).toString("base64url");
+    const secrets = NodePath.join(NodePath.dirname(settingsPath), "secrets");
+    NodeFS.mkdirSync(secrets, { recursive: true });
+    const slot = ["opencode", "opencode", "serverPassword"].map(encode).join("-");
+    NodeFS.writeFileSync(
+      NodePath.join(secrets, "provider-config-" + slot + ".bin"),
+      "fixture-password",
+    );
+    settings.providerInstances.opencode.config.serverPassword = "•".repeat(6);
+    settings.providerInstances.opencode.environment = [
+      { name: "T3_FIXTURE_PRIVATE_TITLE", value: "opencode private env" },
+    ];
     if (build) {
-      const encode = (value) => Buffer.from(value).toString("base64url");
-      const secrets = NodePath.join(NodePath.dirname(settingsPath), "secrets");
-      NodeFS.mkdirSync(secrets, { recursive: true });
-      const slot = ["opencode", "opencode", "serverPassword"].map(encode).join("-");
-      NodeFS.writeFileSync(
-        NodePath.join(secrets, "provider-config-" + slot + ".bin"),
-        "fixture-password",
-      );
       const piSlot = ["pi", "T3_FIXTURE_PRIVATE_TITLE"].map(encode).join("-");
       NodeFS.writeFileSync(
         NodePath.join(secrets, "provider-env-" + piSlot + ".bin"),
@@ -1091,10 +1095,6 @@ try {
       const privateBin = NodePath.join(scratch, "private-bin");
       NodeFS.mkdirSync(privateBin);
       NodeFS.copyFileSync(pi, NodePath.join(privateBin, NodePath.basename(pi)));
-      settings.providerInstances.opencode.config.serverPassword = "••••••";
-      settings.providerInstances.opencode.environment = [
-        { name: "T3_FIXTURE_PRIVATE_TITLE", value: "opencode private env" },
-      ];
       settings.providerInstances.pi.config.binaryPath = "pi";
       settings.providerInstances.pi.config.launchArgs =
         '--theme "fixture theme" --tools=blocked --extension blocked';

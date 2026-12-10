@@ -210,7 +210,11 @@ async function client(request, token) {
   };
 }
 
-async function dispatch({ origin, request, cookie }, payload) {
+async function dispatch(
+  { origin, request, cookie },
+  payload,
+  tag = "orchestration.dispatchCommand",
+) {
   const ticketResponse = await request("/api/auth/websocket-ticket/rpc", {
     method: "POST",
     headers: { cookie },
@@ -230,7 +234,7 @@ async function dispatch({ origin, request, cookie }, payload) {
       JSON.stringify({
         _tag: "Request",
         id: "1",
-        tag: "orchestration.dispatchCommand",
+        tag,
         headers: [],
         payload,
       }),
@@ -591,7 +595,60 @@ const shellCases = {
     ],
     expected: failed("uncompacted-2"),
   },
+  // A delegated task that finished, with its result still to be delivered.
+  owed: {
+    runs: [{ status: "completed", completed: 10, owedTask: true }],
+    expected: presents("owed-1", "completed"),
+    listed: "waiting",
+    tasks: [{ taskId: "owed-1-task", description: "Look around", kind: "subagent" }],
+  },
 };
+
+function seedOwedTask(db, threadId, runId, finishedAt) {
+  const task = runId + "-task";
+  const node = runId + "-subagent";
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id,thread_id,run_id,parent_node_id,provider,driver,provider_instance_id,origin,status,
+       completed_at,updated_at,completion_delivery_state,payload_json)
+      VALUES (?,?,?,?,'codex','codex','codex','app_owned','completed',?,?,'pending','{}')`,
+  ).run(node, threadId, runId, runId + "-node", finishedAt, finishedAt);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+      VALUES (?,?,?,?,2,'subagent','completed',?,?)`,
+  ).run(
+    task,
+    threadId,
+    runId,
+    node,
+    finishedAt,
+    JSON.stringify({
+      id: task,
+      threadId,
+      runId,
+      nodeId: node,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      type: "subagent",
+      status: "completed",
+      title: null,
+      startedAt: finishedAt,
+      completedAt: finishedAt,
+      updatedAt: finishedAt,
+      subagentId: node,
+      origin: "app_owned",
+      driver: "codex",
+      providerInstanceId: "codex",
+      childThreadId: null,
+      prompt: "Look around",
+      result: "Done",
+    }),
+  );
+}
 
 function seedHistory(state, threadId, { runs, sessionError }) {
   seedThread(state, threadId);
@@ -629,8 +686,12 @@ function seedHistory(state, threadId, { runs, sessionError }) {
         completedAt,
         checkpointId: null,
         contextHandoffId: null,
+        ...(run.owedTask
+          ? { delegatedCompletion: { disposition: "open", delivery: { messageId: id + "-wake" } } }
+          : {}),
       }),
     );
+    if (run.owedTask) seedOwedTask(db, threadId, id, completedAt);
     if (run.idleCompaction) {
       db.prepare(
         `INSERT INTO orchestration_v2_projection_messages
@@ -709,7 +770,8 @@ for (const [name, native] of [
 ]) {
   if (selected && name !== selected) continue;
   NodeTest.test(name + " thread shell", () =>
-    withServer(native, async ({ state, request, cookie }) => {
+    withServer(native, async (context) => {
+      const { state, request, cookie } = context;
       for (const [threadId, history] of Object.entries(shellCases)) {
         seedHistory(state, threadId, history);
       }
@@ -728,6 +790,17 @@ for (const [name, native] of [
         ]),
       );
       NodeAssert.deepEqual(seen, expected);
+      for (const [threadId, history] of Object.entries(shellCases)) {
+        const exit = await dispatch(context, { threadId }, "orchestration.getThreadFamily");
+        NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+        const [thread] = exit.value.threads;
+        NodeAssert.deepEqual(
+          Object.fromEntries(Object.keys(history.expected).map((key) => [key, thread[key]])),
+          history.expected,
+          threadId,
+        );
+        NodeAssert.deepEqual(thread.pendingBackgroundTasks, history.tasks ?? [], threadId);
+      }
       const token = await credential(state, "read-only");
       const session = await mcp(request, token, "initialize", {
         protocolVersion: "2025-06-18",
@@ -742,16 +815,28 @@ for (const [name, native] of [
         session,
       );
       NodeAssert.notEqual(listed.isError, true, JSON.stringify(listed));
-      const runs = (list) =>
-        Object.fromEntries(
-          list.map(([id, thread]) => [
-            id,
-            { status: thread.status, latestRunId: thread.latestRunId },
-          ]),
-        );
+      const row = (status, latestRunId, pendingBackgroundTasks) => ({
+        status,
+        latestRunId,
+        pendingBackgroundTasks,
+      });
       NodeAssert.deepEqual(
-        runs(listed.structuredContent.threads.map((thread) => [thread.threadId, thread])),
-        runs(Object.entries(expected)),
+        Object.fromEntries(
+          listed.structuredContent.threads.map((thread) => [
+            thread.threadId,
+            row(thread.status, thread.latestRunId, thread.pendingBackgroundTasks),
+          ]),
+        ),
+        Object.fromEntries(
+          Object.entries(shellCases).map(([id, history]) => [
+            id,
+            row(
+              history.listed ?? history.expected.status,
+              history.expected.latestRunId,
+              history.tasks ?? [],
+            ),
+          ]),
+        ),
       );
     }),
   );

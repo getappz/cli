@@ -3,6 +3,7 @@ use rusqlite::OpenFlags;
 
 mod family;
 pub(crate) mod latest;
+pub(crate) use family::pending_work;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

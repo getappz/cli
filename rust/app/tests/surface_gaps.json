@@ -78,7 +78,7 @@
     "nodeDispatch": "Attachment toolkit -> writable attachment service and thread intake",
     "rustSource": "rust/app/src/mcp_server.rs",
     "rustDispatch": "mcp_server::handle -> attachments::mcp_call, provider_jobs::send_attachments::send",
-    "evidence": "attachment_mcp_parity.mjs pairs prepare, signed-URL expiry, upload, linked and read-only access, foreign discard and queued-edit claim against Node and Rust. It also pairs upload metadata errors, image and file sends, resending an owned attachment, send refusals and discard after restart. Thread ownership across MCP sessions is covered on Rust only. Rust differs on purpose: it refuses non-image bytes uploaded as an image, queues instead of steering an active run, and refuses linked and plan-mode callers. The 24-hour ownership expiry is not fast-forwarded."
+    "evidence": "attachment_mcp_parity.mjs pairs prepare, signed-URL expiry, upload, linked and read-only access, foreign discard and queued-edit claim against Node and Rust. It also pairs upload metadata errors, image and file sends, resending an owned attachment, send refusals and discard after restart. Thread ownership across MCP sessions is covered on Rust only. Steering an active Codex run is covered on Rust only. Rust differs on purpose: it refuses non-image bytes uploaded as an image, queues behind an active run of any other provider, and refuses linked and plan-mode callers. The 24-hour ownership expiry is not fast-forwarded."
   },
   {
     "surface": "mcp",

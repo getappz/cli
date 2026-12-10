@@ -129,7 +129,7 @@ fn tool_schema(name: &str) -> Value {
                 props["title"]=string.clone();props["modelSelection"]=json!({"type":"object"});props["workspaceStrategy"]=json!({"type":"object"});props["generateTitle"]=json!({"type":"boolean"});
                 props["routingTier"] = json!({"type":"string","enum":["fast","balanced","deep"]});
             }
-            else{props["mode"]=string.clone();}
+            else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
         }
         "t3_submit_output" => {
@@ -283,6 +283,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                         return Err("Plan mode cannot use this native thread mutation.".into());
                     }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
+                }
+                if tool == "t3_submit_output" {
+                    return crate::provider_jobs::submit_output(&dir, &principal, &args).map_err(|e| e.to_string());
                 }
                 if tool == "t3_thread_search" {
                     return search::call(&dir, &principal, &args).map_err(|e| e.to_string());

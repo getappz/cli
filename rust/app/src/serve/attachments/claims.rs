@@ -229,6 +229,27 @@ impl ClaimedAttachments {
         Ok(())
     }
 
+    pub(crate) fn answer_references(
+        &mut self, dir: &Path, thread: &str, range: std::ops::Range<usize>, active: &dyn Fn() -> bool,
+    ) -> AttachmentResult<String> {
+        let deadline = Instant::now() + document_text::TIME_LIMIT;
+        let mut references = Vec::new();
+        for metadata in &self.metadata[range] {
+            let file = reference_file(dir, thread, metadata).ok_or("Could not access answer attachment")?;
+            let kind = metadata["type"].as_str().ok_or("Invalid answer attachment")?;
+            let mut line = format!("Attached {kind} {}: {}",
+                serde_json::to_string(&file.name).map_err(|error| error.to_string())?,
+                serde_json::to_string(&file.path).map_err(|error| error.to_string())?);
+            if let Some(extracted) = document_text::context_path(&file.path, file.size, Some(active), deadline) {
+                line.push_str(&format!(" (text extracted to: {})",
+                    serde_json::to_string(&extracted).map_err(|error| error.to_string())?));
+                self.paths.push(extracted);
+            }
+            references.push(line);
+        }
+        Ok(references.join("\n"))
+    }
+
     pub(crate) fn keep(mut self) {
         self.paths.clear();
     }

@@ -555,6 +555,49 @@ function seedThread(state, threadId, { archived = false } = {}) {
   db.exec("COMMIT");
 }
 
+/** The rows that make a Codex run steerable, with no provider behind them. */
+function seedCodexTurn(state, threadId, runId) {
+  const at = new Date().toISOString();
+  const selection = JSON.stringify({ instanceId: "codex", model: "gpt-5.4" });
+  using db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000; BEGIN IMMEDIATE");
+  db.prepare(
+    `INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+      VALUES (?,?,'send-project',?,'full-access','Fixture','running')`,
+  ).run(runId, threadId, selection);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_runs
+      (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+      VALUES (?,?,1,'codex','codex','running',?,?)`,
+  ).run(
+    runId,
+    threadId,
+    at,
+    JSON.stringify({
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: "codex",
+      modelSelection: JSON.parse(selection),
+      status: "running",
+      requestedAt: at,
+      startedAt: at,
+      completedAt: null,
+    }),
+  );
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_run_attempts
+      (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+      VALUES (?,?,?,1,'node','codex','provider-thread','running','{}')`,
+  ).run(runId + "-attempt", threadId, runId);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_provider_turns
+      (provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,payload_json)
+      VALUES (?,?,'provider-thread','node',?,1,'running','{}')`,
+  ).run(runId + "-turn", threadId, runId + "-attempt");
+  db.exec("COMMIT");
+}
+
 function storedMessage(state, messageId) {
   using db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"));
   db.exec("PRAGMA busy_timeout=3000");
@@ -703,6 +746,30 @@ for (const [name, native] of [
         await NodeFSP.readFile(NodePath.join(state, "attachments", unsent.id + ".txt"), "utf8"),
         bytes,
       );
+
+      if (native) {
+        // Node needs a live provider session to steer, so this is Rust only.
+        seedThread(state, "steer-thread");
+        seedCodexTurn(state, "steer-thread", "steer-run");
+        const steering = await stage(upload, bytes);
+        const steered = await call(token, send, {
+          threadId: "steer-thread",
+          attachments: [steering],
+        });
+        NodeAssert.ok(!steered.isError && !steered.rpcError, JSON.stringify(steered));
+        NodeAssert.equal(steered.structuredContent.runId, "steer-run");
+        NodeAssert.equal(steered.structuredContent.status, "running");
+        const delivered = storedMessage(state, steered.structuredContent.messageId);
+        NodeAssert.equal(delivered.createdBy, "agent");
+        NodeAssert.equal(delivered.attachments.length, 1);
+        using db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"));
+        NodeAssert.equal(
+          db
+            .prepare("SELECT run_id FROM native_provider_steers WHERE message_id=?")
+            .get(steered.structuredContent.messageId)?.run_id,
+          "steer-run",
+        );
+      }
     }),
   );
 }

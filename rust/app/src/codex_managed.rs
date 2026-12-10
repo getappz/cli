@@ -122,7 +122,8 @@ async fn serve(
                         // The rotation belongs to the server. A disconnected helper cannot
                         // cancel an exchange after the old refresh token has been spent.
                         let result = tokio::task::spawn_blocking(move || {
-                            account::access(&slot, Some(&request.profile_key), |client, refresh| renew(client, refresh))
+                            account::access(&slot, Some(&request.profile_key), |client, refresh| renew(client, refresh),
+                                remember(&dir, &request.instance_id))
                         }).await;
                         if let Ok(Ok(account)) = result {
                             let _ = ipc::respond(&mut stream, account.access_token).await;
@@ -206,7 +207,7 @@ impl Broker {
             }
             listener.as_ref().unwrap().endpoint.clone()
         };
-        let profile = account::access(&account::slot(dir, id), None, account::renew)?.profile_key();
+        let profile = account::access(&account::slot(dir, id), None, account::renew, remember(dir, id))?.profile_key();
         let home = crate::serve::provider_configuration::managed_codex_home(dir, id, instance)?;
         environment.retain(|(name, _)| name != "CODEX_HOME" && !reserved_environment(name));
         environment.push(("CODEX_HOME".into(), home));
@@ -250,8 +251,15 @@ pub(crate) fn installed(dir: &Path) -> Result<(PathBuf, String), String> {
     crate::codex_install::managed::resolve(dir)
 }
 
+/// Node remembers a disconnected account on its registration so reconnecting stays bound to it.
+fn remember<'a>(dir: &'a Path, instance: &'a str) -> impl FnOnce(&account::Account) + 'a {
+    move |active| {
+        let _ = signin::remember(dir, instance, active);
+    }
+}
+
 pub(crate) fn access_token(dir: &Path, instance: &str, profile: &str) -> Result<String, &'static str> {
-    account::access(&account::slot(dir, instance), Some(profile), account::renew)
+    account::access(&account::slot(dir, instance), Some(profile), account::renew, remember(dir, instance))
         .map(|account| account.access_token)
 }
 

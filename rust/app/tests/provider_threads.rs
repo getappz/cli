@@ -2315,12 +2315,15 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         let follow_result = rpc("fork-first-message", "orchestration.dispatchCommand", &follow);
         assert_eq!(follow_result["_tag"], "Success", "{follow_result}");
         assert_eq!(titles("browser-fork"), ("Seeded fork title".into(), "Seeded fork title".into()));
-        let renamed: i64 = db.query_row(
-            "SELECT count(*) FROM orchestration_events WHERE stream_id='browser-fork'
-             AND event_type='thread.metadata-updated' AND json_extract(payload_json,'$.title')='Seeded fork title'",
-            [], |row| row.get(0)).unwrap();
-        assert_eq!(renamed, 1);
         let fork_run = run_for("fork-message");
+        let seed: (i64, Option<String>) = db.query_row(
+            "SELECT count(*), max(json_extract(payload_json,'$.titleRegeneration.requestId'))
+             FROM orchestration_events WHERE stream_id='browser-fork'
+             AND event_type='thread.metadata-updated' AND json_extract(payload_json,'$.title')='Seeded fork title'
+             AND stream_version < (SELECT stream_version FROM orchestration_events
+                 WHERE stream_id='browser-fork' AND event_type='run.created' AND json_extract(payload_json,'$.id')=?1)",
+            [&fork_run], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(seed, (1, Some(fork_run.clone())));
         wait(db, &fork_run, "completed");
         let consumed_fork: (String, String) = db.query_row(
             "SELECT status,target_run_id FROM orchestration_v2_projection_context_transfers WHERE type='fork' AND target_thread_id='browser-fork'",

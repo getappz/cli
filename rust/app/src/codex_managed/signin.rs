@@ -24,6 +24,9 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 
 #[path = "signin/browser.rs"]
 mod browser;
+#[path = "signin/transfer.rs"]
+mod transfer;
+pub(crate) use transfer::{Handoff, HandoffRequest, reconnect_profile, valid_profile, valid_transfer};
 
 pub(super) type Failure = (&'static str, &'static str);
 
@@ -185,20 +188,26 @@ fn lease(credentials: &Path) -> Result<Lease, Failure> {
     Lease::acquire(credentials).map_err(|detail| ("save", detail))
 }
 
+/// The first half of Node's `remove`: remembers the account's identity on its registration.
+pub(super) fn remember(dir: &Path, instance: &str, active: &account::Account) -> Result<(), Failure> {
+    let saved = registrations(dir, instance)?;
+    if let Some(profile) = saved.profiles.iter().find(|profile| client_id(profile) == active.client_id())
+        && (profile.get("subject").is_none() || profile.get("email").is_none())
+    {
+        let mut profile = profile.clone();
+        profile.insert("subject".into(), json!(active.subject()));
+        profile.insert("email".into(), json!(active.email));
+        save_registration(dir, instance, profile)?;
+    }
+    Ok(())
+}
+
 /// Node's `remove`: remembers the account on its registration, then clears its tokens.
 fn remove(dir: &Path, instance: &str, lease: &Lease) -> Result<(), Failure> {
     let credentials = account::slot(dir, instance);
     let (active_id, sessions) = account::sessions(&credentials).map_err(|detail| ("read", detail))?;
     if let Some(active) = sessions.iter().find(|session| Some(session.client_id()) == active_id.as_deref()) {
-        let saved = registrations(dir, instance)?;
-        if let Some(profile) = saved.profiles.iter().find(|profile| client_id(profile) == active.client_id())
-            && (profile.get("subject").is_none() || profile.get("email").is_none())
-        {
-            let mut profile = profile.clone();
-            profile.insert("subject".into(), json!(active.subject()));
-            profile.insert("email".into(), json!(active.email));
-            save_registration(dir, instance, profile)?;
-        }
+        remember(dir, instance, active)?;
     }
     account::clear_active(&credentials, lease).map_err(|detail| ("disconnect", detail))?;
     Ok(())
@@ -363,12 +372,7 @@ impl SignIn {
 
     pub(crate) fn logout(&self, dir: &Path, instance: &str) -> Result<Value, Failure> {
         // Signing out ends an in-progress sign-in, as Node's logout interrupts its flow.
-        if let Some(slot) = self.slots.lock().unwrap().get_mut(instance)
-            && let Some(flow) = slot.flow.take()
-        {
-            flow.stopped.store(true, std::sync::atomic::Ordering::Release);
-            slot.busy = false;
-        }
+        self.stop(instance);
         let previous = self.claim(dir, instance).map_err(|detail| ("logout", detail))?;
         let result = logout(dir, instance, self.discovery());
         let mut state = empty(instance);
@@ -381,6 +385,15 @@ impl SignIn {
         }
         let state = self.settle(instance, with_methods(dir, instance, state, &previous));
         result.map(|_| state)
+    }
+
+    fn stop(&self, instance: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(instance)
+            && let Some(flow) = slot.flow.take()
+        {
+            flow.stopped.store(true, std::sync::atomic::Ordering::Release);
+            slot.busy = false;
+        }
     }
 
     pub(crate) fn remove_method(&self, dir: &Path, instance: &str, method: &str) -> Result<Value, Failure> {
@@ -409,6 +422,22 @@ impl SignIn {
         return_url: Option<&str>,
         client_callback: bool,
     ) -> Result<Value, Failure> {
+        self.begin(dir, instance, owner, method, return_url, client_callback, None, None)
+    }
+
+    /// Starts a flow; a handoff supplies the destination environment and a saved ID token hint.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        self: &Arc<Self>,
+        dir: &Path,
+        instance: &str,
+        owner: &str,
+        method: Option<&str>,
+        return_url: Option<&str>,
+        client_callback: bool,
+        environment_id: Option<String>,
+        id_token_hint: Option<String>,
+    ) -> Result<Value, Failure> {
         let mut slots = self.slots.lock().unwrap();
         let slot = slots.entry(instance.to_owned()).or_insert_with(|| Slot::new(dir, instance));
         if slot.flow.as_ref().is_some_and(|flow| flow.owner == owner) {
@@ -417,8 +446,11 @@ impl SignIn {
         if slot.busy {
             return Err(("start", "Provider setup is already in progress."));
         }
-        let environment_id = crate::environment_id::load(&dir.join("environment-id"))
-            .map_err(|_| ("start", "Could not start sign-in. Try again."))?;
+        let environment_id = match environment_id {
+            Some(id) => id,
+            None => crate::environment_id::load(&dir.join("environment-id"))
+                .map_err(|_| ("start", "Could not start sign-in. Try again."))?,
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let flow = Arc::new(browser::Flow::new(id.clone(), owner.to_owned(), std::time::Instant::now() + TIMEOUT));
         let expires = chrono::Utc::now() + TIMEOUT;
@@ -446,6 +478,7 @@ impl SignIn {
                     return_url,
                     client_callback,
                     environment_id,
+                    id_token_hint,
                     discovery: sign_in.discovery(),
                     keys: &sign_in.keys,
                     publish: &publish,

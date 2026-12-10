@@ -4,12 +4,12 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
-async function call(mcp, args) {
+async function call(mcp, args, name = "t3_queue") {
   const request = {
     jsonrpc: "2.0",
     id: 1,
     method: "tools/call",
-    params: { name: "t3_queue", arguments: args },
+    params: { name, arguments: args },
   };
   let frame;
   if (mcp.command) {
@@ -173,6 +173,18 @@ export async function checkQueueSteering({ build, cli, cwd, gate, home, status, 
     NodeAssert.equal(projected?.intent, "promoted_queued_to_steer");
 
     changed(await queue("cancel", { queuedRunId: second.runId }));
+    // Steering would join the current session instead of starting the fresh one the sender asked for.
+    const isolated = await call(
+      caller.mcp,
+      { threadId: target.threadId, message: "fresh queued text", freshContext: true },
+      "t3_thread_send",
+    );
+    NodeAssert.ok(isolated.runId, JSON.stringify(isolated));
+    denied(
+      await queue("promote_to_steer", { queuedRunId: isolated.runId, targetRunId: target.runId }),
+    );
+    NodeAssert.equal(status(isolated.runId), "queued");
+    changed(await queue("cancel", { queuedRunId: isolated.runId }));
     if (build) {
       const rejected = cli("thread", "send", target.threadId, "reject promotion");
       changed(

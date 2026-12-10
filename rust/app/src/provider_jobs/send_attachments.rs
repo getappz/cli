@@ -130,7 +130,7 @@ pub(crate) fn send(
     }
 
     let command = format!("mcp:{}", id());
-    let args = json!({"threadId":target,"message":text,"mode":"queue"});
+    let args = json!({"threadId":target,"message":text,"mode":"steer"});
     let agent = AgentSend {
         ceiling: &principal.runtime_mode_ceiling,
         sender: principal.thread_id.as_deref(),

@@ -108,34 +108,7 @@ pub(super) fn run(
         return Err(refusal);
     }
     let profile = antigravity_profile(&launch.dir, &launch.instance);
-    let mut inherited: std::collections::BTreeMap<String, String> = std::env::vars()
-        .map(|(key, value)| (if cfg!(windows) { key.to_ascii_uppercase() } else { key }, value))
-        .collect();
-    inherited.extend(turn.environment.iter().cloned());
-    for key in crate::serve::preview::RELAY_ENV {
-        inherited.remove(key);
-    }
-    inherited.remove(crate::serve::preview::TOKEN_ENV);
-    let inherited: Vec<_> = inherited.into_iter().collect();
-    let browser = prepare_profile(&profile, &inherited, &auth)?;
-    let mut command = Command::new(&executable.path);
-    command
-        .args(["acp", "--gemini-dir"])
-        .arg(&profile)
-        // The CLI joins this beneath gemini-dir, including when the value is absolute.
-        .args(["--app-data-dir", "antigravity-acp"])
-        .current_dir(&turn.cwd)
-        .env_clear()
-        .envs(environment(
-            &inherited,
-            &profile,
-            &auth,
-            &browser,
-            ca_bundle(&inherited),
-        ));
-    turn.mark_preview_owner(&mut command);
-    let agent = Connection::start_with(&mut command, true)
-        .map_err(|error| format!("Antigravity could not start: {error}"))?;
+    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth, &turn.environment, Some(turn))?;
     let mut session = Session {
         agent,
         launch,
@@ -143,7 +116,7 @@ pub(super) fn run(
         active,
         deadline: Instant::now() + SETUP_TIMEOUT,
     };
-    if let Err(error) = session.open(turn, &executable, &auth) {
+    if let Err(error) = session.open(turn, &executable, &auth, true) {
         if error == SIGN_IN_REQUIRED {
             antigravity_sign_in_required(&launch.dir, &launch.instance, &launch.config);
         }
@@ -222,6 +195,156 @@ pub(super) fn run(
         context_tokens: None,
         prompt_cache_expires_at: None,
     })
+}
+
+pub(crate) fn generate_title(
+    dir: &Path, instance: &str, launch: &super::title_launch::Launch, selection: &Value, model: &str, prompt: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Value, String> {
+    let config = &launch.config;
+    let profile = antigravity_profile(dir, instance);
+    for (name, key) in [("hooks.json", "hooks"), ("mcp_config.json", "mcpServers")] {
+        use std::io::Read;
+        let path = profile.join("config").join(name);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if !metadata.is_file() || metadata.len() > 64_000 {
+            return Err("Could not verify Antigravity title configuration".into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).and_then(|file| file.take(64_001).read_to_end(&mut bytes))
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > 64_000 {
+            return Err("Could not verify Antigravity title configuration".into());
+        }
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            let json: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "Could not verify Antigravity title configuration")?;
+            if !json.get(key).unwrap_or(&json).as_object().is_some_and(Map::is_empty) {
+                return Err("Antigravity title generation requires a profile without hooks or MCP servers".into());
+            }
+        }
+    }
+    let auth = AntigravityAuth::of(config);
+    if let Some(issue) = auth.config_issue() {
+        return Err(issue.into());
+    }
+    let executable = antigravity_executable(
+        dir.parent().unwrap_or(dir), &launch.executable.to_string_lossy(), &launch.environment,
+    )?;
+    let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let cwd = workspace.path().canonicalize().map_err(|error| error.to_string())?;
+    private_dir(&profile)?;
+    let data = tempfile::Builder::new().prefix("t3-title-").tempdir_in(&profile)
+        .map_err(|error| error.to_string())?;
+    // agy resolves the app-data directory under its profile. A private directory means no
+    // title prompt gets saved alongside the user's conversations.
+    let app_data = data.path().file_name().ok_or("Invalid Antigravity title directory")?;
+    let agent = connect(&executable, &profile, app_data, &cwd, &auth, &launch.environment, None)?;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let active = || !stop.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline;
+    let turn = Turn {
+        provider: super::Provider::Antigravity, executable: executable.path.clone(), cwd,
+        model: Some(model.to_owned()), effort: None, service_tier: None,
+        runtime_mode: "approval-required".into(), plan: false, preview_thread_id: None, prompt: String::new(), resume: None,
+        fork_session: false, resume_cursor: None, images: vec![], delivery_scope: None,
+        preview: None, skill_state_dir: None, antigravity: None,
+        environment: launch.environment.clone(), launch_args: vec![], local_acp: None, cursor: None,
+    };
+    let launch = AntigravityLaunch {
+        dir: dir.to_owned(), instance: instance.to_owned(), config: config.clone(),
+        options: selection["options"].as_array().into_iter().flatten()
+            .filter_map(|option| Some((option["id"].as_str()?.to_owned(), option["value"].as_str()?.to_owned())))
+            .collect(),
+    };
+    let mut session = Session { agent, launch: &launch, setup: Setup::default(), active: &active, deadline };
+    session.open(&turn, &executable, &auth, false)?;
+    session.configure(&turn)?;
+    let session_id = session.setup.session.clone();
+    let mut text = String::new();
+    let result = session.agent.request_while("session/prompt", json!({"sessionId":session_id,
+        "prompt":[{"type":"text","text":format!(
+            "Use only the input below. Do not use tools, access files, run commands, or ask questions. Return only a JSON object with a title string.\n\n{prompt}"
+        )}]}), deadline, active, |connection, incoming| {
+        match incoming {
+            Incoming::Request { id, .. } => {
+                connection.decline(id)?;
+                return Err(Failure::Stopped("Antigravity requested a tool or user input during title generation".into()));
+            }
+            Incoming::Notification { method, params }
+                if method == "session/update" && params["sessionId"] == session_id =>
+            {
+                let update = &params["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("tool_call" | "tool_call_update") => {
+                        return Err(Failure::Stopped("Antigravity attempted tool work during title generation".into()));
+                    }
+                    Some("agent_message_chunk") if update["content"]["type"] == "text" => {
+                        text.push_str(update["content"]["text"].as_str().unwrap_or(""));
+                        if text.len() > 64 * 1024 {
+                            return Err(Failure::Stopped("Antigravity title output exceeded its limit".into()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }).map_err(|error| match error {
+        Failure::Stopped(reason) => reason,
+        other => prompt_failure(&other),
+    })?;
+    if result["stopReason"] != "end_turn" {
+        return Err("Antigravity title generation did not complete".into());
+    }
+    drop(session);
+    let mut directories = vec![turn.cwd.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let allowed = [".agents", ".agents/skills", ".gemini", ".gemini/skills"]
+                .iter().any(|allowed| path == turn.cwd.join(allowed));
+            if !allowed || !entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+                return Err("Antigravity wrote files during title generation".into());
+            }
+            directories.push(path);
+        }
+    }
+    serde_json::from_str(text.trim()).map_err(|_| "Antigravity returned an invalid title".into())
+}
+
+fn connect(
+    executable: &AntigravityExecutable, profile: &Path, app_data: &std::ffi::OsStr,
+    cwd: &Path, auth: &AntigravityAuth, environment_overrides: &[(String, String)], turn: Option<&super::Turn>,
+) -> Result<Connection, String> {
+    let mut inherited: std::collections::BTreeMap<String, String> = std::env::vars()
+        .map(|(key, value)| (if cfg!(windows) { key.to_ascii_uppercase() } else { key }, value))
+        .collect();
+    inherited.extend(environment_overrides.iter().cloned());
+    inherited.retain(|key, _| {
+        if turn.is_none() {
+            !super::title_forbidden_env(key)
+        } else {
+            !crate::serve::preview::RELAY_ENV.iter().any(|name| key.eq_ignore_ascii_case(name))
+                && !key.eq_ignore_ascii_case(crate::serve::preview::TOKEN_ENV)
+        }
+    });
+    let inherited: Vec<_> = inherited.into_iter().collect();
+    let browser = prepare_profile(profile, &inherited, auth)?;
+    let mut command = Command::new(&executable.path);
+    command.args(["acp", "--gemini-dir"]).arg(profile)
+        .arg("--app-data-dir").arg(app_data).current_dir(cwd)
+        .env_clear().envs(environment(&inherited, profile, auth, &browser, ca_bundle(&inherited)));
+    if let Some(turn) = turn {
+        turn.mark_preview_owner(&mut command);
+    }
+    Connection::start_with(&mut command, true)
+        .map_err(|error| format!("Antigravity could not start: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +770,7 @@ impl Session<'_> {
         turn: &Turn,
         executable: &AntigravityExecutable,
         auth: &AntigravityAuth,
+        publish_status: bool,
     ) -> Result<(), String> {
         let initialized = self
             .call("initialize", initialize(), false)
@@ -689,15 +813,12 @@ impl Session<'_> {
                 created
             }
         };
-        antigravity_session_started(
-            &self.launch.dir,
-            &self.launch.instance,
-            &self.launch.config,
-            &initialized,
-            &resumed,
-            &cwd,
-            turn.resume.is_some(),
-        );
+        if publish_status {
+            antigravity_session_started(
+                &self.launch.dir, &self.launch.instance, &self.launch.config,
+                &initialized, &resumed, &cwd, turn.resume.is_some(),
+            );
+        }
         Ok(())
     }
 
@@ -1117,6 +1238,7 @@ mod tests {
         let mut events = Vec::new();
         let result = run_exec(&turn, || true, |event| {
             events.push(match event {
+                Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                 Event::Started(session) => json!({"started":session}),
                 Event::AssistantText(text) | Event::AssistantOutput { text, .. } => json!({"text":text}),
                 Event::Item(item) => {

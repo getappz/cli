@@ -13,6 +13,7 @@ use std::{
 enum Kind {
     Auth,
     ProviderAuth(String),
+    Handoff(Arc<crate::codex_managed::signin::Handoff>),
     ProviderInstall(String),
     Clones,
     Device,
@@ -27,7 +28,7 @@ impl Kind {
         match self {
             Self::Auth => "access:read",
             Self::Terminal => "terminal:read",
-            Self::ProviderAuth(_) => super::super::provider_auth::MANAGE,
+            Self::ProviderAuth(_) | Self::Handoff(_) => super::super::provider_auth::MANAGE,
             Self::TerminalOutput(scope) => scope,
             _ => READ_SCOPE,
         }
@@ -41,6 +42,9 @@ impl Kind {
             Self::ProviderAuth(instance) => Some(
                 super::super::provider_auth::watch(authority, sid, instance)?,
             ),
+            Self::Handoff(handoff) => Some(handoff.poll().map_err(|(operation, detail)| {
+                json!({"_tag":"ProviderSetupError","instanceId":handoff.instance(),"operation":operation,"detail":detail})
+            })?),
             Self::ProviderInstall(instance) => Some(
                 super::super::provider_install::watch(authority, instance)?,
             ),
@@ -109,6 +113,17 @@ impl Subscription {
             next_scan: Instant::now(),
             output: None,
         })
+    }
+
+    pub(super) fn handoff(handoff: crate::codex_managed::signin::Handoff) -> Self {
+        Self {
+            kind: Kind::Handoff(Arc::new(handoff)),
+            previous: None,
+            revision: 0,
+            waiting_for_ack: false,
+            next_scan: Instant::now(),
+            output: None,
+        }
     }
 
     pub(super) fn terminal(output: terminal::Output, scope: &'static str) -> Self {
@@ -251,6 +266,7 @@ pub(super) async fn update(
                             | Kind::Discovery(_)
                             | Kind::Terminal
                             | Kind::ProviderAuth(_)
+                            | Kind::Handoff(_)
                             | Kind::ProviderInstall(_)
                     )),
             if ready { stream.output.take() } else { None },
@@ -303,6 +319,8 @@ pub(super) async fn update(
                 if stream.previous.as_ref() == Some(&value) {
                     continue;
                 }
+                let ends = matches!(stream.kind, Kind::Handoff(_))
+                    && crate::codex_managed::signin::Handoff::ends(&value);
                 let before = stream.previous.replace(value.clone());
                 let items = match stream.kind {
                     Kind::Auth => {
@@ -331,7 +349,17 @@ pub(super) async fn update(
                     continue;
                 }
                 stream.waiting_for_ack = true;
-                json!({"_tag":"Chunk","requestId":id,"values":items})
+                let chunk = json!({"_tag":"Chunk","requestId":id,"values":items});
+                // Node's handoff stream ends with its finished, failed or cancelled state.
+                if ends {
+                    streams.remove(&id);
+                    if socket.send(reply_frame(chunk)).await.is_err() {
+                        return false;
+                    }
+                    json!({"_tag":"Exit","requestId":id,"exit":{"_tag":"Success","value":null}})
+                } else {
+                    chunk
+                }
             }
             Ok(None) => continue,
         };

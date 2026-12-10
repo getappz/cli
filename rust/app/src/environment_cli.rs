@@ -27,6 +27,7 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
         && matches!(
             tool,
             "t3_project_list" | "t3_thread_list" | "t3_thread_read" | "t3_thread_wait"
+                | "t3_attachment_prepare_upload" | "t3_attachment_discard"
         )
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()

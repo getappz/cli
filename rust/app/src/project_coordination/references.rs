@@ -40,9 +40,12 @@ impl Reference {
         check_thread(main, project, &self.source_thread_id)?;
         let matched: Option<String> = internal(
             main.query_row(
-                "SELECT a.value FROM orchestration_v2_projection_messages m
-             JOIN json_each(m.payload_json, '$.attachments') a ON a.type='object'
-             WHERE m.thread_id=?1 AND json_extract(a.value,'$.id')=?2 LIMIT 1",
+                &format!(
+                    "SELECT a.value FROM orchestration_v2_projection_messages m
+                     JOIN json_each(m.payload_json, '$.attachments') a ON a.type='object'
+                     WHERE m.thread_id=?1 AND json_extract(a.value,'$.id')=?2 AND {} LIMIT 1",
+                    crate::legacy_history::published_message(),
+                ),
                 params![self.source_thread_id, self.attachment_id],
                 |r| r.get(0),
             )
@@ -101,13 +104,14 @@ pub(super) fn sources(
     project: &str,
     state: &ProjectState,
 ) -> Result<Vec<Value>> {
-    let mut statement = internal(main.prepare(
+    let mut statement = internal(main.prepare(&format!(
         "SELECT t.thread_id, t.title, a.value FROM orchestration_v2_projection_threads t
          JOIN orchestration_v2_projection_messages m ON m.thread_id=t.thread_id
          JOIN json_each(m.payload_json, '$.attachments') a ON a.type='object'
-         WHERE t.project_id=?1 AND t.deleted_at IS NULL
+         WHERE t.project_id=?1 AND t.deleted_at IS NULL AND {}
          ORDER BY m.updated_at DESC, m.message_id, a.key LIMIT 50",
-    ))?;
+        crate::legacy_history::published_message(),
+    )))?;
     let rows = internal(statement.query_map([project], |row| {
         Ok((
             row.get::<_, String>(0)?,

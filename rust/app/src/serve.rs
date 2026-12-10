@@ -35,6 +35,7 @@ pub(crate) mod editors;
 mod gc;
 pub(crate) mod git_vcs;
 mod keybindings;
+mod lifecycle;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
@@ -209,7 +210,7 @@ struct Ready {
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
-    lifecycle: Arc<Value>,
+    lifecycle: lifecycle::Lifecycle,
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
@@ -272,7 +273,7 @@ fn dpop_authorization(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("DPoP").then(|| token.trim())
 }
 
-fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     if host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c)) {
         return None;
@@ -560,7 +561,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             let expires = principal.link_expires_at.take();
             let mut response =
-                crate::mcp_server::handle(authority.dir(), principal, request).await;
+                crate::mcp_server::handle(authority.clone(), principal, request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }
@@ -901,15 +902,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         }
         if let (Some(authority), Some(codex)) = (&ready.authority, &ready.codex) {
             let publishing = activity_publishing(&ready.connect_dir).await;
-            let mut lifecycle = ready.lifecycle.as_ref().clone();
-            for event in lifecycle.as_array_mut().expect("lifecycle events") {
-                event["payload"]["environment"]["capabilities"]["agentActivityPublishing"] =
-                    publishing.into();
-            }
+            ready.lifecycle.set_activity_publishing(publishing);
             return socket::upgrade(
                 authority.clone(),
                 ready.rpc_config.clone(),
-                Arc::new(lifecycle),
+                ready.lifecycle.clone(),
                 codex.clone(),
                 request,
             )
@@ -1050,6 +1047,14 @@ pub(crate) fn bootstrap_with_report(
     dir: &Path,
     report: impl Fn(serde_json::Value) -> std::io::Result<()>,
 ) -> Result<(String, i64)> {
+    bootstrap_before_reconcile(dir, report, |_| Ok(()))
+}
+
+fn bootstrap_before_reconcile(
+    dir: &Path,
+    report: impl Fn(serde_json::Value) -> std::io::Result<()>,
+    before_reconcile: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(String, i64)> {
     let db = dir.join("statev2.sqlite");
     let legacy = dir.join("state.sqlite");
     if !db.try_exists()? && legacy.try_exists()? {
@@ -1061,6 +1066,8 @@ pub(crate) fn bootstrap_with_report(
         fs::rename(snapshot, &db)?;
     }
     let head = crate::migrations::startup::standalone(&db, report)?;
+    before_reconcile(&db)?;
+    crate::legacy_history::reconcile_shells(&db).map_err(|error| error.to_string())?;
     Ok((
         crate::environment_id::load(&dir.join("environment-id"))?,
         head,
@@ -1188,10 +1195,23 @@ async fn run(config: Config) -> Result<()> {
             .await
     });
     let data = dir.clone();
-    let (id, head) =
+    let lifecycle = lifecycle::Lifecycle::default();
+    let startup_lifecycle = lifecycle.clone();
+    let (id, head, legacy_thread_count) =
         tokio::task::spawn_blocking(move || {
             crate::migrations::replace_stale(&data);
-            bootstrap(&data).map_err(|e| e.to_string())
+            let mut count = 0;
+            let (id, head) = bootstrap_before_reconcile(&data, |_| Ok(()), |db| {
+                count = crate::legacy_history::pending_thread_count(db).map_err(|e| e.to_string())?;
+                if count != 0 {
+                    startup_lifecycle.publish("legacyThreadMigration", json!({
+                        "status": "running",
+                        "totalThreadCount": count,
+                    }));
+                }
+                Ok(())
+            }).map_err(|e| e.to_string())?;
+            Ok::<_, String>((id, head, count))
         })
         .await??;
     let remote = !address.ip().is_loopback();
@@ -1278,19 +1298,17 @@ async fn run(config: Config) -> Result<()> {
     let project = cwd
         .file_name()
         .map_or_else(|| "project".into(), |name| name.to_string_lossy());
-    let lifecycle = Arc::new(json!([
-        {"version": 1, "sequence": 1, "type": "welcome", "payload": {
-            "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
-        }},
-        {"version": 1, "sequence": 2, "type": "ready", "payload": ready_payload},
-    ]));
+    lifecycle.publish("welcome", json!({
+        "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
+    }));
+    lifecycle.publish("ready", ready_payload);
     let ready = Ready {
         connect_dir: dir.clone(),
         connector: Default::default(),
         descriptor,
         session,
         rpc_config,
-        lifecycle,
+        lifecycle: lifecycle.clone(),
         client,
         development,
         authority: authority.clone(),
@@ -1346,6 +1364,22 @@ async fn run(config: Config) -> Result<()> {
         () = limit_sources::poll(&dir, authority.as_ref()) => None,
         () = gc::run(dir.clone()), if local_pairing => None,
         () = connect_activity::run(&dir, &id) => None,
+        () = async {
+            match crate::legacy_history::import_pending_transcripts(&dir).await {
+                Ok(0) => {}
+                Ok(attempted) => {
+                    println!("Legacy v1 transcript background import finished ({attempted} attempted)");
+                }
+                Err(error) => eprintln!("Legacy v1 transcript background import stopped: {error}"),
+            }
+            if legacy_thread_count != 0 {
+                lifecycle.publish("legacyThreadMigration", json!({
+                    "status": "complete",
+                    "totalThreadCount": legacy_thread_count,
+                }));
+            }
+            std::future::pending::<()>().await;
+        } => None,
         () = async {
             if let Some(startup) = connect_startup {
                 match startup.await {

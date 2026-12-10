@@ -2344,7 +2344,8 @@ fn managed_codex_install_start_reuses_supported_local_codex() {
     let config = read_rpc(home, &bin, "orchestration:read")("server.getConfig", &json!({}));
     let codex = config["value"]["providers"].as_array().unwrap().iter()
         .find(|provider| provider["instanceId"] == "codex").unwrap();
-    assert_eq!(codex["setup"], json!({"canAuthenticate":false,"canInstall":true}));
+    // Node's CodexManagedProvider advertises browser sign-in for every managed instance.
+    assert_eq!(codex["setup"], json!({"canAuthenticate":true,"canInstall":true}));
     let result = read_rpc(home, &bin, "providers:manage")("provider.install.start", &input);
     assert_eq!(result["value"]["phase"], "succeeded", "{result}");
     assert_eq!(result["value"]["source"], "local");

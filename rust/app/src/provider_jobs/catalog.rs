@@ -372,6 +372,7 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
             "reportsContextWindow":true,"setup":{"canAuthenticate":false,"canInstall":false}
         });
         if provider == Provider::Codex && crate::codex_managed::managed(item) {
+            entry["setup"]["canAuthenticate"] = json!(true);
             entry["setup"]["canInstall"] = json!(crate::codex_install::managed::default_binary(item)
                 && matches!(crate::policy_cli::installed_policy(), Ok(None)));
         }

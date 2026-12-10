@@ -12,6 +12,7 @@ use std::{
 #[derive(Clone)]
 enum Kind {
     Auth,
+    ProviderAuth(String),
     ProviderInstall(String),
     Clones,
     Device,
@@ -26,6 +27,7 @@ impl Kind {
         match self {
             Self::Auth => "access:read",
             Self::Terminal => "terminal:read",
+            Self::ProviderAuth(_) => super::super::provider_auth::MANAGE,
             Self::TerminalOutput(scope) => scope,
             _ => READ_SCOPE,
         }
@@ -36,6 +38,9 @@ impl Kind {
             Self::Auth => Some(authority.access_snapshot(sid).map_err(|_| {
                 json!({"_tag":"AuthAccessStreamError","message":"Failed to load access state."})
             })?),
+            Self::ProviderAuth(instance) => Some(
+                super::super::provider_auth::watch(authority, sid, instance)?,
+            ),
             Self::ProviderInstall(instance) => Some(
                 super::super::provider_install::watch(authority, instance)?,
             ),
@@ -71,6 +76,9 @@ impl Subscription {
         let payload = input["payload"].as_object()?;
         let kind = match input["tag"].as_str()? {
             "subscribeAuthAccess" => Kind::Auth,
+            "provider.auth.subscribe" => Kind::ProviderAuth(
+                super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?.to_owned(),
+            ),
             "provider.install.subscribe" => Kind::ProviderInstall(
                 super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?.to_owned(),
             ),
@@ -239,7 +247,11 @@ pub(super) async fn update(
                 && (stream.previous.is_none()
                     || matches!(
                         stream.kind,
-                        Kind::Auth | Kind::Discovery(_) | Kind::Terminal | Kind::ProviderInstall(_)
+                        Kind::Auth
+                            | Kind::Discovery(_)
+                            | Kind::Terminal
+                            | Kind::ProviderAuth(_)
+                            | Kind::ProviderInstall(_)
                     )),
             if ready { stream.output.take() } else { None },
         ));

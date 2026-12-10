@@ -286,7 +286,11 @@ function ManagedCodexSetup({
 }) {
   const gt = useGT();
   const target = { environmentId, input: { instanceId } };
-  const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target), useMessages());
+  const supportsSignIn = provider?.setup?.canAuthenticate !== false;
+  const authQuery = useEnvironmentQuery(
+    supportsSignIn ? serverEnvironment.providerAuthState(target) : null,
+    useMessages(),
+  );
   const installQuery = useEnvironmentQuery(
     serverEnvironment.providerInstallState(target),
     useMessages(),
@@ -581,7 +585,7 @@ function ManagedCodexSetup({
     if (unavailable || busy) return;
     const signal = beginOperation();
     if (installed && !updateAvailable) {
-      await signIn(methodId, signal);
+      if (supportsSignIn) await signIn(methodId, signal);
       return;
     }
     await run(
@@ -593,7 +597,7 @@ function ManagedCodexSetup({
           settle: (current) => settleProviderInstall(started, current),
           signal,
         }).then((ready) => {
-          if (ready && !signal.aborted) void signIn(methodId, signal);
+          if (ready && supportsSignIn && !signal.aborted) void signIn(methodId, signal);
         });
       },
     );
@@ -904,7 +908,9 @@ function ManagedCodexSetup({
                 disabled={
                   unavailable ||
                   busy ||
-                  (!installed ? !provider?.setup?.canInstall : !provider?.setup?.canAuthenticate)
+                  (!installed || updateAvailable
+                    ? !provider?.setup?.canInstall
+                    : !provider?.setup?.canAuthenticate)
                 }
                 onClick={() => {
                   if (hasSavedAccount) setAccountPickerOpen(true);
@@ -913,9 +919,13 @@ function ManagedCodexSetup({
               >
                 {installActive || pending
                   ? gt`Setting up...`
-                  : hasSavedAccount
-                    ? gt`Reconnect account`
-                    : gt`Continue with ChatGPT`}
+                  : !supportsSignIn
+                    ? updateAvailable
+                      ? gt`Update Codex`
+                      : gt`Install`
+                    : hasSavedAccount
+                      ? gt`Reconnect account`
+                      : gt`Continue with ChatGPT`}
               </ChatGptConnectionButton>
             )
           }
@@ -1030,22 +1040,26 @@ function ManagedCodexSetup({
                     <T>Update Codex</T>
                   </Button>
                 ) : null}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={unavailable || busy}
-                  onClick={() => setAccountPickerOpen(true)}
-                >
-                  <T>Change account</T>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={unavailable || busy}
-                  onClick={() => void run(() => logoutAuth(target))}
-                >
-                  <T>Disconnect</T>
-                </Button>
+                {supportsSignIn ? (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={unavailable || busy}
+                      onClick={() => setAccountPickerOpen(true)}
+                    >
+                      <T>Change account</T>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={unavailable || busy}
+                      onClick={() => void run(() => logoutAuth(target))}
+                    >
+                      <T>Disconnect</T>
+                    </Button>
+                  </>
+                ) : null}
               </>
             ) : (
               <>
@@ -1054,7 +1068,9 @@ function ManagedCodexSetup({
                   disabled={
                     unavailable ||
                     busy ||
-                    (!installed ? !provider?.setup?.canInstall : !provider?.setup?.canAuthenticate)
+                    (!installed || updateAvailable
+                      ? !provider?.setup?.canInstall
+                      : !provider?.setup?.canAuthenticate)
                   }
                   onClick={() => {
                     if (hasSavedAccount) setAccountPickerOpen(true);
@@ -1063,9 +1079,13 @@ function ManagedCodexSetup({
                 >
                   {pending
                     ? gt`Setting up...`
-                    : hasSavedAccount
-                      ? gt`Reconnect account`
-                      : gt`Continue with ChatGPT`}
+                    : !supportsSignIn
+                      ? updateAvailable
+                        ? gt`Update Codex`
+                        : gt`Install`
+                      : hasSavedAccount
+                        ? gt`Reconnect account`
+                        : gt`Continue with ChatGPT`}
                 </ChatGptConnectionButton>
                 {hasSavedAccount ? (
                   <Button

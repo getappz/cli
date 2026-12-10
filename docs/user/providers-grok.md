@@ -10,6 +10,8 @@ Run Grok Build locally in T3 Code through the bundled Cursor SDK.
 
 Each Grok Build instance keeps its own login separate from the desktop app and CLI. A configured `CURSOR_API_KEY` overrides browser sign-in. **Change account** or **Sign out** stops running threads for that instance while keeping history (to revoke a key early, delete it in your account dashboard).
 
+The Rust server in the CLI archive uses the bundled T3 Code executable for Grok Build. For a separately built Rust server, set `T3CODE_CURSOR_SDK_WORKER` to the absolute path of the Node T3 Code executable or a Node entry point such as `apps/server/src/bin.ts` in a checkout with dependencies installed. For a script entry point, put Node on the server's PATH. The Rust server can use `CURSOR_API_KEY` from the provider instance settings or read an unexpired sign-in already saved by Node T3 Code for that instance in the same environment. Browser sign-in and SDK installation still require Node T3 Code.
+
 ## Upgrading
 
 Existing Cursor SDK threads, provider settings, and sign-in carry over. If you configure T3 Code with provider IDs, Grok Build still uses `cursor`. The SDK still uses `CURSOR_API_KEY` and the CLI still accepts `agent` commands.

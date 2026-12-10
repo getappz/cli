@@ -10,7 +10,7 @@ mod codex;
 mod codex_models;
 mod fx;
 mod kiro;
-mod semver;
+pub(crate) mod semver;
 
 use crate::provider_run::Provider;
 use serde_json::Value;
@@ -46,6 +46,17 @@ pub(crate) use antigravity::{
 };
 use claude::{cli_version, drain};
 
+pub(crate) fn supports_managed_codex(version: &str) -> bool {
+    let catalog: Value = serde_json::from_str(crate::provider_jobs::MODEL_MANIFEST).unwrap_or_default();
+    catalog["compatibility"].as_array().and_then(|policies| {
+        policies.iter().find(|policy| policy["driver"] == "codex"
+            && policy["t3CodeRange"].as_str().is_some_and(|range| semver::satisfies_range(env!("CARGO_PKG_VERSION"), range)))
+    }).and_then(|policy| {
+        policy["ranges"].as_array()?.iter().find(|entry| entry["range"].as_str()
+            .is_some_and(|range| semver::satisfies_range(version, range)))
+    }).is_some_and(|entry| entry["status"] == "supported")
+}
+
 /// What a probe found.
 #[derive(Clone)]
 enum Probed {
@@ -54,6 +65,7 @@ enum Probed {
     Kiro(KiroStatus),
     Fx(FxStatus),
     Antigravity(AntigravityStatus),
+    ConfigurationError(String),
 }
 
 type Key = (PathBuf, String);
@@ -64,6 +76,17 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Changes whenever a probe stores a result.
 pub(crate) fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn managed_codex_install_changed(dir: &Path) {
+    let instances = crate::provider_jobs::instances(dir);
+    STATUSES.lock().unwrap_or_else(|error| error.into_inner()).retain(|(path, id), _| {
+        path != dir || !instances.iter().any(|instance| {
+            instance.id == *id && instance.provider == Provider::Codex
+                && crate::codex_managed::managed(&instance.settings)
+        })
+    });
+    changed();
 }
 
 /// Tells config subscribers to look again: what an instance reports changed outside a probe.
@@ -120,8 +143,29 @@ enum Ran {
 
 /// Runs `binary args` without input or mise downloads (`providerProbeEnvironment`) until
 /// `timeout`, in the server's working directory.
-fn run_cli(binary: &str, args: &[&str], timeout: Duration) -> Ran {
-    run_cli_in(binary, args, timeout, None, &[("MISE_OFFLINE", "1")])
+fn run_cli(
+    binary: &str,
+    args: &[&str],
+    timeout: Duration,
+    environment: &[(String, String)],
+) -> Ran {
+    run_cli_in(
+        binary,
+        args,
+        timeout,
+        None,
+        environment,
+        &[("MISE_OFFLINE", "1")],
+    )
+}
+
+fn environment_value(environment: &[(String, String)], name: &str) -> Option<String> {
+    environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
+        .map(|(_, value)| value.clone())
+        .or_else(|| env::var(name).ok())
 }
 
 /// [`run_cli`] in `cwd` with `env` added to the server's environment.
@@ -130,7 +174,8 @@ fn run_cli_in(
     args: &[&str],
     timeout: Duration,
     cwd: Option<&Path>,
-    env: &[(&str, &str)],
+    environment: &[(String, String)],
+    overrides: &[(&str, &str)],
 ) -> Ran {
     use std::{
         process::{Command, Stdio},
@@ -140,9 +185,10 @@ fn run_cli_in(
         return Ran::Missing;
     };
     let mut command = Command::new(path);
+    crate::provider_run::apply_environment(&mut command, environment);
     command
         .args(args)
-        .envs(env.iter().copied())
+        .envs(overrides.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -187,12 +233,33 @@ fn run_cli_in(
 /// Probes the enabled instances, or only `selected`, and waits for every answer. A disabled
 /// instance is never probed: its pending entry already says so.
 pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
-    let instances = crate::provider_jobs::instances(dir);
-    thread::scope(|scope| {
-        for instance in instances
-            .iter()
+    use crate::serve::provider_configuration;
+
+    let probes = {
+        // Resolve the environment against the same settings snapshot as the turn launcher.
+        let _settings = provider_configuration::lock_settings();
+        crate::provider_jobs::instances(dir)
+            .into_iter()
             .filter(|i| i.enabled && selected.is_none_or(|id| id == i.id))
-        {
+            .filter(|i| {
+                matches!(
+                    i.provider,
+                    Provider::Codex | Provider::Claude | Provider::Kiro | Provider::Fx | Provider::Antigravity
+                )
+            })
+            .map(|instance| {
+                let environment = if instance.provider == Provider::Antigravity {
+                    provider_configuration::path_environment(dir, &instance.id, &instance.settings)
+                        .map(|path| path.into_iter().collect())
+                } else {
+                    provider_configuration::environment(dir, &instance.id, &instance.settings)
+                };
+                (instance, environment)
+            })
+            .collect::<Vec<_>>()
+    };
+    thread::scope(|scope| {
+        for (instance, environment) in probes {
             scope.spawn(move || {
                 let span = crate::observability::Span::start(
                     "refreshInstance",
@@ -202,16 +269,9 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                 );
                 let checked_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let status = match instance.provider {
-                    Provider::Codex => Probed::Codex(codex::probe(&instance.binary)),
-                    Provider::Claude => Probed::Claude(claude::probe(dir, &instance.binary)),
-                    Provider::Kiro => Probed::Kiro(kiro::probe(&instance.binary)),
-                    Provider::Fx => Probed::Fx(fx::probe(&instance.binary)),
-                    Provider::Antigravity => Probed::Antigravity(AntigravityStatus::probe(
-                        dir,
-                        &crate::provider_jobs::instance_config(dir, &instance.id),
-                    )),
-                };
+                let status = environment
+                    .and_then(|environment| probe_instance(dir, &instance, &environment))
+                    .unwrap_or_else(Probed::ConfigurationError);
                 STATUSES
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -221,6 +281,48 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
             });
         }
     });
+}
+
+fn probe_instance(
+    dir: &Path,
+    instance: &crate::provider_jobs::Instance,
+    environment: &[(String, String)],
+) -> Result<Probed, String> {
+    use crate::{provider_run, serve::provider_configuration};
+
+    if instance.provider == Provider::Codex && crate::codex_managed::managed(&instance.settings) {
+        return Ok(Probed::Codex(codex::probe_managed(
+            dir, &instance.id, &instance.settings, environment.to_vec(),
+        )));
+    }
+    if instance.provider == Provider::Antigravity {
+        let config = provider_configuration::antigravity_config(
+            dir,
+            &instance.id,
+            instance.settings["config"].clone(),
+        )?;
+        return Ok(Probed::Antigravity(AntigravityStatus::probe(dir, &config, environment)));
+    }
+    let executable = provider_run::binary_on_instance_path(
+        instance.provider,
+        PathBuf::from(&instance.binary),
+        environment,
+    )?;
+    let binary = executable
+        .to_str()
+        .ok_or("Invalid provider executable path")?;
+    Ok(match instance.provider {
+        Provider::Codex => {
+            let args = provider_run::launch_args(
+                instance.provider, &instance.settings["config"], environment, true,
+            )?;
+            Probed::Codex(codex::probe(binary, environment, &args))
+        }
+        Provider::Claude => Probed::Claude(claude::probe(dir, binary, environment)),
+        Provider::Kiro => Probed::Kiro(kiro::probe(binary, environment)),
+        Provider::Fx => Probed::Fx(fx::probe(binary, environment)),
+        _ => unreachable!("provider has no status probe"),
+    })
 }
 
 /// Probes every enabled instance without holding up the caller, as Node does at startup.
@@ -305,6 +407,17 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 };
                 apply(entry, status.fields(true, checked_at));
                 entry.insert("models".into(), models.into());
+            }
+            (_, Probed::ConfigurationError(message)) => {
+                if let Some(entry) = provider.as_object_mut() {
+                    apply(
+                        entry,
+                        serde_json::json!({
+                            "status":"error", "auth":{"status":"unknown"},
+                            "message":message, "checkedAt":checked_at,
+                        }),
+                    );
+                }
             }
             _ => {}
         }
@@ -432,6 +545,32 @@ mod tests {
         assert_eq!(missing["models"].as_array().unwrap().len(), 2);
         assert!(missing.get("modelsIncomplete").is_none());
         assert!(missing.get("updateRequiredModels").is_none());
+    }
+
+    #[test]
+    fn antigravity_refresh_uses_the_instance_path() {
+        let home = tempfile::tempdir().unwrap();
+        let userdata = home.path().join("userdata");
+        let tools = home.path().join("bin");
+        std::fs::create_dir(&userdata).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        let binary = tools.join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().unwrap(), binary).unwrap();
+
+        let id = "antigravity-fixture";
+        for (path, installed, status) in [(&tools, true, "warning"), (&userdata, false, "error")] {
+            let settings = json!({"providerInstances":{(id):{
+                "driver":"antigravity", "enabled":true, "config":{"binaryPath":"agy"},
+                "environment":[{"name":"PATH","value":path}],
+            }}});
+            std::fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
+            refresh(&userdata, Some(id));
+
+            let mut entries = [json!({"instanceId":id,"driver":"antigravity","enabled":true})];
+            overlay(&userdata, &mut entries);
+            assert_eq!(entries[0]["installed"], installed, "{}", entries[0]);
+            assert_eq!(entries[0]["status"], status);
+        }
     }
 
     #[test]

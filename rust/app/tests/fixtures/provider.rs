@@ -9,7 +9,27 @@ use std::{
 };
 const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 fn main() {
+    if let Some(script) = env::var_os("T3_PARITY_SCRIPT") {
+        let status = Command::new("node")
+            .arg(script)
+            .args(env::args_os().skip(1))
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
     let args: Vec<String> = env::args().skip(1).collect();
+    let fixture_version = env::var("T3_FIXTURE_CODEX_VERSION").ok().or_else(|| {
+        fs::read_to_string(env::current_exe().ok()?.with_extension("fixture-version")).ok()
+    });
+    if let Some(version) = fixture_version {
+        if args == ["--version"] {
+            println!("codex-cli {version}");
+            return;
+        }
+        if args == ["app-server", "--help"] {
+            return;
+        }
+    }
     if args.starts_with(&["call".into(), "ctx_compose".into()]) {
         assert_eq!(args.len(), 6);
         assert_eq!(args[2], "--project-root");
@@ -200,7 +220,7 @@ fn main() {
         else if switching || compact || handoff_progress || prompt == "fixture compact continuation" { replacement }
         else { SESSION };
     let input_tokens = if prompt == "fixture huge context" { 120000 } else { 2 };
-    assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt.is_empty());
+    assert!(forked || switching || merging || compact || handoff_progress || prompt.starts_with("fixture ") || prompt == "/compact" || prompt.is_empty());
     assert!(std::path::Path::new("workspace").is_file());
     assert!(prompt.is_empty() || !args.iter().any(|a| a == &prompt));
     if prompt == "fixture cancellation" {
@@ -302,10 +322,13 @@ fn main() {
             args.windows(2)
                 .any(|a| a == ["--permission-mode", "manual"])
         );
-        if prompt == "fixture continuation" {
+        if prompt == "fixture continuation" || prompt == "/compact" {
             assert!(args.windows(2).any(|a| a == ["--resume", SESSION]));
         }
         println!(r#"{{"type":"system","subtype":"init","session_id":"{session}"}}"#);
+        if prompt == "/compact" {
+            println!(r#"{{"type":"system","subtype":"compact_boundary","session_id":"{session}","compact_metadata":{{"trigger":"manual","pre_tokens":240000}}}}"#);
+        }
         println!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Claude response"}}]}}}}"#
         );

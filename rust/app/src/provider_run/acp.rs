@@ -45,7 +45,7 @@ pub(crate) fn initialize_params(client: &str) -> Value {
 
 /// One line the agent wrote, at most [`MESSAGE_LIMIT`] long; none once its stream ends or a line
 /// is longer.
-fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
+pub(super) fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut line = Vec::new();
     match reader
         .take(MESSAGE_LIMIT as u64 + 1)
@@ -158,7 +158,7 @@ impl Connection {
         })
     }
 
-    fn write(&mut self, message: &Value) -> Result<(), Failure> {
+    pub(super) fn write(&mut self, message: &Value) -> Result<(), Failure> {
         let mut line = serde_json::to_vec(message).map_err(|_| Failure::Closed)?;
         line.push(b'\n');
         self.stdin
@@ -226,6 +226,23 @@ impl Connection {
         self.write(&json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
 
+    pub(super) fn receive(&self, deadline: Instant, active: impl Fn() -> bool) -> Result<Value, Failure> {
+        loop {
+            if !active() {
+                return Err(Failure::Stopped("canceled".into()));
+            }
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(Failure::TimedOut);
+            }
+            match self.messages.recv_timeout(wait.min(Duration::from_millis(100))) {
+                Ok(message) => return Ok(message),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Failure::Closed),
+            }
+        }
+    }
+
     /// Waits for the answer to request `id` like [`Self::request_while`].
     pub(crate) fn wait_for(
         &mut self,
@@ -235,19 +252,7 @@ impl Connection {
         mut handle: impl FnMut(&mut Self, Incoming) -> Result<(), Failure>,
     ) -> Result<Value, Failure> {
         loop {
-            if !active() {
-                return Err(Failure::Stopped("canceled".into()));
-            }
-            let wait = deadline.saturating_duration_since(Instant::now());
-            let mut message = match self
-                .messages
-                .recv_timeout(wait.min(Duration::from_millis(100)))
-            {
-                Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) if wait > Duration::from_millis(100) => continue,
-                Err(RecvTimeoutError::Timeout) => return Err(Failure::TimedOut),
-                Err(RecvTimeoutError::Disconnected) => return Err(Failure::Closed),
-            };
+            let mut message = self.receive(deadline, &active)?;
             let method = message["method"].as_str().map(str::to_owned);
             let params = message
                 .get_mut("params")

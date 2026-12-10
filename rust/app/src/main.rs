@@ -14,6 +14,7 @@ mod launcher_watch;
 mod legacy_history;
 mod doctor_cli;
 mod environment_cli;
+mod codex_managed;
 mod environment_id;
 mod feedback_cli;
 mod install_cli;
@@ -61,8 +62,13 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    service_update::load_context();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let [command, args @ ..] = &argv[1..]
+        && command == "__managed-chatgpt-token"
+    {
+        return codex_managed::helper(args);
+    }
+    service_update::load_context();
     if let [command, args @ ..] = &argv[1..]
         && command == "__skills-mcp"
     {

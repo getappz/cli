@@ -37,7 +37,10 @@ fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session()
     assert_eq!(db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages WHERE role='assistant' AND json_extract(payload_json,'$.text')='Scheduled report checked'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
 }
 fn cli(home:&Path,bin:&Path)->Command{
-    let mut cmd=Command::new(env!("CARGO_BIN_EXE_appz-code"));
+    cli_with_executable(home, bin, Path::new(env!("CARGO_BIN_EXE_appz-code")))
+}
+fn cli_with_executable(home: &Path, bin: &Path, executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
     cmd.env("T3CODE_HOME",home).env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }
@@ -105,6 +108,193 @@ fn lean_context_is_scoped_to_the_first_turn_across_providers() {
     let stored: i64 = db.query_row("SELECT count(*) FROM orchestration_v2_projection_messages
         WHERE role='user' AND json_extract(payload_json,'$.text')='fixture preflight'",[],|r|r.get(0)).unwrap();
     assert_eq!(stored,2);
+}
+
+#[test]
+fn managed_codex_turn_uses_private_broker_and_node_account_store() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("t3");
+    let bin = temp.path().join("bin");
+    let project = temp.path().join("project");
+    let shared = temp.path().join("codex-home");
+    for dir in [&bin, &project, &shared] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(shared.join("auth.json"), "ambient auth fixture").unwrap();
+    fs::write(project.join("workspace"), "managed fixture").unwrap();
+    command(&home, &bin, &["project", "add", project.to_str().unwrap()]);
+
+    let tools = home.join("tools/codex");
+    let version = "0.166.0";
+    let release = tools.join(version);
+    fs::create_dir_all(release.join("bin")).unwrap();
+    fs::create_dir_all(release.join("codex-path")).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let entrypoint = format!("bin/codex{suffix}");
+    compiler::copy_fixture("provider", &release.join(&entrypoint));
+    for path in [format!("bin/codex-code-mode-host{suffix}"), format!("codex-path/rg{suffix}")] {
+        fs::hard_link(release.join(&entrypoint), release.join(path)).unwrap();
+    }
+    fs::write(tools.join("active.json"), json!({"version":version}).to_string()).unwrap();
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        _ => return,
+    };
+    fs::write(release.join(".install-complete.json"), json!({
+        "version":version, "target":target, "sha256":"a".repeat(64)
+    }).to_string()).unwrap();
+    fs::write(release.join("codex-package.json"), json!({
+        "version":version, "target":target, "layoutVersion":1, "entrypoint":entrypoint
+    }).to_string()).unwrap();
+
+    let state = home.join("userdata");
+    fs::create_dir_all(state.join("secrets")).unwrap();
+    let key = Sha256::digest("13:codex-chatgptcodex-managed");
+    fs::write(state.join(format!("secrets/provider-auth-{key:x}.bin")), json!({
+        "activeClientId":"oaiapp_fixture", "sessions":[{
+            "clientId":"oaiapp_fixture", "subject":"fixture-user", "idToken":"fixture-sign-in",
+            "email":null, "accessToken":"fixture-access", "refreshToken":"fixture-refresh",
+            "expiresAt":4102444800000_i64, "earliestRefreshAt":null,
+            "scopes":["chatgpt.tokens.use.direct"]
+        }]
+    }).to_string()).unwrap();
+    fs::write(state.join("settings.json"), json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{
+            "codex":{"driver":"codex","enabled":false},
+            "codex-managed":{"driver":"codex","enabled":true,"usageAccess":"allowed",
+                "config":{"setupMode":"managed","binaryPath":"ignored","launchArgs":"--oss","homePath":shared},
+                "environment":[{"name":"T3_FIXTURE_MANAGED_CODEX","value":"1"},
+                    {"name":"OPENAI_BASE_URL","value":"https://example.invalid"}]}
+        }
+    }).to_string()).unwrap();
+
+    let mut host = cli(&home, &bin);
+    host.env("OPENAI_API_KEY", "ambient-fixture").env("ACCESS_TOKEN", "ambient-fixture")
+        .env("T3CODE_CODEX_LAUNCH_ARGS", "--oss");
+    let _server = server_with_command(&home, host);
+    let reply: Value = serde_json::from_str(&command(&home, &bin, &[
+        "thread", "start", project.to_str().unwrap(), "fixture first", "--provider", "codex-managed",
+        "--model", "fixture-model", "--json",
+    ])).unwrap();
+    let db = Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    wait(&db, reply["runId"].as_str().unwrap(), "completed");
+    let tokens_on_timeline: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_projection_messages WHERE payload_json LIKE '%fixture-access%'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(tokens_on_timeline, 0);
+}
+
+#[test]
+fn cursor_turns_discover_the_packaged_sdk_worker_and_use_instance_credentials() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("t3");
+    let bin = temp.path().join("bin");
+    let project = temp.path().join("project");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&project).unwrap();
+    command(&home, &bin, &["project", "add", project.to_str().unwrap()]);
+    let state = home.join("userdata");
+    fs::create_dir_all(state.join("secrets")).unwrap();
+    for (id, expires) in [("cursor-fixture", 1_i64), ("cursor-expired", 1)] {
+        let hash = Sha256::digest(format!("6:cursor{id}"));
+        fs::write(state.join(format!("secrets/provider-auth-{hash:x}.bin")), json!({
+            "version":1, "backendUrl":"https://example.invalid", "createdAtMs":0,
+            "apiKey":"expired-fixture-key", "apiKeyExpiresAtMs":expires,
+        }).to_string()).unwrap();
+    }
+    fs::write(state.join("settings.json"), json!({
+        "defaultRuntimeMode":"approval-required",
+        "providerInstances":{
+            "cursor-fixture":{"driver":"cursor","enabled":true,
+                "config":{"binaryPath":"missing-cursor-cli","apiEndpoint":"https://example.invalid"},
+                "environment":[{"name":"CURSOR_API_KEY","value":" fixture-cursor-key "}]},
+            "cursor-expired":{"driver":"cursor","enabled":true}
+        }
+    }).to_string()).unwrap();
+    let native = Path::new(env!("CARGO_BIN_EXE_appz-code"));
+    let package = temp.path().join("package");
+    fs::create_dir(&package).unwrap();
+    let packaged_native = package.join(format!("t3-native{}", std::env::consts::EXE_SUFFIX));
+    if fs::hard_link(native, &packaged_native).is_err() {
+        fs::copy(native, &packaged_native).unwrap();
+    }
+    // Node stands in for the single executable and treats the private subcommand as its script.
+    let node = Command::new("node").args(["-p", "process.execPath"]).output().unwrap();
+    assert!(node.status.success());
+    let node = String::from_utf8(node.stdout).unwrap();
+    let worker_name = format!("t3{}", std::env::consts::EXE_SUFFIX);
+    let fixture = include_str!("cursor_sdk_worker_fixture.cjs");
+    for directory in [&package, &project] {
+        let worker = directory.join(&worker_name);
+        if fs::hard_link(node.trim(), &worker).is_err() {
+            fs::copy(node.trim(), &worker).unwrap();
+        }
+        fs::write(directory.join("__cursor-sdk-worker"), fixture).unwrap();
+    }
+    let mut host = cli_with_executable(&home, &project, &packaged_native);
+    host.current_dir(&project)
+        .env("CURSOR_API_KEY", "ambient-cursor-key")
+        .env_remove("T3CODE_CURSOR_SDK_WORKER");
+    let _server = server_with_command(&home, host);
+    let db = Connection::open(state.join("statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let start = |id: &str, prompt: &str| -> Value {
+        serde_json::from_str(&command(&home, &bin, &[
+            "thread","start",project.to_str().unwrap(),prompt,"--provider",id,"--model","auto","--json",
+        ])).unwrap()
+    };
+    let first = start("cursor-fixture", "new turn");
+    wait(&db, first["runId"].as_str().unwrap(), "completed");
+    let stored = Sha256::digest("6:cursorcursor-fixture");
+    fs::write(state.join(format!("secrets/provider-auth-{stored:x}.bin")), json!({
+        "version":1, "backendUrl":"https://example.invalid", "createdAtMs":0,
+        "apiKey":"fixture-cursor-key", "apiKeyExpiresAtMs":4102444800000_i64,
+    }).to_string()).unwrap();
+    let mut settings: Value = serde_json::from_slice(&fs::read(state.join("settings.json")).unwrap()).unwrap();
+    settings["providerInstances"]["cursor-fixture"]["environment"] = json!([]);
+    fs::write(state.join("settings.json"), settings.to_string()).unwrap();
+    let tid = first["threadId"].as_str().unwrap();
+    command(&home, &bin, &["thread","send",tid,"continued turn","--wait","--json"]);
+    assert_eq!(fs::read_to_string(project.join("cursor-sdk-operations")).unwrap(), "create\nresume\n");
+    let outputs: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_projection_messages WHERE role='assistant' AND json_extract(payload_json,'$.text')='early-late'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(outputs, 2);
+    for (provider, prompt, expected) in [
+        ("cursor-expired", "no valid credential", "Sign in with Grok Build"),
+        ("cursor-fixture", "worker error", "Grok Build SDK worker rejected"),
+        ("cursor-fixture", "missing worker", "Grok Build SDK worker is missing"),
+    ] {
+        if prompt == "missing worker" {
+            fs::remove_file(package.join(&worker_name)).unwrap();
+        }
+        let run = start(provider, prompt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reason: Option<String> = db.query_row("SELECT error FROM native_provider_jobs WHERE run_id=?1",
+                [run["runId"].as_str().unwrap()], |row| row.get(0)).unwrap();
+            if let Some(reason) = reason {
+                assert!(reason.contains(expected), "{reason}");
+                assert!(!reason.contains("fixture-cursor-key"), "{reason}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "Expected failed Cursor run");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
 }
 
 #[test]
@@ -865,7 +1055,21 @@ fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
 }
 
 fn scoped_rpc(home:&Path,bin:&Path,scopes:&[&str])->impl FnMut(&str,&Value)->Value + use<>{
-    use tungstenite::{Message,connect,stream::MaybeTlsStream};
+    use tungstenite::Message;
+    let mut ws = scoped_socket(home, bin, scopes);
+    let mut next=0;
+    move|tag,input|{
+        next+=1;
+        ws.send(Message::Text(json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]}).to_string().into())).unwrap();
+        let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        response["exit"].clone()
+    }
+}
+
+fn scoped_socket(home: &Path, bin: &Path, scopes: &[&str])
+    -> tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>
+{
+    use tungstenite::{connect, stream::MaybeTlsStream};
     let runtime:Value=serde_json::from_slice(&fs::read(home.join("userdata/server-runtime.json")).unwrap()).unwrap();
     let origin=format!("http://127.0.0.1:{}",runtime["port"]);
     let mut args = vec!["pair"];
@@ -881,13 +1085,7 @@ fn scoped_rpc(home:&Path,bin:&Path,scopes:&[&str])->impl FnMut(&str,&Value)->Val
     let ticket:Value=serde_json::from_str(&agent.post(&format!("{origin}/api/auth/websocket-ticket/rpc")).set("Cookie",&cookie).call().unwrap().into_string().unwrap()).unwrap();
     let (mut ws,_)=connect(format!("ws://127.0.0.1:{}/ws?orchestrationProtocol=2&wsTicket={}",runtime["port"],ticket["ticket"].as_str().unwrap())).unwrap();
     if let MaybeTlsStream::Plain(stream)=ws.get_mut(){stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();}
-    let mut next=0;
-    move|tag,input|{
-        next+=1;
-        ws.send(Message::Text(json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]}).to_string().into())).unwrap();
-        let response:Value=serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-        response["exit"].clone()
-    }
+    ws
 }
 
 #[test]
@@ -2109,4 +2307,44 @@ fn linked_project_dispatch_reconciles_after_both_hosts_restart() {
     coord(&target, &target_project, revoke, None);
     coord(&home, &source_project, reconcile, Some("403"));
     coord(&home, &source_project, open_thread, Some("403"));
+}
+
+#[test]
+fn managed_codex_install_start_reuses_supported_local_codex() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let executable = bin.join(format!("codex{suffix}"));
+    compiler::copy_fixture("provider", &executable);
+    fs::hard_link(&executable, bin.join(format!("codex-code-mode-host{suffix}"))).unwrap();
+    let state = home.join("userdata");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("settings.json"), json!({
+        "enableProviderUpdateChecks":false,
+        "providerInstances":{"codex":{"driver":"codex","enabled":false,"config":{"setupMode":"managed"}}}
+    }).to_string()).unwrap();
+    let mut server_command = cli(home, &bin);
+    server_command.env("T3_FIXTURE_CODEX_VERSION", "0.166.0");
+    let _server = server_with_command(home, server_command);
+    let input = json!({"instanceId":"codex"});
+    let denied = read_rpc(home, &bin, "orchestration:read")("provider.install.start", &input);
+    assert_eq!(denied["cause"][0]["error"]["requiredPermission"], "providers:manage", "{denied}");
+    let config = read_rpc(home, &bin, "orchestration:read")("server.getConfig", &json!({}));
+    let codex = config["value"]["providers"].as_array().unwrap().iter()
+        .find(|provider| provider["instanceId"] == "codex").unwrap();
+    assert_eq!(codex["setup"], json!({"canAuthenticate":false,"canInstall":true}));
+    let result = read_rpc(home, &bin, "providers:manage")("provider.install.start", &input);
+    assert_eq!(result["value"]["phase"], "succeeded", "{result}");
+    assert_eq!(result["value"]["source"], "local");
+    assert_eq!(result["value"]["installedVersion"], "0.166.0");
+    let mut ws = scoped_socket(home, &bin, &["orchestration:read"]);
+    ws.send(tungstenite::Message::Text(json!({
+        "_tag":"Request","id":"install","tag":"provider.install.subscribe","payload":input,"headers":[],
+    }).to_string().into())).unwrap();
+    let frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(frame["_tag"], "Chunk", "{frame}");
+    assert_eq!(frame["values"][0], result["value"]);
+    assert!(!home.join("tools/codex").exists());
 }

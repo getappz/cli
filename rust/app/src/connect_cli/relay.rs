@@ -477,6 +477,9 @@ pub(crate) struct Connector {
     config: Value,
     origin: Value,
     link: RecoveryLink,
+    /// Startup could not reach the relay to register this origin, so the supervisor keeps
+    /// registering it in the background, as Node's `retryManagedTunnelRegistration`.
+    registration_pending: bool,
 }
 
 struct ChildConnector {
@@ -502,6 +505,7 @@ impl Connector {
             config,
             origin,
             link,
+            registration_pending: false,
         })
     }
 
@@ -635,6 +639,18 @@ impl Connector {
         let mut readiness_threshold = reachability::INITIAL_READINESS_THRESHOLD;
         let mut check = tokio::time::interval(Duration::from_secs(1));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        if std::mem::take(&mut self.registration_pending) {
+            recovery.register(true);
+        }
+        // Node's watchManagedTunnelOrigin: only this server runs the connector, so an ingress
+        // naming another origin is a dead registration.
+        let local_origin = url_origin(&format!(
+            "http://{}:{}",
+            self.origin["localHttpHost"].as_str().unwrap_or_default(),
+            self.origin["localHttpPort"]
+        ));
+        let mut origin_wait = ORIGIN_CHECK_INTERVAL;
+        let mut next_origin_check = tokio::time::Instant::now() + origin_wait;
         'supervise: loop {
             recovery.advance(self, &secrets, id)?;
             let child = match replacement.take() {
@@ -692,6 +708,23 @@ impl Connector {
                                     continue 'supervise;
                                 }
                             },
+                            () = tokio::time::sleep_until(next_origin_check) => {
+                                // An unreadable ingress says nothing and keeps the running backoff.
+                                if let Some(ingress) = facts.ingress_origin().await {
+                                    let ingress = url_origin(&ingress);
+                                    if ingress.is_some() && ingress == local_origin {
+                                        origin_wait = ORIGIN_CHECK_INTERVAL;
+                                    } else {
+                                        eprintln!(
+                                            "T3 Connect routes this server's tunnel to {}; registering this server again.",
+                                            ingress.as_deref().unwrap_or("an unparseable origin")
+                                        );
+                                        recovery.register(false);
+                                        origin_wait = (origin_wait * 2).min(RECOVERY_MAX_COOLDOWN);
+                                    }
+                                }
+                                next_origin_check = tokio::time::Instant::now() + origin_wait;
+                            }
                             () = &mut health => {
                                 eprintln!("T3 Connect cloudflared has no live tunnel connection; restarting it.");
                                 process.kill().await?;
@@ -917,13 +950,41 @@ const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 /// Node's `managedTunnelRecoveryRetrySchedule`: jittered exponential backoff from one second,
 /// capped at five minutes, never sooner than `Retry-After` or the recovery cooldown.
 fn recovery_retry_delay(attempt: u32, retry_after: Option<Duration>, random: f64) -> Duration {
+    relay_retry_delay(attempt, retry_after, random).max(RECOVERY_COOLDOWN)
+}
+
+/// Node's `relayRetrySchedule`: jittered exponential backoff from one second, capped at five
+/// minutes, never sooner than the relay's `Retry-After`.
+fn relay_retry_delay(attempt: u32, retry_after: Option<Duration>, random: f64) -> Duration {
     const MAX: Duration = Duration::from_secs(5 * 60);
     let backoff = Duration::from_secs(1u64 << attempt.min(20));
     let jittered = backoff.mul_f64(0.8 * (1.0 - random) + 1.2 * random);
-    jittered
-        .min(MAX)
-        .max(retry_after.unwrap_or_default())
-        .max(RECOVERY_COOLDOWN)
+    jittered.min(MAX).max(retry_after.unwrap_or_default())
+}
+
+/// Node's `MANAGED_TUNNEL_ORIGIN_CHECK_INTERVAL`.
+const ORIGIN_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Node's `MANAGED_TUNNEL_RECOVERY_MAX_COOLDOWN`, which also caps the origin watch's backoff.
+const RECOVERY_MAX_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+fn url_origin(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
+        .filter(|origin| origin != "null")
+}
+
+type RegistrationReply = std::result::Result<Value, (RecoveryFailure, String)>;
+
+/// Re-registers this server's origin for the stored tunnel off the runtime, like Node's
+/// `registerManagedTunnelRecovery`. Startup retries it on the relay schedule while the relay
+/// stays unavailable; the origin watch makes a single attempt.
+#[derive(Default)]
+struct Registration {
+    at: Option<tokio::time::Instant>,
+    retries: bool,
+    attempts: u32,
+    reply: Option<tokio::sync::oneshot::Receiver<RegistrationReply>>,
 }
 
 fn jitter() -> f64 {
@@ -944,13 +1005,99 @@ struct RuntimeRecovery {
     attempts: u32,
     last_finished: Option<tokio::time::Instant>,
     cooldown: Duration,
+    registration: Registration,
 }
 
 impl RuntimeRecovery {
+    /// Schedules a registration now; `retries` keeps retrying it while the relay is unavailable.
+    fn register(&mut self, retries: bool) {
+        if self.registration.reply.is_none() {
+            self.registration.at = Some(tokio::time::Instant::now());
+            self.registration.retries = retries;
+            self.registration.attempts = 0;
+        }
+    }
+
+    fn advance_registration(
+        &mut self,
+        connector: &Connector,
+        secrets: &Secrets,
+        id: &str,
+    ) -> Result<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let registration = &mut self.registration;
+        if let Some(reply) = &mut registration.reply {
+            let outcome = match reply.try_recv() {
+                Ok(outcome) => outcome,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Closed) => Err((
+                    RecoveryFailure::Rejected,
+                    "Connect registration worker stopped.".into(),
+                )),
+            };
+            registration.reply = None;
+            let _guard = lock(secrets)?;
+            if !connector.unchanged(secrets)? {
+                registration.at = None;
+                return Ok(());
+            }
+            match outcome {
+                Ok(response) => match response["status"].as_str() {
+                    Some("ready") => {}
+                    Some("recovery_required") => self.requested = true,
+                    _ => eprintln!("T3 Connect registration failed: invalid relay response."),
+                },
+                Err((RecoveryFailure::Retry(retry_after), error)) if registration.retries => {
+                    let wait = relay_retry_delay(registration.attempts, retry_after, jitter());
+                    registration.attempts += 1;
+                    eprintln!(
+                        "T3 Connect registration failed: {error} Retrying in {} seconds.",
+                        wait.as_secs()
+                    );
+                    registration.at = Some(tokio::time::Instant::now() + wait);
+                }
+                Err((RecoveryFailure::Revoked, _)) => secrets.set(REVOKED, b"true")?,
+                Err((_, error)) => eprintln!("T3 Connect registration failed: {error}"),
+            }
+            return Ok(());
+        }
+        let Some(at) = registration.at else {
+            return Ok(());
+        };
+        if tokio::time::Instant::now() < at {
+            return Ok(());
+        }
+        registration.at = None;
+        let _guard = lock(secrets)?;
+        if !connector.unchanged(secrets)? {
+            return Ok(());
+        }
+        let Ok(tunnel_id) = field(&connector.config, "tunnelId").map(str::to_owned) else {
+            // Without a tunnel id the relay cannot register this origin; Node asks for recovery.
+            self.requested = true;
+            return Ok(());
+        };
+        let signer = SigningKey::load(secrets, false)?;
+        let (link, origin, id) = (connector.link.clone(), connector.origin.clone(), id.to_owned());
+        let (complete, reply) = tokio::sync::oneshot::channel();
+        // Bounded by the request timeout and applied only by the supervisor, like recovery.
+        std::thread::Builder::new()
+            .name("connect-tunnel-registration".into())
+            .spawn(move || {
+                let result = link
+                    .request(&signer, &id, &origin, "register", Some(&tunnel_id))
+                    .map_err(|error| (RecoveryFailure::of(error.as_ref()), error.to_string()));
+                let _ = complete.send(result);
+            })?;
+        registration.reply = Some(reply);
+        Ok(())
+    }
+
     fn advance(&mut self, connector: &mut Connector, secrets: &Secrets, id: &str) -> Result<bool> {
         use tokio::sync::oneshot::error::TryRecvError;
-        const MAX: Duration = Duration::from_secs(30 * 60);
+        const MAX: Duration = RECOVERY_MAX_COOLDOWN;
         const SETTLED: Duration = Duration::from_secs(10 * 60);
+        self.advance_registration(connector, secrets, id)?;
 
         if let Some(reply) = &mut self.reply {
             let outcome = match reply.try_recv() {
@@ -1079,47 +1226,76 @@ fn resume(
         origin.clone(),
         link.clone(),
     )?;
-    let outcome = (|| {
-        if let Ok(tunnel_id) = field(&connector.config, "tunnelId") {
-            match link.request(signer, id, origin, "register", Some(tunnel_id))?["status"].as_str()
-            {
-                Some("ready") => return Ok(connector),
-                Some("recovery_required") => {}
-                _ => return Err("Invalid Connect tunnel registration response.".into()),
+    // Like Node's startManagedTunnelIfOriginConfirmed, a tunnel whose origin the relay already
+    // confirmed starts without waiting for the relay.
+    let confirmed = {
+        let _guard = lock(secrets)?;
+        connector.unchanged(secrets)?
+    };
+    let mut attempts = 0;
+    loop {
+        let outcome = (|| {
+            if let Ok(tunnel_id) = field(&connector.config, "tunnelId") {
+                match link.request(signer, id, origin, "register", Some(tunnel_id))?["status"]
+                    .as_str()
+                {
+                    Some("ready") => return Ok(connector.clone()),
+                    Some("recovery_required") => {}
+                    _ => return Err("Invalid Connect tunnel registration response.".into()),
+                }
+            }
+            let response = link.request(signer, id, origin, "recover", None)?;
+            Connector::new(
+                executable.clone(),
+                response["endpointRuntime"].clone(),
+                origin.clone(),
+                link.clone(),
+            )
+        })();
+        let guard = lock(secrets)?;
+        if secrets
+            .get(DESIRED)?
+            .is_none_or(|mode| mode == "publish_only")
+            || secrets.get(TUNNEL)?.as_deref() != Some(stored)
+            || secrets.get(REVOKED)?.is_some()
+            || RecoveryLink::load(secrets, &config.relay).ok().as_ref() != Some(&link)
+        {
+            return Ok(None);
+        }
+        let error = match outcome {
+            Ok(connector) => {
+                connector.save(secrets)?;
+                return Ok(Some(connector));
+            }
+            Err(error) => error,
+        };
+        match RecoveryFailure::of(error.as_ref()) {
+            RecoveryFailure::Revoked => {
+                secrets.set(REVOKED, b"true")?;
+                return Ok(None);
+            }
+            RecoveryFailure::Rejected => return Err(error),
+            RecoveryFailure::Retry(_) if confirmed => {
+                eprintln!(
+                    "T3 Connect registration failed: {error} Starting the confirmed tunnel and registering in the background."
+                );
+                return Ok(Some(Connector {
+                    registration_pending: true,
+                    ..connector
+                }));
+            }
+            // Node's retryManagedTunnelRegistration keeps retrying while the relay is unavailable.
+            RecoveryFailure::Retry(retry_after) => {
+                drop(guard);
+                let wait = relay_retry_delay(attempts, retry_after, jitter());
+                attempts += 1;
+                eprintln!(
+                    "T3 Connect registration failed: {error} Retrying in {} seconds.",
+                    wait.as_secs()
+                );
+                std::thread::sleep(wait);
             }
         }
-        let response = link.request(signer, id, origin, "recover", None)?;
-        Connector::new(
-            executable,
-            response["endpointRuntime"].clone(),
-            origin.clone(),
-            link.clone(),
-        )
-    })();
-    let _guard = lock(secrets)?;
-    if secrets
-        .get(DESIRED)?
-        .is_none_or(|mode| mode == "publish_only")
-        || secrets.get(TUNNEL)?.as_deref() != Some(stored)
-        || secrets.get(REVOKED)?.is_some()
-        || RecoveryLink::load(secrets, &config.relay).ok().as_ref() != Some(&link)
-    {
-        return Ok(None);
-    }
-    match outcome {
-        Err(error)
-            if error
-                .downcast_ref::<RelayStatus>()
-                .is_some_and(RelayStatus::revoked) =>
-        {
-            secrets.set(REVOKED, b"true")?;
-            Ok(None)
-        }
-        Ok(connector) => {
-            connector.save(secrets)?;
-            Ok(Some(connector))
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -1363,6 +1539,27 @@ mod tests {
         assert_eq!(recovery_retry_delay(30, None, 0.0), minutes(5));
         assert_eq!(recovery_retry_delay(0, Some(minutes(9)), 0.5), minutes(9));
         assert!((0.0..1.0).contains(&jitter()));
+    }
+
+    #[test]
+    fn retries_registration_on_the_relay_schedule_without_the_recovery_floor() {
+        assert_eq!(relay_retry_delay(0, None, 0.5), Duration::from_secs(1));
+        assert_eq!(relay_retry_delay(3, None, 0.0), Duration::from_secs(8).mul_f64(0.8));
+        assert_eq!(relay_retry_delay(12, None, 0.5), Duration::from_secs(300));
+        assert_eq!(
+            relay_retry_delay(0, Some(Duration::from_secs(30)), 0.5),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn compares_ingress_and_local_origins_like_node() {
+        let local = url_origin("http://127.0.0.1:3773");
+        assert_eq!(local.as_deref(), Some("http://127.0.0.1:3773"));
+        assert_eq!(url_origin("http://127.0.0.1:3773/"), local);
+        assert_ne!(url_origin("http://127.0.0.1:4000"), local);
+        assert_eq!(url_origin("not a url"), None);
+        assert_eq!(url_origin("unix:/tmp/socket"), None);
     }
 
     #[test]

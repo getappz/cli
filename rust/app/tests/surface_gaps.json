@@ -2,10 +2,12 @@
   {
     "surface": "rpc",
     "name": "terminal.open",
-    "status": "partially-implemented",
+    "status": "absent",
     "nodeSource": "apps/server/src/ws.ts",
     "rustSource": "rust/app/src/serve/socket.rs",
-    "evidence": "The #226 branch at caccf2def0 implements the terminal lifecycle subset. The coordinator independently passed all eight paired lifecycle cases on that head. The handler and fixture are carried by #226."
+    "evidence": "Owner draft #226 at 529c66442f6d1f1681a83ebe8c3eedbfa55f30cd carries 14 named cases in terminal_lifecycle_cases.mjs, including provider environments, settle behavior, retained and deleted history, cold display replay and bounded history. Earlier independent verification covered eight cases at caccf2def0. The 14-case fixture lives on the owner branch.",
+    "nodeDispatch": "WS_METHODS.terminalOpen -> terminalManager.open",
+    "rustDispatch": "Unknown RPC fallback on this branch"
   },
   {
     "surface": "rpc",
@@ -13,7 +15,24 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/ws.ts",
     "rustSource": "rust/app/src/serve/shell.rs",
-    "evidence": "Paired fixtures cover active family rows from a deleted member and an unknown family. Derived shell metadata for active provider work and inherited history still needs parity evidence."
+    "evidence": "Normal paired cases cover active family rows from a deleted member and an unknown family. The reviewed RPC fixture compares a running provider and a fork anchored to an earlier run. Active run, provider thread ID, activity status, fork anchor and local counts agree. Rust omits the provider goal, instance history and background work after the run settles, and returns zero visible fork items where Node shows the inherited item and fork marker.",
+    "nodeDispatch": "getThreadFamily -> readOmittableShellRows -> ThreadManagementService.readShellSnapshot -> ProjectionStore.decodeShellSnapshot",
+    "rustDispatch": "orchestration.getThreadFamily -> shell::family -> read_threads",
+    "runtimeCases": [
+      "family active provider work",
+      "family inherited history stops at the forked run"
+    ]
+  },
+  {
+    "surface": "rpc",
+    "name": "orchestration.forceStopThread",
+    "status": "absent",
+    "nodeSource": "apps/server/src/ws.ts",
+    "nodeDispatch": "forceStopThread -> ThreadManagementService.forceStopThread -> locked run check and thread agent scope",
+    "rustSource": "rust/app/src/serve/socket.rs",
+    "rustDispatch": "Unknown RPC fallback",
+    "evidence": "The paired reviewed RPC fixture submits the superseded run ID while a newer fixture run is active. Node returns its typed superseded error, Rust returns a generic RPC-unavailable defect, and the newer run stays active on both. The fixture exercises the stale-target guard without killing a provider.",
+    "runtimeCases": ["force-stop rejects a superseded run"]
   },
   {
     "surface": "mcp",
@@ -21,7 +40,9 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "rustSource": "rust/app/src/mcp_server/search.rs",
-    "evidence": "Paired fixtures cover title and message search, curly-quoted exact Unicode title matching, and a single-word transposition. Shared palette ranking, multiword typos, and Unicode message snippets still need parity work."
+    "evidence": "Paired fixtures cover title and message search, curly-quoted exact Unicode title matching, and a single-word transposition. Shared palette ranking, multiword typos, and Unicode message snippets still need parity work.",
+    "nodeDispatch": "Thread toolkit t3_thread_search -> thread search service",
+    "rustDispatch": "mcp_server::handle -> search::call"
   },
   {
     "surface": "mcp",
@@ -29,7 +50,9 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "rustSource": "rust/app/src/mcp_server/queue.rs",
-    "evidence": "The HTTP fixture covers list, read, and read-only write denial. The paired local Codex fixture covers cross-thread edit, reorder, cancel, runtime/interaction mode and link-scope checks, inactive callers, and promotion of a plain queued message into an active native turn. Rust keeps the queued entry on provider rejection. Rich input, other providers, and specialized Node promotion paths remain gaps."
+    "evidence": "The HTTP fixture covers list, read, and read-only write denial. The paired local Codex fixture covers cross-thread edit, reorder, cancel, runtime and interaction modes, link scope, inactive callers, and delivery and consumption of a plain message in an active native turn. Rust keeps the queued entry on provider rejection. Rich input, other providers, parked steering, and compaction remain open. Integrate the shared transport from draft #227 while preserving queued run settings, ordering, and recovery.",
+    "nodeDispatch": "Thread toolkit t3_queue -> queued-message commands",
+    "rustDispatch": "mcp_server::handle -> queue::call -> provider_jobs::queue_steer for promotion"
   },
   {
     "surface": "http",
@@ -37,6 +60,113 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/auth/mcpOAuthHttp.ts",
     "rustSource": "rust/app/src/environment_cli/oauth.rs",
-    "evidence": "The paired loopback fixture covers regular dynamic registration, authorization, cookie approval with CSRF, pairing-code approval, one-use S256 exchange, and token revocation. Hosted approval, proxy deployment, and DPoP remain unverified."
+    "evidence": "The paired loopback fixture covers regular dynamic registration, authorization, cookie approval with CSRF, pairing-code approval, one-use S256 exchange, and token revocation. Hosted approval, proxy deployment, and DPoP remain unverified.",
+    "nodeDispatch": "Environment HTTP API -> MCP OAuth handleRaw(authorize)",
+    "rustDispatch": "serve.rs local route -> environment_cli::oauth::handle"
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_feedback",
+    "status": "absent",
+    "nodeSource": "apps/server/src/mcp/toolkits/feedback/handlers.ts",
+    "nodeDispatch": "t3_feedback -> feedback handler",
+    "rustSource": "rust/app/src/mcp_server.rs",
+    "rustDispatch": "No feedback MCP server registration",
+    "evidence": "feedback_cli.rs is an MCP client of t3_feedback. The same literal in the client does not register a server tool."
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_attachment_prepare_upload",
+    "status": "absent",
+    "nodeSource": "apps/server/src/mcp/toolkits/attachment/handlers.ts",
+    "nodeDispatch": "t3_attachment_prepare_upload -> writable attachment service",
+    "rustSource": "rust/app/src/mcp_server.rs",
+    "rustDispatch": "No prepare-upload MCP tool registration",
+    "evidence": "The Rust WebSocket attachments.createUploadUrl arm and HTTP upload route are separate entry points. The MCP operation has no mapped runtime case."
+  },
+  {
+    "surface": "mcp",
+    "name": "tool_search",
+    "status": "unverified",
+    "nodeSource": "apps/server/src/mcp/McpHttpServer.ts",
+    "nodeDispatch": "Conditional tool exposure for deferring or proxying MCP clients",
+    "rustSource": "rust/app/src/mcp_server.rs",
+    "rustDispatch": "Static MCP core and capability-specific tool lists",
+    "evidence": "The declaration scanner cannot establish behavior after capability negotiation or dynamic exposure. No paired client negotiation case is mapped."
+  },
+  {
+    "surface": "rpc",
+    "name": "pullRequests.generateReviewGuide",
+    "status": "absent",
+    "nodeSource": "apps/server/src/ws.ts",
+    "nodeDispatch": "pullRequestsGenerateReviewGuide -> review guide generation handler",
+    "rustSource": "rust/app/src/serve/pull_requests.rs",
+    "rustDispatch": "socket.rs pullRequests.* catch-all -> pull_requests::handle default arm",
+    "evidence": "The Rust namespace handler is reachable but has no generateReviewGuide arm. No remote PR or provider call was made."
+  },
+  {
+    "surface": "cli",
+    "name": "service update",
+    "status": "implemented",
+    "nodeSource": "apps/server/src/cli/service.ts",
+    "nodeDispatch": "serviceUpdateCommand -> service reconciliation",
+    "rustSource": "rust/app/src/service_cli.rs",
+    "rustDispatch": "service_cli::dispatch -> run -> manager reconciliation",
+    "evidence": "Both dispatch repair through the deprecated service update command. Rust help omits the subcommand. Service mutation was not exercised."
+  },
+  {
+    "surface": "cli",
+    "name": "__service-launcher",
+    "status": "implemented",
+    "nodeSource": "apps/server/src/binCli.ts",
+    "nodeDispatch": "service launcher command -> registered launcher handler",
+    "rustSource": "rust/app/src/service_cli.rs",
+    "rustDispatch": "service_cli::dispatch -> manager::launch",
+    "evidence": "The hidden Rust command has native dispatch despite its absence from the help inventory."
+  },
+  {
+    "surface": "cli",
+    "name": "__service-preflight",
+    "status": "implemented",
+    "nodeSource": "apps/server/src/cli/servicePreflight.ts",
+    "nodeDispatch": "servicePreflightCommand -> installed service preflight",
+    "rustSource": "rust/app/src/preflight.rs",
+    "rustDispatch": "main -> preflight::dispatch",
+    "evidence": "The hidden Rust command has native dispatch despite its absence from the help inventory."
+  },
+  {
+    "surface": "cli",
+    "name": "__ssh-helper",
+    "status": "implemented",
+    "nodeSource": "apps/server/src/cli/sshHelper.ts",
+    "nodeDispatch": "sshHelperCommand -> six platform helper commands",
+    "rustSource": "rust/app/src/ssh_port.rs",
+    "rustDispatch": "main -> ssh_port::dispatch -> pick-port, runtime-port, keep-server, update-remaining, home-owned, wait-ready",
+    "evidence": "All six subcommands have Rust dispatch. The scanner only compares their presence in public help. Runtime argument and output parity is unverified.",
+    "relatedNames": [
+      "__ssh-helper home-owned",
+      "__ssh-helper keep-server",
+      "__ssh-helper pick-port",
+      "__ssh-helper runtime-port",
+      "__ssh-helper update-remaining",
+      "__ssh-helper wait-ready"
+    ]
+  },
+  {
+    "surface": "cli",
+    "name": "connect login",
+    "status": "absent",
+    "nodeSource": "apps/server/src/cli/connect.ts",
+    "nodeDispatch": "connectSubcommands in the configured cloud build -> login handler",
+    "rustSource": "rust/app/src/main.rs",
+    "rustDispatch": "connect guard returns the missing-public-configuration error",
+    "evidence": "Node also gates unconfigured builds. The functional cloud subcommands link, login, logout, publish, status, and unlink have no implementation through Rust CLI dispatch on this branch.",
+    "relatedNames": [
+      "connect link",
+      "connect logout",
+      "connect publish",
+      "connect status",
+      "connect unlink"
+    ]
   }
 ]

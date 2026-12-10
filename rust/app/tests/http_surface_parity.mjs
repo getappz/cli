@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
-import { authenticatedCases } from "./authenticated_surface_cases.mjs";
+import { authenticatedCases, reviewedRpcCases } from "./authenticated_surface_cases.mjs";
 import { anonymousHttpCases } from "./http_surface_cases.mjs";
 
 const [binary, selected] = process.argv.slice(2);
@@ -144,7 +144,7 @@ async function capture(native, casesToRun) {
     const authenticated =
       casesToRun.length > 0
         ? null
-        : await authenticatedCases({
+        : await (selected === "reviewed-rpc" ? reviewedRpcCases : authenticatedCases)({
             home,
             native,
             origin,
@@ -184,7 +184,62 @@ async function capture(native, casesToRun) {
 const selectedCases = selected
   ? anonymousHttpCases.filter(({ name }) => name === selected)
   : anonymousHttpCases;
-if (selected === "authenticated" || selected === "browser-oauth") {
+if (selected === "reviewed-rpc") {
+  NodeTest.test("reviewed RPC gaps on the paired local servers", async (t) => {
+    const [node, rust] = await Promise.all([
+      capture(null, []),
+      capture(NodePath.resolve(binary), []),
+    ]);
+    await t.test("force-stop rejects a superseded run", () => {
+      NodeAssert.deepEqual(node.staleStop, {
+        _tag: "Failure",
+        cause: [
+          {
+            _tag: "Fail",
+            error: {
+              _tag: "OrchestrationV2ForceStopThreadError",
+              threadId: "root",
+              reason: "superseded",
+            },
+          },
+        ],
+      });
+      NodeAssert.deepEqual(rust.staleStop, {
+        _tag: "Failure",
+        cause: [{ _tag: "Die", defect: "RPC unavailable or unauthorized" }],
+      });
+    });
+    await t.test("family active provider work", () => {
+      const common = {
+        activeRunId: "fixture-run-2",
+        activeProviderThreadId: "fixture-provider-thread",
+        activityRunStatus: "running",
+        pendingWhileRunning: [],
+      };
+      NodeAssert.deepEqual(node.activeProvider, {
+        ...common,
+        goal: { objective: "Fixture active goal", status: "active" },
+        providerInstanceHistory: ["codex"],
+        pendingAfterRun: [{ kind: "command", taskId: "fixture-background-task" }],
+      });
+      NodeAssert.deepEqual(rust.activeProvider, {
+        ...common,
+        goal: null,
+        providerInstanceHistory: [],
+        pendingAfterRun: [],
+      });
+    });
+    await t.test("family inherited history stops at the forked run", () => {
+      const common = {
+        forkedFrom: { type: "run", threadId: "root", runId: "fixture-run-1" },
+        sourceItemCount: 2,
+        localItemCount: 0,
+      };
+      NodeAssert.deepEqual(node.inheritedHistory, { ...common, visibleItemCount: 2 });
+      NodeAssert.deepEqual(rust.inheritedHistory, { ...common, visibleItemCount: 0 });
+    });
+  });
+} else if (selected === "authenticated" || selected === "browser-oauth") {
   NodeTest.test("authenticated RPC, MCP, and browser OAuth match Node", async (t) => {
     const [expected, actual] = await Promise.all([
       capture(null, []),

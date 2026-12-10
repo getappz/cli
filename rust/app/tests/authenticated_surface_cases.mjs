@@ -215,7 +215,7 @@ async function localFixtureCredential(home, access = "read-only", agent = false)
   return claims + "." + NodeCrypto.createHmac("sha256", key).update(claims).digest("base64url");
 }
 
-function seedThreads(home) {
+function seedThreads(home, activeFamily = false) {
   const dir = NodePath.join(home, "userdata");
   using db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "statev2.sqlite"));
   db.exec("PRAGMA busy_timeout=3000");
@@ -286,10 +286,13 @@ function seedThreads(home) {
       }),
     );
   }
-  for (const [id, ordinal, queuePosition, text] of [
+  for (const [queuedId, ordinal, queuePosition, text] of [
     ["queued-1", 1, 2, "First queued"],
     ["queued-2", 2, 1, "Second queued " + "😀".repeat(1024)],
   ]) {
+    const id = activeFamily ? "fixture-run-" + ordinal : queuedId;
+    const status = activeFamily ? (ordinal === 1 ? "completed" : "running") : "queued";
+    const completedAt = status === "completed" ? at : null;
     const userMessageId = id + "-message";
     const run = {
       id,
@@ -302,10 +305,10 @@ function seedThreads(home) {
       userMessageId,
       rootNodeId: null,
       activeAttemptId: null,
-      status: "queued",
+      status,
       requestedAt: at,
-      startedAt: null,
-      completedAt: null,
+      startedAt: activeFamily ? at : null,
+      completedAt,
       checkpointId: null,
       contextHandoffId: null,
     };
@@ -325,9 +328,9 @@ function seedThreads(home) {
     };
     db.prepare(
       `INSERT INTO orchestration_v2_projection_runs
-        (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
-       VALUES (?,'root',?,'codex','codex','queued',?,?)`,
-    ).run(id, ordinal, at, JSON.stringify(run));
+        (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+       VALUES (?,'root',?,'codex','codex',?,?,?,?)`,
+    ).run(id, ordinal, status, at, completedAt, JSON.stringify(run));
     db.prepare(
       `INSERT INTO orchestration_v2_projection_messages
         (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
@@ -344,7 +347,7 @@ async function browserSession(origin, credential) {
   return cookie;
 }
 
-async function family({ origin, pair, home }, threadId) {
+async function rpc({ origin, pair }, tag, payload) {
   const cookie = await browserSession(origin, pair(read, operate));
   const response = await localRequest(origin, "/api/auth/websocket-ticket/rpc", {
     method: "POST",
@@ -365,8 +368,8 @@ async function family({ origin, pair, home }, threadId) {
       JSON.stringify({
         _tag: "Request",
         id: "1",
-        tag: "orchestration.getThreadFamily",
-        payload: { threadId },
+        tag,
+        payload,
         headers: [],
       }),
     );
@@ -374,25 +377,146 @@ async function family({ origin, pair, home }, threadId) {
       const frame = JSON.parse(event.data);
       if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
       if (frame._tag !== "Exit" || frame.requestId !== "1") continue;
-      if (frame.exit._tag === "Success") {
-        using db = new NodeSqlite.DatabaseSync(NodePath.join(home, "userdata", "statev2.sqlite"), {
-          readOnly: true,
-        });
-        const { sequence } = db
-          .prepare(
-            `SELECT max(sequence) AS sequence FROM orchestration_events
-           WHERE aggregate_kind='project' OR (aggregate_kind='thread' AND application_event_version=2)`,
-          )
-          .get();
-        NodeAssert.ok(sequence >= 500);
-        NodeAssert.equal(frame.exit.value.snapshotSequence, sequence);
-        frame.exit.value.snapshotSequence = "<application sequence>";
-      }
       return frame.exit;
     }
   } finally {
     socket.close();
   }
+}
+
+async function family(context, threadId) {
+  const exit = await rpc(context, "orchestration.getThreadFamily", { threadId });
+  if (exit._tag === "Success") {
+    using db = new NodeSqlite.DatabaseSync(
+      NodePath.join(context.home, "userdata", "statev2.sqlite"),
+      {
+        readOnly: true,
+      },
+    );
+    const { sequence } = db
+      .prepare(
+        `SELECT max(sequence) AS sequence FROM orchestration_events
+       WHERE aggregate_kind='project' OR (aggregate_kind='thread' AND application_event_version=2)`,
+      )
+      .get();
+    NodeAssert.ok(sequence >= 500);
+    NodeAssert.equal(exit.value.snapshotSequence, sequence);
+    exit.value.snapshotSequence = "<application sequence>";
+  }
+  return exit;
+}
+
+export async function reviewedRpcCases(context) {
+  seedThreads(context.home, true);
+  const at = "2026-01-02T03:04:05.000Z";
+  const providerThreadId = "fixture-provider-thread";
+  const forkedFrom = { type: "run", threadId: "root", runId: "fixture-run-1" };
+  {
+    using db = new NodeSqlite.DatabaseSync(
+      NodePath.join(context.home, "userdata", "statev2.sqlite"),
+    );
+    db.exec("PRAGMA busy_timeout=3000");
+    db.prepare(
+      `UPDATE orchestration_v2_projection_threads
+       SET payload_json=json_set(payload_json, '$.forkedFrom', json(?),
+         '$.lineage.relationshipToParent', 'fork') WHERE thread_id='child'`,
+    ).run(JSON.stringify(forkedFrom));
+    db.prepare(
+      `UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?,
+         payload_json=json_set(payload_json, '$.activeProviderThreadId', ?) WHERE thread_id='root'`,
+    ).run(providerThreadId, providerThreadId);
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_provider_threads
+         (provider_thread_id,thread_id,provider,provider_instance_id,status,first_run_ordinal,
+          last_run_ordinal,updated_at,payload_json)
+       VALUES (?,'root','codex','codex','active',1,2,?,?)`,
+    ).run(
+      providerThreadId,
+      at,
+      JSON.stringify({
+        id: providerThreadId,
+        appThreadId: "root",
+        driver: "codex",
+        providerInstanceId: "codex",
+        providerSessionId: null,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "active",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 2,
+        handoffIds: [],
+        forkedFrom: null,
+        goal: { objective: "Fixture active goal", status: "active" },
+        pendingBackgroundTasks: [{ kind: "command", taskId: "fixture-background-task" }],
+        createdAt: at,
+        updatedAt: at,
+      }),
+    );
+    for (const ordinal of [1, 2]) {
+      const id = "fixture-run-" + ordinal;
+      db.prepare(
+        `UPDATE orchestration_v2_projection_runs SET provider_thread_id=?,
+           payload_json=json_set(payload_json, '$.providerThreadId', ?) WHERE run_id=?`,
+      ).run(providerThreadId, providerThreadId, id);
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?,'root',?,?,'user_message','completed',?,?)`,
+      ).run(
+        "fixture-item-" + ordinal,
+        id,
+        ordinal,
+        at,
+        JSON.stringify({ inputIntent: "new_turn" }),
+      );
+    }
+  }
+
+  const staleStop = await rpc(context, "orchestration.forceStopThread", {
+    threadId: "root",
+    runId: "fixture-run-1",
+  });
+  const exit = await rpc(context, "orchestration.getThreadFamily", { threadId: "child" });
+  NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+  NodeAssert.deepEqual(
+    exit.value.threads.map(({ id }) => id),
+    ["child", "root"],
+  );
+  const [child, root] = exit.value.threads;
+  {
+    using db = new NodeSqlite.DatabaseSync(
+      NodePath.join(context.home, "userdata", "statev2.sqlite"),
+    );
+    db.exec("PRAGMA busy_timeout=3000");
+    db.prepare(
+      `UPDATE orchestration_v2_projection_runs SET status='completed', completed_at=?,
+         payload_json=json_set(payload_json, '$.status', 'completed', '$.completedAt', ?)
+       WHERE run_id='fixture-run-2'`,
+    ).run(at, at);
+  }
+  const settled = await rpc(context, "orchestration.getThreadFamily", { threadId: "child" });
+  NodeAssert.equal(settled._tag, "Success", JSON.stringify(settled));
+  const settledRoot = settled.value.threads.find(({ id }) => id === "root");
+  NodeAssert.equal(settledRoot.activeRunId, null);
+  return {
+    staleStop,
+    activeProvider: {
+      activeRunId: root.activeRunId,
+      activeProviderThreadId: root.activeProviderThreadId,
+      activityRunStatus: root.activityRunStatus,
+      goal: root.goal,
+      providerInstanceHistory: root.providerInstanceHistory,
+      pendingWhileRunning: root.pendingBackgroundTasks,
+      pendingAfterRun: settledRoot.pendingBackgroundTasks,
+    },
+    inheritedHistory: {
+      forkedFrom: child.forkedFrom,
+      sourceItemCount: root.itemCount,
+      localItemCount: child.itemCount,
+      visibleItemCount: child.visibleItemCount,
+    },
+  };
 }
 
 async function checkNativeQueueWrites(home, origin) {

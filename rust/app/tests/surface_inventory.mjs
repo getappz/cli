@@ -95,11 +95,11 @@ function rpcMethods() {
     WS_METHODS: table(rpc, "WS_METHODS"),
     ORCHESTRATION_V2_WS_METHODS: table(orchestration, "ORCHESTRATION_V2_WS_METHODS"),
   };
-  return sorted(
+  return new Map(
     [...rpc.matchAll(/Rpc\.make\(\s*(WS_METHODS|ORCHESTRATION_V2_WS_METHODS)\.(\w+)/g)].map(
       ([, group, key]) => {
         if (!names[group].has(key)) throw new Error("Unresolved RPC method " + group + "." + key);
-        return names[group].get(key);
+        return [names[group].get(key), group + "." + key];
       },
     ),
   );
@@ -190,7 +190,8 @@ export function inventory() {
     );
   }
 
-  const rpc = rpcMethods();
+  const rpcKeys = rpcMethods();
+  const rpc = sorted(rpcKeys.keys());
   const rustRpcFiles = rustSource.filter((file) => file.includes("/serve/"));
   const rustRpcSource = rustRpcFiles.map((file) => read(file).split("#[cfg(test)]")[0]).join("\n");
   const node = {
@@ -269,14 +270,60 @@ export function inventory() {
     },
   };
 
+  const helpMissingInRust = node.commands.filter((path) => !rust.commands.includes(path));
+  const withoutRustMcpDeclaration = sorted(node.mcp.map(({ value }) => value)).filter(
+    (name) => !rust.mcp.some(({ value }) => value === name),
+  );
+  const withoutRustRpcLiteral = rpc.filter((method) => !rust.rpc.includes(method));
+  const reviewedGaps = JSON.parse(read("rust/app/tests/surface_gaps.json"));
+  const reviewByName = new Map(
+    reviewedGaps.flatMap((review) =>
+      [review.name, ...(review.relatedNames ?? [])].map((name) => [
+        review.surface + ":" + name,
+        review,
+      ]),
+    ),
+  );
+  const ws = "apps/server/src/ws.ts";
+  const wsSource = read(ws);
+  const candidateTriage = [
+    ...helpMissingInRust.map((name) => ({ surface: "cli", name })),
+    ...withoutRustMcpDeclaration.map((name) => ({
+      surface: "mcp",
+      name,
+      nodeDeclaration: node.mcp.find(({ value }) => value === name),
+    })),
+    ...withoutRustRpcLiteral.map((name) => ({
+      surface: "rpc",
+      name,
+      nodeDispatchSite: wsSource.includes("[" + rpcKeys.get(name) + "]")
+        ? { file: ws, key: rpcKeys.get(name) }
+        : null,
+    })),
+  ].map((candidate) => {
+    const { surface, name } = candidate;
+    const review = reviewByName.get(surface + ":" + name);
+    return {
+      ...candidate,
+      status: review?.status ?? "unverified",
+      ...(review ? { review: review.name } : {}),
+    };
+  });
+  const knownDifferenceComparisons = Object.fromEntries(
+    reviewedGaps
+      .filter(({ runtimeCases }) => runtimeCases)
+      .map(({ name, runtimeCases }) => [name, runtimeCases]),
+  );
   return {
     node,
     rust,
     recordedCli,
-    helpMissingInRust: node.commands.filter((path) => !rust.commands.includes(path)),
+    helpMissingInRust,
     withoutCliFixture,
     withoutCliRecording,
-    reviewedGaps: JSON.parse(read("rust/app/tests/surface_gaps.json")),
+    reviewedGaps,
+    candidateTriage,
+    knownDifferenceComparisons,
     recordedCliFlags,
     anonymousHttpComparisons,
     authenticatedComparisons,
@@ -293,10 +340,8 @@ export function inventory() {
           !Object.hasOwn(authenticatedComparisons.http, value),
       ),
     },
-    withoutRustMcpDeclaration: sorted(node.mcp.map(({ value }) => value)).filter(
-      (name) => !rust.mcp.some(({ value }) => value === name),
-    ),
-    withoutRustRpcLiteral: rpc.filter((method) => !rust.rpc.includes(method)),
+    withoutRustMcpDeclaration,
+    withoutRustRpcLiteral,
   };
 }
 

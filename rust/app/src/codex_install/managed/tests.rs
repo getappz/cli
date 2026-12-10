@@ -51,7 +51,17 @@ fn pooled_executable_lease_blocks_removal() {
     let manager = Manager::default();
     assert_eq!(manager.remove(&dir, || true), Err(RUNTIME_IN_USE));
     drop(pooled);
-    assert_eq!(manager.remove(&dir, || true).unwrap()["canRemove"], false);
+    // A subprocess spawned by a parallel test holds a copy of the lease until it execs.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let removed = loop {
+        match manager.remove(&dir, || true) {
+            Err(RUNTIME_IN_USE) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            result => break result,
+        }
+    };
+    assert_eq!(removed.unwrap()["canRemove"], false);
     assert!(!root.exists());
 }
 

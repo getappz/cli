@@ -15,7 +15,25 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 pub(crate) mod oauth;
+pub(crate) mod rpc;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Why linking or calling a peer failed, with Node's `PeerLinkError` reason.
+#[derive(Debug)]
+pub(crate) struct LinkFailure {
+    reason: &'static str,
+    message: String,
+    answered_as: Option<String>,
+}
+impl std::fmt::Display for LinkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for LinkFailure {}
+fn fail(reason: &'static str, message: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(LinkFailure { reason, message: message.into(), answered_as: None })
+}
 const REDIRECT: &str = "http://127.0.0.1/t3code-peer-link";
 const OFF: &str = r#"Linked environments is off on this machine. Turn it on in Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in the T3 home (~/.t3 by default). Both linked machines need it on."#;
 const OFF_THERE: &str = r#"Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its T3 home (~/.t3 by default). Both linked machines need it on."#;
@@ -81,22 +99,29 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("Missing peer {k}.").into())
 }
+fn loopback(h: &str) -> bool {
+    let h = h.trim_matches(['[', ']']);
+    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
 fn origin(s: &str) -> Result<String> {
-    let u = Url::parse(s).map_err(|_| "That address is not an http or https address.")?;
-    let h = u
-        .host_str()
-        .ok_or("Missing peer host.")?
-        .trim_matches(['[', ']']);
-    let local = h == "localhost"
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    // Never the address as given: it may hold a username, password or query.
+    let not_http = || fail("unreachable", "That address is not an http or https address.");
+    let u = Url::parse(s).map_err(|_| not_http())?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(not_http());
+    }
+    let h = u.host_str().ok_or_else(not_http)?.trim_matches(['[', ']']);
+    let local = loopback(h);
     let tail = h.ends_with(".ts.net")
         || h.parse::<std::net::Ipv6Addr>()
             .is_ok_and(|v| v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
-    if u.scheme() != "https" && !(u.scheme() == "http" && (local || tail)) {
-        return Err("Peer credentials require HTTPS, loopback or a Tailscale address.".into());
+    let origin = u.origin().ascii_serialization();
+    if u.scheme() == "http" && !(local || tail) {
+        return Err(fail("unreachable", format!(
+            "{origin} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address."
+        )));
     }
-    Ok(u.origin().ascii_serialization())
+    Ok(origin)
 }
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -114,16 +139,93 @@ fn response(response: std::result::Result<ureq::Response, ureq::Error>) -> Resul
     }
     Ok(serde_json::from_reader(r.into_reader().take(1024 * 1024))?)
 }
-fn probe(addr: &str) -> Result<Value> {
+/// How long a peer gets to answer: a loopback one should answer at once.
+fn probe_timeout(origin: &str) -> Duration {
+    let local = Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(loopback))
+        .unwrap_or(false);
+    Duration::from_secs(if local { 3 } else { 10 })
+}
+/// The connection error's system code, as Node names it.
+fn transport_code(error: &ureq::Transport) -> Option<&'static str> {
+    use std::io::ErrorKind as Kind;
+    if error.kind() == ureq::ErrorKind::Dns {
+        return Some("ENOTFOUND");
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                Kind::ConnectionRefused => Some("ECONNREFUSED"),
+                Kind::ConnectionReset => Some("ECONNRESET"),
+                _ => None,
+            };
+        }
+        source = e.source();
+    }
+    None
+}
+/// The environment answering at `addr`, or why nothing there answers as T3 Code. A brief
+/// network drop gets one more try a second later; `within` bounds both.
+fn probe_within(addr: &str, within: Duration) -> Result<Value> {
     let addr = origin(addr)?;
-    let v = response(
-        agent()
+    let deadline = std::time::Instant::now() + within;
+    let timed_out = || {
+        fail("unreachable", format!("{addr} did not answer within {} seconds.", within.as_secs()))
+    };
+    let mut retried = false;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        let reply = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(left)
+            .build()
             .get(&format!("{addr}/.well-known/t3/environment"))
-            .call(),
-    )?;
-    field(&v, "environmentId")?;
-    field(&v, "label")?;
-    Ok(v)
+            .call();
+        let transport = match reply {
+            Err(ureq::Error::Transport(t)) => t,
+            reply => {
+                let not_t3 = || fail("not_a_t3_environment", format!(
+                    "{addr} answered, but not as a T3 Code environment this version understands."
+                ));
+                let Ok(reply) = reply else { return Err(not_t3()) };
+                if reply.status() != 200 {
+                    return Err(not_t3());
+                }
+                let v: Value = serde_json::from_reader(reply.into_reader().take(1024 * 1024))
+                    .map_err(|_| not_t3())?;
+                if field(&v, "environmentId").is_err() || field(&v, "label").is_err() {
+                    return Err(not_t3());
+                }
+                return Ok(v);
+            }
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if transport.kind() == ureq::ErrorKind::Io && left.is_zero() {
+            return Err(timed_out());
+        }
+        if retried || left <= Duration::from_secs(1) {
+            let code = transport_code(&transport);
+            return Err(if code.is_none() && left.is_zero() {
+                timed_out()
+            } else {
+                fail("unreachable", match code {
+                    Some(code) => format!("{addr} did not answer ({code})."),
+                    None => format!("{addr} did not answer."),
+                })
+            });
+        }
+        retried = true;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+fn probe(addr: &str) -> Result<Value> {
+    let within = origin(addr).map(|o| probe_timeout(&o))?;
+    probe_within(addr, within)
 }
 fn post(addr: &str, endpoint: &str, value: &Value) -> Result<Value> {
     response(
@@ -259,48 +361,80 @@ fn printable(c: char) -> bool {
                 | '\u{feff}'
         )
 }
+/// One sign-in call's answer. Only the peer's own refusals are rejections: a dropped
+/// connection, or an answer this version cannot read, says so instead.
+fn signin_call(
+    addr: &str,
+    reply: std::result::Result<ureq::Response, ureq::Error>,
+    refusal: impl FnOnce(&Value) -> Option<String>,
+) -> Result<Value> {
+    let incompatible = || fail("incompatible", format!(
+        "{addr} answered in a shape this version does not understand. Update both environments."
+    ));
+    let (ok, reply) = match reply {
+        Ok(reply) if reply.status() < 300 => (true, reply),
+        Ok(reply) => (false, reply),
+        Err(ureq::Error::Status(_, reply)) => (false, reply),
+        Err(ureq::Error::Transport(_)) => {
+            return Err(fail("unreachable", format!("{addr} stopped answering while linking.")));
+        }
+    };
+    let status = reply.status();
+    let body: Value = serde_json::from_reader(reply.into_reader().take(1024 * 1024))
+        .map_err(|_| incompatible())?;
+    if ok {
+        return Ok(body);
+    }
+    if status != 400 {
+        return Err(fail("unreachable", format!("{addr} stopped answering while linking.")));
+    }
+    // The peer's text can reach a terminal.
+    let clean = |s: String| s.chars().filter(|c| printable(*c)).collect::<String>();
+    Err(refusal(&body).map_or_else(incompatible, |why| fail("pairing_rejected", clean(why))))
+}
+fn oauth_error(body: &Value, errors: &[&str]) -> Option<String> {
+    errors.contains(&body["error"].as_str()?).then(|| body["error_description"].as_str().map(str::to_owned))?
+}
 fn register(addr: &str, name: &str) -> Result<Value> {
     let request = json!({"client_name":format!("Appz Studio · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"});
     let reply = agent()
         .post(&format!("{addr}/oauth/mcp/register"))
         .set("Content-Type", "application/json")
         .send_bytes(&serde_json::to_vec(&request)?);
-    match reply {
-        // Only the peer's own refusal says why.
-        Err(ureq::Error::Status(code, refusal)) => {
-            let why = serde_json::from_reader::<_, Value>(refusal.into_reader().take(4096))
-                .ok()
-                .and_then(|v| v["error_description"].as_str().map(str::to_owned));
-            Err(match why {
-                // The peer's text goes to a terminal.
-                Some(why) => format!(
-                    "The peer refused to register this environment: {}",
-                    why.chars().filter(|c| printable(*c)).collect::<String>()
-                ),
-                None => format!("The peer refused the request (HTTP {code})."),
-            }
-            .into())
-        }
-        reply => response(reply),
-    }
+    signin_call(addr, reply, |body| {
+        oauth_error(body, &["invalid_client_metadata", "invalid_redirect_uri"])
+            .map(|why| format!("The peer refused to register this environment: {why}"))
+    })
 }
 fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String, i64)> {
+    let incompatible = || fail("incompatible", format!(
+        "{addr} answered in a shape this version does not understand. Update both environments."
+    ));
     let reg = register(addr, name)?;
-    let cid = field(&reg, "client_id")?;
+    let cid = field(&reg, "client_id").map_err(|_| incompatible())?;
     let verifier = random(32)?;
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let state = random(16)?;
     let resource = format!("{addr}/mcp");
-    let decision = post(
+    let decision = signin_call(
         addr,
-        "/oauth/mcp/decision",
-        &json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":REDIRECT,"code_challenge":challenge,"code_challenge_method":"S256","state":state,"resource":resource},"decision":{"_tag":"pairing-code","access":level,"code":approval}}),
+        agent()
+            .post(&format!("{addr}/oauth/mcp/decision"))
+            .set("Content-Type", "application/json")
+            .send_bytes(&serde_json::to_vec(&json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":REDIRECT,"code_challenge":challenge,"code_challenge_method":"S256","state":state,"resource":resource},"decision":{"_tag":"pairing-code","access":level,"code":approval}}))?),
+        |body| {
+            (body["_tag"] == "AuthMcpApprovalError")
+                .then(|| body["message"].as_str().map(str::to_owned))?
+        },
     )?;
-    let redirect = Url::parse(field(&decision, "redirectTo")?)?;
+    let redirect = field(&decision, "redirectTo").map_err(|_| incompatible())?;
+    let redirect = Url::parse(redirect).map_err(|_| fail("incompatible", format!(
+        "{addr} answered the sign-in with an address this version cannot read. Update both environments."
+    )))?;
     let mut target = redirect.clone();
     target.set_query(None);
     if target.as_str() != REDIRECT {
-        return Err("The peer's callback address did not match.".into());
+        return Err(fail("incompatible", "The peer's callback address did not match."));
     }
     let query = |k: &str| {
         let mut values = redirect
@@ -310,11 +444,14 @@ fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String,
         let first = values.next()?;
         values.next().is_none().then_some(first)
     };
-    if query("state").as_deref() != Some(&state) {
-        return Err("The peer's sign-in state did not match.".into());
-    }
-    let code = query("code").ok_or("The peer did not approve the pairing code.")?;
-    let token = response(
+    let code = query("code").filter(|_| query("state").as_deref() == Some(&state));
+    let Some(code) = code else {
+        return Err(fail("pairing_rejected", query("error_description").unwrap_or_else(|| {
+            "The peer did not approve the link. Check the pairing code and try again.".into()
+        })));
+    };
+    let token = signin_call(
+        addr,
         agent()
             .post(&format!("{addr}/oauth/mcp/token"))
             .send_form(&[
@@ -325,18 +462,22 @@ fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String,
                 ("code_verifier", &verifier),
                 ("resource", &resource),
             ]),
+        |body| {
+            oauth_error(body, &["invalid_request", "invalid_client", "invalid_grant", "unsupported_grant_type"])
+                .map(|why| format!("The peer refused the sign-in: {why}"))
+        },
     )?;
     if token["token_type"] != "Bearer" {
-        return Err("Unsupported peer token.".into());
+        return Err(fail("incompatible", "Unsupported peer token."));
     }
     Ok((
-        field(&token, "access_token")?.to_string(),
+        field(&token, "access_token").map_err(|_| incompatible())?.to_string(),
         token["expires_in"]
             .as_i64()
             .filter(|v| *v > 0)
             .and_then(|n| n.checked_mul(1000))
             .and_then(|ttl| current_ms().checked_add(ttl))
-            .ok_or("Invalid peer token expiry.")?,
+            .ok_or_else(incompatible)?,
     ))
 }
 fn secret_file(dir: &Path, name: &str) -> Result<PathBuf> {
@@ -432,6 +573,72 @@ fn label() -> String {
         .find(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Appz Studio".into())
 }
+/// A stored link as Node's `PeerLink` reads it: a token from before link fencing counts
+/// as expired at once, so only a new pairing code brings it back.
+const LINK_COLUMNS: &str = "environment_id,label,urls_json,access,linked_at,CASE fenced WHEN 1 THEN expires_at ELSE linked_at END,last_reached_at,last_error";
+fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let urls: String = r.get(2)?;
+    Ok(json!({
+        "environmentId": r.get::<_, String>(0)?,
+        "label": r.get::<_, String>(1)?,
+        "urls": serde_json::from_str::<Value>(&urls).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        "access": r.get::<_, String>(3)?,
+        "linkedAt": r.get::<_, String>(4)?,
+        "expiresAt": r.get::<_, String>(5)?,
+        "lastReachedAt": r.get::<_, Option<String>>(6)?,
+        "lastError": r.get::<_, Option<String>>(7)?,
+    }))
+}
+fn stored_link(db: &Connection, id: &str) -> Result<Option<Value>> {
+    let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");
+    Ok(db.query_row(&sql, [id], link_row).optional()?)
+}
+/// The addresses that answer as `id`, in the order given, with what the first one
+/// answered. Loopback is this machine, where anything may answer as the one picked.
+fn answering_as(urls: &[String], id: &str, name: &str) -> Result<(Value, Vec<String>)> {
+    let mut matching: Vec<(String, Value)> = Vec::new();
+    let mut failures = Vec::new();
+    let mut answered_as = None;
+    for url in urls {
+        let checked = origin(url).and_then(|origin| {
+            if Url::parse(&origin)?.host_str().is_some_and(loopback) {
+                return Err(fail("unreachable", format!("{origin} is this machine, not {name}.")));
+            }
+            let peer = probe(&origin)?;
+            if peer["environmentId"] != id {
+                let label = peer["label"].as_str().unwrap_or_default().to_owned();
+                answered_as.get_or_insert(label.clone());
+                return Err(fail("unreachable", format!(
+                    "{origin} answered as another environment, {label}."
+                )));
+            }
+            Ok((origin, peer))
+        });
+        match checked {
+            Ok(found) => matching.push(found),
+            Err(e) => failures.push(e.to_string()),
+        }
+    }
+    let Some((_, peer)) = matching.first() else {
+        return Err(Box::new(LinkFailure {
+            reason: "unreachable",
+            message: format!("This environment could not reach {name}: {}", failures.join(" ")),
+            answered_as,
+        }));
+    };
+    let peer = peer.clone();
+    let mut origins: Vec<String> = Vec::new();
+    for (origin, _) in matching {
+        if !origins.contains(&origin) {
+            origins.push(origin)
+        }
+    }
+    Ok((peer, origins))
+}
+/// Links to the peer at `addresses`, or with `keep`, leaves an unexpired link as it is.
+/// `expected` is the environment the user picked, with what they call it.
 fn link(
     db: &mut Connection,
     dir: &Path,
@@ -439,44 +646,55 @@ fn link(
     approval: &str,
     level: &str,
     keep: bool,
-) -> Result<(String, String, bool, String)> {
+    expected: Option<(&str, &str)>,
+) -> Result<(Value, bool)> {
     if !enabled(dir) {
-        return Err(OFF.into());
+        return Err(fail("disabled", OFF));
     }
-    let mut urls = Vec::new();
-    for raw in addresses {
-        let a = origin(raw)?;
-        if !urls.contains(&a) {
-            urls.push(a)
+    // The user picked a machine: link through the addresses that answer as it, so
+    // one that now answers as another never receives the pairing code.
+    let (peer, urls) = match expected {
+        Some((id, name)) => answering_as(addresses, id, name)?,
+        None => {
+            let mut urls = Vec::new();
+            for raw in addresses {
+                let a = origin(raw)?;
+                if !urls.contains(&a) {
+                    urls.push(a)
+                }
+            }
+            let primary = urls.first().ok_or("Missing peer address.")?;
+            (probe(primary)?, urls)
         }
-    }
-    let primary = urls.first().ok_or("Missing peer address.")?;
-    let peer = probe(primary)?;
+    };
+    let primary = &urls[0];
     let id = field(&peer, "environmentId")?;
     let name = field(&peer, "label")?;
-    if id == crate::environment_id::load(&dir.join("environment-id"))? {
-        return Err("That address is this environment.".into());
-    }
     let now = iso(current_ms())?;
-    let current:Option<(String,String)>=db.query_row("SELECT urls_json,label FROM peer_environment_links WHERE environment_id=? AND fenced=1 AND expires_at>?",params![id,now],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    if let Some((raw, old)) = current {
+    let current = stored_link(db, id)?.filter(|l| l["expiresAt"].as_str() > Some(now.as_str()));
+    if let Some(current) = current {
         if keep {
-            return Ok((id.into(), old, true, String::new()));
+            return Ok((current, true));
         }
-        let urls: Vec<String> = serde_json::from_str(&raw)?;
-        if !urls.contains(primary) {
-            return Err(
-                "Environment already linked at another address. Forget that link first.".into(),
-            );
+        // Anything can answer as a linked machine, so an address alone renews its link
+        // only where the link already reaches it, and never moves it.
+        let at = current["urls"].as_array().is_some_and(|u| u.iter().any(|u| u == primary));
+        if expected.is_none() && !at {
+            let label = current["label"].as_str().unwrap_or_default();
+            return Err(fail("pairing_rejected", format!(
+                "{primary} answers as {label}, which is already linked at another address. If {label} moved, forget that link first."
+            )));
         }
+    }
+    if id == crate::environment_id::load(&dir.join("environment-id"))? {
+        return Err(fail("self", "That address is this environment."));
     }
     if peer["capabilities"]["linkFence"] != true
         || peer["capabilities"]["mcpModeLimitHeader"] != true
     {
-        return Err(format!(
-            "{name} cannot keep a linked agent's limits. Update it, then link again."
-        )
-        .into());
+        return Err(fail("incompatible", format!(
+            "{name} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again."
+        )));
     }
     // A code issued here, even a used or expired one, must not reach the peer.
     let pasted = approval.trim().replace([' ', '-'], "").to_ascii_uppercase();
@@ -485,13 +703,13 @@ fn link(
         [pasted],
         |r| r.get(0),
     )? {
-        return Err(format!(
+        return Err(fail("pairing_rejected", format!(
             "That pairing code was created on this environment, not on the {name} at {primary}. Create the link there and paste its code here."
-        )
-        .into());
+        )));
     }
     let (token, exp) = login(primary, &label(), approval, level)?;
     let exp = iso(exp)?;
+    let now = iso(current_ms())?;
     let secret = format!("peer-link-{}", uuid::Uuid::new_v4().simple());
     let path = secret_file(dir, &secret)?;
     fs::create_dir_all(path.parent().unwrap())?;
@@ -525,71 +743,114 @@ fn link(
             return Err(e);
         }
     }
-    Ok((id.into(), name.into(), false, exp))
+    let link = json!({"environmentId":id,"label":name,"urls":urls,"access":level,"linkedAt":now,"expiresAt":exp,"lastReachedAt":now,"lastError":null});
+    Ok((link, false))
+}
+/// How long a listing waits on a link's addresses; a real call still gives a waking
+/// peer `probe_timeout`.
+const LIST_PROBE: Duration = Duration::from_secs(3);
+/// Every link with whether it can be used now. All links and their addresses are
+/// checked at once, each within `LIST_PROBE`.
+fn links(db: &Connection, dir: &Path) -> Result<Vec<Value>> {
+    let denial = policy_denial(dir)?;
+    let sql = format!(
+        "SELECT {LINK_COLUMNS},secret_name FROM peer_environment_links ORDER BY label,environment_id"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |r| Ok((link_row(r)?, r.get::<_, String>(8)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now = iso(current_ms())?;
+    let mut output: Vec<Value> = std::thread::scope(|scope| {
+        let checks: Vec<_> = rows
+            .into_iter()
+            .map(|(mut link, secret)| {
+                let live = link["expiresAt"].as_str() > Some(now.as_str());
+                let denial = denial.clone();
+                scope.spawn(move || {
+                    let mut status = "expired";
+                    if let Some(denial) = denial {
+                        // Policy forbids even the reachability check.
+                        if live {
+                            status = "unreachable";
+                        }
+                        link["lastError"] = denial.into();
+                    } else if live && secret_file(dir, &secret).is_ok_and(|p| p.is_file()) {
+                        // Without its token a link can make no call, so it counts as expired.
+                        status = "unreachable";
+                        let id = link["environmentId"].clone();
+                        let urls: Vec<String> =
+                            serde_json::from_value(link["urls"].clone()).unwrap_or_default();
+                        let answered = std::thread::scope(|scope| {
+                            let probes: Vec<_> = urls
+                                .iter()
+                                .map(|url| scope.spawn(move || probe_within(url, LIST_PROBE).ok()))
+                                .collect();
+                            probes
+                                .into_iter()
+                                .filter_map(|p| p.join().ok().flatten())
+                                .find(|peer| peer["environmentId"] == id)
+                        });
+                        if let Some(peer) = answered {
+                            status = "reachable";
+                            link["label"] = peer["label"].clone();
+                        }
+                    }
+                    link["status"] = status.into();
+                    link
+                })
+            })
+            .collect();
+        checks.into_iter().map(|c| c.join().expect("link check")).collect()
+    });
+    // A peer's label follows its machine name, so the link takes the one it answers with.
+    for link in &mut output {
+        if link["status"] == "reachable" {
+            db.execute(
+                "UPDATE peer_environment_links SET label=?1 WHERE environment_id=?2 AND label<>?1",
+                params![link["label"].as_str(), link["environmentId"].as_str()],
+            )?;
+        }
+    }
+    Ok(output)
 }
 fn list(db: &Connection, dir: &Path, json_mode: bool) -> Result<String> {
-    let denial = policy_denial(dir)?;
-    let mut output = Vec::new();
-    let mut lines = Vec::new();
-    let mut stmt=db.prepare("SELECT environment_id,label,urls_json,access,linked_at,CASE fenced WHEN 1 THEN expires_at ELSE linked_at END,last_reached_at,last_error,secret_name FROM peer_environment_links ORDER BY label,environment_id")?;
-    let now = iso(current_ms())?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let mut name: String = r.get(1)?;
-        let urls: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?)?;
-        let level: String = r.get(3)?;
-        let exp: String = r.get(5)?;
-        let mut err: Option<String> = r.get(7)?;
-        let secret: String = r.get(8)?;
-        let mut status = "expired";
-        if let Some(denial) = &denial {
-            // Policy forbids even the reachability check.
-            if exp > now {
-                status = "unreachable";
-            }
-            err = Some(denial.clone());
-        } else if exp > now && secret_file(dir, &secret).is_ok_and(|p| p.is_file()) {
-            // Without its token a link can make no call, so it counts as expired.
-            status = "unreachable";
-            for url in &urls {
-                if let Ok(peer) = probe(url) {
-                    if peer["environmentId"] == id {
-                        status = "reachable";
-                        let new = field(&peer, "label")?;
-                        if new != name {
-                            db.execute(
-                                "UPDATE peer_environment_links SET label=? WHERE environment_id=?",
-                                params![new, id],
-                            )?;
-                            name = new.into()
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        lines.push(format!(
-            "{name} ({id})\n  {status}, access {level}, expires {exp}\n  {}{}",
-            urls.join(", "),
-            err.as_deref()
-                .map(|s| format!("\n  last error: {s}"))
-                .unwrap_or_default()
-        ));
-        output.push(json!({"environmentId":id,"label":name,"urls":urls,"access":level,"linkedAt":r.get::<_,String>(4)?,"expiresAt":exp,"lastReachedAt":r.get::<_,Option<String>>(6)?,"lastError":err,"status":status}));
+    let output = links(db, dir)?;
+    if json_mode {
+        return Ok(serde_json::to_string(&output)?);
     }
-    Ok(if json_mode {
-        serde_json::to_string(&output)?
-    } else if lines.is_empty() {
+    let lines: Vec<String> = output
+        .iter()
+        .map(|l| {
+            let text = |k: &str| l[k].as_str().unwrap_or_default().to_owned();
+            let urls: Vec<String> = serde_json::from_value(l["urls"].clone()).unwrap_or_default();
+            format!(
+                "{} ({})\n  {}, access {}, expires {}\n  {}{}",
+                text("label"),
+                text("environmentId"),
+                text("status"),
+                text("access"),
+                text("expiresAt"),
+                urls.join(", "),
+                l["lastError"]
+                    .as_str()
+                    .map(|s| format!("\n  last error: {s}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    Ok(if lines.is_empty() {
         "No linked environments.".into()
     } else {
         lines.join("\n\n")
     })
 }
-fn unlink(db: &mut Connection, dir: &Path, id: &str) -> Result<String> {
+/// Forgets the link to `id`: whether one was stored, and whether the peer ended its
+/// session. A peer that is gone lets its session expire instead.
+fn forget(db: &mut Connection, dir: &Path, id: &str) -> Result<(bool, bool)> {
     let row:Option<(String,String)>=db.query_row("DELETE FROM peer_environment_links WHERE environment_id=? RETURNING secret_name,urls_json",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((name, raw)) = row else {
-        return Ok(format!("No linked environment {id}."));
+        return Ok((false, false));
     };
     let path = secret_file(dir, &name)?;
     let token = fs::read_to_string(&path).ok();
@@ -599,20 +860,31 @@ fn unlink(db: &mut Connection, dir: &Path, id: &str) -> Result<String> {
     if let Some(token) = token {
         for url in serde_json::from_str::<Vec<String>>(&raw)? {
             let Ok(a) = origin(&url) else { continue };
+            // An address can change hands after linking; only the linked peer may see the token.
             if !probe(&a).is_ok_and(|v| v["environmentId"] == id) {
                 continue;
             }
-            let response = agent()
+            let response = ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout(probe_timeout(&a))
+                .build()
                 .post(&format!("{a}/oauth/mcp/revoke"))
                 .send_form(&[("token", token.as_str())]);
             if response.is_ok_and(|r| r.status() == 200) {
-                return Ok(format!("Forgot {id} and ended its session there."));
+                return Ok((true, true));
             }
         }
     }
-    Ok(format!(
-        "Forgot {id}. It did not answer, so revoke it in that environment's Sharing & access to end its session there."
-    ))
+    Ok((true, false))
+}
+fn unlink(db: &mut Connection, dir: &Path, id: &str) -> Result<String> {
+    Ok(match forget(db, dir, id)? {
+        (false, _) => format!("No linked environment {id}."),
+        (true, true) => format!("Forgot {id} and ended its session there."),
+        (true, false) => format!(
+            "Forgot {id}. It did not answer, so revoke it in that environment's Sharing & access to end its session there."
+        ),
+    })
 }
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "environment" {
@@ -701,8 +973,10 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
                         continue;
                     };
                     let display = origin(addr).unwrap_or_else(|_| format!("line {}", i + 1));
-                    match link(&mut db, &dir, &[addr.to_string()], code, level, true) {
-                        Ok((id, name, kept, _)) => {
+                    match link(&mut db, &dir, &[addr.to_string()], code, level, true, None) {
+                        Ok((l, kept)) => {
+                            let (id, name) = (&l["environmentId"], l["label"].as_str().unwrap_or_default());
+                            let id = id.as_str().unwrap_or_default();
                             counts.0 += 1;
                             if kept {
                                 println!(
@@ -734,9 +1008,13 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
                     .zip(approval)
                     .ok_or("Give an address and --pairing-code, or --from <file>.")?;
                 alt.insert(0, a.into());
-                let (id, name, _, exp) = link(&mut db, &dir, &alt, c, level, false)?;
+                let (l, _) = link(&mut db, &dir, &alt, c, level, false, None)?;
+                let text = |k: &str| l[k].as_str().unwrap_or_default().to_owned();
                 Ok(format!(
-                    "Linked {name} ({id}) with {level} access, until {exp}."
+                    "Linked {} ({}) with {level} access, until {}.",
+                    text("label"),
+                    text("environmentId"),
+                    text("expiresAt")
                 ))
             }
             _ => Err("Unknown environment command.".into()),

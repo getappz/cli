@@ -50,6 +50,7 @@ mod skills_cli;
 mod skills_mcp;
 mod sqlite_checkpoint;
 mod sqlite_worker;
+mod sqlite_writer;
 mod ssh_port;
 mod theme_cli;
 mod thread_cli;

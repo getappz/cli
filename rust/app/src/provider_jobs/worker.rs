@@ -385,6 +385,7 @@ fn execute(
     codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
+    let writer = SqliteWriter::for_dir(dir)?;
     let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema):
         (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
@@ -698,24 +699,47 @@ fn execute(
             Some(result) => result,
             None => provider_run::run_exec(&turn, active, |event| {
                 let mut apply = || -> Result<()> {
-                    let mut writer = open(dir)?;
-                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    if force_stopped(&tx, rid)? { return Ok(()); }
-                    match event {
-                        provider_run::Event::Started(session) => if native.is_none() {
-                            native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
-                        },
-                        provider_run::Event::Item(item) => if let Some(native) = &native {
-                            provider_turn::item(&tx, rid, native, item, &now())?;
-                        },
-                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. } => {}
+                    let rid_owned = rid.to_owned();
+                    let instance_owned = instance.to_owned();
+                    let started_native = match event {
+                        provider_run::Event::Started(session) => {
+                            if native.is_none() {
+                                let session = session.clone();
+                                writer.write(move |tx| {
+                                    if force_stopped(tx, &rid_owned)? { return Ok(None); }
+                                    Ok(Some(provider_turn::start(tx, &rid_owned, provider, &instance_owned, &session, &now())?))
+                                })?
+                            } else {
+                                None
+                            }
+                        }
+                        provider_run::Event::Item(item) => {
+                            if let Some(native_ref) = native.clone() {
+                                let item = item.clone();
+                                writer.write(move |tx| {
+                                    if !force_stopped(tx, &rid_owned)? {
+                                        provider_turn::item(tx, &rid_owned, &native_ref, &item, &now())?;
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            None
+                        }
+                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. } => None,
+                    };
+                    if let Some(started) = started_native {
+                        native = Some(started);
                     }
-                    tx.commit()?;
                     publish_projection(tid);
                     Ok(())
                 };
                 // Work items only show progress: a failed write must not fail the provider turn.
-                match apply() {
+                let result = if matches!(event, provider_run::Event::Item(_)) {
+                    apply()
+                } else {
+                    retry_busy(stop, &mut apply)
+                };
+                match result {
                     Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
                     _ => Ok(()),
                 }
@@ -754,65 +778,97 @@ fn execute(
         force_stopped(&db, rid).unwrap_or(false)
     }, |event| {
         let mut apply = || -> Result<()> {
+            let rid_owned = rid.to_owned();
+            let tid_owned = tid.to_owned();
+            let instance_owned = instance.to_owned();
             match event {
                 provider_run::Event::Started(session) => {
-                    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
-                    if force_stopped(&tx, rid)? { return Ok(()); }
-                    tx.execute(
-                        "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
-                        params![session, tid],
-                    )?;
-                    save_owner(&tx, tid, instance)?;
-                    if native.is_none() {
-                        native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
+                    let session = session.clone();
+                    let need_native = native.is_none();
+                    let started_native = writer.write(move |tx| {
+                        if force_stopped(tx, &rid_owned)? { return Ok(None); }
+                        tx.execute(
+                            "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
+                            params![session, tid_owned],
+                        )?;
+                        save_owner(tx, &tid_owned, &instance_owned)?;
+                        if need_native {
+                            Ok(Some(provider_turn::start(tx, &rid_owned, provider, &instance_owned, &session, &now())?))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+                    if let Some(started) = started_native {
+                        native = Some(started);
                     }
-                    tx.commit()?;
                 }
                 provider_run::Event::AssistantText(text) => {
-                    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
-                    if force_stopped(&tx, rid)? { return Ok(()); }
-                    if let (Some(mid), Some(native)) = (save_response(&tx, tid, rid, text)?, &native) {
-                        provider_turn::claim(&tx, native, &mid, &now())?;
-                    }
-                    tx.commit()?;
+                    let text = text.clone();
+                    let native_ref = native.clone();
+                    writer.write(move |tx| {
+                        if force_stopped(tx, &rid_owned)? { return Ok(()); }
+                        if let (Some(mid), Some(native_ref)) = (save_response(tx, &tid_owned, &rid_owned, &text)?, &native_ref) {
+                            provider_turn::claim(tx, native_ref, &mid, &now())?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 provider_run::Event::AssistantOutput { id: native_id, text, streaming } => {
-                    let mut writer = open(dir)?;
-                    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
-                        [rid], |row| row.get::<_, bool>(0)).optional()? == Some(true)
-                    {
-                        let at = now();
-                        if let Some(mid) = assistant_messages.get(native_id) {
-                            projection::update_assistant(&tx, tid, rid, mid, text, *streaming, &at)?;
-                        } else if !text.is_empty() {
-                            let mid = id();
-                            projection::message_state(&tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &at, *streaming, None, None)?;
-                            if let Some(native) = &native {
-                                provider_turn::claim(&tx, native, &mid, &at)?;
+                    let text = text.clone();
+                    let streaming = *streaming;
+                    let existing_mid = assistant_messages.get(native_id).cloned();
+                    let native_ref = native.clone();
+                    let inserted_mid = writer.write(move |tx| {
+                        let mut inserted = None;
+                        if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                            [&rid_owned], |row| row.get::<_, bool>(0)).optional()? == Some(true)
+                        {
+                            let at = now();
+                            if let Some(mid) = existing_mid {
+                                projection::update_assistant(tx, &tid_owned, &rid_owned, &mid, &text, streaming, &at)?;
+                            } else if !text.is_empty() {
+                                let mid = id();
+                                projection::message_state(tx, &tid_owned, &rid_owned, &mid, "assistant", "provider", &text, &[], None, None, &at, streaming, None, None)?;
+                                if let Some(native_ref) = &native_ref {
+                                    provider_turn::claim(tx, native_ref, &mid, &at)?;
+                                }
+                                inserted = Some(mid);
                             }
-                            assistant_messages.insert(native_id.clone(), mid);
                         }
+                        Ok(inserted)
+                    })?;
+                    if let Some(mid) = inserted_mid {
+                        assistant_messages.insert(native_id.clone(), mid);
                     }
-                    tx.commit()?;
                 }
                 provider_run::Event::Item(item) => {
-                    if let Some(native) = &native {
-                        let mut writer = open(dir)?;
-                        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        if !force_stopped(&tx, rid)? {
-                            provider_turn::item(&tx, rid, native, item, &now())?;
-                        }
-                        tx.commit()?;
+                    if let Some(native_ref) = native.clone() {
+                        let item = item.clone();
+                        writer.write(move |tx| {
+                            if !force_stopped(tx, &rid_owned)? {
+                                provider_turn::item(tx, &rid_owned, &native_ref, &item, &now())?;
+                            }
+                            Ok(())
+                        })?;
                     }
                 }
             }
             publish_projection(tid);
             Ok(())
         };
-        // Work items only show progress: a failed write must not fail the provider turn.
-        match apply() {
-            Err(error) if !matches!(event, provider_run::Event::Item(_)) => return Err(error.to_string()),
+        let is_progress = matches!(
+            event,
+            provider_run::Event::Item(_)
+                | provider_run::Event::AssistantOutput { streaming: true, .. }
+        );
+        // Work items and streaming output deltas only show progress: a failed write must not fail the provider turn.
+        let write_result = if is_progress {
+            apply()
+        } else {
+            retry_busy(stop, &mut apply)
+        };
+        match write_result {
+            Err(error) if !is_progress => return Err(error.to_string()),
             _ => {}
         }
         if let provider_run::Event::AssistantText(text) | provider_run::Event::AssistantOutput { text, .. } = event {
@@ -824,13 +880,29 @@ fn execute(
         if turn.resume_cursor.is_some() {
             return Err("Claude no longer has the session for the selected checkpoint".into());
         }
-        db.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid])?;
+        let tid_owned = tid.to_owned();
+        retry_busy(stop, || {
+            let tid_owned = tid_owned.clone();
+            writer.write(move |tx| {
+                tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid_owned])?;
+                Ok(())
+            })
+        })?;
     }
     let result = result?;
     if !result.text.trim().is_empty() && seen.is_empty() && assistant_messages.is_empty() {
-        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
-        save_response(&tx, tid, rid, &result.text)?;
-        tx.commit()?;
+        let tid_owned = tid.to_owned();
+        let rid_owned = rid.to_owned();
+        let text = result.text.clone();
+        retry_busy(stop, || {
+            let tid_owned = tid_owned.clone();
+            let rid_owned = rid_owned.clone();
+            let text = text.clone();
+            writer.write(move |tx| {
+                save_response(tx, &tid_owned, &rid_owned, &text)?;
+                Ok(())
+            })
+        })?;
         publish_projection(tid);
     }
     Ok(Execution {

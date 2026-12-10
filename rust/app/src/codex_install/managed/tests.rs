@@ -65,6 +65,33 @@ fn pooled_executable_lease_blocks_removal() {
     assert!(!root.exists());
 }
 
+/// A child forked while a lease is open keeps that lock until it execs (Linux CI flake).
+#[cfg(unix)]
+#[test]
+fn removal_waits_out_a_child_that_inherited_a_dropped_lease() {
+    use std::os::unix::process::CommandExt;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("userdata");
+    let root = root(&dir);
+    fs::create_dir_all(root.join("0.168.0")).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let pooled = lease(&dir).unwrap();
+    let mut command = std::process::Command::new("true");
+    // Safety: the hook only sleeps, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            thread::sleep(Duration::from_millis(300));
+            Ok(())
+        });
+    }
+    let child = thread::spawn(move || command.status().unwrap());
+    thread::sleep(Duration::from_millis(100));
+    drop(pooled);
+    assert_eq!(Manager::default().remove(&dir, || true).unwrap()["canRemove"], false);
+    assert!(!root.exists());
+    assert!(child.join().unwrap().success());
+}
+
 fn http(responses: Vec<(String, Vec<u8>)>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

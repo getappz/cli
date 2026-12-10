@@ -92,10 +92,10 @@ pub(crate) fn pending_upload_problem(dir: &Path, item: &Value) -> Option<String>
     };
     let path = dir.join("attachments").join(format!("{}.{}", attachment.id, attachment.ext));
     match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => problem("attachment not found"),
+        Ok(metadata) if !metadata.is_file() => problem("attachment not found (removed or expired)"),
         Ok(metadata) if metadata.len() != attachment.size => problem("stored size does not match"),
         Ok(_) => None,
-        Err(_) => problem("attachment not found"),
+        Err(_) => problem("attachment not found (removed or expired)"),
     }
 }
 

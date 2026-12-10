@@ -89,11 +89,12 @@ async function withServer(native, run) {
     await closed.catch(() => {});
   };
   const start = async () => {
-    child = NodeChildProcess.spawn(
-      native ?? process.execPath,
-      native ? argv : [source, ...argv],
-      { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-    );
+    child = NodeChildProcess.spawn(native ?? process.execPath, native ? argv : [source, ...argv], {
+      cwd: root,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
     closed = NodeEvents.once(child, "close");
     void closed.catch(() => {});
     for (const stream of [child.stdout, child.stderr]) {
@@ -565,9 +566,11 @@ function storedMessage(state, messageId) {
 
 const outcomes = new Map();
 const failure = (result) =>
-  result.rpcError ? { rpcError: result.rpcError.code } : result.structuredContent?.code
-    ? { code: result.structuredContent.code, message: result.structuredContent.message }
-    : { text: result.content?.[0]?.text };
+  result.rpcError
+    ? { rpcError: result.rpcError.code }
+    : result.structuredContent?.code
+      ? { code: result.structuredContent.code, message: result.structuredContent.message }
+      : { text: result.content?.[0]?.text };
 
 for (const [name, native] of [
   ["node", null],
@@ -593,13 +596,7 @@ for (const [name, native] of [
       };
       await Promise.all([token, readOnly].map(initialize));
       const call = (value, tool, args) =>
-        mcp(
-          request,
-          value,
-          "tools/call",
-          { name: tool, arguments: args },
-          sessions.get(value),
-        );
+        mcp(request, value, "tools/call", { name: tool, arguments: args }, sessions.get(value));
       seedThread(state, "send-thread");
       seedThread(state, "archived-thread", { archived: true });
 
@@ -626,9 +623,15 @@ for (const [name, native] of [
         seen["metadata " + label] = failure(result);
       }
 
-      const image = { type: "image", name: "dot.png", mimeType: "image/png", sizeBytes: png.length };
+      const image = {
+        type: "image",
+        name: "dot.png",
+        mimeType: "image/png",
+        sizeBytes: png.length,
+      };
       const stagedImage = await stage(image, png);
-      await stage({ ...image, sizeBytes: 12 }, "not an image", 400);
+      // Rust refuses bytes that are not an image, which would fail every later provider turn.
+      await stage({ ...image, sizeBytes: 12 }, "not an image", native ? 400 : 204);
       const stagedFile = await stage(upload, bytes);
 
       const first = await call(token, send, {

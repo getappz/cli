@@ -29,9 +29,9 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
-    ("t3_attachment_prepare_upload", "Get a signed URL and POST the exact attachment bytes to it."),
+    ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
     ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
-    ("t3_thread_send_attachments", "Send uploaded attachments as a new message to a thread. No retry key."),
+    ("t3_thread_send_attachments", "Send uploaded attachments as a new message to a thread. No retry key. Target modes cannot exceed yours. Success does not mean the provider read them or finished."),
     ("t3_workflow", "Read and change durable workflows."),
     ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
@@ -324,6 +324,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 Ok(Ok(data)) => {
                     json!({"structuredContent":data,"content":[{"type":"text","text":data.to_string()}]})
                 }
+                // Node refuses an upload its schema rejects as invalid parameters.
+                Ok(Err(e)) if e == attachments::INVALID_UPLOAD => return rpc_error(id, -32602, &e),
                 Ok(Err(e)) => {
                     let code = if e == READ_ONLY_ATTACHMENT { "capability_denied" } else { "invalid_request" };
                     let error = coded
@@ -331,6 +333,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                         .flatten()
                         .filter(|error| error["code"].is_string())
                         .unwrap_or_else(|| json!({"code":code,"message":e}));
+                    if error["code"] == "invalid_params" {
+                        return rpc_error(id, -32602, error["message"].as_str().unwrap_or_default());
+                    }
                     json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
                 }
                 Err(_) => return rpc_error(id, -32603, "Internal error"),

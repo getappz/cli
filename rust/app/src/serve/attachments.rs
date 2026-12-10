@@ -36,6 +36,7 @@ const IMAGE_TYPES: [(&str, &str); 4] = [
     ("image/webp", "webp"),
 ];
 const PART_PREFIX: &str = "native-upload-";
+pub(crate) const INVALID_UPLOAD: &str = "Invalid attachment upload metadata.";
 
 /// Whether these first bytes belong to one of `IMAGE_TYPES`. Providers refuse a whole turn
 /// over an image they cannot decode, and every later turn on the thread sends it again.
@@ -241,7 +242,7 @@ pub(crate) fn mcp_call(
     uploads.retain(|_, upload| upload.discard_until > now);
     if prepare {
         let mut result = issue(authority, &principal.session_id, &input["upload"])
-            .ok_or("Invalid attachment upload metadata.")?;
+            .ok_or(INVALID_UPLOAD)?;
         uploads.insert(
             result["attachmentId"].as_str().expect("issued attachment ID").into(),
             OwnedUpload {

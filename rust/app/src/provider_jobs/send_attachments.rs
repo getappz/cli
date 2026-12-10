@@ -11,11 +11,20 @@ fn invalid(message: impl Into<String>) -> Refusal {
     ("invalid_request", message.into())
 }
 
+/// Input Node's schema refuses before its handler runs; MCP reports it as invalid parameters.
+fn malformed(message: impl Into<String>) -> Refusal {
+    ("invalid_params", message.into())
+}
+
 fn storage(error: impl std::fmt::Display) -> Refusal {
     ("orchestration_error", error.to_string())
 }
 
-pub(crate) fn send(dir: &Path, args: &Value, principal: &McpPrincipal) -> std::result::Result<Value, Refusal> {
+pub(crate) fn send(
+    dir: &Path,
+    args: &Value,
+    principal: &McpPrincipal,
+) -> std::result::Result<Value, Refusal> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Input {
@@ -23,21 +32,29 @@ pub(crate) fn send(dir: &Path, args: &Value, principal: &McpPrincipal) -> std::r
         message: Option<String>,
         attachments: Vec<Value>,
     }
-    let input: Input = serde::Deserialize::deserialize(args).map_err(|error: serde_json::Error| invalid(error.to_string()))?;
+    let input: Input = serde::Deserialize::deserialize(args)
+        .map_err(|error: serde_json::Error| malformed(error.to_string()))?;
     if !(1..=8).contains(&input.attachments.len()) {
-        return Err(invalid("Send between 1 and 8 attachments."));
+        return Err(malformed("Send between 1 and 8 attachments."));
     }
     let text = input.message.unwrap_or_default();
     // The schema's limit counts UTF-16 units, as JavaScript does.
     if text.encode_utf16().count() > 120_000 {
-        return Err(invalid("The message may contain up to 120000 characters."));
+        return Err(malformed(
+            "The message may contain up to 120000 characters.",
+        ));
     }
     let target = input
         .thread_id
         .as_deref()
         .or(principal.thread_id.as_deref())
         .filter(|thread| !thread.trim().is_empty())
-        .ok_or_else(|| invalid("A threadId is required outside a thread."))?;
+        .ok_or_else(|| {
+            (
+                "target_required",
+                "Pass threadId: this MCP client is not running inside a T3 thread.".to_owned(),
+            )
+        })?;
 
     let db = open(dir).map_err(storage)?;
     let (mode, archived): (String, bool) = db
@@ -57,7 +74,9 @@ pub(crate) fn send(dir: &Path, args: &Value, principal: &McpPrincipal) -> std::r
         ));
     }
     if archived {
-        return Err(invalid("Unarchive the target thread before sending attachments."));
+        return Err(invalid(
+            "Unarchive the target thread before sending attachments.",
+        ));
     }
 
     // Only a pending upload is taken as the caller describes it; anything else must already be
@@ -97,7 +116,10 @@ pub(crate) fn send(dir: &Path, args: &Value, principal: &McpPrincipal) -> std::r
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut seen = HashSet::new();
-    if !attachments.iter().all(|item| seen.insert(item["id"].as_str().map(str::to_owned))) {
+    if !attachments
+        .iter()
+        .all(|item| seen.insert(item["id"].as_str().map(str::to_owned)))
+    {
         return Err(storage("Duplicate attachment ids are not allowed."));
     }
     if let Some(problem) = attachments
@@ -130,5 +152,7 @@ pub(crate) fn send(dir: &Path, args: &Value, principal: &McpPrincipal) -> std::r
     };
     let receipt = submit_browser(dir, "t3_thread_send", &args, &browser, || true)
         .map_err(|error| storage(error))?;
-    Ok(json!({"threadId":receipt["threadId"],"messageId":command,"runId":receipt["runId"],"status":receipt["status"]}))
+    Ok(
+        json!({"threadId":receipt["threadId"],"messageId":command,"runId":receipt["runId"],"status":receipt["status"]}),
+    )
 }

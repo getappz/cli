@@ -174,77 +174,210 @@ pub(super) fn delete(dir: &Path, thread: &str, terminal: Option<&str>) {
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum Sequence {
+enum Parser {
     #[default]
     Ground,
     Escape,
     EscapeIntermediate,
     Csi,
     Osc,
-    String,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsPayload,
+    ControlString,
     StringEscape,
 }
 
-impl Sequence {
+impl Parser {
+    fn in_string(self) -> bool {
+        matches!(
+            self,
+            Self::Osc
+                | Self::DcsEntry
+                | Self::DcsParam
+                | Self::DcsIntermediate
+                | Self::DcsPayload
+                | Self::ControlString
+        )
+    }
+
     fn step(self, byte: u8) -> Self {
-        use Sequence::*;
+        use Parser::*;
         match (self, byte) {
             (StringEscape, b'\\') => Ground,
             (StringEscape, _) => Escape.step(byte),
-            (Osc | String, 0x1b) => StringEscape,
+            (state, 0x1b) if state.in_string() => StringEscape,
             (_, 0x1b) => Escape,
             (_, 0x18 | 0x1a) | (Osc, 7) => Ground,
             (Escape, b'[') => Csi,
             (Escape, b']') => Osc,
-            (Escape, b'P' | b'^' | b'_' | b'X') => String,
+            (Escape, b'P') => DcsEntry,
+            (Escape, b'^' | b'_' | b'X') => ControlString,
+            (DcsEntry | DcsParam, b'0'..=b'9' | b';') | (DcsEntry, b'<'..=b'?') => DcsParam,
+            (DcsEntry | DcsParam | DcsIntermediate, b' '..=b'/') => DcsIntermediate,
+            (DcsEntry | DcsParam | DcsIntermediate, b'@'..=b'~')
+            | (DcsEntry | DcsParam, b':')
+            | (DcsParam, b'<'..=b'?')
+            | (DcsIntermediate, b'0'..=b'?') => DcsPayload,
             (Escape | EscapeIntermediate, b' '..=b'/') => EscapeIntermediate,
             (Escape | EscapeIntermediate, b'0'..=b'~') | (Csi, b'@'..=b'~') => Ground,
             _ => self,
         }
     }
 
+    fn c1(self, byte: u8) -> Self {
+        if matches!(self, Self::Ground | Self::Osc | Self::DcsPayload) {
+            return self;
+        }
+        match byte {
+            0x9b => Self::Csi,
+            0x9d => Self::Osc,
+            0x90 => Self::DcsEntry,
+            0x98 | 0x9e | 0x9f => Self::ControlString,
+            0x80..=0x9f => Self::Ground,
+            _ => self,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sequence {
+    parser: Parser,
+    utf8: [u8; 4],
+    used: usize,
+    width: usize,
+}
+
+impl Sequence {
+    fn step(&mut self, byte: u8) {
+        match byte {
+            0..=0x7f => {
+                self.used = 0;
+                self.parser = self.parser.step(byte);
+            }
+            0x80..=0xbf if self.used != 0 => {
+                self.utf8[self.used] = byte;
+                self.used += 1;
+                if self.used == self.width {
+                    self.used = 0;
+                    // Only interpret C1 bytes from valid UTF-8, even across file reads.
+                    if std::str::from_utf8(&self.utf8[..self.width]).is_ok() {
+                        for &part in &self.utf8[1..self.width] {
+                            self.parser = self.parser.c1(part);
+                        }
+                    }
+                }
+            }
+            0xc2..=0xf4 => {
+                self.utf8[0] = byte;
+                self.used = 1;
+                self.width = match byte {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    _ => 4,
+                };
+            }
+            _ => self.used = 0,
+        }
+    }
+
     pub(super) fn advance(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            *self = self.step(byte);
+            self.step(byte);
         }
     }
 
     pub(super) fn ground_offset(mut self, bytes: &[u8]) -> usize {
         for (index, &byte) in bytes.iter().enumerate() {
-            if self == Self::Ground
+            if self.parser == Parser::Ground
                 || byte == 0x1b
-                    && (!matches!(self, Self::Osc | Self::String)
+                    && (!self.parser.in_string()
                         || bytes.get(index + 1).is_some_and(|&next| next != b'\\'))
             {
                 return index;
             }
-            self = self.step(byte);
+            self.step(byte);
         }
         bytes.len()
     }
 }
 
 fn display_history(input: &str) -> String {
+    use Parser::*;
+
     let mut output = String::with_capacity(input.len());
-    let mut state = Sequence::Ground;
-    let mut start = 0;
-    for (index, ch) in input.char_indices() {
-        let byte = if ch.is_ascii() { ch as u8 } else { 0xff };
-        let next = state.step(byte);
-        if state == Sequence::Ground && next == Sequence::Ground {
-            if !ch.is_control() || matches!(ch, '\x08'..='\x0f') {
+    let mut token = String::new();
+    let mut state = Ground;
+    for ch in input.chars() {
+        if state == StringEscape && ch != '\\' {
+            // A new escape ends an OSC and dispatches it unless it cancels.
+            if token.starts_with("\x1b]") && !matches!(ch, '\x18' | '\x1a') {
+                token.pop();
+                token.push('\x07');
+                if display_control(&token) {
+                    output.push_str(&token);
+                }
+            }
+            token.clear();
+            token.push('\x1b');
+            state = Escape;
+        }
+        if state == Ground && ch != '\x1b' {
+            if !ch.is_ascii_control() || matches!(ch, '\x08'..='\x0f') {
                 output.push(ch);
             }
-        } else if byte == 0x1b && next == Sequence::Escape {
-            start = index;
-        } else if state == Sequence::StringEscape && byte != b'\\' {
-            start = index - 1;
+            continue;
         }
-        if state != Sequence::Ground && next == Sequence::Ground {
-            let token = &input[start..index + ch.len_utf8()];
-            if display_control(token) {
-                output.push_str(token);
+
+        if !ch.is_ascii() && state == DcsPayload {
+            continue;
+        }
+        if !ch.is_ascii() && state != Osc {
+            // Ghostty reads UTF-8 bytewise outside ground and OSC. Continuations
+            // can abandon the old control, dispatch a C1, or start a new control.
+            let mut utf8 = [0; 4];
+            for &byte in &ch.encode_utf8(&mut utf8).as_bytes()[1..] {
+                if state == Ground {
+                    output.push('\u{fffd}');
+                } else if state == Osc {
+                    token.push('\u{fffd}');
+                } else if byte < 0xa0 && state != DcsPayload {
+                    token.clear();
+                    state = state.c1(byte);
+                    match byte {
+                        0x84 | 0x85 | 0x88 | 0x8d => {
+                            output.push('\x1b');
+                            output.push(char::from(byte - 0x40));
+                        }
+                        0x9b => token.push_str("\x1b["),
+                        0x9d => token.push_str("\x1b]"),
+                        _ => {}
+                    }
+                }
             }
+            continue;
+        }
+
+        let next = if ch.is_ascii() {
+            state.step(ch as u8)
+        } else {
+            Osc
+        };
+        if next == Escape && ch == '\x1b' {
+            token.clear();
+        }
+        if matches!(state, Csi | Escape | EscapeIntermediate) && matches!(ch, '\x08'..='\x0f') {
+            output.push(ch);
+        }
+        if !ch.is_ascii_control() || ch == '\x1b' || (state == Osc && ch == '\x07') {
+            token.push(ch);
+        }
+        if next == Ground {
+            if !matches!(ch, '\x18' | '\x1a') && display_control(&token) {
+                output.push_str(&token);
+            }
+            token.clear();
         }
         state = next;
     }
@@ -278,6 +411,18 @@ fn display_control(token: &str) -> bool {
             });
         }
         return matches!((body, last), (b"!", b'p') | (b"\"", b'p'))
+            || matches!(last, b'J' | b'K')
+                && body
+                    .strip_prefix(b"?")
+                    .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+            || *last == b'q'
+                && body
+                    .strip_suffix(b"\"")
+                    .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+            || matches!(last, b'@' | b'A')
+                && body
+                    .strip_suffix(b" ")
+                    .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
             || *last == b'q'
                 && body
                     .strip_suffix(b" ")
@@ -295,9 +440,14 @@ fn display_control(token: &str) -> bool {
         && let Some(content) = osc
             .strip_suffix('\x07')
             .or_else(|| osc.strip_suffix("\x1b\\"))
-        && let Some((command, data)) = content.split_once(';')
-        && !data.chars().any(char::is_control)
     {
+        let (command, data) = content.split_once(';').unwrap_or((content, ""));
+        if command == "104" {
+            return data.bytes().all(|b| b.is_ascii_digit() || b == b';');
+        }
+        if !content.contains(';') {
+            return false;
+        }
         return matches!(command, "0" | "1" | "2" | "8")
             || command == "4" && !data.contains('?')
             || matches!(command, "10" | "11" | "12")
@@ -314,7 +464,8 @@ fn display_control(token: &str) -> bool {
         [
             0x1b,
             b'7' | b'8' | b'D' | b'E' | b'H' | b'M' | b'=' | b'>' | b'c'
-        ] | [0x1b, b'(' | b')' | b'*' | b'+', b'0' | b'A' | b'B']
+        ] | [0x1b, b'#', b'8']
+            | [0x1b, b'(' | b')' | b'*' | b'+', b'0' | b'A' | b'B']
     )
 }
 
@@ -326,7 +477,7 @@ fn bounded(history: &str, reserve: usize) -> &str {
         .map_or(0, |(i, _)| i + 1);
     let byte_start = history.len().saturating_sub(MAX_HISTORY - reserve);
     let start = history.ceil_char_boundary(line_start.max(byte_start));
-    let mut state = Sequence::Ground;
+    let mut state = Sequence::default();
     state.advance(&history.as_bytes()[..start]);
     let start = start + state.ground_offset(&history.as_bytes()[start..]);
     &history[history.ceil_char_boundary(start)..]
@@ -398,8 +549,32 @@ mod tests {
             );
         }
         assert_eq!(
-            display_history("A\x1b]0;cancelled\x18B\x1b]0;interrupted\x1b\x1b[2JC"),
-            "AB\x1b[2JC"
+            display_history("A\x1b]0;cancelled\x18B\x1b]0;interrupted\x1b\x1b[2JC\x1b]11;?\x1b[2K"),
+            "AB\x1b]0;interrupted\x07\x1b[2JC\x1b[2K"
+        );
+    }
+
+    #[test]
+    fn preserves_uncommon_display_setters_without_replaying_queries() {
+        let display = "\x1b[1\"qA\x1b[0\"qB\x1b[?2J\x1b[2 @\x1b[1 A\x1b#8\
+                       \x1b]4;2;#aaff00\x07\x1b]104;2\x07\x1b]11;rgb:a/b/c\x07";
+        let history = format!("{display}\x1b]4;2;?\x07\x1b]52;c;clipboard\x07\x1b[18t");
+        assert_eq!(display_history(&history), display);
+    }
+
+    #[test]
+    fn replays_visible_effects_of_malformed_ghostty_controls() {
+        assert_eq!(
+            display_history("A\x1b[3\n;4HX\x1b[5\nnY\x1b[1\r\x18Z\x1b[1\n\x1b[2C\x1b[3\n"),
+            "A\n\x1b[3;4HX\nY\rZ\n\x1b[2C\n"
+        );
+        assert_eq!(
+            display_history(
+                "A\x1b[1\u{9b}2Jvisible\x1bP1$q😀hidden\x1b\\\
+                 \x1bP1$😀text\x1b[1\u{9d}0;title\x07B\
+                 \x1b]0;hi\u{9c}world\x07C\u{9b}4m"
+            ),
+            "A\x1b[2Jvisibletext\x1b]0;title\x07B\x1b]0;hi\u{9c}world\x07C\u{9b}4m"
         );
     }
 
@@ -428,5 +603,12 @@ mod tests {
             read(dir.path(), &key).unwrap(),
             format!("\x1b[2Jvisible{INPUT_RESET}")
         );
+
+        // The file cut splits the UTF-8 character that replaces a CSI with an OSC.
+        let path = logs(dir.path()).join(&names(&key)[0]);
+        let payload = "hidden".repeat(100);
+        let tail = "x".repeat(MAX_HISTORY - payload.len() - "\u{9d}\x07visible".len() + 1);
+        fs::write(path, format!("\x1b[\u{9d}{payload}\x07visible{tail}")).unwrap();
+        assert_eq!(read(dir.path(), &key).unwrap(), format!("visible{tail}"));
     }
 }

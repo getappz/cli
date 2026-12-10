@@ -34,7 +34,25 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 
 type Result<T> = std::result::Result<T, (u8, String)>;
 pub(crate) fn installed_policy() -> std::result::Result<Option<(PathBuf, Value)>, String> {
+    #[cfg(test)]
+    if let Some(document) = TEST_POLICY.with_borrow(Clone::clone) {
+        return Ok(Some((PathBuf::new(), document)));
+    }
     platform::installed().map_err(|(_, message)| message)
+}
+
+// Per thread, so a test can apply a policy without racing tests that expect none.
+#[cfg(test)]
+thread_local! {
+    static TEST_POLICY: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_policy<T>(document: Option<Value>, run: impl FnOnce() -> T) -> T {
+    let previous = TEST_POLICY.replace(document);
+    let result = run();
+    TEST_POLICY.set(previous);
+    result
 }
 pub(crate) fn state_directory(base: Option<&str>) -> PathBuf {
     platform::state(base).0

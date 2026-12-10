@@ -130,10 +130,26 @@ fn approve(
     choices: &[(&str, &str, &str)],
     active: &impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
+    approve_with_warning(turn, prompt, choices, None, active)
+}
+
+/// `approve`, with a warning on the "this session" choice as in Node's `ProviderApprovalOption`.
+fn approve_with_warning(
+    turn: &Turn,
+    prompt: &str,
+    choices: &[(&str, &str, &str)],
+    warning: Option<&str>,
+    active: &impl Fn() -> bool,
+) -> Result<Option<String>, String> {
     let prompt: String = prompt.chars().filter(|c| !c.is_control() || *c == '\n').take(2048).collect();
+    let warning = warning.map(|text| text.chars().filter(|c| !c.is_control()).collect::<String>());
     let options: Vec<Value> = choices.iter().map(|(decision, label, _)| {
         let label: String = label.chars().filter(|c| !c.is_control()).take(120).collect();
-        serde_json::json!({"decision":decision,"label":if label.trim().is_empty() { decision } else { label.trim() }})
+        let mut option = serde_json::json!({"decision":decision,"label":if label.trim().is_empty() { decision } else { label.trim() }});
+        if *decision == "acceptForSession" && let Some(warning) = warning.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+            option["warning"] = warning.into();
+        }
+        option
     }).collect();
     let decision = crate::provider_jobs::approvals::ask(
         turn.delivery_scope.as_ref(), turn.provider, &prompt, &options, active,

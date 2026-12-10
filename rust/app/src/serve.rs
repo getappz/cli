@@ -487,7 +487,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
-            return scheduled_tasks::hook(authority.dir(), request).await;
+            return scheduled_tasks::hook(authority, request).await;
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");

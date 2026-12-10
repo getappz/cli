@@ -222,12 +222,17 @@ fn run(
             let globals = ctx.globals();
             let db = Rc::new(db);
             let transaction_db = db.clone();
+            #[cfg(debug_assertions)]
+            let armed = Cell::new(false);
             globals.set(
                 "workflowHostSql",
                 Func::from(
                     move |ctx: Ctx<'_>, sql: String, input: String, safe: bool| {
-                        sqlite(&db, &sql, &input, safe)
-                            .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
+                        let result = sqlite(&db, &sql, &input, safe)
+                            .map_err(|error| Exception::throw_message(&ctx, &error.to_string()));
+                        #[cfg(debug_assertions)]
+                        exit_after(&db, &sql, &armed);
+                        result
                     },
                 ),
             )?;
@@ -370,6 +375,26 @@ fn run(
         .catch(&ctx);
     });
     Ok(())
+}
+
+/// Debug builds only, for crash tests: once a statement containing
+/// `T3CODE_TEST_WORKFLOW_EXIT_AFTER` (whitespace collapsed) has been committed, the server exits
+/// at once, without destructors or the engine's next write.
+#[cfg(debug_assertions)]
+fn exit_after(db: &Connection, sql: &str, armed: &Cell<bool>) {
+    static AT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        std::env::var("T3CODE_TEST_WORKFLOW_EXIT_AFTER")
+            .ok()
+            .filter(|at| !at.is_empty())
+    });
+    let Some(at) = AT.as_deref() else { return };
+    if sql.split_whitespace().collect::<Vec<_>>().join(" ").contains(at) {
+        armed.set(true);
+    }
+    if armed.get() && db.is_autocommit() {
+        eprintln!("Workflow engine: exiting after {at:?} for a crash test");
+        std::process::exit(86);
+    }
 }
 
 fn check_journal(db: &Connection) -> Result<(), String> {

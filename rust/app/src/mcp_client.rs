@@ -35,7 +35,7 @@ impl Client {
         let dir = crate::policy_cli::state_directory(base);
         if !dir.join("server-runtime.json").is_file() {
             return Err(format!(
-                "No running T3 Code server uses {}. Start T3 Code, then retry.",
+                "No running Appz Studio server uses {}. Start Appz Studio, then retry.",
                 dir.parent().unwrap_or(&dir).display()
             ));
         }
@@ -104,14 +104,14 @@ impl Client {
         let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let reply = self
             .send(message, Some(&id), 0)?
-            .ok_or_else(|| format!("T3 Code MCP {method} failed."))?;
+            .ok_or_else(|| format!("Appz Studio MCP {method} failed."))?;
         if let Some(error) = reply.get("error") {
-            return Err(format!("T3 Code MCP {method} failed: {error}"));
+            return Err(format!("Appz Studio MCP {method} failed: {error}"));
         }
         reply
             .get("result")
             .cloned()
-            .ok_or_else(|| format!("T3 Code MCP {method} failed."))
+            .ok_or_else(|| format!("Appz Studio MCP {method} failed."))
     }
     fn send(
         &mut self,
@@ -128,13 +128,13 @@ impl Client {
             .send_string(&message.to_string())
             .map_err(|e| match e {
                 ureq::Error::Status(code, _) => {
-                    format!("T3 Code MCP endpoint responded with HTTP {code}.")
+                    format!("Appz Studio MCP endpoint responded with HTTP {code}.")
                 }
                 ureq::Error::Transport(t) => t.kind().to_string(),
             })?;
         if !(200..300).contains(&response.status()) {
             return Err(format!(
-                "T3 Code MCP endpoint responded with HTTP {}.",
+                "Appz Studio MCP endpoint responded with HTTP {}.",
                 response.status()
             ));
         }

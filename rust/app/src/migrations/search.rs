@@ -26,6 +26,10 @@ fn excluded_thread(alias: &str) -> String {
 }
 
 // `current` is migration 130's thread filter; earlier migrations record the subagent-only one.
+pub(crate) fn message_search_condition(row: &str) -> String {
+    condition(row, true)
+}
+
 fn condition(row: &str, current: bool) -> String {
     let threads = if current {
         format!(

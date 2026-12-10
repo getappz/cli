@@ -11,6 +11,7 @@ pub(crate) use legacy_copy::replace_stale;
 mod pull_requests;
 pub(crate) use pull_requests::canonical_repository_key;
 mod search;
+pub(crate) use search::message_search_condition;
 pub(crate) use search::rebuild as rebuild_message_search;
 mod settlements;
 mod tool_images;

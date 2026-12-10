@@ -98,7 +98,7 @@ impl Status {
         Self::new(enabled, None, "warning", json!({"status":"unknown"})).message(if enabled {
             "Checking fx CLI availability..."
         } else {
-            "fx is disabled in T3 Code settings."
+            "fx is disabled in Appz Studio settings."
         })
     }
 

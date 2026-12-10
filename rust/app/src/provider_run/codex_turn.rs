@@ -27,6 +27,8 @@ struct Idle {
     key: Key,
     server: AppServer,
     session: String,
+    thread_id: String,
+    ordinal: i64,
     unsubscribe: u64,
     since: Instant,
 }
@@ -78,13 +80,31 @@ impl Pool {
         drop(expired);
     }
 
+    pub(crate) fn release_thread(&self, thread_id: &str, through: i64) {
+        let released = {
+            let mut idle = self.idle.lock().unwrap();
+            let mut released = Vec::new();
+            while let Some(index) = idle.iter().position(|entry| {
+                entry.thread_id == thread_id && entry.ordinal <= through
+            }) {
+                released.extend(idle.remove(index));
+            }
+            released
+        };
+        let mut approvals = self.approvals.lock().unwrap();
+        for entry in &released {
+            approvals.remove(&(entry.key.clone(), entry.session.clone()));
+        }
+        drop(released);
+    }
+
     fn take(&self, key: &Key) -> Option<Idle> {
         let mut idle = self.idle.lock().unwrap();
         let index = idle.iter().rposition(|entry| &entry.key == key && entry.since.elapsed() < IDLE_TIMEOUT)?;
         idle.remove(index)
     }
 
-    fn put(&self, key: Key, mut server: AppServer, session: String) {
+    fn put(&self, key: Key, mut server: AppServer, session: String, thread_id: &str, ordinal: i64) {
         let unsubscribe = server.next_id();
         // A cold resume inside the warm process applies the next run's MCP configuration.
         if server.send(json!({"id":unsubscribe,"method":"thread/unsubscribe","params":{"threadId":session}})).is_err() {
@@ -93,7 +113,7 @@ impl Pool {
         let evicted = {
             let mut idle = self.idle.lock().unwrap();
             let evicted = if idle.len() >= IDLE_LIMIT { idle.pop_front() } else { None };
-            idle.push_back(Idle { key, server, session, unsubscribe, since: Instant::now() });
+            idle.push_back(Idle { key, server, session, thread_id: thread_id.into(), ordinal, unsubscribe, since: Instant::now() });
             evicted
         };
         drop(evicted);
@@ -102,9 +122,10 @@ impl Pool {
 
 pub(super) fn run(
     pool: &Pool,
-    instance: &str,
+    (instance, thread_id, ordinal): (&str, &str, i64),
     turn: &Turn,
     mut active: impl FnMut() -> bool,
+    force_stopped: impl Fn() -> bool,
     response: impl FnMut(&str) -> Result<Option<Value>, String>,
     steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
@@ -151,12 +172,16 @@ pub(super) fn run(
     let approval_key = (key.clone(), session.clone());
     let mut approvals = pool.approvals.lock().unwrap().remove(&approval_key)
         .filter(|(mode, _)| mode == &turn.runtime_mode).map(|(_, kinds)| kinds).unwrap_or_default();
-    let result = run_on(&mut server, turn, &session, sandbox, startup, active, response, steer, &mut approvals, emit);
+    let result = run_on(&mut server, turn, &session, sandbox, startup, active, &force_stopped, response, steer, &mut approvals, emit);
+    // A force stop ends the provider session, along with what it was allowed to do.
+    if force_stopped() {
+        return result;
+    }
     if !approvals.is_empty() {
         pool.approvals.lock().unwrap().insert(approval_key, (turn.runtime_mode.clone(), approvals));
     }
     if result.is_ok() {
-        pool.put(key, server, session);
+        pool.put(key, server, session, thread_id, ordinal);
     }
     result
 }
@@ -215,6 +240,7 @@ fn run_on(
     sandbox: &str,
     startup: Instant,
     mut active: impl FnMut() -> bool,
+    force_stopped: impl Fn() -> bool,
     mut response: impl FnMut(&str) -> Result<Option<Value>, String>,
     mut steer: impl FnMut() -> Result<Option<Steer>, String>,
     approvals: &mut std::collections::HashSet<&'static str>,
@@ -262,6 +288,9 @@ fn run_on(
     loop {
         let now = Instant::now();
         if !active() {
+            if force_stopped() {
+                return Err("Provider turn canceled".into());
+            }
             let deadline = *cancel_deadline.get_or_insert(now + Duration::from_secs(2));
             if now >= deadline {
                 return Err("Provider turn canceled".into());

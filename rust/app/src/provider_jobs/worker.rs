@@ -91,6 +91,7 @@ const SCHEMA:&str="
  CREATE TABLE IF NOT EXISTS native_provider_receipts(request_key TEXT PRIMARY KEY,args TEXT NOT NULL,result TEXT NOT NULL);";
 pub(crate) struct Workers {
     stop: Arc<AtomicBool>,
+    pub(crate) codex: Arc<provider_run::CodexPool>,
     activation: Arc<OnceLock<()>>,
     handles: Vec<thread::JoinHandle<()>>,
 }
@@ -128,6 +129,7 @@ pub(crate) fn prepare(
                 .map_err(|e| e.to_string())?;
         }
     }
+    tx.execute_batch(queue_steer::SCHEMA).map_err(|e| e.to_string())?;
     let active = tx
         .prepare("SELECT run_id FROM native_provider_jobs WHERE state='running'")
         .and_then(|mut q| {
@@ -166,6 +168,7 @@ pub(crate) fn prepare(
     tx.commit().map_err(|e| e.to_string())?;
     let mut workers = Workers {
         stop: Arc::new(AtomicBool::new(false)),
+        codex: Arc::new(provider_run::CodexPool::default()),
         activation: Arc::new(OnceLock::new()),
         handles: vec![],
     };
@@ -175,12 +178,12 @@ pub(crate) fn prepare(
     let dir = dir.to_owned();
     let stop = workers.stop.clone();
     let activation = workers.activation.clone();
+    let codex = workers.codex.clone();
     workers.handles.push(
         thread::Builder::new()
             .name("t3-provider-dispatch".into())
             .spawn(move || {
                 activation.wait();
-                let codex = Arc::new(provider_run::CodexPool::default());
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
                 let mut check_rebases_at = Instant::now();
                 let mut seen_epoch;
@@ -397,6 +400,11 @@ struct Replacement {
     native_fork: Option<Value>,
 }
 
+fn force_stopped(db: &Connection, run_id: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT error IS ?2 FROM native_provider_jobs WHERE run_id=?1",
+        params![run_id, control::FORCE_STOP_REASON], |row| row.get(0))
+}
+
 fn execute(
     dir: &Path,
     rid: &str,
@@ -406,14 +414,14 @@ fn execute(
     codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, first_run, run_payload):
-        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool, String) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, ordinal, run_payload):
+        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, i64, String) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
-                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal=1, r.payload_json
+                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal, r.payload_json
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -493,7 +501,7 @@ fn execute(
         active_cache.set(Some((now, is_active)));
         is_active
     };
-    let excerpt = if first_run && resume.is_none() && fork.is_none() && merge.is_none() && !switching {
+    let excerpt = if ordinal == 1 && resume.is_none() && fork.is_none() && merge.is_none() && !switching {
         lean_ctx::compose(Path::new(&workspace), &prompt, &cfg["leanCtxWorkspaces"], &active)
     } else {
         None
@@ -656,6 +664,7 @@ fn execute(
                 let mut apply = || -> Result<()> {
                     let mut writer = open(dir)?;
                     let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if force_stopped(&tx, rid)? { return Ok(()); }
                     match event {
                         provider_run::Event::Started(session) => if native.is_none() {
                             native = Some(provider_turn::start(&tx, rid, provider, instance, session, &now())?);
@@ -699,6 +708,7 @@ fn execute(
     let mut native: Option<provider_turn::Native> = None;
     let mut assistant_messages = std::collections::HashMap::<String, String>::new();
     let response = |id: &str| interactive::poll(&db, rid, id).map_err(|error| error.to_string());
+    // Direct steers and promoted queued messages share the transport's one in-flight slot.
     let steer = || -> std::result::Result<Option<provider_run::Steer>, String> {
         let next = (|| -> Result<Option<provider_run::Steer>> {
             let row: Option<(String, String, String)> = db.query_row(
@@ -710,7 +720,10 @@ fn execute(
                  ORDER BY s.rowid LIMIT 1",
                 [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
-            let Some((id, prompt, raw)) = row else { return Ok(None) };
+            let Some((id, prompt, raw)) = row else {
+                return Ok(queue_steer::next(&db, rid)?
+                    .map(|(id, text)| (id, vec![json!({"type":"text","text":text,"text_elements":[]})])));
+            };
             let message: Value = serde_json::from_str(&raw)?;
             let attachments = message["attachments"].as_array().map_or(&[][..], Vec::as_slice);
             let (prompt, images) = provider_inputs(dir, tid, prompt, attachments, None)?;
@@ -723,11 +736,14 @@ fn execute(
         })();
         next.map_err(|error| error.to_string())
     };
-    let result = provider_run::run(&turn, (codex, instance), active, response, steer, |event| {
+    let result = provider_run::run(&turn, (codex, instance, tid, ordinal), active, || {
+        force_stopped(&db, rid).unwrap_or(false)
+    }, response, steer, |event| {
         let mut apply = || -> Result<()> {
             match event {
                 provider_run::Event::Started(session) => {
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+                    if force_stopped(&tx, rid)? { return Ok(()); }
                     tx.execute(
                         "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
                         params![session, tid],
@@ -740,6 +756,7 @@ fn execute(
                 }
                 provider_run::Event::AssistantText(text) => {
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+                    if force_stopped(&tx, rid)? { return Ok(()); }
                     if let (Some(mid), Some(native)) = (save_response(&tx, tid, rid, text)?, &native) {
                         provider_turn::claim(&tx, native, &mid, &now())?;
                     }
@@ -767,6 +784,15 @@ fn execute(
                 }
                 provider_run::Event::SteerFinished { id, error } => {
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+                    if force_stopped(&tx, rid)? { return Ok(()); }
+                    let direct: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM native_provider_steers WHERE message_id=?1 AND run_id=?2)",
+                        params![id, rid], |row| row.get(0),
+                    )?;
+                    if !direct {
+                        drop(tx);
+                        return queue_steer::finish(&db, tid, rid, id, error.is_none());
+                    }
                     let at = now();
                     if error.is_some() {
                         tx.execute("UPDATE native_provider_steers SET rejected=1 WHERE message_id=?1 AND run_id=?2",
@@ -782,6 +808,7 @@ fn execute(
                 provider_run::Event::Request { id, kind, params } => {
                     let native = native.as_ref().ok_or("Codex requested input before starting")?;
                     let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+                    if force_stopped(&tx, rid)? { return Ok(()); }
                     provider_turn::request(&tx, tid, rid, native, id, kind, params, &now())?;
                     tx.commit()?;
                 }
@@ -789,7 +816,9 @@ fn execute(
                     if let Some(native) = &native {
                         let mut writer = open(dir)?;
                         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        provider_turn::item(&tx, rid, native, item, &now())?;
+                        if !force_stopped(&tx, rid)? {
+                            provider_turn::item(&tx, rid, native, item, &now())?;
+                        }
                         tx.commit()?;
                     }
                 }
@@ -885,6 +914,7 @@ fn end(
     if changed != 1 {
         return Ok(());
     }
+    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let open_messages = tx.prepare(
         "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
          FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",

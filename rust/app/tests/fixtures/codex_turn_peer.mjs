@@ -300,6 +300,7 @@ const testPrompts = [
   "parity elicitation t3",
   "parity output caller",
   "parity structured output",
+  "parity sibling",
 ];
 let active;
 let preview;
@@ -418,14 +419,17 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
         previousPreviewStatus,
       }) + "\n",
     );
-    reply({ ...responses.threadStart, thread: { ...responses.threadStart.thread, id: sessionId } });
+    reply({
+      ...responses.threadStart,
+      thread: { ...responses.threadStart.thread, id: sessionId, sessionId },
+    });
   } else if (method === "thread/unsubscribe") {
     reply({ status: "unsubscribed" });
     notify("thread/closed", {});
   } else if (method === "turn/start") {
     const prompt = params.input
       .find((item) => item.type === "text")
-      ?.text.replace(/^\[T3 Code: [^\n]+\]\n\n/, "");
+      ?.text.replace(/^\[(?:T3 Code|Appz Studio): [^\n]+\]\n\n/, "");
     const request = prompt?.split("\n\nA program reads the result of this turn")[0];
     const previous = NodeFS.readFileSync(process.env.T3_CODEX_TURN_TRACE, "utf8")
       .trim()
@@ -447,7 +451,7 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     };
     reply({ ...responses.turnStart, turn: active });
     notify("turn/started", { turn: active });
-    if (["parity cancel", "parity steer target", "parity title held"].includes(prompt)) continue;
+    if (["parity cancel", "parity sibling", "parity steer target", "parity title held"].includes(prompt)) continue;
     if (prompt === "parity steer rejected" || prompt === "parity steer stop") continue;
     if (request === "parity output caller") {
       await waitForFile(process.env.T3_CODEX_TURN_OUTPUT_THREAD);

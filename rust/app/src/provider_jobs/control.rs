@@ -41,6 +41,186 @@ enum Command<'a> {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForceStop<'a> {
+    thread_id: &'a str,
+    #[serde(default, deserialize_with = "deserialize_run_id")]
+    run_id: Option<&'a str>,
+}
+
+fn deserialize_run_id<'a, 'de: 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<&'a str>, D::Error> {
+    <&str>::deserialize(deserializer).map(Some)
+}
+
+pub(super) const FORCE_STOP_REASON: &str = "Force stopped by user";
+
+pub(crate) fn force_stop(
+    dir: &Path,
+    input: &Value,
+    codex: &provider_run::CodexPool,
+    authorized: impl Fn() -> bool,
+) -> Result<Option<Value>> {
+    let ForceStop { thread_id, run_id } = ForceStop::deserialize(input)?;
+    if !valid_browser_id(thread_id) || run_id.is_some_and(|id| !valid_browser_id(id)) {
+        return Err("Invalid thread or run identifier".into());
+    }
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    tx.query_row(
+        "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [thread_id],
+        |_| Ok(()),
+    )?;
+    let target: Option<(String, i64, bool, bool)> = tx
+        .query_row(
+            "SELECT r.run_id,r.ordinal,
+                r.status IN ('preparing','starting','running','waiting'),
+                EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
+                       JOIN orchestration_v2_projection_run_attempts AS attempt
+                         ON attempt.attempt_id=turn.run_attempt_id AND attempt.run_id=r.run_id
+                       WHERE turn.thread_id=r.thread_id
+                         AND turn.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId'))
+         FROM orchestration_v2_projection_runs AS r
+         WHERE r.thread_id=?1 AND r.status<>'queued'
+         ORDER BY 3 DESC,r.ordinal DESC LIMIT 1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    if run_id.is_some_and(|id| target.as_ref().is_none_or(|target| target.0 != id)) {
+        return Ok(None);
+    }
+    let mut through = 0;
+    if let Some((run_id, ordinal, active, has_turn)) = &target {
+        through = *ordinal;
+        let at = now();
+        stop_native_job(&tx, thread_id, run_id, *active, Some(FORCE_STOP_REASON))?;
+        if *active {
+            projection::status(&tx, run_id, "interrupted", &at)?;
+            provider_turn::end(&tx, run_id, "interrupted", &at)?;
+        }
+        if *active || *has_turn {
+            settle_background(&tx, thread_id, through, &at)?;
+        }
+    }
+    tx.commit()?;
+    publish_projection(thread_id);
+    worker::notify();
+
+    // A process checked out by a different turn is outside this request's ownership.
+    codex.release_thread(thread_id, through);
+    let mut releasing = false;
+    if let Some((run_id, ..)) = target {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut epoch = worker::settled_epoch();
+        loop {
+            let running = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_provider_jobs
+                   WHERE run_id=?1 AND thread_id=?2 AND state='running' AND error=?3)",
+                params![run_id, thread_id, FORCE_STOP_REASON],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !running {
+                // Handle a completed turn that returned its process while the write committed.
+                codex.release_thread(thread_id, through);
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                releasing = true;
+                break;
+            }
+            worker::wait_settled(&mut epoch, remaining);
+        }
+    }
+    Ok(Some(json!({
+        "outcome": if releasing { "releasing" } else { "released" },
+        "sharedWithThreadIds": [],
+    })))
+}
+
+fn stop_native_job(
+    tx: &Transaction,
+    thread_id: &str,
+    run_id: &str,
+    active: bool,
+    force: Option<&str>,
+) -> Result<()> {
+    // Running jobs keep their slot until the worker has reaped the provider process.
+    tx.execute(
+        "UPDATE native_provider_jobs
+         SET state=CASE WHEN state='queued' THEN 'interrupted' ELSE state END,
+             error=coalesce(?3,error)
+         WHERE run_id=?1 AND thread_id=?2
+           AND ((state='queued' AND ?4) OR (state='running' AND ?3 IS NOT NULL))",
+        params![run_id, thread_id, force, active],
+    )?;
+    if active {
+        tx.execute(
+            "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
+            [run_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn settle_background(tx: &Transaction, thread_id: &str, through: i64, at: &str) -> Result<()> {
+    let items = tx.prepare(
+        "UPDATE orchestration_v2_projection_turn_items AS i
+         SET status='interrupted',updated_at=?3,payload_json=json_set(payload_json,
+             '$.status','interrupted','$.updatedAt',?3,'$.completedAt',?3)
+         WHERE i.thread_id=?1 AND i.type IN ('command_execution','dynamic_tool','subagent')
+           AND i.status IN ('pending','running','waiting')
+           AND NOT (i.type='dynamic_tool' AND json_type(i.payload_json,'$.input.persistent') IS 'true')
+           AND (i.run_id IS NULL OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.run_id=i.run_id AND r.thread_id=?1 AND r.ordinal<=?2 AND r.status NOT IN ('queued','rolled_back')))
+           AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads p
+                  WHERE p.provider_thread_id=i.provider_thread_id
+                    AND (p.thread_id IS NOT ?1 OR p.last_run_ordinal>?2))
+         RETURNING run_id,payload_json",
+    )?.query_map(params![thread_id, through, at], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (run_id, raw) in items {
+        projection::event(
+            tx,
+            thread_id,
+            run_id.as_deref(),
+            "turn-item.updated",
+            &serde_json::from_str(&raw)?,
+            at,
+        )?;
+    }
+    let providers = tx.prepare(
+        "UPDATE orchestration_v2_projection_provider_threads
+         SET status=CASE WHEN status='active' AND last_run_ordinal<=?2 THEN 'idle' ELSE status END,
+             updated_at=?3,payload_json=json_set(payload_json,'$.pendingBackgroundTasks',json('[]'),
+                 '$.status',CASE WHEN status='active' AND last_run_ordinal<=?2 THEN 'idle' ELSE status END,
+                 '$.updatedAt',?3)
+         WHERE thread_id=?1 AND (last_run_ordinal IS NULL OR last_run_ordinal<=?2)
+           AND json_array_length(payload_json,'$.pendingBackgroundTasks')>0
+         RETURNING payload_json",
+    )?.query_map(params![thread_id, through, at], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for raw in providers {
+        projection::event(
+            tx,
+            thread_id,
+            None,
+            "provider-thread.updated",
+            &serde_json::from_str(&raw)?,
+            at,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
     dispatch_command(dir, input, Command::deserialize(input)?, None, authorized)
 }
@@ -56,7 +236,10 @@ pub(super) fn resume_after_rebase_abort(
     dispatch_command(
         dir,
         input,
-        Command::Resume { command_id, thread_id },
+        Command::Resume {
+            command_id,
+            thread_id,
+        },
         Some(stopped_run),
         authorized,
     )
@@ -134,9 +317,7 @@ fn dispatch_command(
             if !interruptible {
                 return Err("Run is not interruptible in this thread".into());
             }
-            // Running jobs keep their slot until the worker has reaped the provider process.
-            tx.execute("UPDATE native_provider_jobs SET state='interrupted' WHERE run_id=?1 AND state='queued'", [run_id])?;
-            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
+            stop_native_job(&tx, thread_id, run_id, true, None)?;
             projection::status(&tx, run_id, "interrupted", &at)?;
             hold_queue.then_some(true)
         }
@@ -179,6 +360,7 @@ fn dispatch_command(
             let changed = tx.execute(
                 "UPDATE native_provider_jobs SET state='cancelled'
                  WHERE run_id=?1 AND thread_id=?2 AND state='queued'
+                   AND NOT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=?1)
                    AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
                      WHERE run_id=?1 AND thread_id=?2 AND status='queued')",
                 params![run_id, thread_id],
@@ -186,7 +368,10 @@ fn dispatch_command(
             if changed != 1 {
                 return Err("Run is not queued in this thread".into());
             }
-            tx.execute("DELETE FROM native_provider_rebase_waits WHERE run_id=?1", [run_id])?;
+            tx.execute(
+                "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
+                [run_id],
+            )?;
             projection::status(&tx, run_id, "cancelled", &at)?;
             None
         }
@@ -324,7 +509,12 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
     Ok(())
 }
 
-pub(super) fn set_queue_held(tx: &Transaction, thread_id: &str, hold: bool, at: &str) -> Result<()> {
+pub(super) fn set_queue_held(
+    tx: &Transaction,
+    thread_id: &str,
+    hold: bool,
+    at: &str,
+) -> Result<()> {
     let updates = tx.prepare(
             "UPDATE orchestration_v2_projection_runs AS run
              SET payload_json=json_set(payload_json,'$.queueHeld',json(?2))
@@ -368,6 +558,13 @@ fn reorder(
     before_run_id: Option<&str>,
     at: &str,
 ) -> Result<()> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=?1)",
+        [run_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err("The queued message is being sent as steering.".into());
+    }
     let mut runs = tx
         .prepare(
             "SELECT r.run_id,json_extract(r.payload_json,'$.queuePosition') AS position

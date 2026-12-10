@@ -645,11 +645,15 @@ pub(crate) fn prune_replay_markers(dir: &Path) {
         let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".bin")) else {
             continue;
         };
-        if REPLAY_PREFIXES.iter().any(|prefix| {
+        let relay_marker = REPLAY_PREFIXES.iter().any(|prefix| {
             name.strip_prefix(prefix).is_some_and(|hash| {
                 hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
-        }) && file
+        });
+        let dpop_marker = name.strip_prefix("dpop-proof-").is_some_and(|hash| {
+            hash.len() == 43 && hash.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        });
+        if (relay_marker || dpop_marker) && file
             .metadata()
             .and_then(|metadata| metadata.modified())
             .ok()

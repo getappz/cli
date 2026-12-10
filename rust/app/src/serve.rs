@@ -213,6 +213,13 @@ mod trial;
 type Shared = Arc<OnceLock<Ready>>;
 
 fn rejection(request: &Request) -> Response {
+    auth_rejection(request, None)
+}
+
+fn auth_rejection(request: &Request, failure: Option<&str>) -> Response {
+    if failure == Some("replay_store") {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let presented = request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().contains_key(header::COOKIE)
         || request.uri().query().is_some_and(|q| {
@@ -224,11 +231,29 @@ fn rejection(request: &Request) -> Response {
         "missing_credential"
     };
     let trace = Uuid::new_v4().simple().to_string();
-    let mut response = (StatusCode::UNAUTHORIZED, Json(json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":reason,"traceId":trace}))).into_response();
+    let mut body = json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":reason,"traceId":trace});
+    if let Some(failure) = failure.filter(|reason| *reason != "invalid_credential") {
+        body["dpopFailureReason"] = failure.into();
+    }
+    let mut response = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if dpop_authorization(request.headers()).is_some() {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("DPoP"));
+    }
     response
+}
+
+fn dpop_authorization(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    scheme.eq_ignore_ascii_case("DPoP").then(|| token.trim())
 }
 
 fn session_cookie(name: &str, token: &str) -> String {
@@ -304,7 +329,7 @@ fn http_attributes(request: &Request) -> Value {
     if let Some(port) = port {
         extra.insert("server.port".into(), port.into());
     }
-    if let Some(query) = uri.query() {
+    if uri.path() != "/ws" && let Some(query) = uri.query() {
         extra.insert("url.query".into(), query.into());
     }
     if let Some(agent) = header(header::USER_AGENT) {
@@ -540,7 +565,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         let thread_snapshot = (request.method() == Method::GET)
             .then(|| thread_detail::http_route(path)).flatten();
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
-        if local && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files) {
+        let dpop_token = dpop_authorization(headers);
+        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -598,7 +624,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     .into_response();
             }
             let bearer = authorization.is_some();
-            let token = if let Some(header) = authorization {
+            let token = if let Some(token) = dpop_token {
+                Some(token.to_owned())
+            } else if let Some(header) = authorization {
                 header
                     .to_str()
                     .ok()
@@ -607,26 +635,39 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             } else {
                 token
             };
+            let proof = dpop_token.and_then(|_| headers.get("dpop").and_then(|value| value.to_str().ok()).map(str::to_owned));
+            let url = dpop_token.and_then(|_| auth::connect_exchange::proof_url(&request));
+            let method = request.method().clone();
+            let uses_dpop = dpop_token.is_some();
+            let authenticate = move |a: &auth::Authority, token: &str| {
+                if uses_dpop {
+                    a.dpop_session(token, proof.as_deref(), &method, url.as_ref())
+                } else if bearer {
+                    a.bearer(token).map_err(|_| "invalid_credential")
+                } else {
+                    a.session(token).map_err(|_| "invalid_credential")
+                }
+            };
             if read && path == "/api/auth/clients" {
                 let deny = rejection(&request);
                 let Some(token) = token else { return deny };
                 let a = authority.clone();
                 let reply = tokio::task::spawn_blocking(move || {
-                    let session = if bearer { a.bearer(&token) } else { a.session(&token) }
-                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                    let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
+                    let session = authenticate(&a, &token)
+                        .map_err(|reason| (StatusCode::UNAUTHORIZED, Some(reason)))?;
+                    let sid = session["sessionId"].as_str().ok_or((StatusCode::UNAUTHORIZED, None))?;
                     if !a.has_scope(sid, "access:read") {
-                        return Err(StatusCode::FORBIDDEN);
+                        return Err((StatusCode::FORBIDDEN, None));
                     }
-                    a.clients(sid).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                    a.clients(sid).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, None))
                 })
                 .await;
                 return match reply {
                     Ok(Ok(clients)) => {
                         ([(header::CACHE_CONTROL, "no-store")], Json(clients)).into_response()
                     }
-                    Ok(Err(StatusCode::UNAUTHORIZED)) => deny,
-                    Ok(Err(code)) => code.into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, reason))) => auth_rejection(&request, reason),
+                    Ok(Err((code, _))) => code.into_response(),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
@@ -636,8 +677,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let query = request.uri().query().unwrap_or_default().to_owned();
                 let a = authority.clone();
                 let reply = tokio::task::spawn_blocking(move || {
-                    let session = if bearer { a.bearer(&token) } else { a.session(&token) }
-                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+                    let session = authenticate(&a, &token)
+                        .map_err(|reason| if reason == "replay_store" { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::UNAUTHORIZED })?;
                     let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
                     if !a.has_scope(sid, "orchestration:read") {
                         return Err(StatusCode::FORBIDDEN);
@@ -685,30 +726,29 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let a = authority.clone();
                 // Re-set the cookie so its expiry follows the renewed session.
                 let refreshed = (read && !bearer).then(|| session_cookie(&a.cookie, &token));
-                if let Ok(Some(mut session)) = tokio::task::spawn_blocking(move || {
-                    if bearer {
-                        a.bearer(&token).ok()
-                    } else {
-                        a.session(&token).ok()
+                match tokio::task::spawn_blocking(move || authenticate(&a, &token)).await {
+                    Ok(Ok(mut session)) => {
+                        if read {
+                            session.as_object_mut().unwrap().remove("proofKeyThumbprint");
+                            session["auth"] = ready.session["auth"].clone();
+                        } else if let Ok(ticket) = authority
+                            .ticket(&session, path.strip_prefix("/api/auth/websocket-ticket/"))
+                        {
+                            session = ticket;
+                        } else {
+                            return rejection(&request);
+                        }
+                        let mut response =
+                            ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
+                        if let Some(value) = refreshed.and_then(|v| v.parse().ok()) {
+                            response.headers_mut().insert(header::SET_COOKIE, value);
+                        }
+                        return response;
                     }
-                })
-                .await
-                {
-                    if read {
-                        session["auth"] = ready.session["auth"].clone();
-                    } else if let Ok(ticket) =
-                        authority.ticket(&session, path.strip_prefix("/api/auth/websocket-ticket/"))
-                    {
-                        session = ticket;
-                    } else {
-                        return rejection(&request);
+                    Ok(Err(reason)) if !read || reason == "replay_store" => {
+                        return auth_rejection(&request, Some(reason));
                     }
-                    let mut response =
-                        ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
-                    if let Some(value) = refreshed.and_then(|v| v.parse().ok()) {
-                        response.headers_mut().insert(header::SET_COOKIE, value);
-                    }
-                    return response;
+                    _ => {}
                 }
             }
         }

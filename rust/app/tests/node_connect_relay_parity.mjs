@@ -2,6 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -508,9 +509,20 @@ async function redeemMinted({
 }) {
   const endpoint = `http://127.0.0.1:${port}/oauth/token`;
   const publicEndpoint = endpoint.replace("http:", "https:");
+  const emptyRequest = await requestStatus(port, "/oauth/token", { method: "POST" });
+  const malformed = [emptyRequest];
+  for (const body of [new URLSearchParams(), new URLSearchParams({ grant_type: "invalid" })]) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+    malformed.push(response.status);
+    await response.body?.cancel();
+  }
   const accessTokenType = "urn:ietf:params:oauth:token-type:access_token";
-  function sign(htu = publicEndpoint, extra = {}) {
-    const input = `${encode({ alg: "ES256", typ: "dpop+jwt", jwk })}.${encode({
+  function sign(htu = publicEndpoint, extra = {}, keys = { jwk, privateKey }) {
+    const input = `${encode({ alg: "ES256", typ: "dpop+jwt", jwk: keys.jwk })}.${encode({
       htm: "POST",
       htu,
       iat: Math.floor(Date.now() / 1_000),
@@ -518,7 +530,7 @@ async function redeemMinted({
       ...extra,
     })}`;
     const signature = NodeCrypto.sign("sha256", Buffer.from(input), {
-      key: privateKey,
+      key: keys.privateKey,
       dsaEncoding: "ieee-p1363",
     });
     return `${input}.${signature.toString("base64url")}`;
@@ -547,6 +559,10 @@ async function redeemMinted({
   }
   const deviceProof = sign();
   const wrongKeys = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const otherDevice = {
+    jwk: wrongKeys.publicKey.export({ format: "jwk" }),
+    privateKey: wrongKeys.privateKey,
+  };
   const input = `${encode({ alg: "ES256", typ: "dpop+jwt", jwk: wrongKeys.publicKey.export({ format: "jwk" }) })}.${deviceProof.split(".")[1]}`;
   const wrongSignature = NodeCrypto.sign("sha256", Buffer.from(input), {
     key: wrongKeys.privateKey,
@@ -622,6 +638,7 @@ async function redeemMinted({
     signal: AbortSignal.timeout(10_000),
   });
   NodeAssert.default.equal((await bearer.json()).authenticated === true, false);
+  const authorization = await exerciseAccess(port, success.body.access_token, sign, otherDevice);
 
   const expiredCredential = await mint();
   {
@@ -646,6 +663,8 @@ async function redeemMinted({
   const expired = await redeem(expiredCredential, sign());
   NodeAssert.default.equal(expired.status, 401);
   return {
+    malformed,
+    authorization,
     unsigned: unsigned.status,
     wrongDevice: wrongDevice.status,
     badSignature: badSignature.status,
@@ -657,6 +676,120 @@ async function redeemMinted({
     replay: replay.status,
     freshProofReplay: freshProofReplay.status,
     expired: expired.status,
+  };
+}
+
+function requestStatus(port, path, options) {
+  return new Promise((resolve, reject) => {
+    const request = NodeHttp.request({ host: "127.0.0.1", port, path, ...options }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    request.on("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve(response.statusCode);
+    });
+    request.on("error", (error) =>
+      reject(new Error(`Fixture ${path.split("?")[0]} request failed`, { cause: error })),
+    );
+    request.setTimeout(10_000, () => request.destroy(new Error("Fixture request timed out")));
+    request.end();
+  });
+}
+
+async function exerciseAccess(port, accessToken, sign, otherDevice) {
+  const origin = `http://127.0.0.1:${port}`;
+  const ath = (token) => NodeCrypto.createHash("sha256").update(token).digest("base64url");
+  const proof = (path, method, token, keys) =>
+    sign(origin.replace("http:", "https:") + path, { htm: method, ath: ath(token) }, keys);
+  async function auth(path, dpop, method = "GET") {
+    const response = await fetch(origin + path, {
+      method,
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-t3-orchestration-protocol": "2",
+        authorization: `DPoP ${accessToken}`,
+        ...(dpop ? { dpop } : {}),
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await response.text();
+    NodeAssert.default.ok(text, `${path} returned ${response.status} without a response body`);
+    return {
+      status: response.status,
+      challenge: response.headers.get("www-authenticate"),
+      body: JSON.parse(text),
+    };
+  }
+  const sessionPath = "/api/auth/session";
+  const sessionProof = proof(sessionPath, "GET", accessToken);
+  const { body: session } = await auth(sessionPath, sessionProof);
+  NodeAssert.default.equal(session.authenticated, true);
+  NodeAssert.default.equal(session.sessionMethod, "dpop-access-token");
+  NodeAssert.default.deepEqual(session.permissions, ["orchestration:read"]);
+  NodeAssert.default.equal((await auth(sessionPath, sessionProof)).body.authenticated, false);
+  const shell = "/api/orchestration/shell";
+  NodeAssert.default.equal((await auth(shell, proof(shell, "GET", accessToken))).status, 200);
+
+  const ticketPath = "/api/auth/websocket-ticket/rpc";
+  for (const [dpop, reason] of [
+    [undefined, "invalid_proof"],
+    [proof(ticketPath, "POST", accessToken, otherDevice), "key_mismatch"],
+    [proof(ticketPath, "POST", "another-token"), "token_mismatch"],
+    [proof(ticketPath, "GET", accessToken), "request_mismatch"],
+  ]) {
+    const denied = await auth(ticketPath, dpop, "POST");
+    NodeAssert.default.equal(denied.status, 401, JSON.stringify(denied.body));
+    NodeAssert.default.equal(denied.challenge, "DPoP");
+    NodeAssert.default.equal(denied.body.dpopFailureReason, reason);
+  }
+  const ticketProof = proof(ticketPath, "POST", accessToken);
+  const attempts = await Promise.all([
+    auth(ticketPath, ticketProof, "POST"),
+    auth(ticketPath, ticketProof, "POST"),
+  ]);
+  attempts.sort((left, right) => left.status - right.status);
+  const [issued, replay] = attempts;
+  NodeAssert.default.equal(issued.status, 200);
+  NodeAssert.default.equal(replay.status, 401);
+  NodeAssert.default.equal(replay.body.dpopFailureReason, "replay");
+  const { ticket } = issued.body;
+  function upgrade(dpop, headerProof, handshake = false) {
+    const query = new URLSearchParams({
+      orchestrationProtocol: "2",
+      wsTicket: ticket,
+      ...(dpop ? { dpop } : {}),
+    });
+    return requestStatus(port, `/ws?${query}`, {
+      headers: {
+        ...(handshake
+          ? {
+              connection: "Upgrade",
+              upgrade: "websocket",
+              "sec-websocket-key": NodeCrypto.randomBytes(16).toString("base64"),
+              "sec-websocket-version": "13",
+            }
+          : {}),
+        "x-forwarded-proto": "https",
+        ...(headerProof ? { dpop: headerProof } : {}),
+      },
+    });
+  }
+  const wsProof = proof("/ws", "GET", ticket);
+  const statuses = [
+    await upgrade(),
+    await upgrade(proof("/ws", "GET", ticket, otherDevice)),
+    await upgrade(proof("/ws", "GET", accessToken)),
+    await upgrade(wsProof, undefined, true),
+    await upgrade(wsProof),
+    await upgrade(undefined, proof("/ws", "GET", ticket), true),
+  ];
+  NodeAssert.default.deepEqual(statuses, [401, 401, 401, 101, 401, 101]);
+  return {
+    session: session.authenticated,
+    ticket: issued.status,
+    replay: replay.status,
+    upgrades: statuses,
   };
 }
 

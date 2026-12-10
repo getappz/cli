@@ -3,7 +3,7 @@ use axum::{Form, extract::FromRequest};
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 
 const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-const DPOP: &str = "dpop-access-token";
+pub(super) const DPOP: &str = "dpop-access-token";
 
 #[derive(serde::Deserialize)]
 struct ExchangeForm {
@@ -43,6 +43,19 @@ pub(in crate::serve) async fn handle(authority: Arc<Authority>, request: Request
         response
     };
     let headers = request.headers().clone();
+    let url = proof_url(&request);
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
     let Ok(Form(form)) = Form::<ExchangeForm>::from_request(request, &()).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -96,8 +109,8 @@ pub(in crate::serve) async fn handle(authority: Arc<Authority>, request: Request
     let Ok(proof) = proof.to_str() else {
         return reject(Some("invalid_proof"), true);
     };
-    let thumbprint = match verify_proof(proof, &headers) {
-        Ok(thumbprint) => thumbprint,
+    let thumbprint = match verify_proof(proof, &Method::POST, url.as_ref()) {
+        Ok(proof) => proof.thumbprint,
         Err(reason) => return reject(Some(reason), true),
     };
     let user_agent = headers
@@ -140,7 +153,34 @@ fn credential_response(status: StatusCode, body: Value) -> Response {
         .into_response()
 }
 
-fn verify_proof(proof: &str, headers: &HeaderMap) -> std::result::Result<String, &'static str> {
+pub(in crate::serve) fn proof_url(request: &Request) -> Option<url::Url> {
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)?
+        .to_str()
+        .ok()
+        .filter(|host| !host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c)))?;
+    let scheme = if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|value| value == "https")
+    {
+        "https"
+    } else {
+        "http"
+    };
+    url::Url::parse(&format!("{scheme}://{host}{}", request.uri().path())).ok()
+}
+
+struct Proof {
+    thumbprint: String,
+    claims: Value,
+}
+
+fn verify_proof(
+    proof: &str,
+    request_method: &Method,
+    url: Option<&url::Url>,
+) -> std::result::Result<Proof, &'static str> {
     const INVALID: &str = "invalid_proof";
     let (signing_input, signature) = proof.rsplit_once('.').ok_or(INVALID)?;
     let (protected, payload) = signing_input.split_once('.').ok_or(INVALID)?;
@@ -164,25 +204,9 @@ fn verify_proof(proof: &str, headers: &HeaderMap) -> std::result::Result<String,
         .as_str()
         .filter(|method| !method.is_empty())
         .ok_or(INVALID)?;
-    if !method.eq_ignore_ascii_case("POST") {
-        return Err("method_mismatch");
-    }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .filter(|host| !host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c)))
-        .ok_or("request_mismatch")?;
-    let scheme = if headers
-        .get("x-forwarded-proto")
-        .is_some_and(|value| value == "https")
+    if !method.eq_ignore_ascii_case(request_method.as_str())
+        || url.is_none_or(|url| payload["htu"] != url.as_str())
     {
-        "https"
-    } else {
-        "http"
-    };
-    let url = url::Url::parse(&format!("{scheme}://{host}/oauth/token"))
-        .map_err(|_| "request_mismatch")?;
-    if payload["htu"] != url.as_str() {
         return Err("request_mismatch");
     }
     let iat = payload["iat"].as_i64().ok_or(INVALID)?;
@@ -207,7 +231,42 @@ fn verify_proof(proof: &str, headers: &HeaderMap) -> std::result::Result<String,
         return Err("time_window");
     }
     let canonical = json!({"crv":"P-256","kty":"EC","x":x,"y":y}).to_string();
-    Ok(B64.encode(Sha256::digest(canonical)))
+    Ok(Proof {
+        thumbprint: B64.encode(Sha256::digest(canonical)),
+        claims: payload,
+    })
+}
+
+pub(super) fn consume_proof(
+    authority: &Authority,
+    proof: Option<&str>,
+    method: &Method,
+    url: Option<&url::Url>,
+    thumbprint: &str,
+    token: &str,
+) -> std::result::Result<(), &'static str> {
+    let proof = verify_proof(proof.ok_or("invalid_proof")?, method, url)?;
+    if proof.thumbprint != thumbprint {
+        return Err("key_mismatch");
+    }
+    if proof.claims["ath"] != B64.encode(Sha256::digest(token)) {
+        return Err("token_mismatch");
+    }
+    let jti = proof.claims["jti"].as_str().ok_or("invalid_proof")?;
+    let replay_key = B64.encode(Sha256::digest(format!("{thumbprint}:{jti}")));
+    let path = authority
+        .dir()
+        .join("secrets")
+        .join(format!("dpop-proof-{replay_key}.bin"));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err("replay"),
+        Err(_) => Err("replay_store"),
+    }
 }
 
 fn exchange(

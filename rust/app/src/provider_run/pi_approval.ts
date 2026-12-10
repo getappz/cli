@@ -13,7 +13,7 @@ export default function (pi) {
       String(detail).slice(0, 1200),
       { signal: ctx.signal },
     );
-    if (!confirmed) return { block: true, reason: "Tool call declined in T3 Code." };
+    if (!confirmed) return { block: true, reason: "Tool call declined in Appz Studio." };
   });
   pi.registerCommand(probe, { description: "T3 approval policy check", handler: async () => {} });
 }

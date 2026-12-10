@@ -207,7 +207,7 @@ pub(super) fn run(
         "threadId":launch.thread,"providerSessionId":uuid::Uuid::new_v4().to_string(),
         "storeCwd":turn.cwd,
         "options":{"apiKey":launch.key,"model":launch.model,"mode":"agent",
-            "name":format!("T3 Code {}",launch.thread),
+            "name":format!("Appz Studio {}",launch.thread),
             "local":{"cwd":turn.cwd,"autoReview":auto_review,"settingSources":sources,
                 "sandboxOptions":{"enabled":sandboxed},"enableAgentRetries":true}},
     });

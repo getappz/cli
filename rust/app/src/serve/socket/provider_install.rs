@@ -31,14 +31,14 @@ fn require(
         return Err(setup_error(
             instance,
             operation,
-            "Choose managed setup to install Codex in T3 Code.",
+            "Choose managed setup to install Codex in Appz Studio.",
         ));
     }
     if start && !crate::codex_install::managed::default_binary(entry) {
         return Err(setup_error(
             instance,
             operation,
-            "This instance uses a custom executable. Clear its binary path to manage installation in T3 Code.",
+            "This instance uses a custom executable. Clear its binary path to manage installation in Appz Studio.",
         ));
     }
     Ok(settings)

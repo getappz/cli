@@ -291,7 +291,7 @@ pub(crate) fn helper(args: &[std::ffi::OsString]) -> ExitCode {
     if run(args).is_some() {
         ExitCode::SUCCESS
     } else {
-        eprintln!("Could not access the managed ChatGPT connection. Reconnect in T3 Code.");
+        eprintln!("Could not access the managed ChatGPT connection. Reconnect in Appz Studio.");
         ExitCode::FAILURE
     }
 }

@@ -238,7 +238,7 @@ pub(super) fn access(
             return saved.disconnect(index, path);
         }
         Err(RenewalError::InvalidClient) => {
-            return Err("OpenAI rejected this app's client registration. Reconnect in T3 Code.");
+            return Err("OpenAI rejected this app's client registration. Reconnect in Appz Studio.");
         }
         Err(RenewalError::Temporary) => return Err(RENEW_ERROR),
     };

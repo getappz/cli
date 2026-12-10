@@ -50,7 +50,7 @@ pub(super) fn run(
         .request_while(
             "initialize",
             json!({
-                "clientInfo":{"name":"t3_code","title":"T3 Code","version":"1"},
+                "clientInfo":{"name":"t3_code","title":"Appz Studio","version":"1"},
                 "capabilities":{"requestedCapabilities":[]},
             }),
             Instant::now() + Duration::from_secs(20),

@@ -1,6 +1,15 @@
 use super::*;
 use serde::Deserialize;
 
+pub(super) fn owns(dir: &Path, input: &Value) -> Result<bool> {
+    Ok(open(dir)?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+         WHERE runtime_request_id=?1 AND json_extract(payload_json,'$.nativeRequestRef.driver')='codex')",
+        [input["requestId"].as_str()],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]

@@ -340,7 +340,12 @@ pub(crate) fn dispatch_browser_command(
     authorized: impl Fn() -> bool,
 ) -> Result<Value> {
     if input["type"] == "runtime-request.respond" {
-        return approvals::dispatch(dir, input, authorized);
+        // Codex requests carry a native reference; other providers wait on the projection.
+        return if interactive::owns(dir, input)? {
+            interactive::respond(dir, input, authorized)
+        } else {
+            approvals::dispatch(dir, input, authorized)
+        };
     }
     if input["type"] == "thread.visit" {
         return visit::dispatch(dir, input, authorized);
@@ -365,9 +370,6 @@ pub(crate) fn dispatch_browser_command(
     }
     if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
         return settlement::dispatch(dir, input, authorized);
-    }
-    if input["type"] == "runtime-request.respond" {
-        return interactive::respond(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);

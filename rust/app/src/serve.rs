@@ -1111,6 +1111,16 @@ async fn run(config: Config) -> Result<()> {
         () = scheduled_tasks::run(&dir), if local_pairing => {}
         () = limit_sources::poll(&dir, authority.as_ref()) => {}
         () = gc::run(dir.clone()), if local_pairing => {}
+        () = async {
+            match crate::legacy_history::import_pending_transcripts(&dir).await {
+                Ok(0) => {}
+                Ok(attempted) => {
+                    println!("Legacy v1 transcript background import finished ({attempted} attempted)");
+                }
+                Err(error) => eprintln!("Legacy v1 transcript background import stopped: {error}"),
+            }
+            std::future::pending::<()>().await;
+        } => {}
     }
     Ok(())
 }

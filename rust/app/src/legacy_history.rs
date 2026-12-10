@@ -313,7 +313,10 @@ pub(crate) fn ensure_transcript(dir: &Path, reader: &Connection, thread: &str) -
     if !reader.prepare_cached(PENDING)?.exists([thread])? {
         return Ok(());
     }
-    let mut db = writer(&dir.join("statev2.sqlite"))?;
+    hydrate_transcript(&mut writer(&dir.join("statev2.sqlite"))?, thread)
+}
+
+fn hydrate_transcript(db: &mut Connection, thread: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Recheck after acquiring the writer lock so simultaneous first reads import only once.
     if tx
@@ -331,4 +334,47 @@ pub(crate) fn ensure_transcript(dir: &Path, reader: &Connection, thread: &str) -
     )?;
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) async fn import_pending_transcripts(dir: &Path) -> Result<usize> {
+    let mut db = tokio::task::block_in_place(|| writer(&dir.join("statev2.sqlite")))?;
+    let mut cursor = (String::new(), String::new());
+    let mut attempted = 0;
+    loop {
+        // Keep each transaction inside the server's ownership scope, including during shutdown.
+        let next = tokio::task::block_in_place(|| -> Result<Option<(String, String)>> {
+            let next = db
+                .prepare_cached(
+                    "SELECT shell_imported_at, thread_id FROM orchestration_v2_legacy_imports
+                     WHERE transcript_imported_at IS NULL AND (shell_imported_at, thread_id) > (?1, ?2)
+                     ORDER BY shell_imported_at, thread_id LIMIT 1",
+                )?
+                .query_row(params![cursor.0, cursor.1], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?;
+            if let Some((_, thread)) = &next
+                && let Err(error) = hydrate_transcript(&mut db, thread)
+            {
+                eprintln!("Failed to hydrate legacy v1 transcript for {thread}: {error}");
+                if let Err(error) = db.execute(
+                    "UPDATE orchestration_v2_legacy_imports
+                     SET last_error='Transcript hydration failed; retry on next open.'
+                     WHERE thread_id=?1 AND transcript_imported_at IS NULL",
+                    [thread],
+                ) {
+                    eprintln!(
+                        "Failed to record legacy v1 transcript failure for {thread}: {error}"
+                    );
+                }
+            }
+            Ok(next)
+        })?;
+        let Some(next) = next else {
+            return Ok(attempted);
+        };
+        cursor = next;
+        attempted += 1;
+        tokio::task::yield_now().await;
+    }
 }

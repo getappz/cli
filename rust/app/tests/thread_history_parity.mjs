@@ -40,7 +40,7 @@ function encodeCursor(id, ordinal) {
   ).toString("base64url");
 }
 
-async function startServer(kind, base) {
+async function startServer(kind, base, waitForLegacyImport = false) {
   const fallbackLog = NodePath.join(base, "rust-fallback.log");
 
   const env = {
@@ -84,7 +84,13 @@ async function startServer(kind, base) {
   );
   const closed = NodeEvents.once(child, "exit");
   let logs = "";
-  child.stdout.on("data", (data) => (logs = (logs + data).slice(-3000)));
+  const legacyImport = Promise.withResolvers();
+  child.stdout.on("data", (data) => {
+    logs = (logs + data).slice(-3000);
+    if (logs.includes("Legacy v1 transcript background import finished")) {
+      legacyImport.resolve(true);
+    }
+  });
   child.stderr.on("data", (data) => (logs = (logs + data).slice(-3000)));
   let socket;
   const close = async () => {
@@ -108,6 +114,14 @@ async function startServer(kind, base) {
         kind + " startup exited=" + child.exitCode + "\n" + logs,
       );
       await NodeTimersPromises.setTimeout(100);
+    }
+    if (waitForLegacyImport) {
+      const done = await Promise.race([
+        legacyImport.promise,
+        closed.then(() => false),
+        NodeEvents.once(AbortSignal.timeout(10_000), "abort").then(() => false),
+      ]);
+      NodeAssert.ok(done, "legacy background import did not finish\n" + logs);
     }
     const pairing = NodeChildProcess.execFileSync(
       app,
@@ -1320,24 +1334,54 @@ async function runLegacy(kind) {
           id === "01" ? JSON.stringify({ version: 1, records: [] }) : null,
         );
       }
+      if (kind === "rust") {
+        db.prepare(`INSERT INTO projection_threads
+          (thread_id,project_id,title,created_at,updated_at)
+          VALUES ('legacy-broken','legacy-project','Broken transcript',?,?)`).run(at, at);
+        const broken = db.prepare(`INSERT INTO projection_thread_messages
+          (message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+          VALUES (?,'legacy-broken',?,?,0,?,?)`);
+        broken.run("broken-01", "assistant", "roll back this message", at, at);
+        broken.run("broken-02", "assistant", Buffer.from([0]), at, at);
+        broken.run("broken-03", "user", "valid shell preview", at, at);
+      }
       NodeAssert.equal(
         db.prepare("SELECT max(migration_id) AS id FROM effect_sql_migrations").get().id,
         54,
       );
     }
 
-    const read = async (expectPreviews) => {
-      await using server = await startServer(kind, base);
+    const sourceBefore = NodeFS.readFileSync(legacy);
+    const read = async () => {
+      await using server = await startServer(kind, base, kind === "rust");
       const { connect, get } = server;
       using db = new NodeSqlite.DatabaseSync(NodePath.join(userdata, "statev2.sqlite"), {
         readOnly: true,
       });
-      if (expectPreviews) {
-        const marker = db
-          .prepare(`SELECT transcript_imported_at AS at, imported_message_count AS count
-          FROM orchestration_v2_legacy_imports WHERE thread_id='legacy-thread'`)
-          .get();
-        NodeAssert.deepEqual({ ...marker }, { at: null, count: 2 });
+      if (kind === "rust") {
+        const marker =
+          db.prepare(`SELECT transcript_imported_at AS at, imported_message_count AS count, last_error AS error
+          FROM orchestration_v2_legacy_imports WHERE thread_id=?`);
+        const healthy = marker.get("legacy-thread");
+        NodeAssert.ok(healthy.at, "unopened transcript was hydrated");
+        NodeAssert.equal(healthy.count, 4);
+        NodeAssert.equal(healthy.error, null);
+        NodeAssert.deepEqual(
+          { ...marker.get("legacy-broken") },
+          {
+            at: null,
+            count: 1,
+            error: "Transcript hydration failed; retry on next open.",
+          },
+        );
+        NodeAssert.deepEqual(
+          db
+            .prepare(`SELECT message_id FROM orchestration_v2_projection_messages
+            WHERE thread_id='legacy-broken' ORDER BY message_id`)
+            .all()
+            .map(({ message_id }) => message_id),
+          ["broken-03"],
+        );
       }
       const socket = await connect();
       const frames = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(20_000) });
@@ -1423,8 +1467,9 @@ async function runLegacy(kind) {
       NodeAssert.deepEqual(positions, [1, 2, 3, 4]);
       return { result, sequence: first.snapshotSequence, events, importedAt: marker.at };
     };
-    const first = await read(kind === "rust");
-    NodeAssert.deepEqual(await read(false), first, kind + " restart");
+    const first = await read();
+    NodeAssert.deepEqual(await read(), first, kind + " restart");
+    NodeAssert.deepEqual(NodeFS.readFileSync(legacy), sourceBefore);
     using source = new NodeSqlite.DatabaseSync(legacy, { readOnly: true });
     NodeAssert.equal(
       source.prepare("SELECT max(migration_id) AS id FROM effect_sql_migrations").get().id,
@@ -1432,7 +1477,7 @@ async function runLegacy(kind) {
     );
     NodeAssert.equal(
       source.prepare("SELECT count(*) AS count FROM projection_thread_messages").get().count,
-      5,
+      kind === "rust" ? 8 : 5,
     );
     console.log(kind + ": V1-only first subscription, repeat read, and restart passed");
     return { ...first.result, events: first.events };

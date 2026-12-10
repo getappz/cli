@@ -327,12 +327,14 @@ fn local_session(
 }
 
 pub(crate) struct Authority {
+    pub(crate) workflows: crate::workflow_host::Host,
     pub(super) activity: super::activity::Activity,
     pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
+    pub(super) codex_signin: Arc<crate::codex_managed::signin::SignIn>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
-    pub(super) terminal_manager_id: String,
+    pub(super) terminals: super::terminal::Manager,
     pub(super) mcp_uploads: super::attachments::McpUploads,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
@@ -357,6 +359,9 @@ impl Drop for OpenSocket {
 }
 pub(crate) struct McpPrincipal {
     pub peer_link: bool,
+    /// Schedule edits can use narrower modes on a full-access link.
+    pub schedule_write: bool,
+    pub plan_only: bool,
     /// When a peer link now ends, for the linking side to record.
     pub link_expires_at: Option<String>,
     pub session_id: String,
@@ -389,6 +394,7 @@ impl Authority {
         }
         Ok(Self {
             path: dir.join("statev2.sqlite"),
+            workflows: Default::default(),
             state_reads: Mutex::default(),
             key: fs::read(key_path)?
                 .try_into()
@@ -398,10 +404,11 @@ impl Authority {
             sockets: Mutex::default(),
             activity: Default::default(),
             codex_install: Default::default(),
+            codex_signin: Default::default(),
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),
-            terminal_manager_id: Uuid::new_v4().to_string(),
+            terminals: super::terminal::Manager::new(dir),
             mcp_uploads: Default::default(),
         })
     }
@@ -629,6 +636,9 @@ impl Authority {
         }
         Ok(McpPrincipal {
             peer_link: peer,
+            schedule_write: (!peer || ceiling == "full-access")
+                && scopes.iter().any(|scope| scope == "orchestration:operate"),
+            plan_only: false,
             link_expires_at,
             session_id: sid.to_owned(),
             thread_id: agent.map(|(thread, _, _)| thread),

@@ -137,15 +137,60 @@ pub(super) fn relay_http(timeout: Duration) -> Result<ureq::Agent> {
 }
 
 #[derive(Debug)]
-struct RelayStatus(u16);
+struct RelayStatus {
+    status: u16,
+    /// The relay's `Retry-After`, capped at 15 minutes like Node's relay client.
+    retry_after: Option<Duration>,
+    /// Node retries only a 401 for an expired proof (clock skew); any other 401 is permanent.
+    expired_proof: bool,
+}
+
+impl RelayStatus {
+    fn revoked(&self) -> bool {
+        self.status == 401 && !self.expired_proof
+    }
+
+    /// Node's `filterRelayResponse`: every 4xx except 408 and 429 is a rejection; the rest is unavailable.
+    fn unavailable(&self) -> bool {
+        !(400..500).contains(&self.status)
+            || matches!(self.status, 408 | 429)
+            || (self.status == 401 && self.expired_proof)
+    }
+}
 
 impl std::fmt::Display for RelayStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Connect relay returned HTTP {}.", self.0)
+        write!(formatter, "Connect relay returned HTTP {}.", self.status)
     }
 }
 
 impl std::error::Error for RelayStatus {}
+
+#[derive(Debug)]
+struct RelayUnreachable;
+
+impl std::fmt::Display for RelayUnreachable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Could not reach the Connect relay.")
+    }
+}
+
+impl std::error::Error for RelayUnreachable {}
+
+/// `Retry-After` as delay-seconds or an HTTP date (RFC 9110 section 10.2.3).
+fn retry_after(value: &str) -> Option<Duration> {
+    const MAX: Duration = Duration::from_secs(15 * 60);
+    let value = value.trim();
+    let wait = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Duration::from_secs(value.parse().unwrap_or(u64::MAX))
+    } else {
+        let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+            .to_std()
+            .ok()?
+    };
+    (!wait.is_zero()).then(|| wait.min(MAX))
+}
 
 fn relay_post(
     relay: &Url,
@@ -161,12 +206,32 @@ fn relay_post(
         .send_string(&serde_json::to_string(payload)?)
         .map_err(|error| -> Box<dyn std::error::Error> {
             match error {
-                ureq::Error::Status(status, _) => RelayStatus(status).into(),
-                ureq::Error::Transport(_) => "Could not reach the Connect relay.".into(),
+                ureq::Error::Status(status, response) => {
+                    // Node reads Retry-After only from unavailable responses, never from a 401.
+                    let retry_after = (status != 401)
+                        .then(|| response.header("retry-after").and_then(retry_after))
+                        .flatten();
+                    let expired_proof = status == 401
+                        && oauth::read_json(response).is_ok_and(|body| {
+                            body["_tag"] == "RelayEnvironmentLinkProofExpiredError"
+                        });
+                    RelayStatus {
+                        status,
+                        retry_after,
+                        expired_proof,
+                    }
+                    .into()
+                }
+                ureq::Error::Transport(_) => RelayUnreachable.into(),
             }
         })?;
     if !(200..300).contains(&response.status()) {
-        return Err("Connect relay returned an unexpected response status.".into());
+        return Err(RelayStatus {
+            status: response.status(),
+            retry_after: None,
+            expired_proof: false,
+        }
+        .into());
     }
     oauth::read_json(response)
 }
@@ -822,12 +887,61 @@ static REJECTED_REGISTRATION: std::sync::LazyLock<regex::Regex> = std::sync::Laz
     ).unwrap()
 });
 
-type RecoveryReply = std::result::Result<Connector, (bool, String)>;
+/// Why a recovery request failed, as Node's managed tunnel recovery classifies it.
+enum RecoveryFailure {
+    /// A 401 the relay did not attribute to an expired proof: the link was revoked.
+    Revoked,
+    /// The relay was unavailable or unreachable, or answered unusably; retry after the wait.
+    Retry(Option<Duration>),
+    /// The relay rejected the request; wait for the next runtime failure.
+    Rejected,
+}
+
+impl RecoveryFailure {
+    fn of(error: &(dyn std::error::Error + 'static)) -> Self {
+        match error.downcast_ref::<RelayStatus>() {
+            Some(status) if status.revoked() => Self::Revoked,
+            Some(status) if status.unavailable() => Self::Retry(status.retry_after),
+            Some(_) => Self::Rejected,
+            // Node retries every failure that is not a relay rejection or a permanent link error.
+            None => Self::Retry(None),
+        }
+    }
+}
+
+type RecoveryReply = std::result::Result<Connector, (RecoveryFailure, String)>;
+
+/// Node's `MANAGED_TUNNEL_RECOVERY_COOLDOWN`: retries and new requests stay at least this far apart.
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+
+/// Node's `managedTunnelRecoveryRetrySchedule`: jittered exponential backoff from one second,
+/// capped at five minutes, never sooner than `Retry-After` or the recovery cooldown.
+fn recovery_retry_delay(attempt: u32, retry_after: Option<Duration>, random: f64) -> Duration {
+    const MAX: Duration = Duration::from_secs(5 * 60);
+    let backoff = Duration::from_secs(1u64 << attempt.min(20));
+    let jittered = backoff.mul_f64(0.8 * (1.0 - random) + 1.2 * random);
+    jittered
+        .min(MAX)
+        .max(retry_after.unwrap_or_default())
+        .max(RECOVERY_COOLDOWN)
+}
+
+fn jitter() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
+}
 
 #[derive(Default)]
 struct RuntimeRecovery {
     requested: bool,
     reply: Option<tokio::sync::oneshot::Receiver<RecoveryReply>>,
+    /// When the in-progress recovery calls the relay again.
+    retry: Option<tokio::time::Instant>,
+    /// Relay calls that failed so far in the in-progress recovery.
+    attempts: u32,
     last_finished: Option<tokio::time::Instant>,
     cooldown: Duration,
 }
@@ -835,7 +949,6 @@ struct RuntimeRecovery {
 impl RuntimeRecovery {
     fn advance(&mut self, connector: &mut Connector, secrets: &Secrets, id: &str) -> Result<bool> {
         use tokio::sync::oneshot::error::TryRecvError;
-        const BASE: Duration = Duration::from_secs(2 * 60);
         const MAX: Duration = Duration::from_secs(30 * 60);
         const SETTLED: Duration = Duration::from_secs(10 * 60);
 
@@ -843,26 +956,54 @@ impl RuntimeRecovery {
             let outcome = match reply.try_recv() {
                 Ok(outcome) => outcome,
                 Err(TryRecvError::Empty) => return Ok(false),
-                Err(TryRecvError::Closed) => {
-                    Err((false, "Connect recovery worker stopped.".into()))
-                }
+                Err(TryRecvError::Closed) => Err((
+                    RecoveryFailure::Rejected,
+                    "Connect recovery worker stopped.".into(),
+                )),
             };
             self.reply = None;
-            self.last_finished = Some(tokio::time::Instant::now());
             let _guard = lock(secrets)?;
             if !connector.unchanged(secrets)? {
+                self.last_finished = Some(tokio::time::Instant::now());
                 return Ok(false);
             }
             match outcome {
+                Err((RecoveryFailure::Retry(retry_after), error)) => {
+                    // Like Node, retries stay inside this recovery and do not grow the cooldown.
+                    let wait = recovery_retry_delay(self.attempts, retry_after, jitter());
+                    self.attempts += 1;
+                    eprintln!(
+                        "T3 Connect tunnel recovery failed: {error} Retrying in {} seconds.",
+                        wait.as_secs()
+                    );
+                    self.retry = Some(tokio::time::Instant::now() + wait);
+                    return Ok(false);
+                }
                 Ok(replacement) if connector.config != replacement.config => {
+                    self.last_finished = Some(tokio::time::Instant::now());
                     replacement.save(secrets)?;
                     connector.config = replacement.config;
                     self.requested = false;
                     return Ok(true);
                 }
                 Ok(_) => {}
-                Err((true, _)) => secrets.set(REVOKED, b"true")?,
-                Err((false, error)) => eprintln!("T3 Connect tunnel recovery failed: {error}"),
+                Err((RecoveryFailure::Revoked, _)) => secrets.set(REVOKED, b"true")?,
+                Err((RecoveryFailure::Rejected, error)) => {
+                    eprintln!("T3 Connect tunnel recovery failed: {error}");
+                }
+            }
+            self.last_finished = Some(tokio::time::Instant::now());
+            return Ok(false);
+        }
+
+        if let Some(at) = self.retry {
+            if tokio::time::Instant::now() < at {
+                return Ok(false);
+            }
+            self.retry = None;
+            // Measured from the end, like Node: a recovery that retried must not look settled.
+            if !self.request(connector, secrets, id)? {
+                self.last_finished = Some(tokio::time::Instant::now());
             }
             return Ok(false);
         }
@@ -878,9 +1019,18 @@ impl RuntimeRecovery {
                 }
                 next
             }
-            _ => BASE,
+            _ => RECOVERY_COOLDOWN,
         };
+        if self.request(connector, secrets, id)? {
+            self.attempts = 0;
+            self.cooldown = cooldown;
+            self.requested = false;
+        }
+        Ok(false)
+    }
 
+    /// Calls the relay off the runtime; false when the stored link no longer matches this connector.
+    fn request(&mut self, connector: &Connector, secrets: &Secrets, id: &str) -> Result<bool> {
         let _guard = lock(secrets)?;
         if !connector.unchanged(secrets)? {
             return Ok(false);
@@ -905,20 +1055,11 @@ impl RuntimeRecovery {
                             connector.link,
                         )
                     })
-                    .map_err(|error| {
-                        (
-                            error
-                                .downcast_ref::<RelayStatus>()
-                                .is_some_and(|status| status.0 == 401),
-                            error.to_string(),
-                        )
-                    });
+                    .map_err(|error| (RecoveryFailure::of(error.as_ref()), error.to_string()));
                 let _ = complete.send(result);
             })?;
-        self.cooldown = cooldown;
-        self.requested = false;
         self.reply = Some(reply);
-        Ok(false)
+        Ok(true)
     }
 }
 
@@ -969,7 +1110,7 @@ fn resume(
         Err(error)
             if error
                 .downcast_ref::<RelayStatus>()
-                .is_some_and(|status| status.0 == 401) =>
+                .is_some_and(RelayStatus::revoked) =>
         {
             secrets.set(REVOKED, b"true")?;
             Ok(None)
@@ -1171,4 +1312,71 @@ pub(crate) fn signed_request(
         json!({"environmentId":id,"status":"online","descriptor":descriptor,"checkedAt":checked_at,"proof":signer.sign("t3-env-health+jwt",&response)?})
     };
     Ok(Reply::Ok(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(status: u16, expired_proof: bool) -> RelayStatus {
+        RelayStatus {
+            status,
+            retry_after: (status != 401).then_some(Duration::from_secs(7)),
+            expired_proof,
+        }
+    }
+
+    #[test]
+    fn classifies_recovery_failures_like_node() {
+        let class = |error: Box<dyn std::error::Error>| match RecoveryFailure::of(error.as_ref()) {
+            RecoveryFailure::Revoked => "revoked".to_owned(),
+            RecoveryFailure::Retry(after) => format!("retry {after:?}"),
+            RecoveryFailure::Rejected => "rejected".to_owned(),
+        };
+        assert_eq!(class(status(401, false).into()), "revoked");
+        assert_eq!(class(status(401, true).into()), "retry None");
+        for unavailable in [302, 408, 429, 500, 503] {
+            assert_eq!(class(status(unavailable, false).into()), "retry Some(7s)");
+        }
+        for rejected in [400, 403, 404, 409] {
+            assert_eq!(class(status(rejected, false).into()), "rejected");
+        }
+        assert_eq!(class(RelayUnreachable.into()), "retry None");
+        assert_eq!(
+            class("Missing Connect field endpointRuntime.".into()),
+            "retry None"
+        );
+    }
+
+    #[test]
+    fn retries_recovery_on_nodes_schedule() {
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        // The two-minute cooldown is the floor until the backoff passes it.
+        assert_eq!(recovery_retry_delay(0, None, 1.0), minutes(2));
+        assert_eq!(recovery_retry_delay(6, None, 1.0), minutes(2));
+        assert_eq!(recovery_retry_delay(7, None, 0.5), Duration::from_secs(128));
+        assert_eq!(
+            recovery_retry_delay(8, None, 0.0),
+            Duration::from_secs(256).mul_f64(0.8)
+        );
+        assert_eq!(recovery_retry_delay(8, None, 1.0), minutes(5));
+        assert_eq!(recovery_retry_delay(30, None, 0.0), minutes(5));
+        assert_eq!(recovery_retry_delay(0, Some(minutes(9)), 0.5), minutes(9));
+        assert!((0.0..1.0).contains(&jitter()));
+    }
+
+    #[test]
+    fn parses_retry_after() {
+        assert_eq!(retry_after(" 30 "), Some(Duration::from_secs(30)));
+        assert_eq!(retry_after("0"), None);
+        assert_eq!(
+            retry_after("99999999999999999999999"),
+            Some(Duration::from_secs(15 * 60))
+        );
+        assert_eq!(retry_after("Sun, 06 Nov 1994 08:49:37 GMT"), None);
+        let soon = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc2822();
+        let wait = retry_after(&soon).unwrap();
+        assert!(wait > Duration::from_secs(80) && wait <= Duration::from_secs(90));
+        assert_eq!(retry_after("soon"), None);
+    }
 }

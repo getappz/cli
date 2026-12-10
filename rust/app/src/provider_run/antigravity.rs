@@ -108,7 +108,7 @@ pub(super) fn run(
         return Err(refusal);
     }
     let profile = antigravity_profile(&launch.dir, &launch.instance);
-    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth, &turn.environment, false)?;
+    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth, &turn.environment, Some(turn))?;
     let mut session = Session {
         agent,
         launch,
@@ -243,13 +243,13 @@ pub(crate) fn generate_title(
     // agy resolves the app-data directory under its profile. A private directory means no
     // title prompt gets saved alongside the user's conversations.
     let app_data = data.path().file_name().ok_or("Invalid Antigravity title directory")?;
-    let agent = connect(&executable, &profile, app_data, &cwd, &auth, &launch.environment, true)?;
+    let agent = connect(&executable, &profile, app_data, &cwd, &auth, &launch.environment, None)?;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let active = || !stop.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline;
     let turn = Turn {
         provider: super::Provider::Antigravity, executable: executable.path.clone(), cwd,
         model: Some(model.to_owned()), effort: None, service_tier: None,
-        runtime_mode: "approval-required".into(), prompt: String::new(), resume: None,
+        runtime_mode: "approval-required".into(), plan: false, preview_thread_id: None, prompt: String::new(), resume: None,
         fork_session: false, resume_cursor: None, images: vec![], delivery_scope: None,
         preview: None, skill_state_dir: None, antigravity: None,
         environment: launch.environment.clone(), launch_args: vec![], local_acp: None, cursor: None,
@@ -320,14 +320,14 @@ pub(crate) fn generate_title(
 
 fn connect(
     executable: &AntigravityExecutable, profile: &Path, app_data: &std::ffi::OsStr,
-    cwd: &Path, auth: &AntigravityAuth, environment_overrides: &[(String, String)], title: bool,
+    cwd: &Path, auth: &AntigravityAuth, environment_overrides: &[(String, String)], turn: Option<&super::Turn>,
 ) -> Result<Connection, String> {
     let mut inherited: std::collections::BTreeMap<String, String> = std::env::vars()
         .map(|(key, value)| (if cfg!(windows) { key.to_ascii_uppercase() } else { key }, value))
         .collect();
     inherited.extend(environment_overrides.iter().cloned());
     inherited.retain(|key, _| {
-        if title {
+        if turn.is_none() {
             !super::title_forbidden_env(key)
         } else {
             !crate::serve::preview::RELAY_ENV.iter().any(|name| key.eq_ignore_ascii_case(name))
@@ -340,6 +340,9 @@ fn connect(
     command.args(["acp", "--gemini-dir"]).arg(profile)
         .arg("--app-data-dir").arg(app_data).current_dir(cwd)
         .env_clear().envs(environment(&inherited, profile, auth, &browser, ca_bundle(&inherited)));
+    if let Some(turn) = turn {
+        turn.mark_preview_owner(&mut command);
+    }
     Connection::start_with(&mut command, true)
         .map_err(|error| format!("Antigravity could not start: {error}"))
 }
@@ -1209,9 +1212,11 @@ mod tests {
             effort: None,
             service_tier: None,
             runtime_mode: "auto".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             cursor: None,

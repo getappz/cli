@@ -317,8 +317,7 @@ fn dispatch_command(
             if !interruptible {
                 return Err("Run is not interruptible in this thread".into());
             }
-            stop_native_job(&tx, thread_id, run_id, true, None)?;
-            projection::status(&tx, run_id, "interrupted", &at)?;
+            interrupt_run(&tx, thread_id, run_id, &at)?;
             hold_queue.then_some(true)
         }
         Command::Resume { .. } => {
@@ -507,6 +506,11 @@ pub(super) fn recover_steers(tx: &Transaction, tid: &str, rid: &str, at: &str) -
         tx.execute("DELETE FROM native_provider_steers WHERE message_id=?1", [&mid])?;
     }
     Ok(())
+}
+
+pub(super) fn interrupt_run(tx: &Transaction, thread_id: &str, run_id: &str, at: &str) -> Result<()> {
+    stop_native_job(tx, thread_id, run_id, true, None)?;
+    projection::status(tx, run_id, "interrupted", at)
 }
 
 pub(super) fn set_queue_held(

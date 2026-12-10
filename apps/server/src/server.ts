@@ -266,7 +266,7 @@ import * as UsageService from "./usage/UsageService.ts";
 import * as CodexUsageHistory from "./usage/CodexUsageHistory.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
-import * as WorkflowForge from "./workflows/WorkflowForge.ts";
+import * as WorkflowForgeLive from "./workflows/WorkflowForgeLive.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
@@ -846,7 +846,7 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
-    WorkflowForge.layer.pipe(
+    WorkflowForgeLive.layer.pipe(
       Layer.provide(layerIssueService),
       Layer.provide(layerPullRequestService),
       Layer.provide(RuntimeLayer.layerProjectService),

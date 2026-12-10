@@ -35,7 +35,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { watchDirectoryPath } from "../watchDirectoryReplacements.ts";
 import { engineTag, text, type WorkflowDefinition } from "./workflow.ts";
-import type * as WorkflowEngine from "./WorkflowEngine.ts";
+import type * as WorkflowEngine from "./WorkflowEngineLive.ts";
 import * as WorkflowAgentThreads from "./WorkflowAgentThreads.ts";
 import * as WorkflowForge from "./WorkflowForge.ts";
 import * as Workflows from "./Workflows.ts";
@@ -1036,7 +1036,7 @@ export const layer = Layer.effectContext(
     const gated = yield* gate(
       make(
         Effect.map(
-          Effect.promise((): Promise<typeof WorkflowEngine> => import("./WorkflowEngine.ts")),
+          Effect.promise((): Promise<typeof WorkflowEngine> => import("./WorkflowEngineLive.ts")),
           (engine) => (definitions) =>
             engine
               .layer(definitions)

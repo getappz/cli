@@ -56,9 +56,10 @@ impl RebaseWait {
 pub(super) fn ensure_fresh(
     cwd: &Path,
     expected_branch: Option<&str>,
+    allow_unmanaged: bool,
     stop: &AtomicBool,
 ) -> Result<()> {
-    ensure_fresh_inner(cwd, expected_branch, stop).map_err(|error| {
+    ensure_fresh_inner(cwd, expected_branch, allow_unmanaged, stop).map_err(|error| {
         if error.is::<RebaseWait>() {
             error
         } else {
@@ -67,7 +68,12 @@ pub(super) fn ensure_fresh(
     })
 }
 
-fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBool) -> Result<()> {
+fn ensure_fresh_inner(
+    cwd: &Path,
+    expected_branch: Option<&str>,
+    allow_unmanaged: bool,
+    stop: &AtomicBool,
+) -> Result<()> {
     if checkpoint::root(cwd)?.is_none() {
         return Err("The attached worktree is missing or is not a Git checkout root.".into());
     }
@@ -101,6 +107,9 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
     }
     let head = git(&["symbolic-ref", "--quiet", "HEAD"])?;
     if !head.status.success() {
+        if head.status.code() == Some(1) && allow_unmanaged && expected_branch.is_none() {
+            return Ok(());
+        }
         return Err(
             "The worktree has no checked-out branch. Check out the thread branch and retry.".into(),
         );
@@ -142,10 +151,15 @@ fn ensure_fresh_inner(cwd: &Path, expected_branch: Option<&str>, stop: &AtomicBo
         }
         return Ok(());
     }
-    let base = match config(&format!("branch.{branch}.t3-merge-base-ref"))? {
-        Some(base) => base,
-        None => config(&format!("branch.{branch}.t3-merge-base"))?
-            .ok_or("The worktree has no recorded base branch. Set its base branch and retry.")?,
+    let base = config(&format!("branch.{branch}.t3-merge-base-ref"))?
+        .or(config(&format!("branch.{branch}.t3-merge-base"))?);
+    let Some(base) = base else {
+        // An attached checkout can belong to the user and have no T3 base metadata.
+        return if allow_unmanaged {
+            Ok(())
+        } else {
+            Err("The worktree has no recorded base branch. Set its base branch and retry.".into())
+        };
     };
     let remotes = git(&["remote"])?;
     if !remotes.status.success() {
@@ -400,7 +414,7 @@ mod tests {
         );
 
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("base branch")
@@ -420,7 +434,7 @@ mod tests {
 
         fs::write(worktree.join("untracked"), "preserve me").unwrap();
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("uncommitted")
@@ -431,14 +445,14 @@ mod tests {
         let merge_head = worktree.join(git(&worktree, &["rev-parse", "--git-path", "MERGE_HEAD"]));
         fs::write(&merge_head, format!("{original}\n")).unwrap();
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("in progress")
         );
         fs::remove_file(merge_head).unwrap();
 
-        ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false)).unwrap();
+        ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false)).unwrap();
         assert_eq!(
             git(&worktree, &["rev-parse", "HEAD"]),
             git(remote, &["rev-parse", "HEAD"])
@@ -458,7 +472,7 @@ mod tests {
             &worktree,
             &["config", "branch.thread.t3-merge-base", "main"],
         );
-        ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false)).unwrap();
+        ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false)).unwrap();
 
         let exclude = worktree.join(git(&worktree, &["rev-parse", "--git-path", "info/exclude"]));
         fs::write(exclude, "/local-cache\n").unwrap();
@@ -468,7 +482,7 @@ mod tests {
         git(remote, &["commit", "-m", "another merge"]);
         let thread_tip = git(&worktree, &["rev-parse", "HEAD"]);
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("could overwrite the ignored path")
@@ -481,7 +495,7 @@ mod tests {
         fs::remove_file(worktree.join("local-cache")).unwrap();
         git(&worktree, &["branch", "keep-original", &thread_tip]);
         git(&worktree, &["config", "rebase.updateRefs", "true"]);
-        ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false)).unwrap();
+        ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false)).unwrap();
         let rebased = git(&worktree, &["rev-parse", "HEAD"]);
         assert_ne!(rebased, thread_tip);
         assert_eq!(git(&worktree, &["rev-parse", "keep-original"]), thread_tip);
@@ -503,7 +517,7 @@ mod tests {
         }
         let before_conflict = git(&worktree, &["rev-parse", "thread"]);
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("rebase has conflicts")
@@ -514,7 +528,7 @@ mod tests {
             "merged.txt"
         );
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("rebase is in progress")
@@ -524,7 +538,7 @@ mod tests {
 
         git(&worktree, &["remote", "set-url", "origin", "./missing"]);
         assert!(
-            ensure_fresh(&worktree, Some("thread"), &AtomicBool::new(false))
+            ensure_fresh(&worktree, Some("thread"), false, &AtomicBool::new(false))
                 .unwrap_err()
                 .to_string()
                 .contains("fetch")

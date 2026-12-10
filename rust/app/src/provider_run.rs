@@ -34,7 +34,7 @@ pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_li
 pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
 pub(crate) use codex_turn::Pool as CodexPool;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(unix)]
 mod unix;
 
@@ -93,11 +93,13 @@ pub(crate) struct Turn {
     /// Codex `service_tier`.
     pub service_tier: Option<String>,
     pub runtime_mode: String,
+    pub plan: bool,
     pub prompt: String,
     pub resume: Option<String>,
     pub fork_session: bool,
     pub resume_cursor: Option<String>,
     pub images: Vec<PathBuf>,
+    pub preview_thread_id: Option<String>,
     pub delivery_scope: Option<(PathBuf, String)>,
     pub preview: Option<crate::serve::preview::Credential>,
     pub skill_state_dir: Option<PathBuf>,
@@ -369,6 +371,15 @@ pub(crate) fn apply_environment(command: &mut Command, environment: &[(String, S
 }
 
 impl Turn {
+    fn mark_preview_owner(&self, cmd: &mut Command) {
+        const OWNER: &str = "T3CODE_THREAD_ID";
+        if let Some(thread) = &self.preview_thread_id {
+            cmd.env(OWNER, thread);
+        } else {
+            cmd.env_remove(OWNER);
+        }
+    }
+
     fn mcp_servers(&self) -> Result<Map<String, Value>, String> {
         let mut mcp_servers = Map::new();
         if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
@@ -421,6 +432,7 @@ impl Turn {
         } else {
             self.apply_environment(&mut cmd);
         }
+        self.mark_preview_owner(&mut cmd);
         if let Some(model) = &self.model
             && !valid_model(model)
         {
@@ -491,13 +503,14 @@ impl Turn {
                 }
             }
             Provider::Claude => {
-                let mode = match self.runtime_mode.as_str() {
+                let runtime = match self.runtime_mode.as_str() {
                     "approval-required" => "manual",
                     "auto-accept-edits" => "acceptEdits",
                     "auto" => "auto",
                     "full-access" => "bypassPermissions",
                     _ => return Err("Unknown runtime mode".into()),
                 };
+                let mode = if self.plan { "plan" } else { runtime };
                 cmd.args([
                     "--print",
                     "--verbose",
@@ -826,6 +839,9 @@ fn run_with_transport(
         Some((pool, instance, thread_id, ordinal)) if turn.provider == Provider::Codex => {
             codex_turn::run(pool, (instance, thread_id, ordinal), turn, active, force_stopped, response, steer, emit)
         }
+        _ if turn.plan && turn.provider != Provider::Claude => {
+            Err("Plan mode requires a provider transport that supports it".into())
+        }
         _ => run_turn(turn, active, emit),
     };
     match &result {
@@ -1090,9 +1106,9 @@ mod tests {
                 local_acp: Some(options),
                 cwd: workspace.path().to_owned(),
                 model: (provider == Provider::Pi).then(|| "provider/model".into()),
-                effort: None, service_tier: None, runtime_mode: mode.into(),
+                effort: None, service_tier: None, runtime_mode: mode.into(), plan: false,
                 prompt: "question".into(), resume: None, fork_session: false, resume_cursor: None,
-                images: Vec::new(), delivery_scope: None, preview: None,
+                images: Vec::new(), preview_thread_id: None, delivery_scope: None, preview: None,
                 skill_state_dir: None, antigravity: None, cursor: None,
             };
             let first = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
@@ -1218,9 +1234,11 @@ mod tests {
             effort: None,
             service_tier: None,
             runtime_mode: "full-access".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
@@ -1311,9 +1329,11 @@ mod tests {
             effort: Some("high".into()),
             service_tier: None,
             runtime_mode: "full-access".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,
@@ -1432,9 +1452,11 @@ mod tests {
             effort: None,
             service_tier: None,
             runtime_mode: "approval-required".into(),
+            plan: false,
             prompt: "fixture first".into(),
             resume: None,
             fork_session: false,
+            preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
             antigravity: None,

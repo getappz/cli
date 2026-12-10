@@ -427,14 +427,20 @@ fn execute(
     codex: &provider_run::CodexPool,
 ) -> Result<Execution> {
     let db = open(dir)?;
-    let (raw, mode, prompt, workspace, resume, check_worktree, branch, design, ordinal, run_payload):
-        (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, i64, String) = db.query_row(
+    let (raw, mode, prompt, workspace, resume, check_worktree, attached, branch, design, ordinal, plan, output_schema, fresh):
+        (String, String, String, String, Option<String>, bool, bool, Option<String>, Option<String>, i64, bool, Option<Value>, bool) = db.query_row(
         "SELECT j.selection,j.mode,j.prompt,
                 coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 CASE WHEN EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=j.run_id) THEN NULL ELSE n.native_session END,
                 json_type(t.payload_json,'$.worktreePath') IS 'text'
                     AND (r.ordinal>1 OR n.native_session IS NOT NULL),
-                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal, r.payload_json
+                json_type(t.payload_json,'$.workflowRun') IS 'object'
+                    AND EXISTS (SELECT 1 FROM native_provider_receipts
+                        WHERE request_key=json_array('browser.launch',j.thread_id)
+                          AND json_extract(args,'$.launch.workspace.type')='existing_worktree'),
+                json_extract(t.payload_json,'$.branch'), d.selection, r.ordinal, t.interaction_mode='plan',
+                json_extract(r.payload_json,'$.outputSchema'),
+                json_extract(r.payload_json,'$.freshContext') IS 1
          FROM native_provider_jobs j
          LEFT JOIN native_provider_design d ON d.run_id=j.run_id
          JOIN native_provider_threads n ON n.thread_id=j.thread_id
@@ -443,24 +449,23 @@ fn execute(
          JOIN orchestration_v2_projection_runs r ON r.run_id=j.run_id
          WHERE j.run_id=?1 AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+        [rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
     )?;
     let selection: Value = serde_json::from_str(&raw)?;
-    let run_payload: Value = serde_json::from_str(&run_payload)?;
-    let fresh = run_payload["freshContext"] == true;
-    if crate::policy_cli::installed_policy()?.is_some() {
-        return Err("Managed provider execution is unavailable".into());
-    }
     let instance = selection["instanceId"].as_str().ok_or("Invalid provider")?;
-    let (cfg, provider, executable, environment, antigravity_config, local_acp) = {
+    let (policy, provider, executable, item, environment, antigravity_config, local_acp) = {
         use crate::serve::provider_configuration;
         let _settings = provider_configuration::lock_settings();
-        let cfg = settings(dir)?;
-        let (provider, executable) = driver(&cfg, instance)?;
-        let item = &cfg["providerInstances"][instance];
-        let environment = provider_configuration::environment(dir, instance, item)?;
+        // Reread on every dispatch so a tightened policy fails jobs queued before it changed.
+        let policy = ExecutionPolicy::read(dir)?;
+        policy.check_mode(&mode)?;
+        let (provider, executable, item) = policy.driver(instance)?;
+        if plan && !matches!(provider, Provider::Codex | Provider::Claude) {
+            return Err("The selected provider does not support plan mode in the native server".into());
+        }
+        let environment = provider_configuration::environment(dir, instance, &item)?;
         let executable = if matches!(provider, Provider::Antigravity | Provider::Cursor)
-            || (provider == Provider::Codex && crate::codex_managed::managed(item))
+            || (provider == Provider::Codex && crate::codex_managed::managed(&item))
         {
             executable
         } else {
@@ -479,10 +484,11 @@ fn execute(
                 provider_run::LocalAcpOptions::new(&config, &selection)
                     .map(|options| options.with_registry(dir, &config))
             }).transpose()?;
-        (cfg, provider, executable, environment, antigravity, local_acp)
+        (policy, provider, executable, item, environment, antigravity, local_acp)
     };
+    let cfg = &policy.settings;
     if check_worktree {
-        worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), stop)?;
+        worktree_freshness::ensure_fresh(Path::new(&workspace), branch.as_deref(), attached, stop)?;
     }
     let owner: String = db.query_row(
         "SELECT coalesce((SELECT instance FROM native_provider_owner WHERE thread_id=?1),
@@ -554,7 +560,7 @@ fn execute(
     } else {
         None
     };
-    let (prompt, images) = if portable_compact {
+    let (mut prompt, images) = if portable_compact {
         (handoff::prepare(&db, tid, rid)?, Vec::new())
     } else if attachments.is_empty() {
         (prompt, Vec::new())
@@ -565,11 +571,11 @@ fn execute(
         db.busy_timeout(DB_BUSY_TIMEOUT)?;
         inputs?
     };
-    let mut prompt = prompt;
-    if let Some(schema) = run_payload.get("outputSchema") {
-        run_output::append_instructions(&mut prompt, schema);
+    if let Some(schema) = output_schema {
+        run_output::append_instructions(&mut prompt, &schema);
     }
-    let item = &cfg["providerInstances"][instance];
+    // The policy-adjusted instance, so launch arguments the policy strips stay stripped.
+    let item = &item;
     let (executable, environment, launch_args, _runtime_lease) = if provider == Provider::Codex && crate::codex_managed::managed(item) {
         let launch = codex.managed.prepare(dir, instance, item, environment)?;
         (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
@@ -600,14 +606,18 @@ fn execute(
         service_tier: (provider == Provider::Codex)
             .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
         runtime_mode: if compact { "approval-required".into() } else { mode },
+        plan,
         prompt,
         resume: None,
         fork_session: false,
         resume_cursor: None,
         images,
+        preview_thread_id: (cfg!(unix) && !compact).then(|| tid.to_owned()),
         delivery_scope: (!compact).then(|| (dir.to_owned(), rid.into())),
         skill_state_dir: (!compact).then(|| dir.to_owned()),
-        preview: preview.filter(|_| !compact).map(|service| service.authorize()),
+        preview: preview
+            .filter(|_| !compact && policy.allows_preview())
+            .map(|service| service.authorize()),
         antigravity: antigravity_config.map(|config| provider_run::AntigravityLaunch {
             dir: dir.to_owned(),
             instance: instance.to_owned(),

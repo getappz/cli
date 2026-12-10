@@ -25,14 +25,20 @@ pub(super) fn create_thread(
     selection: &Value,
     driver: &str,
     mode: &str,
+    interaction: &str,
     source:&str,
     created_by: Option<&str>,
-    worktree: Option<(&Path, &str)>,
+    path: Option<&Path>,
+    branch: Option<&str>,
+    workflow_origin: Option<&Value>,
     at: &str,
 ) -> Result<()> {
-    let (path, branch) = worktree.unzip();
     let created_by = created_by.unwrap_or(if source == "mcp" { "agent" } else { "user" });
-    let thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let mut thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":interaction,"createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    if let Some(origin) = workflow_origin {
+        thread["workflowRun"] = origin.clone();
+        thread["titleRenamed"] = true.into();
+    }
     insert_thread(tx, &thread, driver, at)
 }
 
@@ -349,7 +355,10 @@ pub(super) fn message_state(
     let node = approval.and_then(|item| item["nodeId"].as_str()).unwrap_or(&root);
     let item = format!("item:{mid}");
     let user = role == "user";
-    let created_by = scheduled.map_or(if user && idle_compaction.is_none() { "user" } else { "agent" }, |task| task.created_by);
+    let created_by = scheduled.map_or(
+        if !user || idle_compaction.is_some() { "agent" } else if source == "server" { "system" } else { "user" },
+        |task| task.created_by,
+    );
 
     let mut message = json!({"id":mid,"threadId":tid,"runId":rid,"nodeId":node,"role":role,"text":text,"attachments":attachments,"streaming":streaming,"createdBy":created_by,"creationSource":source,"createdAt":at,"updatedAt":at});
     if let Some(mode) = idle_compaction {

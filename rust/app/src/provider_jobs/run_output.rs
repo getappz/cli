@@ -13,10 +13,14 @@ fn validator(schema: &Value) -> Result<jsonschema::Validator> {
 }
 
 pub(super) fn validate_request(schema: &Value, text: &str, no_attachments: bool) -> Result<()> {
-    let command = text.trim().to_ascii_lowercase();
+    let command = text.trim();
     if no_attachments
-        && (matches!(command.as_str(), "/compact" | "/logout" | "/goal")
-            || command.starts_with("/goal "))
+        && (command.eq_ignore_ascii_case("/compact")
+            || command.eq_ignore_ascii_case("/logout")
+            || command == "/goal"
+            || command
+                .strip_prefix("/goal")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace)))
     {
         return Err("A command cannot be asked for a result. Ask for it in a message.".into());
     }
@@ -57,8 +61,7 @@ pub(crate) fn submit_output(dir: &Path, principal: &McpPrincipal, args: &Value) 
         )
         .optional()?;
     let (mut run, raw) = active.ok_or("This tool requires an active T3 thread.")?;
-    let active_payload: Value = serde_json::from_str(&raw)?;
-    let mut payload = active_payload;
+    let mut payload: Value = serde_json::from_str(&raw)?;
     if payload.get("outputSchema").is_none() {
         let owed: Option<(String, String, String)> = tx
             .query_row(
@@ -81,15 +84,19 @@ pub(crate) fn submit_output(dir: &Path, principal: &McpPrincipal, args: &Value) 
             .optional()?;
         if let Some((id, _, raw)) = owed.filter(|(_, status, _)| status == "completed") {
             let candidate: Value = serde_json::from_str(&raw)?;
-            if candidate.get("output").is_none() {
-                run = id;
-                payload = candidate;
-            }
+            run = id;
+            payload = candidate;
         }
     }
     let schema = payload
         .get("outputSchema")
         .ok_or("This turn was not asked for a result. Reply in your message instead.")?;
+    if payload.pointer("/output/value") == Some(&value) {
+        return Ok(json!({"runId": run}));
+    }
+    if payload.get("output").is_some() && payload["status"] == "completed" {
+        return Err("This turn was not asked for a result. Reply in your message instead.".into());
+    }
     if let Err(error) = validator(schema)?.validate(&value) {
         let detail: String = error.to_string().chars().take(2000).collect();
         return Err(
@@ -114,6 +121,7 @@ pub(crate) fn submit_output(dir: &Path, principal: &McpPrincipal, args: &Value) 
     )?;
     tx.commit()?;
     publish_projection(thread);
+    worker::notify_settled();
     Ok(json!({"runId": run}))
 }
 

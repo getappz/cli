@@ -268,6 +268,8 @@ export function inventory() {
         "force-stop settles background work after a completed run",
         "Codex force-stop preserves the sibling and queued follow-up",
       ],
+      "server.getNpmRelease": ["server-checks"],
+      "server.checkOtlpEndpoint": ["server-checks"],
     },
     mcp: {
       t3_thread_search: [

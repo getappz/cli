@@ -39,6 +39,8 @@ mod lifecycle;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
+mod npm_release;
+mod otlp_check;
 pub(crate) mod preview;
 mod pull_requests;
 mod source_control;

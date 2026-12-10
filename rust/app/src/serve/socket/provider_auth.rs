@@ -80,3 +80,54 @@ pub(super) fn mutate(authority: &auth::Authority, sid: &str, request: &RpcId, pa
         Err((operation, detail)) => failure(request, setup_error(instance, operation, detail)),
     }
 }
+
+/// `provider.chatgpt.reconnect-profile` and `provider.chatgpt.import-profile`.
+pub(super) fn transfer(authority: &auth::Authority, sid: &str, request: &RpcId, payload: &Value, method: &str) -> Value {
+    if !authority.has_scope(sid, MANAGE) {
+        return scope_denied(request, MANAGE);
+    }
+    let Some(instance) = super::provider_install::instance_id(&payload["instanceId"]) else {
+        return exit(request, None);
+    };
+    let operation = if method == "provider.chatgpt.import-profile" { "import" } else { "export" };
+    if let Err(error) = require(authority, instance, operation) {
+        return failure(request, error);
+    }
+    let dir = authority.dir();
+    let result = if operation == "export" {
+        let Some(method) = payload["methodId"].as_str() else { return exit(request, None) };
+        crate::codex_managed::signin::reconnect_profile(dir, instance, method)
+    } else {
+        if !crate::codex_managed::signin::valid_transfer(&payload["profile"]) {
+            return exit(request, None);
+        }
+        authority.codex_signin.import_profile(dir, instance, &payload["profile"], || Ok(()))
+    };
+    match result {
+        Ok(value) => exit(request, Some(value)),
+        Err((operation, detail)) => failure(request, setup_error(instance, operation, detail)),
+    }
+}
+
+/// Starts `provider.chatgpt.handoff.subscribe`; the caller has checked `providers:manage`.
+pub(super) fn handoff(authority: &auth::Authority, sid: &str, payload: &Value) -> Result<crate::codex_managed::signin::Handoff, Option<Value>> {
+    let instance = super::provider_install::instance_id(&payload["instanceId"]).ok_or(None)?;
+    let text = |key: &str, limit: usize| payload[key].as_str().filter(|value| value.len() <= limit);
+    let environment_id = text("environmentId", 256).filter(|id| !id.trim().is_empty()).ok_or(None)?;
+    let return_url = text("returnUrl", 4_096).ok_or(None)?;
+    text("attemptId", 128).ok_or(None)?;
+    let profile = match &payload["profile"] {
+        Value::Null if payload.get("profile").is_some() => None,
+        profile => Some(crate::codex_managed::signin::valid_profile(profile).ok_or(None)?.clone()),
+    };
+    authority
+        .codex_signin
+        .handoff(authority.dir(), crate::codex_managed::signin::HandoffRequest {
+            instance: instance.to_owned(),
+            owner: sid.to_owned(),
+            environment_id: environment_id.to_owned(),
+            return_url: return_url.to_owned(),
+            profile,
+        })
+        .map_err(|(operation, detail)| Some(setup_error(instance, operation, detail)))
+}

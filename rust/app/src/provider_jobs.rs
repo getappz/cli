@@ -28,6 +28,8 @@ mod handoff;
 mod lean_ctx;
 mod merge_back;
 mod projection;
+mod run_output;
+pub(crate) use run_output::submit_output;
 mod provider_turn;
 mod settlement;
 mod visit;
@@ -754,7 +756,7 @@ fn prepare_submission(
         if v.is_null() {
             continue;
         }
-        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId")
+        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId" | "outputSchema")
             || (launch
                 && matches!(
                     k.as_str(),
@@ -806,6 +808,10 @@ fn prepare_submission(
         .is_some_and(|s| !matches!(s, "auto" | "queue"))
     {
         return Err("This provider supports queue and idle auto send".into());
+    }
+    if let Some(schema) = args.get("outputSchema") {
+        let message = prompt.ok_or("An output schema needs a message")?;
+        run_output::validate_request(schema, message, attachments.is_empty())?;
     }
     let settings = settings(dir)?;
 
@@ -1080,7 +1086,7 @@ fn submit_tx(
             let (prompt, _) = provider_inputs(dir, &tid, prompt.clone(), &claimed.metadata, None)?;
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
-        projection::create_run(&tx, &tid, &rid, &mid, &selection, provider, status, &at)?;
+        projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, args.get("outputSchema"), &at)?;
         projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
         if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {

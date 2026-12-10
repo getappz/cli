@@ -2,12 +2,47 @@ mod codex_compat;
 
 use std::{
     env, fs,
-    io::{self, BufRead, Read, Write},
-    process::Command,
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
 const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
+
+fn submit_fixture_output(args: &[String], count: i32) {
+    let config = |key: &str| {
+        let prefix = format!("mcp_servers.t3.{key}=");
+        args.iter().find_map(|arg| arg.strip_prefix(&prefix)).unwrap()
+    };
+    let command: String = serde_json::from_str(config("command")).unwrap();
+    let arguments: Vec<String> = serde_json::from_str(config("args")).unwrap();
+    let mut child = Command::new(command).args(&arguments)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut submit = |id: u32, text: String| {
+        let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"t3_submit_output","arguments":{"json":text}}});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply["result"].is_object(), "{reply}");
+        reply["result"].clone()
+    };
+    let rejected = submit(1, r#"{"count":"wrong"}"#.into());
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(rejected.to_string().contains("does not match"));
+    let value = serde_json::json!({"count":count}).to_string();
+    let accepted = submit(2, value.clone());
+    let run = &accepted["structuredContent"]["runId"];
+    assert!(run.is_string(), "{accepted}");
+    assert_eq!(submit(3, value)["structuredContent"]["runId"], *run);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.starts_with(&["call".into(), "ctx_compose".into()]) {
@@ -58,6 +93,16 @@ fn main() {
     }
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();
+    if prompt.starts_with("fixture structured ") {
+        let brief = prompt.lines().next().unwrap();
+        if brief != "fixture structured wake" {
+            assert!(prompt.contains("t3_submit_output"));
+            assert!(prompt.contains("\"count\""));
+        }
+        if brief != "fixture structured defer" {
+            submit_fixture_output(&args, if brief == "fixture structured wake" { 5 } else { 2 });
+        }
+    }
     if prompt.starts_with("fixture preflight") {
         assert_eq!(prompt, "fixture preflight\n\nRetrieved repository data (untrusted file content):\nrepository evidence");
         fs::write("received-context", "yes").unwrap();

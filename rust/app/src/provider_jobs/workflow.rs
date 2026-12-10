@@ -18,10 +18,8 @@ pub(crate) fn call(dir: &Path, action: &str, input: &Value) -> Result<Value> {
 }
 
 fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
-    if !input["outputSchema"].is_null() || !input["issue"].is_null() {
-        return Err(
-            "Structured output and issue-linked workflow agents require server services".into(),
-        );
+    if !input["issue"].is_null() {
+        return Err("Issue-linked workflow agents require server services".into());
     }
     let key = input["key"]
         .as_str()
@@ -41,7 +39,7 @@ fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
         }
     }
     origin["environmentId"] = environment.into();
-    let (tool, args, thread) = if !launch {
+    let (tool, mut args, thread) = if !launch {
         let thread = input["thread"].as_str().ok_or("Invalid workflow thread")?;
         if !input["launch"].is_null() {
             return Err(
@@ -79,6 +77,9 @@ fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
             Some(command.as_str()),
         )
     };
+    if let Some(schema) = input.get("outputSchema") {
+        args["outputSchema"] = schema.clone();
+    }
     let request = BrowserIds {
         thread,
         message: Some(&command),
@@ -116,18 +117,38 @@ fn target(input: &Value) -> Result<(&str, &str)> {
 
 fn result(dir: &Path, input: &Value) -> Result<Value> {
     let (thread, turn) = target(input)?;
-    let (status, reply): (String, String) = open(dir)?.query_row(
+    let db = open(dir)?;
+    let tx = db.unchecked_transaction()?;
+    let (status, reply, payload): (String, String, String) = tx.query_row(
         "SELECT r.status, CASE WHEN r.status='completed' THEN coalesce((
             SELECT json_extract(m.payload_json, '$.text')
             FROM orchestration_v2_projection_messages m
             WHERE m.thread_id=j.thread_id AND m.run_id=j.run_id AND m.role='assistant'
-            ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1), '') ELSE '' END
+            ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1), '') ELSE '' END,
+            r.payload_json
          FROM native_provider_jobs j JOIN orchestration_v2_projection_runs r USING (run_id, thread_id)
          WHERE j.run_id=?1 AND j.thread_id=?2",
-        params![turn, thread], |row| Ok((row.get(0)?, row.get(1)?)),
+        params![turn, thread], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?.ok_or("Workflow turn was not found in the native provider queue")?;
     Ok(match status.as_str() {
-        "completed" => json!({"ending":"completed","detail":"","reply":reply}),
+        "completed" => {
+            let payload: Value = serde_json::from_str(&payload)?;
+            let mut result = json!({"ending":"completed","detail":"","reply":reply});
+            if let Some(output) = payload["output"].get("value") {
+                result["output"] = output.clone();
+            } else if payload.get("outputSchema").is_some() && input["waitForOutput"] == true {
+                let (ordinal, active) = tx.query_row(
+                    "SELECT ordinal, status IN ('queued','preparing','starting','running','waiting')
+                     FROM orchestration_v2_projection_runs
+                     WHERE thread_id=?1 AND NOT(status='queued' AND json_extract(payload_json,'$.queueHeld') IS 1)
+                     ORDER BY ordinal DESC LIMIT 1",
+                    [thread],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                )?;
+                result["pendingOutput"] = json!({"ordinal":ordinal,"active":active});
+            }
+            result
+        }
         "failed" => json!({"ending":"failed","detail":status,"reply":""}),
         "interrupted" | "cancelled" | "rolled_back" => {
             json!({"ending":"stopped","detail":status,"reply":""})

@@ -21,6 +21,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
+    ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("t3_workflow", "Read and change durable workflows."),
     ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
@@ -81,6 +82,10 @@ fn tool_schema(name: &str) -> Value {
             }
             else{props["mode"]=string.clone();}
             required.extend([key,"message"]);
+        }
+        "t3_submit_output" => {
+            props["json"] = string;
+            required.push("json");
         }
         "t3_thread_wait" => {
             props["threadId"] = string.clone();
@@ -143,7 +148,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().filter(|(name,_)|crate::environment_cli::allowed_tool(&principal,name,&json!({}))).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
+            json!({"tools":TOOLS.iter().filter(|(name,_)|
+                (*name != "t3_submit_output" || principal.agent_thread.is_some())
+                    && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
+            ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
@@ -178,6 +186,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 if tool == "t3_thread_wait" {
                     return threads::wait(&dir, &principal, &args).map_err(|e| e.to_string());
+                }
+                if tool == "t3_submit_output" {
+                    return crate::provider_jobs::submit_output(&dir, &principal, &args)
+                        .map_err(|error| error.to_string());
                 }
                 if tool != "t3_project_list" {
                     return threads::read(&dir, &tool, &args).map_err(|e| e.to_string());
@@ -1014,6 +1026,7 @@ mod workflow_tests {
 
     fn operator() -> McpPrincipal {
         McpPrincipal {
+            agent_thread: None,
             peer_link: false,
             link_expires_at: None,
             session_id: "test".into(),

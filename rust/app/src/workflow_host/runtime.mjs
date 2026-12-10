@@ -1,4 +1,6 @@
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
@@ -28,10 +30,24 @@ const agent = (action, input) =>
 const agents = WorkflowAgents.of({
   start: (input) => agent("start", input),
   interrupt: (target) => agent("interrupt", target),
-  result: Effect.fnUntraced(function* (turn) {
+  result: Effect.fnUntraced(function* (turn, options) {
+    const quiet = options?.quiet;
+    let quietSince;
+    let lastOrdinal;
     while (true) {
-      const result = yield* agent("result", turn);
-      if (result !== null) return result;
+      const result = yield* agent("result", { ...turn, waitForOutput: quiet !== undefined });
+      if (result !== null) {
+        const { pendingOutput, ...settled } = result;
+        if (pendingOutput === undefined) return settled;
+        const now = yield* Clock.currentTimeMillis;
+        if (pendingOutput.active) {
+          quietSince = undefined;
+        } else {
+          if (quietSince === undefined || pendingOutput.ordinal !== lastOrdinal) quietSince = now;
+          if (now - quietSince >= Duration.toMillis(quiet)) return settled;
+        }
+        lastOrdinal = pendingOutput.ordinal;
+      }
       yield* Effect.sleep(250);
     }
   }),

@@ -317,6 +317,7 @@ impl Drop for OpenSocket {
     }
 }
 pub(crate) struct McpPrincipal {
+    pub agent_thread: Option<String>,
     pub peer_link: bool,
     /// When a peer link now ends, for the linking side to record.
     pub link_expires_at: Option<String>,
@@ -575,6 +576,7 @@ impl Authority {
             link_expires_at = session["expiresAt"].as_str().map(str::to_owned);
         }
         Ok(McpPrincipal {
+            agent_thread: agent.map(|(thread, _, _)| thread),
             peer_link: peer,
             link_expires_at,
             session_id: sid.to_owned(),

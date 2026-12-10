@@ -194,6 +194,131 @@ export default T3.workflow("agent-restart", {
 }
 
 #[test]
+fn workflow_structured_output_uses_native_jobs_and_recovers_a_waiter() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({"workflowsEnabled":true,"providerInstances":{"codex":{"config":{"binaryPath":provider}}}}).to_string(),
+    ).unwrap();
+    fs::write(definitions.join("structured.ts"), r#"
+const output = Schema.Struct({ count: Schema.Number });
+export default T3.workflow("structured", {
+  version: 1,
+  payload: Schema.Struct({ project: Schema.String, mode: Schema.String }),
+  returns: Schema.Number,
+}, Effect.fn(function* ({ project, mode }) {
+  const first = yield* T3.agent("launch", {
+    project,
+    model: { instanceId: "codex", model: "fixture-model" },
+    runtimeMode: "approval-required",
+    brief: mode === "invalid" ? "/compact" : `fixture structured ${mode}`,
+    returns: output,
+    quiet: mode === "defer" ? "1 minute" : undefined,
+  });
+  if (mode !== "direct") return first.value.count;
+  const next = yield* T3.agent("continue", {
+    thread: first.thread, brief: "fixture structured direct", returns: output,
+  });
+  return first.value.count + next.value.count;
+}));
+"#).unwrap();
+    let start = || {
+        let mut host = cli(home, &bin);
+        host.env("T3CODE_WORKFLOWS", &definitions);
+        server_with_command(home, host)
+    };
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let launch = |mode| {
+        let value: Value = serde_json::from_str(&command(home, &bin, &[
+            "workflow", "start", "structured", "--key", mode,
+            "--input", &json!({"project":project,"mode":mode}).to_string(), "--json",
+        ])).unwrap();
+        value["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    let until = |check: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !check() {
+            assert!(Instant::now() < end, "structured workflow did not settle");
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let workflow = |run: &str, expected: &str| {
+        until(&mut || {
+            let (status, detail): (String, Option<String>) = db.query_row(
+                "SELECT status, detail FROM workflow_runs WHERE run_id=?1", [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert!(status != "paused" || expected == "paused", "{detail:?}");
+            status == expected
+        });
+        let out: Value = serde_json::from_str(&command(home, &bin, &["workflow", "show", run, "--json"])).unwrap();
+        out["run"].clone()
+    };
+    let host = start();
+    let direct = launch("direct");
+    assert_eq!(workflow(&direct, "completed")["result"], 4);
+    let invalid = launch("invalid");
+    assert!(workflow(&invalid, "paused")["detail"].as_str().unwrap()
+        .contains("A command cannot be asked for a result"));
+    let invalid_schema = home.join("invalid-schema.json");
+    fs::write(&invalid_schema, r#"{"type":"not-a-json-schema-type"}"#).unwrap();
+    let refused = cli(home, &bin).args([
+        "thread", "start", project.to_str().unwrap(), "fixture structured direct",
+        "--output-schema", invalid_schema.to_str().unwrap(), "--json",
+    ]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not a usable JSON Schema"));
+
+    let deferred = launch("defer");
+    let mut owed = None;
+    until(&mut || {
+        owed = db.query_row(
+            "SELECT s.thread_id,s.turn_id FROM workflow_steps s
+             JOIN native_provider_jobs j ON j.run_id=s.turn_id
+             JOIN workflow_waits w ON w.run_id=s.run_id AND w.signalled_at IS NULL
+             WHERE s.run_id=?1 AND j.state='completed' AND w.watch_json IS NOT NULL",
+            [&deferred], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).ok();
+        owed.is_some()
+    });
+    let (thread, turn) = owed.unwrap();
+    drop(host);
+    let _host = start();
+    assert_eq!(launch("defer"), deferred);
+    let wake: Value = serde_json::from_str(&command(home, &bin, &[
+        "thread", "send", &thread, "fixture structured wake", "--json",
+    ])).unwrap();
+    wait(&db, wake["runId"].as_str().unwrap(), "completed");
+    assert_eq!(workflow(&deferred, "completed")["result"], 5);
+    let stored: (i64, i64) = db.query_row(
+        "SELECT json_extract(payload_json,'$.output.value.count'),
+          (SELECT count(*) FROM native_provider_jobs WHERE thread_id=?2)
+         FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        params![turn, thread], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(stored, (5, 2));
+    let output_events: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_events WHERE event_type='run.output-submitted'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(output_events, 3);
+    let jobs: i64 = db.query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0)).unwrap();
+    assert_eq!(jobs, 4);
+}
+
+#[test]
 fn scheduled_agent_runs_native_provider_and_continues_or_refreshes_its_session() {
     let temp=tempfile::tempdir().unwrap();let home=temp.path().join("home");let bin=temp.path().join("bin");let project=temp.path().join("project");
     fs::create_dir_all(&bin).unwrap();fs::create_dir(&project).unwrap();fs::write(project.join("workspace"),"Scheduled").unwrap();

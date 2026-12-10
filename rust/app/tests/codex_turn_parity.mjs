@@ -1262,10 +1262,10 @@ import(${JSON.stringify(NodeURL.pathToFileURL(peer).href)});`,
       NodeFS.mkdirSync(NodePath.dirname(NodePath.join(release, file)), { recursive: true });
       NodeFS.copyFileSync(provider, NodePath.join(release, file));
     }
-    const target = `${{ arm64: "aarch64", x64: "x86_64" }[process.arch]}-${
-      { win32: "pc-windows-msvc", darwin: "apple-darwin", linux: "unknown-linux-musl" }[
-        process.platform
-      ]
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- This standalone fixture runs without an Effect runtime.
+    const [arch, platform] = [NodeOS.arch(), NodeOS.platform()];
+    const target = `${{ arm64: "aarch64", x64: "x86_64" }[arch]}-${
+      { win32: "pc-windows-msvc", darwin: "apple-darwin", linux: "unknown-linux-musl" }[platform]
     }`;
     NodeFS.writeFileSync(
       NodePath.join(release, ".install-complete.json"),

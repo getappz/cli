@@ -176,6 +176,8 @@ const replacementTunnel = { ...tunnelConfig, connectorToken: "fixture-replacemen
 let onRuntimeRecovery;
 let failRecoveries = 0;
 let failRegistrations = 0;
+// How the relay fails those registrations: "unavailable" (503), "unreachable" or "revoked" (401).
+let registrationFailure = "unavailable";
 let recoveryAttempts = [];
 let onProvision;
 let managed = false;
@@ -300,6 +302,16 @@ const relay = NodeHttps.createServer(
         requests.push(registering ? "register" : "recover");
         if (registering && failRegistrations > 0) {
           failRegistrations -= 1;
+          if (registrationFailure === "unreachable") {
+            request.socket.destroy();
+            return;
+          }
+          if (registrationFailure === "revoked") {
+            provisioned = { ...provisioned, origin: payload.origin };
+            response.writeHead(401, { "content-type": "application/json", "retry-after": "1" });
+            response.end(JSON.stringify({ _tag: "RelayUnauthorizedError" }));
+            return;
+          }
           response.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
           response.end("{}");
           return;
@@ -517,8 +529,14 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         readFileIfReady(NodePath.join(secrets, "cloud-linked-user-id.bin")) === user &&
         readFileIfReady(NodePath.join(secrets, "cloud-mint-ed25519-public-key.bin"))?.trim() ===
           relayPublicKey.trim() &&
-        (!managed || name.endsWith("-spawn") || readFileIfReady(marker)) &&
-        (!recover || recovered)
+        (!managed ||
+          name.endsWith("-spawn") ||
+          registrationFailure === "revoked" ||
+          readFileIfReady(marker)) &&
+        (!recover ||
+          recovered ||
+          (registrationFailure === "revoked" &&
+            readFileIfReady(NodePath.join(secrets, "cloud-link-revoked.bin")) !== undefined))
       )
         break;
       if (output.includes("Appz Studio listening at") && name.startsWith("rust"))
@@ -799,11 +817,14 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
       await exited;
       NodeAssert.default.equal(child.exitCode, 0, output);
       if (failure) throw failure;
-      NodeAssert.default.equal(requests.at(-1), "release");
-      NodeAssert.default.equal(
-        readFileIfReady(NodePath.join(secrets, "cloud-endpoint-runtime-config.bin")),
-        undefined,
-      );
+      // A revoked link has no tunnel to release.
+      if (registrationFailure !== "revoked") {
+        NodeAssert.default.equal(requests.at(-1), "release");
+        NodeAssert.default.equal(
+          readFileIfReady(NodePath.join(secrets, "cloud-endpoint-runtime-config.bin")),
+          undefined,
+        );
+      }
     }
     return {
       requests: [...requests],
@@ -1572,31 +1593,41 @@ try {
       NodeAssert.default.deepEqual(recovered.requests, ["register", "recover", "release"]);
       console.log("Rust managed recovery", recovered);
       if (registrationRetry) {
-        // Both servers retry registration on the relay schedule, then recover the stored tunnel.
-        const rustLink = storedLink;
-        const sequences = {};
-        for (const [label, program, prefix, link] of [
-          ["node", process.execPath, [node], nodeLink],
-          ["rust", native, [], rustLink],
-        ]) {
-          storedLink = link;
-          failRegistrations = 2;
-          const started = Date.now();
-          const result = await run(program, prefix, `${label}-managed`, true, true);
-          sequences[label] = result.requests.filter((request) => request !== "release");
-          console.log(
-            `${label} startup registration retry`,
-            sequences[label],
-            Date.now() - started,
-          );
+        // Both servers retry registration on the relay schedule while the relay is unavailable or
+        // unreachable, then recover the stored tunnel. A 401 revokes the link without retrying.
+        const links = { node: nodeLink, rust: storedLink };
+        const expected = {
+          unavailable: ["register", "register", "register", "recover"],
+          unreachable: ["register", "register", "register", "recover"],
+          revoked: ["register"],
+        };
+        try {
+          for (const failureMode of ["unavailable", "unreachable", "revoked"]) {
+            registrationFailure = failureMode;
+            const sequences = {};
+            for (const [label, program, prefix] of [
+              ["node", process.execPath, [node]],
+              ["rust", native, []],
+            ]) {
+              storedLink = links[label];
+              failRegistrations = 2;
+              const started = Date.now();
+              const result = await run(program, prefix, `${label}-managed`, true, true);
+              links[label] = storedLink;
+              sequences[label] = result.requests.filter((request) => request !== "release");
+              console.log(
+                `${label} startup registration ${failureMode}`,
+                sequences[label],
+                Date.now() - started,
+              );
+            }
+            NodeAssert.default.deepEqual(sequences.rust, expected[failureMode]);
+            NodeAssert.default.deepEqual(sequences.rust, sequences.node);
+          }
+        } finally {
+          registrationFailure = "unavailable";
+          failRegistrations = 0;
         }
-        NodeAssert.default.deepEqual(sequences.rust, [
-          "register",
-          "register",
-          "register",
-          "recover",
-        ]);
-        NodeAssert.default.deepEqual(sequences.rust, sequences.node);
       }
     }
   }

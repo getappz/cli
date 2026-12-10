@@ -60,6 +60,8 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
            AND NOT EXISTS(SELECT 1 FROM native_provider_fresh_sessions f WHERE f.run_id=q.run_id)
            AND NOT EXISTS(SELECT 1 FROM native_provider_design d WHERE d.run_id IN (q.run_id,j.run_id))
            AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits w WHERE w.run_id=q.run_id)
+           AND json_extract(queued.payload_json,'$.freshContext') IS NOT 1
+           AND NOT EXISTS(SELECT 1 FROM native_provider_restarts s WHERE s.run_id=j.run_id)
          ON CONFLICT(queued_run_id) DO NOTHING",
         params![queued_run_id, thread_id, target_run_id],
     )?;
@@ -78,8 +80,8 @@ pub(super) fn next(db: &Connection, rid: &str) -> Result<Option<(String, String)
     ).optional()?)
 }
 
-pub(super) fn finish(db: &Connection, tid: &str, rid: &str, queued: &str, accepted: bool) -> Result<()> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+/// Runs inside the writer's transaction; the caller publishes the projection after it commits.
+pub(super) fn finish(tx: &Transaction, tid: &str, rid: &str, queued: &str, accepted: bool) -> Result<()> {
     let changed = tx.execute(
         "DELETE FROM native_queued_steers WHERE queued_run_id=?1 AND target_run_id=?2",
         params![queued, rid],
@@ -97,14 +99,14 @@ pub(super) fn finish(db: &Connection, tid: &str, rid: &str, queued: &str, accept
             params![queued, rid], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?;
         tx.execute("UPDATE native_provider_jobs SET state='cancelled' WHERE run_id=? AND state='queued'", [queued])?;
-        projection::status(&tx, queued, "cancelled", &at)?;
+        projection::status(tx, queued, "cancelled", &at)?;
         let raw: String = tx.query_row(
             "UPDATE orchestration_v2_projection_messages SET run_id=?2,node_id=?3,updated_at=?4,
                  payload_json=json_set(payload_json,'$.runId',?2,'$.nodeId',?3,'$.updatedAt',?4)
              WHERE message_id=?1 RETURNING payload_json",
             params![mid, rid, node, at], |row| row.get(0),
         )?;
-        projection::event(&tx, tid, Some(rid), "message.updated", &serde_json::from_str(&raw)?, &at)?;
+        projection::event(tx, tid, Some(rid), "message.updated", &serde_json::from_str(&raw)?, &at)?;
         let ordinal: i64 = tx.query_row(
             "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?",
             [tid], |row| row.get(0),
@@ -118,11 +120,7 @@ pub(super) fn finish(db: &Connection, tid: &str, rid: &str, queued: &str, accept
             params![format!("item:{mid}"), rid, node, at, provider_thread, provider_turn, ordinal],
             |row| row.get(0),
         )?;
-        projection::event(&tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, &at)?;
-    }
-    tx.commit()?;
-    if changed == 1 && accepted {
-        publish_projection(tid);
+        projection::event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&raw)?, &at)?;
     }
     Ok(())
 }

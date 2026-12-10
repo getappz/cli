@@ -14,9 +14,13 @@ use std::{
 };
 pub(crate) mod acp;
 pub(crate) mod antigravity;
-mod claude_input;
+pub(crate) mod claude_input;
 mod codex_fork;
 mod codex_turn;
+pub(crate) mod muse_title;
+pub(crate) mod opencode_title;
+pub(crate) mod pi_title;
+pub(crate) mod title_launch;
 mod fx;
 mod kiro;
 mod local_acp;
@@ -117,6 +121,8 @@ pub(crate) enum Event {
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
     /// starts, updates or completes.
     Item(Value),
+    SteerFinished { id: String, error: Option<String> },
+    Request { id: String, kind: &'static str, params: Value },
 }
 fn approve(
     turn: &Turn,
@@ -145,14 +151,6 @@ pub(crate) struct Completed {
     pub context_tokens: Option<u64>,
     pub prompt_cache_expires_at: Option<SystemTime>,
 }
-
-pub(crate) enum SteerEvent<'a> {
-    Poll,
-    Acknowledged { queued_run: &'a str, accepted: bool },
-}
-
-type SteerControl<'a> =
-    dyn FnMut(SteerEvent<'_>) -> Result<Option<(String, String)>, String> + 'a;
 /// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
     The next message starts a new session without the earlier conversation.";
@@ -790,15 +788,18 @@ impl Transcript {
         Ok(())
     }
 }
+pub(crate) type Steer = (String, Vec<Value>);
+
 pub(crate) fn run(
     turn: &Turn,
     codex: (&CodexPool, &str, &str, i64),
     active: impl FnMut() -> bool,
     force_stopped: impl Fn() -> bool,
+    response: impl FnMut(&str) -> Result<Option<Value>, String>,
+    steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
-    steering: Option<&mut SteerControl<'_>>,
 ) -> Result<Completed, String> {
-    run_with_transport(turn, Some(codex), active, force_stopped, emit, steering)
+    run_with_transport(turn, Some(codex), active, force_stopped, response, steer, emit)
 }
 
 pub(crate) fn run_exec(
@@ -806,7 +807,7 @@ pub(crate) fn run_exec(
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    run_with_transport(turn, None, active, || false, emit, None)
+    run_with_transport(turn, None, active, || false, |_| Ok(None), || Ok(None), emit)
 }
 
 fn run_with_transport(
@@ -814,8 +815,9 @@ fn run_with_transport(
     codex: Option<(&CodexPool, &str, &str, i64)>,
     active: impl FnMut() -> bool,
     force_stopped: impl Fn() -> bool,
+    response: impl FnMut(&str) -> Result<Option<Value>, String>,
+    steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
-    steering: Option<&mut SteerControl<'_>>,
 ) -> Result<Completed, String> {
     use crate::observability::{Exit, Kind, Level, Span};
     let (name, driver) = match turn.provider {
@@ -835,7 +837,7 @@ fn run_with_transport(
     );
     let result = match codex {
         Some((pool, instance, thread_id, ordinal)) if turn.provider == Provider::Codex => {
-            codex_turn::run(pool, (instance, thread_id, ordinal), turn, active, force_stopped, emit, steering)
+            codex_turn::run(pool, (instance, thread_id, ordinal), turn, active, force_stopped, response, steer, emit)
         }
         _ if turn.plan && turn.provider != Provider::Claude => {
             Err("Plan mode requires a provider transport that supports it".into())
@@ -1251,6 +1253,7 @@ mod tests {
             || true,
             |event| {
                 events.push(match event {
+                    Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
@@ -1350,6 +1353,7 @@ mod tests {
             || true,
             |event| {
                 events.push(match event {
+                    Event::Request { .. } | Event::SteerFinished { .. } => unreachable!("Only Codex app-server emits runtime requests"),
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
@@ -1490,7 +1494,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_) | Event::AssistantOutput { .. } => {}
+                            Event::Item(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
                         }
                         Ok(())
                     },
@@ -1519,18 +1523,18 @@ mod tests {
         turn.prompt = "fixture large Codex output".into();
         let pool = CodexPool::default();
         let mut large_items = 0;
-        let completed = run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |event| {
+        let completed = run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(None), || Ok(None), |event| {
             if let Event::Item(item) = event {
                 assert_eq!(item["aggregated_output"].as_str().unwrap().len(), 2 * 1024 * 1024);
                 large_items += 1;
             }
             Ok(())
-        }, None).unwrap();
+        }).unwrap();
         assert_eq!(large_items, 17);
         assert_eq!(completed.text, "Codex response");
         turn.prompt = "fixture malformed".into();
         assert_eq!(
-            run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(()), None).err().as_deref(),
+            run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(None), || Ok(None), |_| Ok(())).err().as_deref(),
             Some(CODEX_JSON_ERROR)
         );
         let fixture_mode = dir.path().join("codex-app-server-fixture");
@@ -1556,4 +1560,34 @@ mod tests {
         thread::sleep(Duration::from_millis(2300));
         assert!(!dir.path().join("orphan").exists());
     }
+}
+
+// Metadata jobs do not have a provider turn's MCP or preview grants.
+pub(crate) fn title_command(binary: &Path, environment: &[(String, String)]) -> Command {
+    let mut command = Command::new(binary);
+    command.envs(environment.iter().map(|(key, value)| (key, value)));
+    for key in std::env::vars_os().map(|(key, _)| key).chain(environment.iter().map(|(key, _)| key.into())) {
+        if title_forbidden_env(&key.to_string_lossy()) {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn title_forbidden_env(key: &str) -> bool {
+    crate::serve::preview::RELAY_ENV.into_iter().chain([
+        crate::serve::preview::TOKEN_ENV,
+        "T3_MCP_URL",
+        "T3_MCP_BEARER_TOKEN",
+        "T3_PI_MCP_EXTENSION_PATH",
+    ]).any(|name| key.eq_ignore_ascii_case(name))
+}
+
+fn title_json(text: &str) -> Result<Value, String> {
+    let start = text.find('{').ok_or("The provider returned no JSON title")?;
+    serde_json::Deserializer::from_str(&text[start..])
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+        .ok_or_else(|| "The provider returned an invalid JSON title".into())
 }

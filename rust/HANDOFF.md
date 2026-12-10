@@ -232,3 +232,21 @@ The Windows dispatch fixture exercised an interrupted enqueue after worktree cre
 Run the Tauri migration app with `T3CODE_TAURI_RUST_SERVER` set to the absolute path of the Rust `t3` executable. Choose **Projects → Open Projects**. The view uses Tauri's asynchronous protocol with Rust-rendered forms. The desktop keeps the sidecar bearer in Rust and opens worker approvals in the existing thread window. A sidecar without project coordination displays an unavailable message.
 
 The Windows desktop smoke used the native menu and the real Rust sidecar with fixture providers. It covered the coordinator conversation, a saved decision, task approval and worktree dispatch, a linked pull request in the task view, switching to Codex, native worker-thread navigation, and reading the same project after restarting the desktop and sidecar. The Tauri test suite passed eight tests. Rust Anything replay passed 9 CLI cases without fallback and 24 HTTP relay cases with the existing six fallbacks.
+
+### Turn controls and title generation
+
+Run the shared fixture from the repository root with the Node CLI and then with a freshly built Rust CLI. Both runs use disposable state, local MCP credentials, and fake providers.
+
+```powershell
+node rust/app/tests/codex_turn_parity.mjs
+cargo build --locked --manifest-path rust/app/Cargo.toml
+node rust/app/tests/codex_turn_parity.mjs rust/app/target/debug/appz-code.exe
+```
+
+The shared fixture covers Codex, Claude, Antigravity, Pi, OpenCode 1 and 2, and Muse titles. OpenCode uses a temporary session with explicit permissions and deletes it after generation. Rust owns a local OpenCode process for each title request. Muse starts a dedicated read-only SDK host in a temporary workspace and uses the last completed assistant message. The fixture also covers MCP fresh context and structured output.
+
+Private title launches resolve the selected instance with `serve::provider_configuration::{environment, launch_config}`, the helpers turns use, so stored credentials and external secret references work. Excluded environment rows are dropped before resolution and cannot unlock a vault. Disabled instances are rejected before anything is resolved. Executable lookup goes through `provider_run::binary_on_instance_path` and `provider_run::pi::command`. Pi applies the title argument allowlist and strips explicit extension and tool arguments.
+
+A managed Codex title owns a `codex_managed::Broker` and runtime lease until its children exit. Both the MCP listing and the title command use the broker's executable, environment, and launch arguments. An explicit managed selection that cannot be prepared keeps the seed and reports the error without trying another provider. The fixture covers a successful managed title with a fake runtime, account store, and `op` CLI, and a signed-out instance on Rust.
+
+A Codex turn has one `turn/steer` request in flight. Direct steers (`native_provider_steers`) go first, then queued messages promoted to Steer (`native_queued_steers`). A rejected direct steer becomes a queued run when the turn ends; a rejected promotion leaves the queued run in place. Promotion refuses a fresh-context message, as Node does, and a target that is about to restart. Run the shared fixture with `--queue` and `--force-stop` as well.

@@ -1,5 +1,5 @@
 DESCRIPTION
-  Open a project in the running T3 Code desktop app.
+  Open a project in the running Appz Studio desktop app.
 
 USAGE
   t3 app [flags] [<path>]
@@ -8,7 +8,7 @@ ARGUMENTS
   path string    Project directory. Default: current directory. (optional)
 
 FLAGS
-  --base-dir string    Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
+  --base-dir string    Explicit Appz Studio data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
 
 GLOBAL FLAGS
   --help, -h                                                          Show help information

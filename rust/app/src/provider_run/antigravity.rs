@@ -517,7 +517,7 @@ fn prompt_failure(error: &Failure) -> String {
 /// `initialize` as Node's client sends it for Antigravity.
 fn initialize() -> Value {
     let mut params = initialize_params("t3-code");
-    let info = json!({"name":"t3-code","title":"T3 Code","version":env!("CARGO_PKG_VERSION")});
+    let info = json!({"name":"t3-code","title":"Appz Studio","version":env!("CARGO_PKG_VERSION")});
     params["info"] = info.clone();
     params["clientInfo"] = info;
     params
@@ -629,7 +629,7 @@ impl Session<'_> {
         Ok(result)
     }
 
-    /// Initializes agy, refuses a runtime that cannot serve T3 Code, authenticates with the
+    /// Initializes agy, refuses a runtime that cannot serve Appz Studio, authenticates with the
     /// configured method (`authenticateEagerly`), and opens or resumes the thread's session.
     fn open(
         &mut self,

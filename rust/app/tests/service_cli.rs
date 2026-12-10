@@ -1218,7 +1218,7 @@ fn status_and_unconfigured_commands_run_without_node_or_a_service_manager() {
         assert!(o.status.success());
         assert_eq!(
             String::from_utf8(o.stdout).unwrap(),
-            "T3 Code service is not installed.\n"
+            "Appz Studio service is not installed.\n"
         );
     }
     let o = f.run(&["up", "--no-lan"]);
@@ -1501,7 +1501,7 @@ fn systemd_restart_reactivates_the_saved_unit_and_queues_from_inside_the_service
 
     let (output, steps) = restart(true, None);
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Queued a restart of the T3 Code service"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Queued a restart of the Appz Studio service"));
     assert_eq!(steps, [
         "--user daemon-reload",
         "--user enable t3code.service",

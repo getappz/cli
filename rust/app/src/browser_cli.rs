@@ -47,7 +47,7 @@ mod linux {
         time::{Duration, Instant},
     };
     const PROFILE: &str = "/etc/apparmor.d/t3-chrome-headless-shell";
-    const PROFILE_TEXT: &str = "# Written by `t3 browser setup`: lets T3 Code's headless browser use Chrome's sandbox.\nabi <abi/4.0>,\ninclude <tunables/global>\n\nprofile t3-chrome-headless-shell /**/tools/chrome-headless-shell/*/*/chrome-headless-shell flags=(unconfined) {\n  userns,\n\n  include if exists <local/t3-chrome-headless-shell>\n}\n";
+    const PROFILE_TEXT: &str = "# Written by `t3 browser setup`: lets Appz Studio's headless browser use Chrome's sandbox.\nabi <abi/4.0>,\ninclude <tunables/global>\n\nprofile t3-chrome-headless-shell /**/tools/chrome-headless-shell/*/*/chrome-headless-shell flags=(unconfined) {\n  userns,\n\n  include if exists <local/t3-chrome-headless-shell>\n}\n";
     const READY: &str = "This host is ready for T3's browser.";
     const ROOT: &str = "T3 server is running as root; Chrome's sandbox cannot start. Run T3 as a nonroot user. Otherwise set `T3CODE_SERVER_BROWSER_SANDBOX=0` in the T3 server's environment and restart the server; this disables Chrome's sandbox. Manual: `T3CODE_SERVER_BROWSER_SANDBOX=0 t3 serve`. Systemd: add `Environment=T3CODE_SERVER_BROWSER_SANDBOX=0` under `[Service]`, reload systemd, then restart the service. `t3 browser setup` cannot fix root sandboxing.";
     const PACKAGES: &[&[&str]] = &[

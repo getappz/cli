@@ -68,7 +68,7 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     const prompt = params.input
       .find((item) => item.type === "text")
       ?.text.replace(
-        "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n",
+        "[Appz Studio: this message came through Appz Studio's tools, not from the user typing in this chat.]\n\n",
         "",
       );
     NodeFS.appendFileSync(

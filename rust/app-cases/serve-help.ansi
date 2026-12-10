@@ -1,5 +1,5 @@
 [1mDESCRIPTION[0m
-  Run T3 Code in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`.
+  Run Appz Studio in this terminal without opening a browser, and print pairing details. The background service runs this too, without printing them: pair with `t3 pair`. To set up access from your other devices, run `t3 up`.
 
 [1mUSAGE[0m
   [36mt3 serve [flags] [<cwd>][0m
@@ -11,7 +11,7 @@
   [32m--mode[0m [2mchoice[0m                              Runtime mode. `desktop` keeps loopback defaults unless overridden. (choices: web, desktop)
   [32m--port[0m [2minteger[0m                             Port for the HTTP/WebSocket server.
   [32m--host[0m [2mstring[0m                              Host/interface to bind (for example 127.0.0.1, 0.0.0.0, or a Tailnet IP).
-  [32m--base-dir[0m [2mstring[0m                          Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
+  [32m--base-dir[0m [2mstring[0m                          Explicit Appz Studio data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
   [32m--dev-url[0m [2mstring[0m                           Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL).
   [32m--no-browser[0m                               Disable automatic browser opening.
   [32m--bootstrap-fd[0m [2minteger[0m                     Read one-time bootstrap secrets from the given file descriptor.

@@ -1267,6 +1267,14 @@ async fn run(config: Config) -> Result<()> {
     } else {
         None
     };
+    if let Some(authority) = &authority
+        && matches!(crate::policy_cli::installed_policy(), Ok(None))
+    {
+        let install = authority.codex_install.clone();
+        let dir = dir.clone();
+        // fire-and-forget: progress is reported through the install state, and startup must not wait on a download.
+        tokio::task::spawn_blocking(move || install.upgrade_on_startup(dir));
+    }
     let state = dir.join("server-runtime.json");
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     let start = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())

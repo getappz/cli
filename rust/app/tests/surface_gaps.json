@@ -72,13 +72,23 @@
   {
     "surface": "mcp",
     "name": "t3_attachment_prepare_upload",
-    "relatedNames": ["t3_attachment_discard"],
+    "relatedNames": ["t3_attachment_discard", "t3_thread_send_attachments"],
     "status": "implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/attachment/handlers.ts",
-    "nodeDispatch": "t3_attachment_prepare_upload -> writable attachment service",
+    "nodeDispatch": "Attachment toolkit -> writable attachment service and thread intake",
     "rustSource": "rust/app/src/mcp_server.rs",
-    "rustDispatch": "mcp_server::handle -> attachments::mcp_call",
-    "evidence": "attachment_mcp_parity.mjs pairs prepare, signed-URL expiry, upload, linked and read-only access, foreign discard and queued-edit claim against Node and Rust. Thread ownership across MCP sessions is covered on Rust only. t3_thread_send_attachments is not covered by this entry."
+    "rustDispatch": "mcp_server::handle -> attachments::mcp_call, provider_jobs::send_attachments::send",
+    "evidence": "attachment_mcp_parity.mjs pairs prepare, signed-URL expiry, upload, linked and read-only access, foreign discard and queued-edit claim against Node and Rust. It also pairs upload metadata errors, image and file sends, resending an owned attachment, send refusals and discard after restart. Thread ownership across MCP sessions is covered on Rust only. Steering an active Codex run is covered on Rust only. Rust differs on purpose: it refuses non-image bytes uploaded as an image, queues behind an active run of any other provider, and refuses linked and plan-mode callers. The 24-hour ownership expiry is not fast-forwarded."
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_thread_organize",
+    "status": "implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
+    "nodeDispatch": "t3_thread_organize -> thread.pin/unpin/snooze/unsnooze/settle/unsettle/archive/unarchive/mark-unread",
+    "rustSource": "rust/app/src/provider_jobs/organize.rs",
+    "rustDispatch": "mcp_server::handle -> organize::mcp_call; browser commands -> organize::dispatch",
+    "evidence": "thread_organize_parity.mjs pairs each action, its refusals and the browser commands against Node and Rust. Settling the calling thread at turn end is covered on Rust only. Rust differs on purpose: it refuses linked callers, and a message held behind a provider usage limit still blocks snooze."
   },
   {
     "surface": "mcp",
@@ -419,8 +429,6 @@
       "t3_thread_handoff",
       "t3_thread_import",
       "t3_thread_interrupt",
-      "t3_thread_organize",
-      "t3_thread_send_attachments",
       "t3_thread_transfer",
       "t3_thread_update",
       "t3_workflow_stop",

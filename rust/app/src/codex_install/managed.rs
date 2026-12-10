@@ -648,7 +648,13 @@ fn offer(installed: Option<&Runtime>, upstream: Option<&Release>) -> Option<Rele
     }
 }
 
-fn offered(state: &mut Value, installed: Option<&Runtime>, release: Option<&Release>) {
+fn outdated(active: Option<&Runtime>, pin: Option<&Release>) -> bool {
+    active
+        .zip(pin)
+        .is_some_and(|(active, pin)| semver(&active.version) < semver(&pin.version))
+}
+
+fn offered(state:&mut Value, installed: Option<&Runtime>, release: Option<&Release>) {
     state["version"] = json!(
         release
             .map(|release| release.version.as_str())
@@ -726,6 +732,14 @@ impl Manager {
                 _ => inner.state = Some(snapshot(runtime.as_ref(), inner.upstream.as_ref())),
             }
         });
+    }
+
+    /// A supported older runtime still resolves, so a raised bundled pin needs its own update.
+    pub(crate) fn upgrade_on_startup(self: &Arc<Self>, dir: PathBuf) -> bool {
+        if local(&dir).is_some() || !outdated(saved(&dir).as_ref(), pinned().as_ref()) {
+            return false;
+        }
+        self.start(dir, || true).is_ok()
     }
 
     pub(crate) fn start(

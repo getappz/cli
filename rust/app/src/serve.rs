@@ -1413,8 +1413,14 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
-    let result = config(args, root)
-        .and_then(|config| tokio::runtime::Runtime::new()?.block_on(run_with_owner(config)));
+    let result = config(args, root).and_then(|config| {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let result = runtime.block_on(run_with_owner(config));
+        // Dropping the runtime waits for every detached blocking task, such as startup provider
+        // probes, which outlast the launcher's five-second stop grace. Node's exit does not wait.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        result
+    });
     observability::shutdown();
     match result {
         Ok(()) => ExitCode::SUCCESS,

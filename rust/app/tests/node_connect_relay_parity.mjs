@@ -14,7 +14,9 @@ import * as NodeURL from "node:url";
 
 const native = NodePath.resolve(process.argv[2]);
 const supervisorOnly = process.argv.includes("--supervisor");
-const recoveryOnly = process.argv.includes("--runtime-recovery");
+// Retries wait out Node's two-minute recovery cooldown, so they run only on request.
+const recoveryRetry = process.argv.includes("--runtime-recovery-retry");
+const recoveryOnly = recoveryRetry || process.argv.includes("--runtime-recovery");
 const upgradeOnly = process.argv.includes("--managed-upgrade");
 const reachabilityOnly = process.argv.includes("--reachability-only");
 const exerciseManaged =
@@ -170,6 +172,8 @@ const tunnelConfig = {
 };
 const replacementTunnel = { ...tunnelConfig, connectorToken: "fixture-replacement-token" };
 let onRuntimeRecovery;
+let failRecoveries = 0;
+let recoveryAttempts = [];
 let onProvision;
 let managed = false;
 let recoverStoredTunnel = false;
@@ -291,6 +295,14 @@ const relay = NodeHttps.createServer(
           NodeAssert.default.equal(payload.tunnelId, tunnelConfig.tunnelId);
         }
         requests.push(registering ? "register" : "recover");
+        if (!registering && failRecoveries > 0) {
+          failRecoveries -= 1;
+          recoveryAttempts.push(Date.now());
+          response.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
+          response.end("{}");
+          return;
+        }
+        if (!registering) recoveryAttempts.push(Date.now());
         provisioned = { ...provisioned, origin: payload.origin };
         recovered = !registering;
         if (recoveryOnly && recovered) await onRuntimeRecovery?.();
@@ -520,6 +532,8 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
               allowRecovery = resolve;
             });
         }
+        recoveryAttempts = [];
+        failRecoveries = scenario === "retry" ? 1 : 0;
         if (scenario === "reject") {
           NodeFS.writeFileSync(NodePath.join(home, "reject-registration"), "");
         } else if (scenario !== "spawn") {
@@ -573,7 +587,7 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
             () =>
               readFileIfReady(NodePath.join(home, "replacement-active")) &&
               readConfig()?.connectorToken === replacementTunnel.connectorToken,
-            12_000,
+            scenario === "retry" ? 150_000 : 12_000,
             "recovered connector token was never activated",
           );
           if (original) {
@@ -593,7 +607,16 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
           }
         }
         if (failure) throw failure;
-        NodeAssert.default.equal(requests.filter((request) => request === "recover").length, 1);
+        if (scenario === "retry") {
+          NodeAssert.default.equal(recoveryAttempts.length, 2, String(requests));
+          const wait = recoveryAttempts[1] - recoveryAttempts[0];
+          NodeAssert.default.ok(wait >= 119_000 && wait <= 140_000, `retried after ${wait} ms`);
+          console.log(`${name} retried the unavailable relay after ${wait} ms`);
+        }
+        NodeAssert.default.equal(
+          requests.filter((request) => request === "recover").length,
+          scenario === "retry" ? 2 : 1,
+        );
         return;
       } finally {
         allowRecovery?.();
@@ -1403,14 +1426,14 @@ try {
     if (recoveryOnly) {
       const only = process.env.CONNECT_FIXTURE_ONLY;
       const implementations = only === "node" ? "Node" : only === "rust" ? "Rust" : "Node and Rust";
-      for (const scenario of ["exit", "reject"]) {
+      for (const scenario of recoveryRetry ? ["retry"] : ["exit", "reject"]) {
         if (only !== "node") await run(native, [], "rust-recovery-" + scenario, true);
         if (only !== "rust") await run(process.execPath, [node], "node-recovery-" + scenario, true);
         console.log(
           `${implementations} replaced invalidated connector credentials after ${scenario}`,
         );
       }
-      if (only !== "node") {
+      if (only !== "node" && !recoveryRetry) {
         for (const scenario of ["spawn", "logout", "shutdown"]) {
           await run(native, [], "rust-recovery-" + scenario, true);
         }

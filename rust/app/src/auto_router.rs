@@ -128,6 +128,12 @@ impl LoadGate {
     }
 
     pub(crate) fn can_dispatch(&mut self, resources: &SystemResources, now: Instant) -> bool {
+        // Never starve the first job: always allow progress when nothing is running locally.
+        if resources.active_jobs == 0 {
+            self.gated = false;
+            self.normal_since = None;
+            return true;
+        }
         let overloaded = resources.pressure == SystemPressure::Critical
             || resources.active_jobs >= resources.recommended_max_workers();
         if overloaded {
@@ -628,9 +634,13 @@ mod tests {
     fn cpu_saturation_triggers_critical_pressure_and_load_gate() {
         let mut gate = LoadGate::new(Duration::from_secs(45));
         let t0 = Instant::now();
-        let cpu_hot = SystemResources::from_metrics_with_cpu(16_384, 32_768, 8, Some(94.0), 0);
-        assert_eq!(cpu_hot.pressure, SystemPressure::Critical);
-        assert!(!gate.can_dispatch(&cpu_hot, t0));
+        // When active_jobs == 0, progress is never starved even if host CPU is busy.
+        let cpu_hot_idle = SystemResources::from_metrics_with_cpu(16_384, 32_768, 8, Some(94.0), 0);
+        assert_eq!(cpu_hot_idle.pressure, SystemPressure::Critical);
+        assert!(gate.can_dispatch(&cpu_hot_idle, t0));
+
+        let cpu_hot_busy = SystemResources::from_metrics_with_cpu(16_384, 32_768, 8, Some(94.0), 1);
+        assert!(!gate.can_dispatch(&cpu_hot_busy, t0));
 
         let cpu_warm = SystemResources::from_metrics_with_cpu(16_384, 32_768, 8, Some(78.0), 0);
         assert_eq!(cpu_warm.pressure, SystemPressure::Elevated);

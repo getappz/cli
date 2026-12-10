@@ -7,8 +7,52 @@ use std::{fs::File, io::Read, path::Path, process::Command, sync::LazyLock, time
 mod install;
 pub(crate) use install::extract as extract_release_archive;
 
-const INDEX_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+pub(crate) const INDEX_URL: &str =
+    "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const MAX_INDEX: u64 = 8 * 1024 * 1024;
+
+/// The cached index the catalog writes and launches read.
+pub(crate) fn index_cache(base: &Path) -> std::path::PathBuf {
+    base.join("caches/acp-registry/registry.json")
+}
+
+/// This host's binary target, then the targets it can also run (Windows on ARM emulates x86_64).
+pub(crate) fn binary_targets() -> Vec<String> {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let libc = if cfg!(all(target_os = "linux", target_env = "musl")) {
+        "-musl"
+    } else {
+        ""
+    };
+    let target = format!("{os}-{}{libc}", std::env::consts::ARCH);
+    if target == "windows-aarch64" {
+        vec![target, "windows-x86_64".into()]
+    } else {
+        vec![target]
+    }
+}
+
+/// Whether the runner for an `npx` or `uvx` distribution can be found.
+pub(crate) fn runner_available(kind: &str, environment: &[(String, String)]) -> bool {
+    package_runner(kind, environment).is_ok()
+}
+
+/// Installs the agent's distribution the way a launch would, without starting it: a binary is
+/// downloaded and verified into the tools directory; a package needs only its runner. Returns
+/// the distribution used.
+pub(crate) fn prepare(
+    base: &Path,
+    agent_id: &str,
+    index: &Value,
+    environment: &[(String, String)],
+    active: &impl Fn() -> bool,
+) -> Result<&'static str, String> {
+    let config = serde_json::json!({"agentId":agent_id,"distribution":"auto"});
+    resolve(base, &config, index, Path::new(""), environment, active).map(|(kind, _)| kind)
+}
 static COMPONENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$").unwrap());
 static PINNED_PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
@@ -21,7 +65,7 @@ pub(super) fn command(
     turn: &Turn,
     active: &impl Fn() -> bool,
 ) -> Result<Command, String> {
-    let index = match File::open(base.join("caches/acp-registry/registry.json")) {
+    let index = match File::open(index_cache(base)) {
         Ok(file) => read_index(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let response = ureq::AgentBuilder::new()
@@ -36,9 +80,10 @@ pub(super) fn command(
         Err(_) => Err("Could not open the cached ACP Registry index".into()),
     }?;
     resolve(base, config, &index, &turn.executable, &turn.environment, active)
+        .map(|(_, command)| command)
 }
 
-fn read_index(reader: impl Read) -> Result<Value, String> {
+pub(crate) fn read_index(reader: impl Read) -> Result<Value, String> {
     let mut bytes = Vec::new();
     reader
         .take(MAX_INDEX + 1)
@@ -57,7 +102,7 @@ fn resolve(
     override_path: &Path,
     environment: &[(String, String)],
     active: &impl Fn() -> bool,
-) -> Result<Command, String> {
+) -> Result<(&'static str, Command), String> {
     let id = config["agentId"]
         .as_str()
         .map(str::trim)
@@ -74,20 +119,12 @@ fn resolve(
         .filter(|version| COMPONENT.is_match(version))
         .ok_or("Invalid ACP Registry agent version")?;
     let dist = &agent["distribution"];
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        os => os,
-    };
-    let libc = if cfg!(all(target_os = "linux", target_env = "musl")) {
-        "-musl"
-    } else {
-        ""
-    };
-    let target = format!("{os}-{}{libc}", std::env::consts::ARCH);
-    let mut binary_target = target.as_str();
-    if target == "windows-aarch64" && dist["binary"][binary_target].is_null() {
-        binary_target = "windows-x86_64";
-    }
+    let targets = binary_targets();
+    let binary_target = targets
+        .iter()
+        .find(|target| !dist["binary"][target.as_str()].is_null())
+        .unwrap_or(&targets[0])
+        .as_str();
     let preference = config["distribution"].as_str().unwrap_or("auto");
     let available = [
         ("binary", &dist["binary"][binary_target]),
@@ -172,7 +209,7 @@ fn resolve(
                 .ok_or("Invalid ACP Registry environment value")?;
             command.env(name, value);
         }
-        return Ok(command);
+        return Ok((kind, command));
     }
     Err("No installed ACP Registry binary or compatible package runner was found".into())
 }

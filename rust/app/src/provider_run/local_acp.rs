@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod registry;
+pub(crate) mod registry;
 pub(crate) use registry::extract_release_archive;
 
 pub(crate) struct Options {

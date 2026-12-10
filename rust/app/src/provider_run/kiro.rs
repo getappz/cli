@@ -6,8 +6,7 @@
 //! prompts, and stops the agent when the prompt ends. Tool calls become the Codex-shaped work
 //! items `provider_jobs::provider_turn::item` projects.
 //!
-//! Not ported yet: interactive approvals (with Approval required, a permission request is
-//! refused, as no one can answer it), the agent and effort pickers, native forks, MCP servers.
+//! Agent and effort pickers, native forks and MCP server injection remain separate.
 use super::{
     Completed, Event, Turn,
     acp::{
@@ -33,6 +32,7 @@ pub(super) fn run(
     let active = &|| (active.borrow_mut())();
     let mut command = kiro_acp_command(&turn.executable);
     command.current_dir(&turn.cwd);
+    turn.apply_environment(&mut command);
     turn.mark_preview_owner(&mut command);
     let mut agent = Connection::start(&mut command)
         .map_err(|error| format!("Kiro could not start: {error}"))?;
@@ -90,7 +90,35 @@ pub(super) fn run(
                 .map_err(Failure::Stopped),
             Incoming::Notification { .. } => Ok(()),
             Incoming::Request { id, method, params } if method == "session/request_permission" => {
-                connection.respond(id, Ok(permission(&params, &turn.runtime_mode)))
+                let option = if params["sessionId"] != session {
+                    None
+                } else {
+                    let options = permission_choices(&params["options"]);
+                    if let Some(once) = options
+                        .iter()
+                        .find(|choice| choice.0 == "accept")
+                        .filter(|_| turn.runtime_mode == "full-access")
+                    {
+                        Some(once.2.to_owned())
+                    } else if turn.delivery_scope.is_none() {
+                        return connection.respond(id, Ok(permission_outcome(&params, false)));
+                    } else {
+                        let prompt = params["toolCall"]["title"]
+                            .as_str()
+                            .unwrap_or("Kiro requests permission");
+                        match super::approve(turn, prompt, &options, active) {
+                            Err(error) if error != super::CANCELED => {
+                                return Err(Failure::Stopped(error));
+                            }
+                            result => result.ok().flatten().filter(|option| !option.is_empty()),
+                        }
+                    }
+                };
+                let answer = option.map_or_else(
+                    || permission_outcome(&Value::Null, false),
+                    |option| json!({"outcome":{"outcome":"selected","optionId":option}}),
+                );
+                connection.respond(id, Ok(answer))
             }
             Incoming::Request { id, .. } => connection.decline(id),
         },
@@ -119,6 +147,7 @@ pub(super) fn run(
         text: state.messages.last().cloned().unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 
@@ -212,10 +241,24 @@ fn configure(
     Ok(())
 }
 
-/// The answer to `session/request_permission`: with Full access, Kiro's "allow once" (a policy
-/// may only allow once); otherwise a refusal, as no one can answer the request yet.
-fn permission(params: &Value, runtime_mode: &str) -> Value {
-    permission_outcome(params, runtime_mode == "full-access")
+/// Kiro's persistent consent is offered only when it cannot grant a one-time approval.
+fn permission_choices(options: &Value) -> Vec<(&str, &str, &str)> {
+    let choice = |kind| {
+        options.as_array().into_iter().flatten().find_map(|option| {
+            (option["kind"] == kind)
+                .then(|| option["optionId"].as_str())
+                .flatten()
+                .filter(|id| !id.trim().is_empty() && id.len() <= 1024)
+        })
+    };
+    let allow = choice("allow_once")
+        .map(|id| ("accept", "Allow once", id))
+        .or_else(|| choice("allow_always").map(|id| ("acceptForSession", "Always allow", id)));
+    allow
+        .into_iter()
+        .chain(choice("reject_once").map(|id| ("decline", "Deny", id)))
+        .chain([("cancel", "Cancel", "")])
+        .collect()
 }
 
 #[cfg(test)]
@@ -223,20 +266,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_access_allows_once_and_otherwise_refuses() {
-        let params = json!({"options":[{"optionId":"a","kind":"allow_once"},
-            {"optionId":"aa","kind":"allow_always"},{"optionId":"r","kind":"reject_once"}]});
+    fn offers_kiros_persistent_grant_only_without_a_one_time_choice() {
+        let once = json!({"optionId":"a","kind":"allow_once"});
+        let always = json!({"optionId":"aa","kind":"allow_always"});
+        let deny = json!({"optionId":"r","kind":"reject_once"});
+        let all = json!([always, once, deny]);
         assert_eq!(
-            permission(&params, "full-access")["outcome"]["optionId"],
-            "a"
+            permission_choices(&all),
+            [
+                ("accept", "Allow once", "a"),
+                ("decline", "Deny", "r"),
+                ("cancel", "Cancel", "")
+            ]
         );
+        let persistent = json!([always]);
         assert_eq!(
-            permission(&params, "approval-required")["outcome"]["optionId"],
-            "r"
-        );
-        assert_eq!(
-            permission(&json!({}), "full-access"),
-            json!({"outcome":{"outcome":"cancelled"}})
+            permission_choices(&persistent),
+            [
+                ("acceptForSession", "Always allow", "aa"),
+                ("cancel", "Cancel", "")
+            ]
         );
     }
 }

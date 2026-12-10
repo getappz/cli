@@ -167,9 +167,12 @@ fn read_limits(
     if !token.try_exists().map_err(failed)? {
         return Err(("unsupported", Some(SIGN_IN)));
     }
+    let path = crate::serve::provider_configuration::path_environment(dir, id, instance)
+        .map_err(|_| ("probeFailed", Some(FAILED)))?;
     let executable = resolve_executable(
         dir.parent().unwrap_or(dir),
         config["binaryPath"].as_str().unwrap_or(""),
+        path.as_slice(),
     )
     .map_err(|_| ("probeFailed", Some(FAILED)))?;
     if executable.version.as_deref().is_some_and(|version| {

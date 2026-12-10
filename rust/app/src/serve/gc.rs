@@ -23,6 +23,7 @@ pub(super) async fn run(dir: PathBuf) {
 
 fn sweep(dir: &Path) {
     remove_superseded_caches(dir);
+    crate::connect_cli::relay::prune_replay_markers(dir);
     prune_settle_logs(&dir.join("logs").join("settle-scripts"), SETTLE_LOG_KEEP, LOG_MAX_AGE);
     prune_old_files(&dir.join("logs").join("terminals"), LOG_MAX_AGE);
     prune_legacy_v1_events(&dir.join("statev2.sqlite"));

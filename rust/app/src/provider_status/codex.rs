@@ -5,11 +5,12 @@
 //! it. Node asks for skills, models and config at once; Rust asks in turn, within the same
 //! deadline. A probe also launches `app-server` without Node's `-c thread_unload_delay_secs=0`,
 //! as every Rust app-server does.
-use super::codex_models::{self, Options};
-use crate::{
-    provider_run::{self, APP_SERVER_TIMED_OUT, run_initialized},
-    serve::editors::{Ran, run},
+use super::{
+    Ran,
+    codex_models::{self, Options},
+    environment_value, run_cli,
 };
+use crate::provider_run::{self, APP_SERVER_TIMED_OUT, run_initialized};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +22,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+
+mod subscription;
 
 const PROBE_TIMEOUT_MS: u64 = 20_000;
 const VERSION_TIMEOUT_MS: u64 = 4_000;
@@ -53,11 +56,12 @@ pub(super) struct Probe {
 }
 
 /// What an answered probe lists besides its status.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Listing {
     models: Vec<Value>,
     skills: Vec<Value>,
     options: Options,
+    subscription: Option<subscription::Catalog>,
 }
 
 /// The provider fields a probe decides: Node's `ProviderProbeResult` without usage limits, and
@@ -86,6 +90,9 @@ impl Status {
 
     /// The manifest's current models that the installed CLI is too old to list, given `models`.
     pub(crate) fn update_required(&self, models: &Value) -> Vec<Value> {
+        if self.listing.as_ref().is_some_and(|listing| listing.subscription.is_some()) {
+            return Vec::new();
+        }
         codex_models::update_required(self.version.as_deref(), models)
     }
 
@@ -93,10 +100,19 @@ impl Status {
     /// `custom_rows`; `None` when the probe failed, and the entry keeps its pending lists.
     pub(crate) fn listing(&self, custom_rows: &Value) -> Option<(Value, Value, Value)> {
         let listing = self.listing.as_ref()?;
+        let native = codex_models::listed(&listing.models, custom_rows, &listing.options);
+        let mut slash_commands = codex_models::slash_commands();
+        let models = match &listing.subscription {
+            Some(catalog) => {
+                slash_commands.as_array_mut().unwrap().retain(|command| command["name"] != "feedback");
+                catalog.listed(&native)
+            }
+            None => native,
+        };
         Some((
-            codex_models::listed(&listing.models, custom_rows, &listing.options).into(),
+            models.into(),
             listing.skills.clone().into(),
-            codex_models::slash_commands(),
+            slash_commands,
         ))
     }
 
@@ -123,6 +139,14 @@ impl Status {
         });
         if let Some(message) = &self.message {
             fields["message"] = message.as_str().into();
+        }
+        if self.auth["subscriptionSharing"] == true {
+            fields["usageLimits"] = json!({
+                "checkedAt": checked_at, "windows": [],
+                "unavailable": {"reason":"unsupported",
+                    "message":"ChatGPT tracks subscription usage across connected apps. Open Usage settings with the account you connected to Codex."},
+                "externalUsage": {"label":"ChatGPT usage", "url":"https://chatgpt.com/#settings/Usage"},
+            });
         }
         fields
     }
@@ -193,6 +217,7 @@ pub(super) fn status(
                     models: probe.models.unwrap_or_default(),
                     skills: probe.skills,
                     options: probe.options,
+                    subscription: None,
                 }),
             }
         }
@@ -343,14 +368,18 @@ fn cli_version_in(output: &str) -> Option<String> {
 }
 
 /// `probeCodexCliVersion`: old CLIs can exit before `initialize` reports their version.
-fn cli_version(binary: &Path) -> Option<String> {
-    let binary = provider_run::binary(binary).ok()?;
-    match run(
-        binary.to_str()?,
+fn cli_version(binary: &str, environment: &[(String, String)]) -> Option<String> {
+    match run_cli(
+        binary,
         &["--version"],
         timeout(VERSION_TIMEOUT_MS),
+        environment,
     ) {
-        Ran::Done(true, output) => cli_version_in(&output),
+        Ran::Exited {
+            code: 0,
+            stdout,
+            stderr,
+        } => cli_version_in(&format!("{stdout}\n{stderr}")),
         _ => None,
     }
 }
@@ -430,13 +459,14 @@ fn chatgpt_models(
 /// Starts `codex app-server` as `binary`, with Node's identity and environment, and asks it who
 /// is signed in, then for its config, usage plan, skills and models. A timed-out optional request
 /// only costs the data it carried; a skills or models request Codex refuses fails the probe.
-fn ask(binary: &Path) -> Result<Probe, Failure> {
+fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String], managed: bool) -> Result<Probe, Failure> {
     let mut command = Command::new(provider_run::binary(binary).map_err(|_| Failure::Spawn)?);
+    crate::codex_managed::apply_environment(&mut command, environment, launch_args);
     // The CLI and desktop apps share Codex's model cache; the originator keeps ours apart.
-    if env::var_os("CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none() {
+    if environment_value(environment, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none() {
         command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Appz Studio");
     }
-    command.env("MISE_OFFLINE", "1");
+    command.env("MISE_OFFLINE", "1").arg("app-server").args(launch_args);
     let client = json!({"clientInfo":{"name":"Appz Studio","title":"Appz Studio","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}});
     let timeout = timeout(PROBE_TIMEOUT_MS);
@@ -460,7 +490,11 @@ fn ask(binary: &Path) -> Result<Probe, Failure> {
                 .is_none_or(|end| Instant::now() < end)
         },
         |initialized, request| {
-            let account = request(json!({"id":1,"method":"account/read","params":{}}), Some(1))?;
+            let account = if managed {
+                Value::Null
+            } else {
+                request(json!({"id":1,"method":"account/read","params":{}}), Some(1))?
+            };
             let mut probe = Probe {
                 version: initialized["userAgent"]
                     .as_str()
@@ -549,11 +583,77 @@ fn ask(binary: &Path) -> Result<Probe, Failure> {
     })
 }
 
-/// Probes one configured Codex instance. `driver` refuses a `homePath`, so a listed instance
-/// always runs with the default home and its sign-in message has no `CODEX_HOME`.
-pub(crate) fn probe(binary: &str) -> Status {
-    let path = Path::new(binary);
-    status(binary, None, ask(path), || cli_version(path))
+/// Probes one configured Codex instance.
+pub(super) fn probe(binary: &str, environment: &[(String, String)], launch_args: &[String]) -> Status {
+    let home = environment_value(environment, "CODEX_HOME");
+    status(
+        binary,
+        home.as_deref().filter(|home| !home.trim().is_empty()),
+        ask(Path::new(binary), environment, launch_args, false),
+        || cli_version(binary, environment),
+    )
+}
+
+pub(super) fn probe_managed(
+    dir: &Path,
+    id: &str,
+    instance: &Value,
+    environment: Vec<(String, String)>,
+) -> Status {
+    use crate::codex_managed;
+    let empty_listing = || Listing {
+        subscription: Some(subscription::Catalog::default()),
+        ..Listing::default()
+    };
+    let (_, version) = match codex_managed::installed(dir) {
+        Ok(installed) => installed,
+        Err(error) => return Status { listing: Some(empty_listing()), ..Status::new(false, "error", error) },
+    };
+    let unavailable = |message: String| Status {
+        version: Some(version.clone()),
+        auth: json!({"status":"unauthenticated"}),
+        listing: Some(empty_listing()),
+        ..Status::new(true, "warning", message)
+    };
+    let (_, profile) = match codex_managed::auth(dir, id) {
+        Ok(auth) => auth,
+        Err(error) => return unavailable(error.into()),
+    };
+    let broker = codex_managed::Broker::default();
+    let launch = match broker.prepare(dir, id, instance, environment) {
+        Ok(launch) => launch,
+        Err(error) => return unavailable(error),
+    };
+    let outcome = ask(&launch.executable, &launch.environment, &launch.launch_args, true)
+        .map_err(|error| match error {
+            Failure::Other(_) => Failure::Other("Could not query managed Codex".into()),
+            error => error,
+        });
+    let catalog = (launch.profile == profile)
+        .then(|| codex_managed::access_token(dir, id, &profile).ok())
+        .flatten()
+        .and_then(|token| subscription::Catalog::fetch(subscription::URL, &token));
+    let Ok((auth, current)) = codex_managed::auth(dir, id) else {
+        return unavailable("The ChatGPT connection changed while checking Codex. Retry.".into());
+    };
+    if current != launch.profile || current != profile {
+        return unavailable("The ChatGPT connection changed while checking Codex. Retry.".into());
+    }
+    let mut status = match catalog {
+        Some(catalog) => {
+            let mut status = status("codex", None, outcome, || None);
+            status.listing.get_or_insert_with(Listing::default).subscription = Some(catalog);
+            status
+        }
+        None => {
+            let mut status = unavailable("Could not check Codex right now. Retry, or reconnect in provider settings.".into());
+            status.auth = auth;
+            return status;
+        }
+    };
+    status.auth = auth;
+    status.version.get_or_insert(version);
+    status
 }
 
 /// A ready API-key status listing one model, for the overlay test.
@@ -837,9 +937,37 @@ mod tests {
             .status()
             .unwrap();
         assert!(built.success());
+        let home = dir.path().join("codex-profile");
+        let settings = json!({"providerInstances":{"fixture":{
+            "driver":"codex", "config":{"binaryPath":"codex-fixture","homePath":home,
+                "launchArgs":"--enable fixture"},
+            "environment":[
+                {"name":"PATH","value":dir.path()},
+                {"name":"T3CODE_CODEX_LAUNCH_ARGS","value":""},
+                {"name":"T3_TEST_CODEX_PROBE","value":"fixture-env"}
+            ]
+        }}});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(
+            exe.with_extension("txt"),
+            "--version\t0.150.0\ninitialize\tERROR\tfixture failure\n",
+        )
+        .unwrap();
+        crate::provider_status::refresh(dir.path(), Some("fixture"));
+        let expected = format!("{}\nfixture-env", home.display());
+        for mode in ["app-server", "version"] {
+            assert_eq!(
+                std::fs::read_to_string(exe.with_extension(mode)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(exe.with_extension("arguments")).unwrap(),
+            "app-server\n--enable\nfixture"
+        );
         let listed = |table: &str| {
             std::fs::write(exe.with_extension("txt"), table).unwrap();
-            let status = probe(exe.to_str().unwrap());
+            let status = probe(exe.to_str().unwrap(), &[], &[]);
             (status.fields(true, "now"), status.listing(&json!([])))
         };
         let run = |table: &str| listed(table).0;
@@ -897,7 +1025,7 @@ mod tests {
         );
         assert_eq!(failed["version"], "0.149.1");
         assert_eq!(
-            probe("missing-codex-for-status-test").fields(true, "now")["installed"],
+            probe("missing-codex-for-status-test", &[], &[]).fields(true, "now")["installed"],
             false
         );
     }

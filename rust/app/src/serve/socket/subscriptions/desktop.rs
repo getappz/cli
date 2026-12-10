@@ -12,6 +12,7 @@ use std::{
 #[derive(Clone)]
 enum Kind {
     Auth,
+    ProviderInstall(String),
     Clones,
     Device,
     Discovery(Vec<url::Url>),
@@ -35,6 +36,9 @@ impl Kind {
             Self::Auth => Some(authority.access_snapshot(sid).map_err(|_| {
                 json!({"_tag":"AuthAccessStreamError","message":"Failed to load access state."})
             })?),
+            Self::ProviderInstall(instance) => Some(
+                super::super::provider_install::watch(authority, instance)?,
+            ),
             Self::Clones => Some(json!([])),
             Self::Device => Some(json!({
                 "hostStatus":"disabled", "hostStatuses":{}, "hosts":[], "devices":[],
@@ -67,6 +71,9 @@ impl Subscription {
         let payload = input["payload"].as_object()?;
         let kind = match input["tag"].as_str()? {
             "subscribeAuthAccess" => Kind::Auth,
+            "provider.install.subscribe" => Kind::ProviderInstall(
+                super::super::provider_install::instance_id(input["payload"].get("instanceId")?)?.to_owned(),
+            ),
             "subscribeProjectClones" => Kind::Clones,
             "subscribeDeviceState" => Kind::Device,
             "subscribeDiscoveredLocalServers" => {
@@ -232,7 +239,7 @@ pub(super) async fn update(
                 && (stream.previous.is_none()
                     || matches!(
                         stream.kind,
-                        Kind::Auth | Kind::Discovery(_) | Kind::Terminal
+                        Kind::Auth | Kind::Discovery(_) | Kind::Terminal | Kind::ProviderInstall(_)
                     )),
             if ready { stream.output.take() } else { None },
         ));

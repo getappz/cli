@@ -20,7 +20,7 @@ use super::{
     AntigravityLaunch, Completed, Event, Turn,
     acp::{
         Connection, ERROR_OUTPUT, Failure, Incoming, OUTPUT, initialize_params,
-        turn::{State, permission_outcome, prompt, select_values, unfinished_stop_message},
+        turn::{State, approval_outcome, prompt, select_values, unfinished_stop_message},
     },
 };
 use crate::provider_status::{
@@ -99,7 +99,7 @@ pub(super) fn run(
     }
     let base = launch.dir.parent().unwrap_or(&launch.dir);
     let executable =
-        antigravity_executable(base, launch.config["binaryPath"].as_str().unwrap_or(""))?;
+        antigravity_executable(base, launch.config["binaryPath"].as_str().unwrap_or(""), &turn.environment)?;
     if let Some(refusal) = executable
         .version
         .as_deref()
@@ -108,7 +108,15 @@ pub(super) fn run(
         return Err(refusal);
     }
     let profile = antigravity_profile(&launch.dir, &launch.instance);
-    let inherited: Vec<(String, String)> = std::env::vars().collect();
+    let mut inherited: std::collections::BTreeMap<String, String> = std::env::vars()
+        .map(|(key, value)| (if cfg!(windows) { key.to_ascii_uppercase() } else { key }, value))
+        .collect();
+    inherited.extend(turn.environment.iter().cloned());
+    for key in crate::serve::preview::RELAY_ENV {
+        inherited.remove(key);
+    }
+    inherited.remove(crate::serve::preview::TOKEN_ENV);
+    let inherited: Vec<_> = inherited.into_iter().collect();
     let browser = prepare_profile(&profile, &inherited, &auth)?;
     let mut command = Command::new(&executable.path);
     command
@@ -156,8 +164,9 @@ pub(super) fn run(
         state: State::default(),
         emit,
         launch,
-        runtime_mode: &turn.runtime_mode,
+        turn,
         session: &session_id,
+        active,
         cwd: &cwd,
         stopping: false,
     };
@@ -211,6 +220,7 @@ pub(super) fn run(
             .unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 
@@ -816,8 +826,9 @@ struct Prompt<'a> {
     state: State,
     emit: &'a mut dyn FnMut(&Event) -> Result<(), String>,
     launch: &'a AntigravityLaunch,
-    runtime_mode: &'a str,
+    turn: &'a Turn,
     session: &'a str,
+    active: &'a dyn Fn() -> bool,
     cwd: &'a str,
     stopping: bool,
 }
@@ -859,10 +870,10 @@ impl Prompt<'_> {
                         .as_str()
                         .and_then(|call| self.state.tool_kind(call))
                 });
-                let answer = if self.stopping {
+                let answer = if self.stopping || params["sessionId"] != self.session {
                     json!({"outcome":{"outcome":"cancelled"}})
                 } else {
-                    permission_outcome(&params, allows(self.runtime_mode, kind))
+                    approval_outcome(self.turn, &params, allows(&self.turn.runtime_mode, kind), self.active)?
                 };
                 connection.respond(id, Ok(answer))
             }
@@ -1070,6 +1081,9 @@ mod tests {
         let state = dir.path().join("t3").join("userdata");
         let config = json!({"binaryPath":agy});
         let mut turn = Turn {
+            environment: Vec::new(),
+            launch_args: Vec::new(),
+            local_acp: None,
             provider: Provider::Antigravity,
             executable: agy.clone(),
             cwd: dir.path().to_owned(),
@@ -1084,6 +1098,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
+            cursor: None,
             antigravity: Some(AntigravityLaunch {
                 dir: state.clone(),
                 instance: "ag".into(),
@@ -1147,7 +1162,7 @@ mod tests {
         // agy's own Auto already reviewed what it asks: the user decides, so it is refused.
         assert!(first.contains(r#""optionId":"no""#), "{first}");
         // The session signed the account in and listed its models and commands.
-        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
+        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config, &[])
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(
             (fields["status"].clone(), fields["version"].clone()),
@@ -1196,7 +1211,7 @@ mod tests {
         // A sign-in link ends the turn and signs the account out.
         std::fs::write(dir.path().join("agy-signed-out"), "").unwrap();
         assert_eq!(run_exec(&turn, || true, |_| Ok(())).err().unwrap(), SIGN_IN_REQUIRED);
-        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config)
+        let fields = crate::provider_status::AntigravityStatus::probe(&state, &config, &[])
             .fields(&state, "ag", &config, true, "now");
         assert_eq!(
             (fields["status"].clone(), fields["models"].clone()),

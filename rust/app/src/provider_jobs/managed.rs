@@ -88,10 +88,12 @@ impl ExecutionPolicy {
         self.document["limits"]["previewTunnel"] != false
     }
 
+    /// The instance's provider and executable, plus the instance settings after the policy's
+    /// pins, so launch configuration and environment come from the policy-adjusted item.
     pub(super) fn driver(&self, instance: &str) -> Result<(Provider, PathBuf, Value)> {
         let resolve = |item: &Value| {
             let (provider, executable) = resolve_instance(item, instance, false)?;
-            Ok((provider, executable, item["config"].clone()))
+            Ok((provider, executable, item.clone()))
         };
         let item = &self.settings["providerInstances"][instance];
         let kind = item["driver"].as_str().unwrap_or(instance);
@@ -189,15 +191,34 @@ mod tests {
                 "config": {"binaryPath": "user-binary", "authMethod": "oauth-personal"}
             }}}),
         };
-        let (_, executable, config) = policy.driver("custom").unwrap();
+        let (_, executable, item) = policy.driver("custom").unwrap();
+        let config = &item["config"];
         assert!(executable.as_os_str().is_empty());
         assert!(config.get("binaryPath").is_none());
         assert_eq!(config["authMethod"], "oauth-personal");
         policy.document["limits"]["providers"]["instances"]["antigravity"] =
             json!({"locked": true, "binaryPath": "admin-binary"});
-        let (_, executable, config) = policy.driver("custom").unwrap();
+        let (_, executable, item) = policy.driver("custom").unwrap();
+        let config = &item["config"];
         assert_eq!(executable, Path::new("admin-binary"));
         assert_eq!(config["binaryPath"], "admin-binary");
+    }
+
+    #[test]
+    fn ceiling_strips_user_launch_settings_from_the_launched_instance() {
+        let policy = ExecutionPolicy {
+            document: json!({"limits": {"maxRuntimeMode": "approval-required"}}),
+            settings: json!({"providerInstances": {"codex": {
+                "driver": "codex",
+                "enabled": true,
+                "environment": [{"name": "CODEX_HOME", "value": "user-home"}],
+                "config": {"launchArgs": "--dangerously-bypass-approvals-and-sandbox", "homePath": "user-home"}
+            }}}),
+        };
+        let (_, _, item) = policy.driver("codex").unwrap();
+        assert!(item.get("environment").is_none());
+        assert!(item["config"].get("launchArgs").is_none());
+        assert!(item["config"].get("homePath").is_none());
     }
 
     #[test]

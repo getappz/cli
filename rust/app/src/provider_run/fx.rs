@@ -13,7 +13,7 @@ use super::{
     Completed, Event, Turn,
     acp::{
         Connection, Failure, Incoming, initialize_params,
-        turn::{State, permission_outcome, prompt, select_values, unfinished_stop_message},
+        turn::{State, approval_outcome, prompt, select_values, unfinished_stop_message},
     },
 };
 use crate::provider_status::fx_default_choice;
@@ -51,6 +51,7 @@ pub(super) fn run(
     let emit: &mut dyn FnMut(&Event) -> Result<(), String> = &mut emit;
     let mut command = Command::new(&turn.executable);
     command.args(ARGS).current_dir(&turn.cwd);
+    turn.apply_environment(&mut command);
     turn.mark_preview_owner(&mut command);
     let agent = Connection::start(&mut command)
         .map_err(|error| format!("fx could not start: {error}"))?;
@@ -76,6 +77,7 @@ pub(super) fn run(
         emit,
         turn,
         session: &session_id,
+        active,
         stopping: false,
     };
     let result = session.agent.wait_for(
@@ -116,6 +118,7 @@ pub(super) fn run(
         text: turn_state.state.messages.last().cloned().unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
+        prompt_cache_expires_at: None,
     })
 }
 
@@ -510,6 +513,7 @@ struct Prompt<'a> {
     emit: &'a mut dyn FnMut(&Event) -> Result<(), String>,
     turn: &'a Turn,
     session: &'a str,
+    active: &'a dyn Fn() -> bool,
     /// The turn was stopped, so what fx still asks for is cancelled.
     stopping: bool,
 }
@@ -536,11 +540,10 @@ impl Prompt<'_> {
                         .as_str()
                         .and_then(|call| self.state.tool_kind(call))
                 });
-                let allow = !self.stopping && allows(&self.turn.runtime_mode, kind);
-                let answer = if self.stopping {
+                let answer = if self.stopping || params["sessionId"] != self.session {
                     json!({"outcome":{"outcome":"cancelled"}})
                 } else {
-                    permission_outcome(&params, allow)
+                    approval_outcome(self.turn, &params, allows(&self.turn.runtime_mode, kind), self.active)?
                 };
                 connection.respond(id, Ok(answer))
             }
@@ -551,7 +554,7 @@ impl Prompt<'_> {
 
 /// `fxPermissionDisposition`: in automatic review fx asks only about what it refused itself, so
 /// every prompt reaches the user, and Full access allows everything. Any other mode runs fx's
-/// `ask`, under which reads never ask. What would be asked is refused until approvals are wired.
+/// `ask`, under which reads never ask.
 fn allows(runtime_mode: &str, kind: Option<&str>) -> bool {
     match runtime_mode {
         "full-access" => true,

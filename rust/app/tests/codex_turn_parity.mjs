@@ -83,7 +83,17 @@ NodeFS.writeFileSync(
         }
     } else if mode == Some("--mode") {
         if ["--no-session", "--no-extensions", "--no-tools", "--offline"].iter()
-            .all(|flag| args.iter().any(|arg| arg == flag)) { "pi-title" } else { "pi-probe" }
+            .all(|flag| args.iter().any(|arg| arg == flag)) {
+            if std::env::var_os("T3_FIXTURE_EXPECT_PRIVATE").is_some() {
+                let exe = std::env::current_exe().unwrap();
+                assert_eq!(exe.parent().unwrap().file_name().unwrap(), "private-bin");
+                assert_eq!(std::env::var("T3_FIXTURE_PRIVATE_TITLE").unwrap(), "pi private env");
+                assert!(args.windows(2).any(|args| args == ["--theme", "fixture theme"]));
+                assert!(!args.iter().any(|arg| ["--tools", "--extension", "blocked"].contains(&arg.as_str())));
+                assert!(std::env::var_os("T3_MCP_BEARER_TOKEN").is_none());
+            }
+            "pi-title"
+        } else { "pi-probe" }
     } else if matches!(mode, Some("app-server" | "acp")) {
         &args[0]
     } else {
@@ -135,6 +145,7 @@ for (const name of Object.keys(env)) {
 const fallback = NodePath.join(scratch, "fallback.log");
 if (build) {
   NodeFS.writeFileSync(fallback, "");
+  env.T3_FIXTURE_EXPECT_PRIVATE = "1";
   env.RUST_ANYTHING_FALLBACK_LOG = fallback;
   env.T3_OBSCURA_EXE = provider;
   delete env.T3_TAURI_PREVIEW_BACKEND;
@@ -1062,6 +1073,36 @@ try {
       enabled: true,
       config: { binaryPath: opencode },
     };
+    if (build) {
+      const encode = (value) => Buffer.from(value).toString("base64url");
+      const secrets = NodePath.join(NodePath.dirname(settingsPath), "secrets");
+      NodeFS.mkdirSync(secrets, { recursive: true });
+      const slot = ["opencode", "opencode", "serverPassword"].map(encode).join("-");
+      NodeFS.writeFileSync(
+        NodePath.join(secrets, "provider-config-" + slot + ".bin"),
+        "fixture-password",
+      );
+      const piSlot = ["pi", "T3_FIXTURE_PRIVATE_TITLE"].map(encode).join("-");
+      NodeFS.writeFileSync(
+        NodePath.join(secrets, "provider-env-" + piSlot + ".bin"),
+        "pi private env",
+      );
+      const privateBin = NodePath.join(scratch, "private-bin");
+      NodeFS.mkdirSync(privateBin);
+      NodeFS.copyFileSync(pi, NodePath.join(privateBin, NodePath.basename(pi)));
+      settings.providerInstances.opencode.config.serverPassword = "••••••";
+      settings.providerInstances.opencode.environment = [
+        { name: "T3_FIXTURE_PRIVATE_TITLE", value: "opencode private env" },
+      ];
+      settings.providerInstances.pi.config.binaryPath = "pi";
+      settings.providerInstances.pi.config.launchArgs =
+        '--theme "fixture theme" --tools=blocked --extension blocked';
+      settings.providerInstances.pi.environment = [
+        { name: "PATH", value: privateBin + NodePath.delimiter + (process.env.PATH ?? "") },
+        { name: "T3_FIXTURE_PRIVATE_TITLE", sensitive: true, valueRedacted: true },
+        { name: "T3_MCP_BEARER_TOKEN", value: "blocked" },
+      ];
+    }
     settings.providerInstances.fixture_opencode2 = {
       driver: "opencode",
       enabled: true,

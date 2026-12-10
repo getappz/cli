@@ -1,6 +1,6 @@
 mod v2;
 
-use super::{Tree, claude_input::detected_mime, title_command, title_json};
+use super::{Tree, claude_input::detected_mime, title_json};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
@@ -8,7 +8,7 @@ use std::{
     io::Read,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -114,7 +114,7 @@ impl Server {
 }
 
 pub(crate) fn generate(
-    executable: &Path,
+    mut command: Command,
     cwd: &Path,
     config: &Value,
     selection: &Value,
@@ -134,14 +134,15 @@ pub(crate) fn generate(
             .map_err(|_| "Could not allocate an OpenCode title server port")?
             .port();
         let password = if configured_password.is_empty() {
-            std::env::var("OPENCODE_SERVER_PASSWORD")
-                .ok()
+            command.get_envs()
+                .find(|(key, _)| *key == "OPENCODE_SERVER_PASSWORD")
+                .and_then(|(_, value)| value.and_then(std::ffi::OsStr::to_str).map(str::to_owned))
+                .or_else(|| std::env::var("OPENCODE_SERVER_PASSWORD").ok())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
         } else {
             configured_password.to_owned()
         };
-        let mut command = title_command(executable);
         command
             .current_dir(cwd)
             .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])

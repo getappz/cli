@@ -1,4 +1,5 @@
 use super::*;
+use crate::provider_run::title_launch as launch;
 use std::{
     io::Read,
     process::{Command, Stdio},
@@ -104,11 +105,9 @@ fn generate(
     let config = settings(dir)?;
     let overrides = &config["projectSettingsOverrides"][project];
     let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
-    let (selection, driver, executable) = select_provider(dir, &config, overrides, &defaults)?;
+    let (selection, driver, launch) = select_provider(dir, &config, overrides, &defaults)?;
     let selection = &selection;
-    let instance = selection["instanceId"]
-        .as_str()
-        .ok_or("Missing title provider")?;
+    let instance = selection["instanceId"].as_str().ok_or("Missing title provider")?;
     let model = selection["model"].as_str().ok_or("Missing title model")?;
     let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
     let instructions = overrides["threadTitleInstructions"]
@@ -130,11 +129,12 @@ Title instructions: {instructions}
 User request:
 {text}"
     );
+    let command = || provider_run::title_command(&launch.executable, &launch.environment);
     if driver == "opencode" {
         return parse_title(&provider_run::opencode_title::generate(
-            &executable,
+            command(),
             cwd,
-            &config["providerInstances"][instance]["config"],
+            &launch.config,
             selection,
             &structured_prompt(&prompt),
             &images,
@@ -143,7 +143,7 @@ User request:
     }
     if driver == "muse" {
         return parse_title(&provider_run::muse_title::generate(
-            &executable,
+            command(),
             model,
             effort,
             &structured_prompt(&prompt),
@@ -152,7 +152,8 @@ User request:
     }
     if driver == "pi" {
         let json = provider_run::pi_title::generate(
-            &executable,
+            command(),
+            &launch.args,
             cwd,
             model,
             model_option(selection, "thinking"),
@@ -163,7 +164,7 @@ User request:
     }
     if driver == "antigravity" {
         let json = provider_run::antigravity::generate_title(
-            dir, instance, &config, selection, model, &prompt, stop,
+            dir, instance, &launch, selection, model, &prompt, stop,
         )?;
         return parse_title(&json);
     }
@@ -181,8 +182,8 @@ User request:
     } else {
         fs::write(&input, &prompt)?;
     }
-    let command = || {
-        let mut command = provider_run::title_command(&executable);
+    let cli_command = || {
+        let mut command = command();
         command
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -191,7 +192,7 @@ User request:
         command
     };
     if driver == "claudeAgent" {
-        let mut exec = command();
+        let mut exec = cli_command();
         exec.args([
             "--print",
             "--json-schema",
@@ -256,7 +257,7 @@ User request:
     ];
     // Fail closed when installed MCP servers cannot be enumerated.
     wait(
-        command()
+        cli_command()
             .args(DISABLE_EXTENSIONS)
             .args(["mcp", "list", "--json"])
             .stdout(fs::File::create(&listed)?),
@@ -276,7 +277,7 @@ User request:
             ))
         })
         .collect::<Result<_>>()?;
-    let mut exec = command();
+    let mut exec = cli_command();
     exec.arg("exec")
         .args(DISABLE_EXTENSIONS)
         .args(["-c", &format!("mcp_servers={{{}}}", overrides.join(","))])
@@ -312,7 +313,7 @@ fn select_provider(
     config: &Value,
     project: &Value,
     defaults: &Value,
-) -> Result<(Value, &'static str, PathBuf)> {
+) -> Result<(Value, &'static str, launch::Launch)> {
     const DRIVERS: &[(&str, &str)] = &[
         ("codex", "gpt-6-luna"),
         ("claudeAgent", "claude-haiku-5-5"),
@@ -321,7 +322,7 @@ fn select_provider(
         ("muse", "default"),
     ];
     let instances = &config["providerInstances"];
-    let resolve = |selection: &Value| -> Result<(&'static str, PathBuf)> {
+    let resolve = |selection: &Value| -> Result<(&'static str, launch::Launch)> {
         let instance = selection["instanceId"]
             .as_str()
             .ok_or("Missing title provider")?;
@@ -334,10 +335,8 @@ fn select_provider(
         }
         let item = &instances[instance];
         let kind = item["driver"].as_str().unwrap_or(instance);
-        // Provider branch supplies private environment and launch configuration at integration.
-        if item.get("environment").is_some() {
-            return Err("Title provider requires private environment resolution".into());
-        }
+        check_launch_configuration(kind, item)?;
+        let mut launch = launch::Launch::new(dir, instance, kind, item)?;
         if kind == "opencode" {
             let cfg = &item["config"];
             if item["enabled"]
@@ -348,14 +347,11 @@ fn select_provider(
                 return Err("OpenCode title provider is disabled".into());
             }
             provider_run::opencode_title::model(&selection["model"])?;
-            let (endpoint, _) = provider_run::opencode_title::connection_settings(cfg)?;
-            let path = configured_executable(cfg, "opencode");
-            let executable = if endpoint.is_some() {
-                path.to_owned()
-            } else {
-                provider_run::binary(path)?
-            };
-            return Ok(("opencode", executable));
+            let (endpoint, _) = provider_run::opencode_title::connection_settings(&launch.config)?;
+            if endpoint.is_none() {
+                launch.executable = launch.binary(configured_executable(cfg, "opencode"))?;
+            }
+            return Ok(("opencode", launch));
         }
         if kind == "muse" {
             let cfg = &item["config"];
@@ -366,43 +362,35 @@ fn select_provider(
             {
                 return Err("Muse title provider is disabled".into());
             }
-            return Ok((
-                "muse",
-                provider_run::binary(configured_executable(cfg, "muse"))?,
-            ));
+            launch.executable = launch.binary(configured_executable(cfg, "muse"))?;
+            return Ok(("muse", launch));
         }
         if kind == "pi" {
             let cfg = &item["config"];
             if item["enabled"] == false || cfg["enabled"] == false {
                 return Err("Pi title provider is disabled".into());
             }
-            // shortcut: configured Pi arguments require provider_run::pi_launch_args at integration.
-            if cfg
-                .get("launchArgs")
-                .is_some_and(|v| !v.is_null() && v != "" && v != &json!([]))
-            {
-                return Err("Pi title provider requires launch argument normalization".into());
-            }
-            return Ok((
-                "pi",
-                provider_run::binary(configured_executable(cfg, "pi"))?,
-            ));
+            launch.executable = launch.binary(configured_executable(cfg, "pi"))?;
+            launch.args = provider_run::pi_title::launch_args(&cfg["launchArgs"])?;
+            return Ok(("pi", launch));
         }
         let (provider, executable) = super::driver(config, instance)?;
-        match provider {
+        launch.executable = match provider {
             Provider::Codex | Provider::Claude => {
-                Ok((provider.driver(), provider_run::binary(&executable)?))
+                launch.binary(&executable)?
             }
             Provider::Antigravity => {
                 let configured = item["config"]["binaryPath"].as_str().unwrap_or("");
-                crate::provider_status::antigravity_executable(
-                    dir.parent().unwrap_or(dir),
-                    configured,
-                )?;
-                Ok((provider.driver(), executable))
+                launch.path_candidate(Path::new(configured))?
             }
-            _ => Err("The configured provider has no dedicated title adapter".into()),
+            _ => return Err("The configured provider has no dedicated title adapter".into()),
+        };
+        if provider == Provider::Antigravity {
+            crate::provider_status::antigravity_executable(
+                dir.parent().unwrap_or(dir), &launch.executable.to_string_lossy(),
+            )?;
         }
+        Ok((provider.driver(), launch))
     };
     let project_selection = &project["textGenerationModelSelection"];
     let environment = config
@@ -445,6 +433,15 @@ fn select_provider(
         }
     }
     Err(rejection)
+}
+
+fn check_launch_configuration(driver: &str, instance: &Value) -> Result<()> {
+    let config = &instance["config"];
+    // shortcut: managed Codex titles need a dedicated broker once #224 is integrated.
+    if driver == "codex" && config["setupMode"] == "managed" {
+        return Err("Managed Codex title generation is unavailable".into());
+    }
+    Ok(())
 }
 
 fn configured_executable<'a>(config: &'a Value, default: &'a str) -> &'a Path {
@@ -500,4 +497,21 @@ fn wait(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<(
         thread::sleep(Duration::from_millis(25));
     }
     Err("Title generation was stopped or timed out".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_codex_has_no_unmanaged_title_launch() {
+        let instance = json!({"config":{"setupMode":"managed"}});
+        assert_eq!(
+            check_launch_configuration("codex", &instance)
+                .unwrap_err()
+                .to_string(),
+            "Managed Codex title generation is unavailable"
+        );
+        assert!(check_launch_configuration("codex", &json!({})).is_ok());
+    }
 }

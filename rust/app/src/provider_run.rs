@@ -20,6 +20,7 @@ mod codex_turn;
 pub(crate) mod muse_title;
 pub(crate) mod opencode_title;
 pub(crate) mod pi_title;
+pub(crate) mod title_launch;
 mod fx;
 mod kiro;
 pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};
@@ -1160,17 +1161,24 @@ mod tests {
 }
 
 // Metadata jobs do not have a provider turn's MCP or preview grants.
-pub(crate) fn title_command(binary: &Path) -> Command {
+pub(crate) fn title_command(binary: &Path, environment: &[(String, String)]) -> Command {
     let mut command = Command::new(binary);
-    for key in crate::serve::preview::RELAY_ENV.into_iter().chain([
+    command.envs(environment.iter().map(|(key, value)| (key, value)));
+    for key in std::env::vars_os().map(|(key, _)| key).chain(environment.iter().map(|(key, _)| key.into())) {
+        if title_forbidden_env(&key.to_string_lossy()) {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn title_forbidden_env(key: &str) -> bool {
+    crate::serve::preview::RELAY_ENV.into_iter().chain([
         crate::serve::preview::TOKEN_ENV,
         "T3_MCP_URL",
         "T3_MCP_BEARER_TOKEN",
         "T3_PI_MCP_EXTENSION_PATH",
-    ]) {
-        command.env_remove(key);
-    }
-    command
+    ]).any(|name| key.eq_ignore_ascii_case(name))
 }
 
 fn title_json(text: &str) -> Result<Value, String> {

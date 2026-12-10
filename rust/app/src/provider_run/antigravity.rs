@@ -108,7 +108,7 @@ pub(super) fn run(
         return Err(refusal);
     }
     let profile = antigravity_profile(&launch.dir, &launch.instance);
-    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth)?;
+    let agent = connect(&executable, &profile, "antigravity-acp".as_ref(), &turn.cwd, &auth, None)?;
     let mut session = Session {
         agent,
         launch,
@@ -196,10 +196,10 @@ pub(super) fn run(
 }
 
 pub(crate) fn generate_title(
-    dir: &Path, instance: &str, settings: &Value, selection: &Value, model: &str, prompt: &str,
+    dir: &Path, instance: &str, launch: &super::title_launch::Launch, selection: &Value, model: &str, prompt: &str,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Value, String> {
-    let config = &settings["providerInstances"][instance]["config"];
+    let config = &launch.config;
     let profile = antigravity_profile(dir, instance);
     for (name, key) in [("hooks.json", "hooks"), ("mcp_config.json", "mcpServers")] {
         use std::io::Read;
@@ -230,7 +230,7 @@ pub(crate) fn generate_title(
     if let Some(issue) = auth.config_issue() {
         return Err(issue.into());
     }
-    let executable = antigravity_executable(dir.parent().unwrap_or(dir), config["binaryPath"].as_str().unwrap_or(""))?;
+    let executable = antigravity_executable(dir.parent().unwrap_or(dir), &launch.executable.to_string_lossy())?;
     let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
     let cwd = workspace.path().canonicalize().map_err(|error| error.to_string())?;
     private_dir(&profile)?;
@@ -239,7 +239,7 @@ pub(crate) fn generate_title(
     // agy resolves the app-data directory under its profile. A private directory means no
     // title prompt gets saved alongside the user's conversations.
     let app_data = data.path().file_name().ok_or("Invalid Antigravity title directory")?;
-    let agent = connect(&executable, &profile, app_data, &cwd, &auth)?;
+    let agent = connect(&executable, &profile, app_data, &cwd, &auth, Some(&launch.environment))?;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let active = || !stop.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline;
     let turn = Turn {
@@ -315,12 +315,18 @@ pub(crate) fn generate_title(
 
 fn connect(
     executable: &AntigravityExecutable, profile: &Path, app_data: &std::ffi::OsStr,
-    cwd: &Path, auth: &AntigravityAuth,
+    cwd: &Path, auth: &AntigravityAuth, title_environment: Option<&[(String, String)]>,
 ) -> Result<Connection, String> {
-    let inherited: Vec<_> = std::env::vars().filter(|(key, _)| {
-        !crate::serve::preview::RELAY_ENV.iter().any(|name| key.eq_ignore_ascii_case(name))
-            && !key.eq_ignore_ascii_case(crate::serve::preview::TOKEN_ENV)
+    let mut inherited: Vec<_> = std::env::vars().filter(|(key, _)| {
+        if let Some(overrides) = title_environment {
+            !super::title_forbidden_env(key)
+                && !overrides.iter().any(|(name, _)| key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
+        } else {
+            !crate::serve::preview::RELAY_ENV.iter().any(|name| key.eq_ignore_ascii_case(name))
+                && !key.eq_ignore_ascii_case(crate::serve::preview::TOKEN_ENV)
+        }
     }).collect();
+    inherited.extend(title_environment.unwrap_or_default().iter().cloned());
     let browser = prepare_profile(profile, &inherited, auth)?;
     let mut command = Command::new(&executable.path);
     command.args(["acp", "--gemini-dir"]).arg(profile)

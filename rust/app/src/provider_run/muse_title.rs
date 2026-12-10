@@ -1,13 +1,13 @@
-use super::{codex_fork::AppServer, title_command, title_json};
+use super::{codex_fork::AppServer, title_json};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    process::Command,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 pub(crate) fn generate(
-    binary: &Path,
+    mut command: Command,
     model: &str,
     effort: &str,
     prompt: &str,
@@ -18,7 +18,6 @@ pub(crate) fn generate(
         .tempdir()
         .map_err(|_| "Could not create the Muse title workspace")?;
     let cwd = workspace.path();
-    let mut command = title_command(binary);
     command
         .current_dir(cwd)
         .args(["serve", "--disable-shell", "--disable-write"])

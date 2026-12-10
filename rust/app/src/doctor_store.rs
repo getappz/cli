@@ -58,7 +58,7 @@ fn purge_deleted(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub(super) fn prune(db: &mut Connection) -> Result<usize> {
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let head: i64 = tx.query_row(
         "SELECT coalesce(max(sequence),0) FROM orchestration_events",
         [],
@@ -107,7 +107,7 @@ pub(super) fn prune(db: &mut Connection) -> Result<usize> {
     Ok(deleted)
 }
 pub(super) fn rebuild(db: &mut Connection) -> Result<()> {
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::migrations::rebuild_message_search(&tx)?;
     tx.commit()
 }

@@ -181,9 +181,15 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
         dir.join("statev2.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(Duration::from_secs(15))?;
+    db.set_prepared_statement_cache_capacity(200);
     // Webhook rows follow their task out through ON DELETE CASCADE, as under Node.
-    db.pragma_update(None, "foreign_keys", true)?;
+    db.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )?;
     Ok(db)
 }
 
@@ -558,7 +564,7 @@ fn fire(
         Trigger::Webhook(hook) => {
             // Recovery must tell this delivery from other windows waiting on the same task.
             let started = (|| -> Result<()> {
-                let tx = db.transaction()?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 mark(&tx, Some(hook.delivery_id))?;
                 tx.execute(
                     "UPDATE scheduled_task_webhook_pending SET state='running' WHERE delivery_id=?1",

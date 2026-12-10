@@ -249,7 +249,7 @@ pub(super) fn installed() -> Result<Option<(PathBuf, Value)>> {
             .iter()
             .find(|(name, _, _)| k.eq_ignore_ascii_case(name))
         else {
-            return Err(error(format!("{k} is not a T3 Code policy value")));
+            return Err(error(format!("{k} is not a Appz Studio policy value")));
         };
         let value = if kind == "bool" {
             json!(boolean(name, &v)?)
@@ -275,11 +275,11 @@ pub(super) fn installed() -> Result<Option<(PathBuf, Value)>> {
             .iter()
             .find(|(name, _)| key.eq_ignore_ascii_case(name))
         else {
-            return Err(error(format!("{key} is not a T3 Code policy key")));
+            return Err(error(format!("{key} is not a Appz Studio policy key")));
         };
         if let Some(nested) = self::children(h.0)?.first() {
             return Err(error(format!(
-                "{key}\\{nested} is not a T3 Code policy key"
+                "{key}\\{nested} is not a Appz Studio policy key"
             )));
         }
         for (name, d) in values(h.0)? {

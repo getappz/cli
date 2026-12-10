@@ -145,7 +145,7 @@ pub(super) fn running(base: Option<&str>, installed: Option<&Value>) {
     let (_, state) = state(base);
     let Some(s) = state else {
         println!(
-            "No T3 Code server is running from this T3 home. The installed policy applies when one starts."
+            "No Appz Studio server is running from this T3 home. The installed policy applies when one starts."
         );
         return;
     };
@@ -176,7 +176,7 @@ pub(super) fn running(base: Option<&str>, installed: Option<&Value>) {
                 loaded["fingerprint"].as_str().unwrap_or("")
             )
         };
-        println!("{server} loaded {what}. Restart T3 Code to apply the installed policy.");
+        println!("{server} loaded {what}. Restart Appz Studio to apply the installed policy.");
     } else {
         println!(
             "{server} does not report which policy it loaded. Restart it to apply the installed policy."

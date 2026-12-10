@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const USAGE: &str = "Usage: t3 dev-install [--debug] [--dry-run]
 
-Build rust/app from the T3 Code checkout in the current directory and install it over this t3.
+Build rust/app from the Appz Studio checkout in the current directory and install it over this t3.
 
   --debug    Build in debug mode instead of the default --release
   --dry-run  Build and verify, but report what would be installed without replacing
@@ -48,7 +48,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 
 fn run(release: bool, dry_run: bool) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-    let manifest = manifest(&cwd).ok_or("Run t3 dev-install inside a T3 Code checkout (one with rust/app/Cargo.toml).")?;
+    let manifest = manifest(&cwd).ok_or("Run t3 dev-install inside a Appz Studio checkout (one with rust/app/Cargo.toml).")?;
     let target = std::env::current_exe().map_err(|e| format!("cannot determine the running t3: {e}"))?;
     eprintln!("Building {} ({})", manifest.display(), if release { "release" } else { "debug" });
     let built = build(&manifest, release)?;

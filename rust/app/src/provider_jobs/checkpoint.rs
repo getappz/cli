@@ -228,7 +228,7 @@ pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
     let tree = snapshot(&root)?;
     let commit = String::from_utf8(run(git(&root).args([
         "-c",
-        "user.name=T3 Code",
+        "user.name=Appz Studio",
         "-c",
         "user.email=checkpoint@t3.local",
         "-c",
@@ -236,7 +236,7 @@ pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
         "commit-tree",
         &tree,
         "-m",
-        "T3 Code checkpoint",
+        "Appz Studio checkpoint",
     ]))?)?;
     retain(&root, &reference, commit.trim())?;
     Ok(Some(Capture { root, reference }))

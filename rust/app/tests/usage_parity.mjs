@@ -870,7 +870,7 @@ try {
       table(
         ...(version ? [`--version${TAB}${version}`] : []),
         `initialize${TAB}${JSON.stringify({
-          // Claude Code's own `compact` is merged into T3 Code's.
+          // Claude Code's own `compact` is merged into Appz Studio's.
           commands: [
             { name: "init", description: "Set up CLAUDE.md", argumentHint: "" },
             { name: "review", description: " Review a pull request ", argumentHint: "[pr]" },

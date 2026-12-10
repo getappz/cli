@@ -165,9 +165,12 @@ function UpdateEverythingDialogContent({
                 </span>
               </T>
             ) : (
-              <>
-                T3 Code <span className="font-mono text-xs">{version}</span>
-              </>
+              <T>
+                Appz Studio{" "}
+                <span className="font-mono text-xs">
+                  <Var>{version}</Var>
+                </span>
+              </T>
             )}
             {version !== null && providerCount > 0 ? " · " : null}
             {providerCount > 0
@@ -206,7 +209,8 @@ function UpdateEverythingDialogContent({
                   <span role="columnheader">
                     <T>Machine</T>
                   </span>
-                  <span role="columnheader">T3 Code</span>
+                  {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product name */}
+                  <span role="columnheader">Appz Studio</span>
                   <span role="columnheader">
                     <T>Providers</T>
                   </span>

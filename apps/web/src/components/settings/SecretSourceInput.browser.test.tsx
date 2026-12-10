@@ -38,7 +38,7 @@ describe("SecretSourceInput", () => {
     );
 
     await userEvent.click(screen.getByRole("combobox", { name: "API key source" }));
-    await userEvent.click(screen.getByRole("option", { name: "T3 Code Vault" }));
+    await userEvent.click(screen.getByRole("option", { name: "Appz Studio Vault" }));
     await commitReference(screen, "vault://deployment-token");
     expect(onSecretChange).toHaveBeenCalledExactlyOnceWith({
       provider: vaultProviderId,

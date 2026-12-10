@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-const UNREACHABLE: &str = "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough.";
+const UNREACHABLE: &str = "Could not reach the Appz Studio desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running Appz Studio server is not enough.";
 const SSH: &str =
     "`t3 app` only controls a desktop app on the same machine. It cannot run over SSH.";
 
@@ -170,7 +170,7 @@ async fn activate(base: &Path, dev: bool, workspace: &Path) -> Result<(), String
             Ok(Ok(None)) => return Ok(()),
             Ok(Ok(Some(code))) => {
                 return Err(format!(
-                    "T3 Code could not open {} ({code}).",
+                    "Appz Studio could not open {} ({code}).",
                     workspace.display()
                 ));
             }
@@ -239,7 +239,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     })();
     Some(match result {
         Ok(path) => {
-            println!("Opened {} in T3 Code.", path.display());
+            println!("Opened {} in Appz Studio.", path.display());
             ExitCode::SUCCESS
         }
         Err(error) => {

@@ -8,16 +8,25 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
+import { checkQueueSteering } from "./queue_steering_cases.mjs";
 
-const [build] = process.argv.slice(2);
+const queue = process.argv.includes("--queue");
+const forceStop = process.argv.includes("--force-stop");
+const [build] = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
-const peer = NodeURL.fileURLToPath(new URL("./fixtures/codex_turn_peer.mjs", import.meta.url));
+const peer = NodeURL.fileURLToPath(
+  new URL(
+    queue ? "./fixtures/queue_steering_peer.mjs" : "./fixtures/codex_turn_peer.mjs",
+    import.meta.url,
+  ),
+);
 const scratch = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-codex-turn-"));
 const cwd = NodePath.join(scratch, "workspace");
 NodeFS.mkdirSync(cwd);
 const home = NodePath.join(scratch, "home");
 NodeFS.mkdirSync(NodePath.join(home, "userdata"), { recursive: true });
 const trace = NodePath.join(scratch, "trace.jsonl");
+NodeFS.writeFileSync(trace, "");
 const gate = NodePath.join(scratch, "release");
 const startTool = NodePath.join(scratch, "start-tool");
 const provider = NodePath.join(scratch, "codex" + NodePath.extname(process.execPath));
@@ -40,35 +49,53 @@ NodeFS.writeFileSync(
 }`,
 );
 NodeChildProcess.execFileSync("rustc", [launcher, "-o", provider]);
+const siblingProvider = NodePath.join(
+  scratch,
+  "codex-sibling" + NodePath.extname(process.execPath),
+);
+if (forceStop) NodeFS.copyFileSync(provider, siblingProvider);
 const env = {
-  ...process.env,
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key),
+    ),
+  ),
+  HOME: home,
+  USERPROFILE: home,
   T3CODE_HOME: home,
   CODEX_HOME: NodePath.join(home, "codex"),
   PATH: scratch + NodePath.delimiter + process.env.PATH,
   NO_COLOR: "1",
   CI: "1",
   T3CODE_TELEMETRY_ENABLED: "false",
+  ...(forceStop ? { T3_CODEX_FORCE_STOP: "1" } : {}),
   T3_CODEX_TURN_NODE: process.execPath,
   T3_CODEX_TURN_PEER: peer,
   T3_CODEX_TURN_TRACE: trace,
   T3_CODEX_TURN_GATE: gate,
   T3_CODEX_START_TOOL: startTool,
 };
-for (const name of Object.keys(env)) {
-  if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(name)) delete env[name];
-}
 const fallback = NodePath.join(scratch, "fallback.log");
 if (build) {
   NodeFS.writeFileSync(fallback, "");
   env.RUST_ANYTHING_FALLBACK_LOG = fallback;
   env.T3_OBSCURA_EXE = provider;
-  delete env.T3_TAURI_PREVIEW_BACKEND;
-  for (const key of ["RELAY", "SECRET", "GATES"]) delete env["T3_STANDALONE_PREVIEW_" + key];
 }
 NodeFS.writeFileSync(
   NodePath.join(home, "userdata", "settings.json"),
   JSON.stringify({
     defaultRuntimeMode: "approval-required",
+    ...(forceStop
+      ? {
+          providerInstances: {
+            "codex-sibling": {
+              driver: "codex",
+              enabled: true,
+              config: { binaryPath: siblingProvider },
+            },
+          },
+        }
+      : {}),
   }),
 );
 const executable = build ? NodePath.resolve(build) : process.execPath;
@@ -103,18 +130,20 @@ const child = NodeChildProcess.spawn(
   {
     env,
     cwd,
-    stdio: ["ignore", "ignore", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   },
 );
 const closed = NodeEvents.once(child, "close");
 const origin = `http://127.0.0.1:${port}`;
 let logs = "";
-child.stderr.setEncoding("utf8").on("data", (chunk) => {
-  logs = (logs + chunk).slice(-4000);
-});
+for (const stream of [child.stdout, child.stderr]) {
+  stream.setEncoding("utf8").on("data", (chunk) => {
+    logs = (logs + chunk).slice(-4000);
+  });
+}
 try {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 90_000;
   while (true) {
     const response = await fetch(`${origin}/.well-known/t3/environment`, {
       signal: AbortSignal.timeout(1000),
@@ -149,6 +178,30 @@ try {
       await NodeTimersPromises.setTimeout(30);
     }
   }
+  if (queue) {
+    await checkQueueSteering({ build, cli, cwd, gate, home, status, trace, waitFor });
+    if (build) NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "");
+  } else if (forceStop) {
+    await checkForceStop(db, status, waitFor);
+    if (build) NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "");
+  } else {
+    await checkTurn(db, status, waitFor, (value) => {
+      observation = value;
+    });
+  }
+} finally {
+  NodeFS.writeFileSync(startTool, "");
+  NodeFS.writeFileSync(gate, "");
+  child.kill();
+  await closed;
+  await NodeFS.promises
+    .rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    .catch((error) => {
+      if (error.code !== "EBUSY" && error.code !== "EPERM") throw error;
+    });
+}
+
+async function checkTurn(db, status, waitFor, observe) {
   const fresh = cli(
     "thread",
     "start",
@@ -180,7 +233,7 @@ try {
       .get(fresh.runId);
   const progress = await waitFor(() => {
     const command = commandItem();
-    observation = command;
+    observe(command);
     if (command?.status === "running" && (!build || command.output === "fixture\n")) {
       return { text, tool: "running" };
     }
@@ -192,63 +245,20 @@ try {
   NodeAssert.default.equal(tool?.output, "fixture\n");
   const resumed = cli("thread", "send", fresh.threadId, "parity resumed", "--wait");
   const cancelled = cli("thread", "send", fresh.threadId, "parity cancel");
-  const requests = () => NodeFS.readFileSync(trace, "utf8").trim().split("\n").map(JSON.parse);
+  const requests = () =>
+    NodeFS.readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
   await waitFor(
     () => requests().some(({ prompt }) => prompt === "parity cancel"),
     "Cancel turn did not start",
   );
 
-  const pair = NodeChildProcess.execFileSync(
-    executable,
-    [...prefix, "pair", "--scope", "orchestration:operate"],
-    {
-      env,
-      cwd,
-      encoding: "utf8",
-      timeout: 30_000,
-    },
-  );
-  const credential = /^Token: (.+)$/m.exec(pair)?.[1];
-  NodeAssert.default.ok(credential);
-  const session = await fetch(`${origin}/api/auth/browser-session`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ credential }),
+  const stopped = await rpc("orchestration.dispatchCommand", {
+    type: "run.interrupt",
+    commandId: "fixture-interrupt",
+    threadId: fresh.threadId,
+    runId: cancelled.runId,
   });
-  NodeAssert.default.equal(session.status, 200);
-  const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
-  await session.body.cancel();
-  const ticket = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
-    method: "POST",
-    headers: { cookie },
-  });
-  NodeAssert.default.equal(ticket.status, 200);
-  const { ticket: wsTicket } = await ticket.json();
-  const socket = new WebSocket(
-    `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(wsTicket)}`,
-  );
-  try {
-    await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
-    const answer = NodeEvents.once(socket, "message", { signal: AbortSignal.timeout(10_000) });
-    socket.send(
-      JSON.stringify({
-        _tag: "Request",
-        id: "cancel",
-        tag: "orchestration.dispatchCommand",
-        headers: [],
-        payload: {
-          type: "run.interrupt",
-          commandId: "fixture-interrupt",
-          threadId: fresh.threadId,
-          runId: cancelled.runId,
-        },
-      }),
-    );
-    const [event] = await answer;
-    NodeAssert.default.equal(JSON.parse(event.data).exit._tag, "Success", event.data);
-  } finally {
-    socket.close();
-  }
+  NodeAssert.default.equal(stopped._tag, "Success", JSON.stringify(stopped));
   const interrupt = await waitFor(
     () => requests().find(({ method }) => method === "turn/interrupt"),
     "Codex did not receive turn/interrupt",
@@ -312,14 +322,165 @@ try {
   );
   NodeAssert.default.deepEqual(outcome, expected);
   console.log(JSON.stringify(outcome, null, 2));
-} finally {
-  NodeFS.writeFileSync(startTool, "");
-  NodeFS.writeFileSync(gate, "");
-  child.kill();
-  await closed;
-  await NodeFS.promises
-    .rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-    .catch((error) => {
-      if (error.code !== "EBUSY" && error.code !== "EPERM") throw error;
-    });
+}
+
+async function rpc(tag, payload, scope = "orchestration:operate") {
+  const pair = NodeChildProcess.execFileSync(executable, [...prefix, "pair", "--scope", scope], {
+    env,
+    cwd,
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  const credential = /^Token: (.+)$/m.exec(pair)?.[1];
+  NodeAssert.default.ok(credential);
+  const session = await fetch(`${origin}/api/auth/browser-session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ credential }),
+  });
+  NodeAssert.default.equal(session.status, 200);
+  const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
+  await session.body.cancel();
+  const ticket = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+    method: "POST",
+    headers: { cookie },
+  });
+  NodeAssert.default.equal(ticket.status, 200);
+  const { ticket: wsTicket } = await ticket.json();
+  const socket = new WebSocket(
+    `ws://127.0.0.1:${port}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(wsTicket)}`,
+  );
+  try {
+    await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
+    const signal = AbortSignal.timeout(10_000);
+    const messages = NodeEvents.on(socket, "message", { signal });
+    socket.send(JSON.stringify({ _tag: "Request", id: "request", tag, headers: [], payload }));
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame._tag === "Exit" && frame.requestId === "request") return frame.exit;
+    }
+  } finally {
+    socket.close();
+  }
+}
+
+async function checkForceStop(db, status, waitFor) {
+  const assert = NodeAssert.default;
+  const descriptor = await (await fetch(origin + "/.well-known/t3/environment")).json();
+  assert.equal(descriptor.capabilities.threadForceStop, true);
+  const active = cli(
+    "thread",
+    "start",
+    cwd,
+    "parity cancel",
+    "--provider",
+    "codex",
+    "--model",
+    "gpt-5.6-luna",
+  );
+  const requests = () =>
+    NodeFS.readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const started = await waitFor(
+    () => requests().find(({ prompt }) => prompt === "parity cancel"),
+    "Force-stop target did not start",
+  );
+  await waitFor(
+    () =>
+      db
+        .prepare(
+          `SELECT 1 FROM orchestration_v2_projection_provider_turns
+       WHERE thread_id=? AND status='running'`,
+        )
+        .get(active.threadId),
+    "Force-stop target has no running provider turn",
+  );
+
+  const sibling = cli(
+    "thread",
+    "start",
+    cwd,
+    "parity sibling",
+    "--provider",
+    "codex-sibling",
+    "--model",
+    "gpt-5.6-luna",
+  );
+  const other = await waitFor(
+    () => requests().find(({ prompt }) => prompt === "parity sibling"),
+    "Sibling turn did not start",
+  );
+  assert.notEqual(other.pid, started.pid);
+  const followup = cli("thread", "send", active.threadId, "parity resumed");
+  await waitFor(() => status(followup.runId) === "queued", "Follow-up was not queued");
+  const force = (runId, scope) =>
+    rpc("orchestration.forceStopThread", { threadId: active.threadId, runId }, scope);
+  const denied = await force(active.runId, "orchestration:read");
+  assert.equal(
+    denied.cause?.[0]?.error?._tag,
+    "EnvironmentAuthorizationError",
+    JSON.stringify(denied),
+  );
+  const queued = await force(followup.runId);
+  assert.deepEqual(queued, {
+    _tag: "Failure",
+    cause: [
+      {
+        _tag: "Fail",
+        error: {
+          _tag: "OrchestrationV2ForceStopThreadError",
+          threadId: active.threadId,
+          reason: "superseded",
+        },
+      },
+    ],
+  });
+  assert.equal(status(active.runId), "running");
+  assert.equal(status(followup.runId), "queued");
+
+  const stopped = await force(active.runId);
+  assert.equal(stopped._tag, "Success", JSON.stringify(stopped));
+  assert.ok(
+    ["killed", "released", "releasing"].includes(stopped.value.outcome),
+    JSON.stringify(stopped),
+  );
+  assert.deepEqual(stopped.value.sharedWithThreadIds, []);
+  await waitFor(
+    () => status(active.runId) === "interrupted",
+    "Force-stop did not settle the active run",
+  );
+  await waitFor(
+    () => status(followup.runId) === "completed",
+    "Queued follow-up did not complete after force-stop",
+  );
+  await waitFor(() => {
+    try {
+      process.kill(started.pid, 0);
+      return false;
+    } catch (error) {
+      if (error.code === "ESRCH") return true;
+      throw error;
+    }
+  }, "Force-stop did not reap the owned fixture process");
+  assert.ok(
+    !requests().some(({ method }) => method === "turn/interrupt"),
+    "Force-stop sent a cooperative interrupt",
+  );
+  const stale = await force(active.runId);
+  assert.deepEqual(stale, queued);
+  assert.equal(status(followup.runId), "completed");
+  assert.equal(status(sibling.runId), "running");
+  assert.doesNotThrow(() => process.kill(other.pid, 0));
+  const siblingStop = await rpc("orchestration.forceStopThread", {
+    threadId: sibling.threadId,
+    runId: sibling.runId,
+  });
+  assert.equal(siblingStop._tag, "Success", JSON.stringify(siblingStop));
+  await waitFor(
+    () => status(sibling.runId) === "interrupted",
+    "Sibling did not settle during fixture cleanup",
+  );
+  console.log(
+    "Force-stop reaps the owned provider process and preserves queued, newer, and sibling runs",
+  );
 }

@@ -68,7 +68,7 @@ fn systemd_ready() -> Result<()> {
         .filter(|r| r.status.success());
     match response.as_ref().map(|r|String::from_utf8_lossy(&r.stdout).trim().to_owned()).as_deref() {
         Some("yes")=>Ok(()),
-        Some("no")=>Err("[linger-disabled] Lingering is disabled. T3 Code will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger \"$(id -un)\"` on this machine, then retry the service command as your normal user.".into()),
+        Some("no")=>Err("[linger-disabled] Lingering is disabled. Appz Studio will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger \"$(id -un)\"` on this machine, then retry the service command as your normal user.".into()),
         _=>Err("[linger-unavailable] Cannot check whether this user can run services after logout. Run `loginctl show-user \"$(id -un)\" --property=Linger` and check that systemd-logind is available.".into()),
     }
 }
@@ -110,7 +110,7 @@ fn definition(s: &Status, exe: &Path) -> Result<String> {
     }
     Ok(match std::env::consts::OS {
         "linux" => format!(
-            "[Unit]\nDescription=T3 Code server\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nWorkingDirectory=%h\nEnvironment=T3CODE_HOME={}\nEnvironment=T3_BOOT_SERVICE_UNIT=t3code.service\nExecStart={} __service-launcher\nKillMode=mixed\nOOMPolicy=continue\nRestart=always\nRestartSec=5\nCPUWeight=1000\nIOWeight=1000\nMemoryLow=1536M\nOOMScoreAdjust=100\nStandardOutput=append:{}\nStandardError=append:{}\n\n[Install]\nWantedBy=default.target\n",
+            "[Unit]\nDescription=Appz Studio server\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nWorkingDirectory=%h\nEnvironment=T3CODE_HOME={}\nEnvironment=T3_BOOT_SERVICE_UNIT=t3code.service\nExecStart={} __service-launcher\nKillMode=mixed\nOOMPolicy=continue\nRestart=always\nRestartSec=5\nCPUWeight=1000\nIOWeight=1000\nMemoryLow=1536M\nOOMScoreAdjust=100\nStandardOutput=append:{}\nStandardError=append:{}\n\n[Install]\nWantedBy=default.target\n",
             systemd_arg(base),
             systemd_arg(exe).replace('$', "$$"),
             log.replace('%', "%%"),
@@ -137,7 +137,7 @@ fn definition(s: &Status, exe: &Path) -> Result<String> {
                 )
             );
             format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>T3 Code server</Description></RegistrationInfo><Triggers><LogonTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><UserId>{}</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>{}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings><Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>\r\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Appz Studio server</Description></RegistrationInfo><Triggers><LogonTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><UserId>{}</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>{}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings><Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>\r\n",
                 xml(&user),
                 xml(&user),
                 xml(&system32("conhost.exe").to_string_lossy()),
@@ -373,7 +373,7 @@ fn restart_windows(base: &Path, unit: &Path) -> Result<()> {
                 return Err(format!("{}: {error}", path.display()));
             }
             Err(_) if start.elapsed() >= Duration::from_secs(120) => {
-                return Err("Timed out waiting for the T3 Code service launcher to stop.".into());
+                return Err("Timed out waiting for the Appz Studio service launcher to stop.".into());
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -390,7 +390,7 @@ fn restart_windows(base: &Path, unit: &Path) -> Result<()> {
 fn validate_owner(s: &Status, unit: &Path) -> Result<()> {
     if let Some(other) = s.other() {
         return Err(format!(
-            "The T3 Code service serves {}. Pass its --base-dir to manage it.",
+            "The Appz Studio service serves {}. Pass its --base-dir to manage it.",
             other.display()
         ));
     }
@@ -633,7 +633,7 @@ pub(super) fn change_version(
                 }
             } else {
                 println!(
-                    "T3 Code service is already installed with t3@{VERSION} ({}).",
+                    "Appz Studio service is already installed with t3@{VERSION} ({}).",
                     std::env::current_exe()
                         .map_err(|e| e.to_string())?
                         .display()
@@ -675,11 +675,11 @@ pub(super) fn change_version(
                 .unwrap_or_default();
             if queued {
                 println!(
-                    "Queued a restart of the T3 Code service{on_version}. This session runs inside the service and disconnects when it goes down.\nLogs: {}",
+                    "Queued a restart of the Appz Studio service{on_version}. This session runs inside the service and disconnects when it goes down.\nLogs: {}",
                     refreshed.log().display(),
                 );
             } else {
-                println!("Restarted the T3 Code service{on_version}.");
+                println!("Restarted the Appz Studio service{on_version}.");
             }
         }
         "uninstall" | "uninstall-native" => {
@@ -689,7 +689,7 @@ pub(super) fn change_version(
             command("uninstall", unit)?;
             fs::remove_file(unit).map_err(|e| e.to_string())?;
             command("reload", unit)?;
-            println!("Removed the T3 Code service.");
+            println!("Removed the Appz Studio service.");
         }
         _ => unreachable!(),
     }
@@ -856,7 +856,7 @@ async fn acquire_launcher_lock(base: &Path) -> Result<rusqlite::Connection> {
                 return Err(format!("{}: {error}", path.display()));
             }
             Err(_) if attempt == 240 => {
-                return Err("Another T3 Code service launcher still runs for this T3 home.".into());
+                return Err("Another Appz Studio service launcher still runs for this T3 home.".into());
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
         }
@@ -948,7 +948,7 @@ async fn supervise(
         {
             drop(serving.take());
             log_state(&format!(
-                "T3 Code needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
+                "Appz Studio needs at least {} bytes free before starting the server; {available} bytes available. Waiting for free space before retrying.",
                 space::MINIMUM,
             ));
             tokio::select! {
@@ -981,9 +981,9 @@ async fn supervise(
             if matches!(recovery, restore::Recovery::HomeOwned) {
                 drop(serving.take());
                 if failed {
-                    log_state("Another T3 Code server owns this T3 home. Waiting to restore the database.");
+                    log_state("Another Appz Studio server owns this T3 home. Waiting to restore the database.");
                 } else {
-                    log_state("Another T3 Code server owns this T3 home. Waiting to snapshot the database.");
+                    log_state("Another Appz Studio server owns this T3 home. Waiting to snapshot the database.");
                 }
                 tokio::select! {
                     biased;
@@ -1020,7 +1020,7 @@ async fn supervise(
                         }
                         TrialResult::HomeOwned => {
                             drop(serving.take());
-                            log_state("Another T3 Code server owns this T3 home. Waiting to retry the staged update.");
+                            log_state("Another Appz Studio server owns this T3 home. Waiting to retry the staged update.");
                             tokio::select! {
                                 biased;
                                 _ = &mut stop => return Ok(ExitCode::SUCCESS),
@@ -1130,7 +1130,7 @@ async fn supervise(
             continue;
         }
         drop(serving.take());
-        log_state("Another T3 Code server owns this T3 home. This service starts again once it stops.");
+        log_state("Another Appz Studio server owns this T3 home. This service starts again once it stops.");
         tokio::select! {
             biased;
             _ = &mut stop => return Ok(ExitCode::SUCCESS),
@@ -1515,7 +1515,7 @@ pub(super) fn protect(s: &Status, o: &Options) -> Result<()> {
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
         println!(
-            "Run `t3 service protect` as the user that runs T3 Code, without sudo. It asks for sudo when it needs root."
+            "Run `t3 service protect` as the user that runs Appz Studio, without sudo. It asks for sudo when it needs root."
         );
         return Ok(());
     }
@@ -1612,7 +1612,7 @@ pub(super) fn protect(s: &Status, o: &Options) -> Result<()> {
         && !user.iter().any(|(p, _)| p.exists())
         && !system.iter().any(|(u, _, _)| dropin(u).exists())
     {
-        println!("T3 Code service protection is not set up.");
+        println!("Appz Studio service protection is not set up.");
         return Ok(());
     }
     for (unit, _, _) in &system {
@@ -1690,9 +1690,9 @@ pub(super) fn protect(s: &Status, o: &Options) -> Result<()> {
     println!(
         "{}",
         if o.undo {
-            "Removed T3 Code service protection."
+            "Removed Appz Studio service protection."
         } else {
-            "Protected T3 Code. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`."
+            "Protected Appz Studio. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`."
         }
     );
     Ok(())

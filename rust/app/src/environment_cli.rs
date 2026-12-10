@@ -254,7 +254,7 @@ fn printable(c: char) -> bool {
         )
 }
 fn register(addr: &str, name: &str) -> Result<Value> {
-    let request = json!({"client_name":format!("T3 Code · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"});
+    let request = json!({"client_name":format!("Appz Studio · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"});
     let reply = agent()
         .post(&format!("{addr}/oauth/mcp/register"))
         .set("Content-Type", "application/json")
@@ -424,7 +424,7 @@ fn label() -> String {
         .into_iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "T3 Code".into())
+        .unwrap_or_else(|| "Appz Studio".into())
 }
 fn link(
     db: &mut Connection,

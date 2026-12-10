@@ -10,7 +10,7 @@ use std::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const UNAVAILABLE: &str = "T3 Code service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler";
+const UNAVAILABLE: &str = "Appz Studio service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler";
 type Result<T> = std::result::Result<T, String>;
 #[path = "service_manager.rs"]
 mod manager;
@@ -277,18 +277,18 @@ fn service_status(s: &Status, base: Option<&str>) {
         println!("{UNAVAILABLE}");
     } else if !s.installed() {
         println!(
-            "T3 Code service\n  Status: not installed\n  Next: Run `{}`.",
+            "Appz Studio service\n  Status: not installed\n  Next: Run `{}`.",
             hint("service install", base)
         );
     } else if let Some(other) = s.other() {
         println!(
-            "T3 Code service\n  Status: installed for another T3 home\n  Base dir: {}\n  Next: Pass `--base-dir {}` to manage it.",
+            "Appz Studio service\n  Status: installed for another T3 home\n  Base dir: {}\n  Next: Pass `--base-dir {}` to manage it.",
             other.display(),
             arg(&other.to_string_lossy())
         );
     } else {
         println!(
-            "T3 Code service\n  Status: installed · t3@{}\n  Unit: {}\n  Logs: {}",
+            "Appz Studio service\n  Status: installed · t3@{}\n  Unit: {}\n  Logs: {}",
             s.version.as_deref().unwrap_or(VERSION),
             s.unit.as_ref().unwrap().display(),
             s.log().display()
@@ -405,7 +405,7 @@ fn run(first: &str, command: &str, flags: &[OsString]) -> Result<()> {
         ("status", _) => return show_status(&s, base, true),
         ("service", "status") => service_status(&s, base),
         ("service", "restart" | "uninstall") if !s.installed() => {
-            println!("T3 Code service is not installed.")
+            println!("Appz Studio service is not installed.")
         }
         ("service", "restart" | "uninstall") if s.other().is_some() => {
             let other = s.other().unwrap();
@@ -415,7 +415,7 @@ fn run(first: &str, command: &str, flags: &[OsString]) -> Result<()> {
                 ("removed", "remove")
             };
             println!(
-                "The T3 Code service serves {}, so it was not {action}. Pass `--base-dir {}` to {verb} it.",
+                "The Appz Studio service serves {}, so it was not {action}. Pass `--base-dir {}` to {verb} it.",
                 other.display(),
                 arg(&other.to_string_lossy())
             );
@@ -437,7 +437,7 @@ fn up(s: &Status, o: &Options) -> Result<()> {
     use std::io::{IsTerminal, Write};
     if let Some(other) = s.other() {
         return Err(format!(
-            "The T3 Code service serves {}. Pass `--base-dir {}` to manage it.",
+            "The Appz Studio service serves {}. Pass `--base-dir {}` to manage it.",
             other.display(),
             arg(&other.to_string_lossy())
         ));
@@ -524,7 +524,7 @@ fn up(s: &Status, o: &Options) -> Result<()> {
     }
     if !s.installed() && !lan {
         println!(
-            "Remote access is off. Run `{}` to use T3 Code here.",
+            "Remote access is off. Run `{}` to use Appz Studio here.",
             hint("", o.base.as_deref())
         );
         return Ok(());
@@ -556,7 +556,7 @@ fn up(s: &Status, o: &Options) -> Result<()> {
             hint("pair", o.base.as_deref())
         );
     } else {
-        println!("\nRemote access is off. T3 Code still runs here in the background.");
+        println!("\nRemote access is off. Appz Studio still runs here in the background.");
     }
     Ok(())
 }

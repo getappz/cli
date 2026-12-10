@@ -608,7 +608,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         let database = dir.join("statev2.sqlite");
         if dir.join("server-runtime.json").is_file() && !database.is_file() {
             return Err(format!(
-                "T3 Code's database is not at {}. The server may be restarting.",
+                "Appz Studio's database is not at {}. The server may be restarting.",
                 database.display()
             )
             .into());

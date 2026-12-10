@@ -11,7 +11,7 @@ export const vaultProviderId = SecretProviderId.make("T3CodeBuiltInVault");
 export const vaultReferencePrefix = "vault://";
 export const vaultDefinition = defineSecretProvider({
   kind: SecretProviderKind.make("t3_vault"),
-  label: "T3 Code Vault",
+  label: "Appz Studio Vault",
   configSchema: Schema.Struct({}),
   isReference: (reference) => /^vault:\/\/[A-Za-z0-9._-]{1,128}$/.test(reference),
   referencePlaceholder: "vault://example-token",

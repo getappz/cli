@@ -10,7 +10,7 @@ use std::{
 #[path = "doctor_store.rs"]
 mod store;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const BUSY: &str = "Stop the T3 Code server and desktop app, including any version before 0.1.0, before repairing the database.";
+const BUSY: &str = "Stop the Appz Studio server and desktop app, including any version before 0.1.0, before repairing the database.";
 fn bytes(n: u64) -> String {
     let kib = n.div_ceil(1024);
     let mib = n as f64 / 1048576.0;
@@ -28,7 +28,7 @@ fn time(start: Instant) -> String {
 }
 fn db(path: &Path, write: bool) -> Result<Connection> {
     if !path.is_file() {
-        return Err("No existing T3 Code database was found in this data directory.".into());
+        return Err("No existing Appz Studio database was found in this data directory.".into());
     }
     let flags = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -97,7 +97,7 @@ fn compact(path: &Path) -> Result<()> {
                     return None;
                 }
                 Some(format!(
-                    "Stop T3 Code server process {pid}{} before repairing the database.",
+                    "Stop Appz Studio server process {pid}{} before repairing the database.",
                     if state["serviceManaged"] == true {
                         ""
                     } else {
@@ -212,7 +212,7 @@ fn run(args: &[OsString]) -> Result<()> {
     }
     if legacy {
         println!(
-            "\nDelete the database from before 0.1.0\n  Frees {}.\n  Warning: after this, a T3 Code version before 0.1.0 starts with no threads or settings, so you can no longer roll back.",
+            "\nDelete the database from before 0.1.0\n  Frees {}.\n  Warning: after this, a Appz Studio version before 0.1.0 starts with no threads or settings, so you can no longer roll back.",
             bytes(old_size)
         );
     }

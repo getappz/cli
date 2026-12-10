@@ -1431,9 +1431,8 @@ pub(crate) fn signed_request(
     ) else {
         return Ok(Reply::Unlinked);
     };
-    if secrets.get(REVOKED)?.is_some() {
-        return Ok(Reply::Unlinked);
-    }
+    // Like Node, the revoked mark does not refuse relay-signed requests: a clock-skew 401 can
+    // mark a live link revoked, and the relay's own signature already gates these requests.
     let key = public_key(&key).ok_or("Invalid Connect relay signing key.")?;
     let issuer = issuer.trim().trim_end_matches('/');
     let id = field(descriptor, "environmentId")?;

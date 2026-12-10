@@ -475,7 +475,12 @@
   {
     "surface": "rpc",
     "name": "projects.listEntries",
-    "relatedNames": ["filesystem.browse", "projects.listIgnoredFiles", "projects.searchContents", "projects.writeFile"],
+    "relatedNames": [
+      "filesystem.browse",
+      "projects.listIgnoredFiles",
+      "projects.searchContents",
+      "projects.writeFile"
+    ],
     "status": "implemented",
     "nodeSource": "apps/server/src/ws.ts",
     "nodeDispatch": "WorkspaceEntries / WorkspaceFileSystem handlers",

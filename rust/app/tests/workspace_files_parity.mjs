@@ -224,7 +224,11 @@ const cases = () => [
   ["write new", write, { cwd: project, relativePath: "docs/new.md", contents: "new\n" }],
   ["write escape", write, { cwd: project, relativePath: "../x", contents: "" }],
   ["write git", write, { cwd: project, relativePath: ".git/config", contents: "" }],
-  ["write unknown", write, { cwd: NodePath.join(workspace, "other"), relativePath: "x", contents: "" }],
+  [
+    "write unknown",
+    write,
+    { cwd: NodePath.join(workspace, "other"), relativePath: "x", contents: "" },
+  ],
 ];
 
 const outcomes = new Map();

@@ -9,28 +9,72 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
+import { desktopDiscoveryCases } from "./desktop_discovery_cases.mjs";
+import { scheduledMcpIsolationCases } from "./scheduled_mcp_isolation_cases.mjs";
+import { scheduledPlanCases } from "./scheduled_plan_cases.mjs";
+import { linkedScheduleCases } from "./linked_schedule_cases.mjs";
+import { terminalLifecycleCases } from "./terminal_lifecycle_cases.mjs";
+
 // Real Node and Rust servers, disposable profiles, identical authenticated RPC requests.
 const args = process.argv.slice(2);
+const modes = args.filter((arg) =>
+  [
+    "--workspace",
+    "--desktop",
+    "--no-listener-scan",
+    "--mcp-isolation",
+    "--terminal",
+    "--ghostty",
+    "--plan",
+    "--managed-plan",
+    "--linked-schedules",
+  ].includes(arg),
+);
+const compareWorkspace = modes.includes("--workspace");
+const ghostty = modes.includes("--ghostty");
+const terminal = ghostty || modes.includes("--terminal");
+const desktop = modes.includes("--desktop");
+const mcpIsolation = modes.includes("--mcp-isolation");
+const managedPlan = modes.includes("--managed-plan");
+const plan = managedPlan || modes.includes("--plan");
+const linkedSchedules = modes.includes("--linked-schedules");
 if (args[0] === "--compare") {
   NodeAssert.ok(args[1], "Pass the Rust t3 executable");
   const script = NodeURL.fileURLToPath(import.meta.url);
   const capture = (...extra) =>
     JSON.parse(
-      NodeChildProcess.execFileSync(process.execPath, [script, ...extra], {
+      NodeChildProcess.execFileSync(process.execPath, [script, ...extra, ...modes], {
         encoding: "utf8",
-        timeout: 180_000,
+        timeout: 360_000,
         windowsHide: true,
+        stdio: ["ignore", "pipe", "inherit"],
       }),
     );
   const expected = capture();
   NodeAssert.deepEqual(capture("--native", args[1]), expected);
-  console.log(`Node and Rust match ${expected.length} scheduled-task lifecycle checks.`);
+  const suite = managedPlan
+    ? "managed scheduled plan execution"
+    : ghostty
+      ? "Ghostty cold replay"
+      : terminal
+        ? "terminal lifecycle"
+        : desktop
+          ? "desktop"
+          : mcpIsolation
+            ? "MCP schedule isolation"
+            : plan
+              ? "scheduled plan execution"
+              : linkedSchedules
+                ? "linked scheduling"
+                : "scheduled-task lifecycle";
+  console.log(`Node and Rust match ${expected.length} ${suite} checks.`);
   process.exit(0);
 }
 const native = args[0] === "--native" ? NodePath.resolve(args[1]) : null;
-const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
+const repo = NodeURL.fileURLToPath(new URL("../../..", import.meta.url));
 const base = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-schedules-parity-"));
 const workspace = NodePath.join(base, "workspace");
+const policyPath = NodePath.join(base, "policy.json");
 const fallback = NodePath.join(base, "fallback.log");
 const env = {
   ...process.env,
@@ -42,8 +86,19 @@ const env = {
   RUST_ANYTHING_FALLBACK_LOG: fallback,
 };
 for (const key of Object.keys(env)) if (key.startsWith("T3CODE_RUST_")) delete env[key];
+if (managedPlan) env.T3CODE_DEV_MANAGED_POLICY_PATH = policyPath;
+if (terminal) {
+  env.T3CODE_TERMINAL_SHELL = process.execPath;
+}
+if (terminal || plan || linkedSchedules) {
+  env.HOME = base;
+  env.USERPROFILE = base;
+}
+if (desktop || terminal)
+  env.T3CODE_PORT_DISCOVERY = modes.includes("--no-listener-scan") ? "0" : "1";
 let child;
 let socket;
+let origin;
 const output = [];
 let sequence = 0;
 
@@ -68,12 +123,15 @@ async function stop() {
   }
 }
 
-async function start() {
+async function start(profile = { base, workspace, env, native }, peer, authenticate = true) {
+  const { base, workspace, env, native } = profile;
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
   await new Promise((done) => reservation.close(done));
-  const origin = `http://127.0.0.1:${port}`;
+  const serverOrigin = `http://127.0.0.1:${port}`;
+  if (peer) peer.origin = serverOrigin;
+  else origin = serverOrigin;
   const flags = [
     "serve",
     "--host",
@@ -86,35 +144,39 @@ async function start() {
     "--dev-url",
     "http://127.0.0.1:1",
   ];
-  child = NodeChildProcess.spawn(
+  const serverChild = NodeChildProcess.spawn(
     native ?? process.execPath,
-    native ? flags : [original, ...flags],
+    native ? flags : ["apps/server/src/bin.ts", ...flags, workspace],
     {
-      cwd: workspace,
+      cwd: native ? workspace : repo,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     },
   );
+  if (peer) peer.child = serverChild;
+  else child = serverChild;
   let logs = "";
-  for (const stream of [child.stdout, child.stderr]) {
+  for (const stream of [serverChild.stdout, serverChild.stderr]) {
     stream.setEncoding("utf8").on("data", (data) => {
       logs = (logs + data).slice(-4000);
     });
   }
-  const deadline = Date.now() + 70_000;
+  const deadline = Date.now() + 180_000;
   while (true) {
-    const response = await fetch(`${origin}/.well-known/t3/environment`, {
+    const response = await fetch(`${serverOrigin}/.well-known/t3/environment`, {
       signal: AbortSignal.timeout(1000),
     }).catch(() => null);
     await response?.body?.cancel();
     if (response?.ok) break;
     NodeAssert.ok(
-      child.exitCode === null && child.signalCode === null && Date.now() < deadline,
-      logs,
+      serverChild.exitCode === null && serverChild.signalCode === null && Date.now() < deadline,
+      logs ||
+        `Server did not become ready (exit ${serverChild.exitCode}, signal ${serverChild.signalCode})`,
     );
     await NodeTimersPromises.setTimeout(100);
   }
+  if (!authenticate) return;
   let credential = env.T3CODE_DEV_AUTH_TOKEN;
   if (native) {
     const paired = NodeChildProcess.execFileSync(
@@ -125,6 +187,8 @@ async function start() {
         "orchestration:read",
         "--scope",
         "orchestration:operate",
+        ...(desktop || terminal ? ["--scope", "terminal:read"] : []),
+        ...(terminal ? ["--scope", "terminal:operate"] : []),
         "--base-dir",
         base,
       ],
@@ -133,7 +197,7 @@ async function start() {
     credential = /^Token: (.+)$/m.exec(paired)?.[1];
     NodeAssert.ok(credential);
   }
-  const session = await fetch(`${origin}/api/auth/browser-session`, {
+  const session = await fetch(`${serverOrigin}/api/auth/browser-session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ credential }),
@@ -141,44 +205,52 @@ async function start() {
   NodeAssert.equal(session.status, 200);
   const cookie = session.headers.getSetCookie()[0].split(";", 1)[0];
   await session.body.cancel();
-  const ticketResponse = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, {
+  const ticketResponse = await fetch(`${serverOrigin}/api/auth/websocket-ticket/rpc`, {
     method: "POST",
     headers: { cookie },
   });
   NodeAssert.equal(ticketResponse.status, 200);
   const { ticket } = await ticketResponse.json();
-  socket = new WebSocket(
-    `${origin.replace("http:", "ws:")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
+  const ws = new WebSocket(
+    `${serverOrigin.replace("http:", "ws:")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`,
   );
-  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(5000) });
+  if (peer) peer.socket = ws;
+  else socket = ws;
+  await NodeEvents.once(ws, "open", { signal: AbortSignal.timeout(5000) });
 }
 
-async function rpc(tag, payload, stream = false) {
+async function rpc(tag, payload, stream = false, connection = socket) {
   const id = String(++sequence);
-  const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(20_000) });
-  socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
-  for await (const [event] of replies) {
-    const frame = JSON.parse(event.data);
-    if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-    if (frame.requestId !== id) continue;
-    if (stream && frame._tag === "Chunk") {
-      socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
-      return frame.values[0];
+  const replies = NodeEvents.on(connection, "message", { signal: AbortSignal.timeout(20_000) });
+  connection.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+  try {
+    for await (const [event] of replies) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") connection.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame.requestId !== id) continue;
+      if (stream && frame._tag === "Chunk") {
+        const match = typeof stream === "function" ? frame.values.find(stream) : frame.values[0];
+        if (match !== undefined) {
+          connection.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+          return match;
+        }
+        connection.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      }
+      if (frame._tag === "Exit") return frame.exit;
     }
-    if (frame._tag === "Exit") return frame.exit;
+  } catch (error) {
+    throw new Error("Waiting for " + tag, { cause: error });
   }
   throw new Error(`No response for ${tag}`);
 }
 
-async function success(tag, input) {
-  const exit = await rpc(tag, input);
+async function success(tag, input, connection) {
+  const exit = await rpc(tag, input, false, connection);
   NodeAssert.equal(exit._tag, "Success", `${tag}: ${JSON.stringify(exit)}`);
   return exit.value;
 }
 
-try {
-  await NodeFSP.mkdir(workspace);
-  await start();
+async function scheduledTaskCases() {
   const projectId = "schedule-parity-project";
   await success("projects.mutate", {
     type: "project.create",
@@ -273,6 +345,119 @@ try {
   output.push(await success("scheduledTasks.delete", { id: input.id }));
   NodeAssert.deepEqual((await rpc("scheduledTasks.subscribe", {}, true)).tasks, []);
   output.push({ deleted: true });
+  if (compareWorkspace) {
+    const composite = NodePath.join(workspace, "composite");
+    const repositories = [
+      ["api", "main"],
+      ["site", "master"],
+    ];
+    const git = (cwd, ...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        windowsHide: true,
+      }).trim();
+    for (const [name, branch] of repositories) {
+      const path = NodePath.join(composite, name);
+      await NodeFSP.mkdir(path, { recursive: true });
+      git(path, "init", "-q", "-b", branch);
+      await NodeFSP.writeFile(NodePath.join(path, "tracked.txt"), branch);
+      git(path, "add", "tracked.txt");
+      git(
+        path,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-qm",
+        "Base",
+      );
+      await NodeFSP.writeFile(NodePath.join(path, "tracked.txt"), "dirty");
+    }
+    const trackedFolders = repositories.map(([name]) => ({
+      name,
+      path: NodePath.join(composite, name),
+    }));
+    await success("projects.mutate", {
+      type: "project.create",
+      commandId: "composite-project-create",
+      projectId: "composite-project",
+      title: "Composite project",
+      workspaceRoot: composite,
+      trackedFolders,
+    });
+    const compositeLaunch = {
+      commandId: "composite-thread-launch",
+      threadId: "composite-thread",
+      projectId: "composite-project",
+      title: "Isolated task",
+      modelSelection: input.modelSelection,
+      runtimeMode: input.runtimeMode,
+      interactionMode: input.interactionMode,
+      workspaceStrategy: {
+        type: "worktree",
+        baseRef: "HEAD",
+        branch: "fixture-worktree",
+        repositories: trackedFolders.map(({ path }) => ({ path })),
+      },
+    };
+    await success("orchestration.launchThread", compositeLaunch);
+    const compositeDb = new NodeSqlite.DatabaseSync(
+      NodePath.join(base, "userdata", "statev2.sqlite"),
+      { readOnly: true },
+    );
+    try {
+      const folders = compositeDb.prepare(
+        "SELECT project_path, repositories_json FROM task_folders WHERE project_id=?",
+      );
+      // Node acknowledges the launch before its background worktree preparation completes.
+      const deadline = Date.now() + 90_000;
+      while (true) {
+        const rows = folders.all("composite-project");
+        NodeAssert.ok(rows.length <= 1, "A launch must claim one task folder");
+        if (
+          rows.length === 1 &&
+          JSON.parse(rows[0].repositories_json).length === repositories.length
+        ) {
+          break;
+        }
+        NodeAssert.ok(Date.now() < deadline, "The selected checkouts did not finish preparing");
+        await NodeTimersPromises.setTimeout(100);
+      }
+      const folder = folders.get("composite-project");
+      await success("orchestration.launchThread", compositeLaunch);
+      NodeAssert.deepEqual(folders.all("composite-project"), [folder]);
+      NodeAssert.notEqual(NodePath.normalize(folder.project_path), composite);
+      const saved = JSON.parse(folder.repositories_json);
+      NodeAssert.equal(saved.length, repositories.length, JSON.stringify(saved));
+      for (const [name, branch] of repositories) {
+        const checkout = NodePath.join(folder.project_path, name);
+        const recorded = saved.find((repo) => NodePath.basename(repo.repositoryPath) === name);
+        NodeAssert.equal(recorded?.worktreePath, checkout, JSON.stringify(saved));
+        NodeAssert.equal(git(checkout, "branch", "--show-current"), "fixture-worktree");
+        NodeAssert.equal(
+          await NodeFSP.readFile(NodePath.join(checkout, "tracked.txt"), "utf8"),
+          branch,
+        );
+        const original = NodePath.join(composite, name);
+        NodeAssert.equal(git(original, "branch", "--show-current"), branch);
+        NodeAssert.equal(
+          await NodeFSP.readFile(NodePath.join(original, "tracked.txt"), "utf8"),
+          "dirty",
+        );
+      }
+      output.push({
+        isolatedRepositories: saved
+          .map(({ repositoryPath }) => NodePath.basename(repositoryPath))
+          .sort(),
+      });
+    } finally {
+      compositeDb.close();
+    }
+  }
   if (native) {
     // Exercise the actual bridge injected into provider turns without running a paid provider.
     const db = new NodeSqlite.DatabaseSync(NodePath.join(base, "userdata", "statev2.sqlite"));
@@ -341,6 +526,113 @@ try {
     } finally {
       db.close();
     }
+  }
+}
+
+try {
+  await NodeFSP.mkdir(workspace);
+  const planBinary = process.env.T3_PARITY_PLAN_PROVIDER;
+  const policy = {
+    schemaVersion: 1,
+    organization: "Scheduling fixture",
+    limits: {
+      maxRuntimeMode: "auto-accept-edits",
+      providers: {
+        allowedDrivers: ["codex"],
+        instances: { codex: { locked: true, binaryPath: planBinary } },
+      },
+    },
+  };
+  const writePolicy = async (value) => {
+    const pending = policyPath + ".pending";
+    await NodeFSP.writeFile(pending, JSON.stringify(value));
+    await NodeFSP.rename(pending, policyPath);
+  };
+  if (mcpIsolation || terminal || plan || linkedSchedules) {
+    if (plan)
+      NodeAssert.ok(
+        planBinary && NodePath.isAbsolute(planBinary),
+        "Set T3_PARITY_PLAN_PROVIDER to the compiled scheduled_plan fixture",
+      );
+    await NodeFSP.mkdir(NodePath.join(base, "userdata"));
+    await NodeFSP.writeFile(
+      NodePath.join(base, "userdata", "settings.json"),
+      JSON.stringify({
+        ...(linkedSchedules ? { linkedEnvironmentsEnabled: true } : {}),
+        defaultModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        providerInstances: {
+          codex: {
+            driver: "codex",
+            config: {
+              binaryPath: plan && !managedPlan ? planBinary : NodePath.join(base, "missing-codex"),
+              ...(managedPlan ? { launchArgs: "--invalid-user-launch-arguments" } : {}),
+            },
+          },
+          ...(managedPlan
+            ? {
+                "other-provider": {
+                  driver: "claudeAgent",
+                  config: { binaryPath: NodePath.join(base, "missing-claude") },
+                },
+              }
+            : {}),
+          ...(terminal
+            ? {
+                "fixture-provider": {
+                  driver: "codex",
+                  config: {
+                    binaryPath: NodePath.join(base, "missing-codex"),
+                    homePath: NodePath.join(base, "codex-home"),
+                    shadowHomePath: NodePath.join(base, "codex-shadow"),
+                  },
+                  environment: [
+                    { name: "T3_PARITY_TERMINAL_MARKER", value: "from-provider", sensitive: false },
+                    { name: "GROK_HOME", value: "~/fixture-grok", sensitive: false },
+                  ],
+                },
+              }
+            : {}),
+        },
+      }),
+    );
+  }
+  // Node loads policy at startup. Rust's local pairing bootstraps the fixture before
+  // a policy is installed, then the running provider boundary reads the disposable file.
+  if (managedPlan && !native) await writePolicy(policy);
+  await start();
+  if (managedPlan && native) await writePolicy(policy);
+  if (terminal) {
+    output.push(...(await terminalLifecycleCases({ base, rpc, success, workspace, ghostty })));
+  } else if (desktop) {
+    output.push(...(await desktopDiscoveryCases(rpc, env.T3CODE_PORT_DISCOVERY === "0")));
+  } else if (mcpIsolation) {
+    output.push(
+      ...(await scheduledMcpIsolationCases({
+        base,
+        env,
+        native,
+        origin,
+        repo,
+        success,
+        workspace,
+      })),
+    );
+  } else if (plan) {
+    const managed = managedPlan ? { policy } : undefined;
+    if (managed && native) {
+      managed.writePolicy = writePolicy;
+      managed.restart = async () => {
+        await stop();
+        await start(undefined, undefined, false);
+      };
+    }
+    output.push(...(await scheduledPlanCases({ base, rpc, success, workspace, managed })));
+  } else if (linkedSchedules) {
+    output.push(
+      ...(await linkedScheduleCases({ base, env, native, origin, repo, start, success })),
+    );
+  } else {
+    await scheduledTaskCases();
   }
   if (native)
     NodeAssert.equal(

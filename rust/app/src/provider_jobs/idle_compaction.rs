@@ -222,9 +222,11 @@ mod tests {
             &selection,
             "claudeAgent",
             "approval-required",
+            "default",
             "web",
             None,
             (None, None),
+            None,
             None,
             &at,
         )

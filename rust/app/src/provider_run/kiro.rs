@@ -33,6 +33,7 @@ pub(super) fn run(
     let mut command = kiro_acp_command(&turn.executable);
     command.current_dir(&turn.cwd);
     turn.apply_environment(&mut command);
+    turn.mark_preview_owner(&mut command);
     let mut agent = Connection::start(&mut command)
         .map_err(|error| format!("Kiro could not start: {error}"))?;
     let setup = Instant::now() + SETUP_TIMEOUT;

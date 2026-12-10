@@ -10,6 +10,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(PartialEq)]
 struct Key {
     instance: String,
+    preview_thread_id: Option<String>,
     cwd: PathBuf,
     executable: PathBuf,
     environment: Vec<(String, String)>,
@@ -138,6 +139,7 @@ pub(super) fn run(
     let (command, _) = turn.command(true)?;
     let key = Key {
         instance: instance.into(),
+        preview_thread_id: turn.preview_thread_id.clone(),
         cwd: command.get_current_dir().unwrap_or(&turn.cwd).to_owned(),
         executable: command.get_program().into(),
         environment: turn.environment.clone(),
@@ -246,6 +248,12 @@ fn run_on(
         "approvalPolicy":"never","sandboxPolicy":{"type":sandbox}});
     if let Some(model) = turn.model.as_deref().filter(|model| *model != "default") {
         params["model"] = json!(model);
+        params["collaborationMode"] = json!({
+            "mode": if turn.plan { "plan" } else { "default" },
+            "settings": {"model": model, "reasoning_effort": turn.effort},
+        });
+    } else if turn.plan {
+        return Err("Plan mode requires an explicit Codex model".into());
     }
     if let Some(effort) = &turn.effort {
         params["effort"] = json!(effort);

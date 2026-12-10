@@ -25,14 +25,16 @@ pub(super) fn create_thread(
     selection: &Value,
     driver: &str,
     mode: &str,
+    interaction: &str,
     source:&str,
     created_by: Option<&str>,
-    (path, branch): (Option<&Path>, Option<&str>),
+    path: Option<&Path>,
+    branch: Option<&str>,
     workflow_origin: Option<&Value>,
     at: &str,
 ) -> Result<()> {
     let created_by = created_by.unwrap_or(if source == "mcp" { "agent" } else { "user" });
-    let mut thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":"default","createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
+    let mut thread = json!({"id":tid,"projectId":project,"title":title,"providerInstanceId":selection["instanceId"],"modelSelection":selection,"runtimeMode":mode,"interactionMode":interaction,"createdBy":created_by,"creationSource":source,"branch":branch,"worktreePath":path,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":tid},"forkedFrom":null,"createdAt":at,"updatedAt":at,"archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null});
     if let Some(origin) = workflow_origin {
         thread["workflowRun"] = origin.clone();
         thread["titleRenamed"] = true.into();

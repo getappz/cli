@@ -1,7 +1,12 @@
 use super::*;
 mod script;
 
-pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
+pub(crate) fn dispatch(
+    dir: &Path,
+    input: &Value,
+    authorized: impl Fn() -> bool,
+    on_settled: impl FnOnce(&str),
+) -> Result<Value> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Command<'a> {
@@ -128,6 +133,9 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         projection::event(&tx, thread_id, None, event, &thread, &at)?;
     }
     let result = control::commit(tx, thread_id, &key, input)?;
+    if event == "thread.settled" && thread != before {
+        on_settled(thread_id);
+    }
     let worktree = thread["worktreePath"]
         .as_str()
         .filter(|_| event == "thread.settled" && thread["settledAt"] != before["settledAt"]);

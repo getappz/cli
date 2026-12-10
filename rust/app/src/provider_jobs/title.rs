@@ -24,7 +24,7 @@ pub(super) fn begin(tx: &Transaction, tid: &str, rid: &str, at: &str) -> Result<
 }
 
 pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result<()> {
-    let mut db = open(dir)?;
+    let db = open(dir)?;
     let row: Option<(String, String, String, String, String)> = db.query_row(
         "SELECT t.title,p.project_id,p.title,coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
                 m.payload_json
@@ -52,20 +52,40 @@ pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result
         &serde_json::from_str(&raw)?,
         stop,
     );
+    let generated = generated.map_err(|error| error.to_string());
+    let (tid_owned, rid_owned) = (tid.to_owned(), rid.to_owned());
+    let writer = SqliteWriter::for_dir(dir)?;
+    let changed = retry_busy(stop, || {
+        let (tid, rid, seed, generated) = (tid_owned.clone(), rid_owned.clone(), seed.clone(), generated.clone());
+        writer.write(move |tx| finish(tx, &tid, &rid, &seed, generated))
+    })?;
+    if changed {
+        publish_projection(tid);
+    }
+    Ok(())
+}
+
+/// Records the outcome unless the thread was renamed or regenerated in the meantime.
+fn finish(
+    tx: &Transaction,
+    tid: &str,
+    rid: &str,
+    seed: &str,
+    generated: std::result::Result<String, String>,
+) -> Result<bool> {
     let at = now();
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (new_title, outcome) = match generated {
         Ok(title) if title != "New thread" && title != seed => (
             title,
             json!({"requestId":rid,"status":"renamed","completedAt":at}),
         ),
         Ok(_) => (
-            seed.clone(),
+            seed.to_owned(),
             json!({"requestId":rid,"status":"unchanged","completedAt":at}),
         ),
-        Err(error) => (
-            seed.clone(),
-            json!({"requestId":rid,"status":"failed","completedAt":at,"message":error.to_string()}),
+        Err(message) => (
+            seed.to_owned(),
+            json!({"requestId":rid,"status":"failed","completedAt":at,"message":message}),
         ),
     };
     let raw: Option<String> = tx.query_row(
@@ -75,19 +95,18 @@ pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result
            AND archived_at IS NULL AND deleted_at IS NULL RETURNING payload_json",
         params![tid, rid, new_title, at, outcome.to_string(), seed], |row| row.get(0),
     ).optional()?;
-    if let Some(raw) = raw {
-        projection::event(
-            &tx,
-            tid,
-            None,
-            "thread.metadata-updated",
-            &serde_json::from_str(&raw)?,
-            &at,
-        )?;
-        tx.commit()?;
-        publish_projection(tid);
-    }
-    Ok(())
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    projection::event(
+        tx,
+        tid,
+        None,
+        "thread.metadata-updated",
+        &serde_json::from_str(&raw)?,
+        &at,
+    )?;
+    Ok(true)
 }
 
 fn generate(

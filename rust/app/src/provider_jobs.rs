@@ -53,8 +53,9 @@ pub(crate) use catalog::{
 mod launch_worktree;
 mod worktree_freshness;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
-const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) use crate::sqlite_writer::{SqliteWriter, is_sqlite_busy, retry_busy};
 /// Nothing was created, so the client may retry with a new thread id.
 pub(crate) const THREAD_ID_TAKEN: &str = "That thread id already belongs to another thread";
 fn id() -> String {
@@ -70,10 +71,11 @@ fn open(dir: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     db.busy_timeout(DB_BUSY_TIMEOUT)?;
+    db.set_prepared_statement_cache_capacity(200);
     db.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;",
     )?;
     Ok(db)
 }
@@ -1380,5 +1382,46 @@ mod tests {
         let mut no_prompt = json!({"instanceId":"codex","model":"auto"});
         resolve_auto_selection(&mut no_prompt, Provider::Codex, "codex", None, false);
         assert_ne!(no_prompt["model"], "auto");
+    }
+
+    #[test]
+    fn retry_busy_retries_sqlite_busy_and_respects_stop_and_non_busy() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        let value = retry_busy(&stop, || {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(Box::new(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".into()),
+                )));
+            }
+            Ok(42)
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        let mut non_busy_attempts = 0;
+        let err = retry_busy(&stop, || -> Result<()> {
+            non_busy_attempts += 1;
+            Err("not busy".into())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "not busy");
+        assert_eq!(non_busy_attempts, 1);
+
+        stop.store(true, Ordering::Release);
+        let mut stopped_attempts = 0;
+        let err = retry_busy(&stop, || -> Result<()> {
+            stopped_attempts += 1;
+            Err(Box::new(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                None,
+            )))
+        })
+        .unwrap_err();
+        assert!(is_sqlite_busy(err.as_ref()));
+        assert_eq!(stopped_attempts, 1);
     }
 }

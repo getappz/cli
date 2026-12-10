@@ -4,6 +4,7 @@
 //! has a running provider turn.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct Native {
     pub(super) thread: String,
     pub(super) turn: String,

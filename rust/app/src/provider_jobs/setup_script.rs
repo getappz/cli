@@ -41,7 +41,12 @@ pub(super) struct Setup {
 /// prepared the worktree itself (`observed`) waits for a script that is not `async`, as in Node,
 /// where any other launch starts the script and moves on.
 pub(super) fn plan(
-    tx: &Transaction, dir: &Path, project: &str, thread: &str, worktree: &Path, observed: bool,
+    tx: &Transaction,
+    dir: &Path,
+    project: &str,
+    thread: &str,
+    worktree: &Path,
+    observed: bool,
 ) -> Result<Option<Setup>> {
     let (root, stored): (String, String) = tx.query_row(
         "SELECT workspace_root, coalesce(scripts_json,'[]') FROM projection_projects WHERE project_id=?1",
@@ -127,7 +132,8 @@ fn execute(dir: &Path, setup: &Setup) -> Result<Option<i32>> {
                 AND json_extract(payload_json,'$.linkOrigin.access') IS NOT 'full-access'
                 AND json_type(payload_json,'$.linkOrigin.adopted') IS NOT 'true'
              FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-            [&setup.thread], |row| row.get(0),
+            [&setup.thread],
+            |row| row.get(0),
         )
         .optional()?
         .unwrap_or(true);
@@ -165,7 +171,10 @@ fn execute(dir: &Path, setup: &Setup) -> Result<Option<i32>> {
 fn release(dir: &Path, run: &str, failure: Option<&str>) -> Result<()> {
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let removed = tx.execute("DELETE FROM native_provider_setup_waits WHERE run_id=?1", [run])?;
+    let removed = tx.execute(
+        "DELETE FROM native_provider_setup_waits WHERE run_id=?1",
+        [run],
+    )?;
     if removed == 1
         && let Some(failure) = failure
     {

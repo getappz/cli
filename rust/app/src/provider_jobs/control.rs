@@ -187,7 +187,10 @@ fn stop_native_job(
             "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
             [run_id],
         )?;
-        tx.execute("DELETE FROM native_provider_setup_waits WHERE run_id=?1", [run_id])?;
+        tx.execute(
+            "DELETE FROM native_provider_setup_waits WHERE run_id=?1",
+            [run_id],
+        )?;
     }
     Ok(())
 }
@@ -394,7 +397,10 @@ fn dispatch_command(
                 "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
                 [run_id],
             )?;
-            tx.execute("DELETE FROM native_provider_setup_waits WHERE run_id=?1", [run_id])?;
+            tx.execute(
+                "DELETE FROM native_provider_setup_waits WHERE run_id=?1",
+                [run_id],
+            )?;
             projection::status(&tx, run_id, "cancelled", &at)?;
             None
         }

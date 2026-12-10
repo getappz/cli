@@ -113,7 +113,10 @@ pub(crate) fn settle_command(settings: &Value, project: &str, stored: &Value) ->
 
 pub(crate) fn setup_script(settings: &Value, project: &str, stored: &Value) -> Option<Value> {
     let scripts = scripts(resolve(settings, project, stored))?;
-    let found = scripts.as_array()?.iter().find(|script| script["runOnWorktreeCreate"] == true)?;
+    let found = scripts
+        .as_array()?
+        .iter()
+        .find(|script| script["runOnWorktreeCreate"] == true)?;
     Some(found.clone())
 }
 

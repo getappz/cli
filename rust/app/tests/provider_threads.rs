@@ -1723,7 +1723,15 @@ fn worktree_launches_run_the_project_setup_script() {
         json!({"providerInstances": {"codex": {"config": {"binaryPath": provider}}}}).to_string(),
     )
     .unwrap();
-    let mut host = Some(server(home, &bin));
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let start = || server_with_command(home, {
+        let mut host = cli(home, &bin);
+        host.env("PATH", &path);
+        host
+    });
+    let mut host = Some(start());
     let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let project_id: String =
@@ -1760,7 +1768,7 @@ fn worktree_launches_run_the_project_setup_script() {
             "commandId": format!("{id}-launch"), "threadId": id, "projectId": project_id,
             "title": "Setup thread", "modelSelection": {"instanceId": "codex", "model": "fixture-model"},
             "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": format!("t3/{id}")},
-            "runtimeMode": "full-access", "interactionMode": "default",
+            "runtimeMode": "approval-required", "interactionMode": "default",
             "initialMessage": {"messageId": format!("{id}-message"), "text": "fixture first", "attachments": []}
         }));
         assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
@@ -1824,7 +1832,7 @@ fn worktree_launches_run_the_project_setup_script() {
     appears(&worktree.join("setup-started"));
     assert!(held(&run));
     host.take();
-    host = Some(server(home, &bin));
+    host = Some(start());
     wait(&db, &run, "failed");
     assert!(job(&run).1.unwrap().starts_with("The server stopped before this thread's setup script finished"));
     assert!(!held(&run));

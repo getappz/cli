@@ -155,7 +155,7 @@ try {
   );
   const origin = await start();
   const result = {};
-  const { hooks } = await workflow("hooks");
+  const hooks = await workflow("hooks");
   result.hooks = hooks
     .map(({ workflow, name, path }) => ({
       workflow,
@@ -183,20 +183,20 @@ try {
     head: await send(`${origin}${inbound}`, { method: "HEAD" }),
   };
   const keyed = await settled(first.body.runId);
-  result.hookRun = { workflow: keyed.workflow, status: keyed.status, output: keyed.output };
+  result.hookRun = { workflow: keyed.workflow, status: keyed.status, result: keyed.result };
 
   // A new schedule's first run is one interval away; the sweep looks every 15 seconds.
   const deadline = Date.now() + 120_000;
   let ticks;
   while (true) {
-    ({ runs: ticks } = await workflow("list"));
+    ticks = await workflow("list");
     ticks = ticks.filter((entry) => entry.workflow === "tick-probe");
     if (ticks.length > 0) break;
     NodeAssert.ok(Date.now() < deadline, `no scheduled run\n${logs}`);
     await NodeTimersPromises.setTimeout(1000);
   }
   const tick = await settled(ticks[0].runId);
-  result.scheduledRun = { count: ticks.length, status: tick.status, output: tick.output };
+  result.scheduledRun = { count: ticks.length, status: tick.status, result: tick.result };
   console.log(JSON.stringify(result));
 } finally {
   child?.kill();

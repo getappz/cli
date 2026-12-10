@@ -40,6 +40,14 @@ fn job(memory_limit: Option<usize>) -> io::Result<OwnedHandle> {
     }
 }
 
+pub(crate) fn own_process(handle: HANDLE) -> io::Result<OwnedHandle> {
+    let job = job(None)?;
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), handle) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
 // std exposes the process handle but not its initial thread handle. Before
 // the first resume, the suspended child has not run any user code.
 fn resume(pid: u32) -> io::Result<()> {

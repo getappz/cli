@@ -122,9 +122,23 @@ pub(crate) fn executable_lease(executable: &Path) -> Result<Option<File>, &'stat
     }
 }
 
+/// On Unix a child that another thread is spawning holds a copy of every open descriptor
+/// until it execs, so a lease dropped just now can keep its lock for a moment.
+fn exclusive(lock: &File) -> bool {
+    for _ in 0..100 {
+        if lock.try_lock().is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
 fn install_lock(dir: &Path) -> Result<File, &'static str> {
     let lock = lifecycle_lock(dir, ".codex-install.lock")?;
-    lock.try_lock().map_err(|_| "Another Codex installation is already running.")?;
+    if !exclusive(&lock) {
+        return Err("Another Codex installation is already running.");
+    }
     Ok(lock)
 }
 
@@ -863,9 +877,11 @@ impl Manager {
         }
         let _install = install_lock(dir)?;
         {
-            let _settings = crate::serve::provider_configuration::lock_settings();
             let lock = lifecycle_lock(dir, ".codex-runtime.lock")?;
-            lock.try_lock().map_err(|_| RUNTIME_IN_USE)?;
+            if !exclusive(&lock) {
+                return Err(RUNTIME_IN_USE);
+            }
+            let _settings = crate::serve::provider_configuration::lock_settings();
             let directory = root(dir);
             if !permitted() {
                 return Err("Provider installation permission was revoked.");

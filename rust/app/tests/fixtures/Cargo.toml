@@ -22,3 +22,7 @@ path = "linked_worker.rs"
 [[bin]]
 name = "scheduled_worker"
 path = "scheduled_worker.rs"
+
+[[bin]]
+name = "scheduled_plan"
+path = "scheduled_plan.rs"

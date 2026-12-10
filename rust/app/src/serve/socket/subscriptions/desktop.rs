@@ -1,6 +1,9 @@
 use super::super::{
     Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, failure, json, reply_frame, scope_denied,
 };
+mod listeners;
+use crate::serve::terminal;
+
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -16,6 +19,7 @@ enum Kind {
     Discovery(Vec<url::Url>),
     Preview,
     Terminal,
+    TerminalOutput(&'static str),
 }
 
 impl Kind {
@@ -24,6 +28,7 @@ impl Kind {
             Self::Auth => "access:read",
             Self::Terminal => "terminal:read",
             Self::ProviderAuth(_) => super::super::provider_auth::MANAGE,
+            Self::TerminalOutput(scope) => scope,
             _ => READ_SCOPE,
         }
     }
@@ -45,11 +50,14 @@ impl Kind {
                 "sessions":[], "onboardingCompleted":false, "agentAccessEnabled":false,
                 "hubBasePath":"/api/device-hub", "revision":0
             })),
-            Self::Discovery(urls) => Some(json!(discover(urls))),
+            Self::Discovery(urls) => {
+                let owners = authority.terminals.owners();
+                Some(json!(discover(urls, &owners)))
+            }
             Self::Terminal => Some(json!({
-                "type":"snapshot", "terminals":[], "managerId":authority.terminal_manager_id
+                "type":"snapshot", "terminals":authority.terminals.summaries(), "managerId":authority.terminals.id
             })),
-            Self::Preview => None,
+            Self::Preview | Self::TerminalOutput(_) => None,
         })
     }
 }
@@ -60,6 +68,7 @@ pub(super) struct Subscription {
     revision: u64,
     waiting_for_ack: bool,
     next_scan: Instant,
+    output: Option<terminal::Output>,
 }
 
 impl Subscription {
@@ -80,9 +89,9 @@ impl Subscription {
                     Some(urls) => urls
                         .as_array()?
                         .iter()
+                        .take(32)
                         .filter_map(Value::as_str)
                         .filter_map(configured_url)
-                        .take(16)
                         .collect(),
                     None => Vec::new(),
                 };
@@ -98,7 +107,19 @@ impl Subscription {
             revision: 0,
             waiting_for_ack: false,
             next_scan: Instant::now(),
+            output: None,
         })
+    }
+
+    pub(super) fn terminal(output: terminal::Output, scope: &'static str) -> Self {
+        Self {
+            kind: Kind::TerminalOutput(scope),
+            previous: None,
+            revision: 0,
+            waiting_for_ack: false,
+            next_scan: Instant::now(),
+            output: Some(output),
+        }
     }
 
     pub(super) fn ack(&mut self) {
@@ -107,6 +128,9 @@ impl Subscription {
 }
 
 fn configured_url(raw: &str) -> Option<url::Url> {
+    if raw.len() > 2048 {
+        return None;
+    }
     let mut url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -123,11 +147,17 @@ fn configured_url(raw: &str) -> Option<url::Url> {
         url::Host::Ipv6(ip) if ip.is_loopback() => {}
         _ => return None,
     }
-    Some(url)
+    (url.as_str().len() <= 2048).then_some(url)
 }
 
-fn discover(urls: &[url::Url]) -> Vec<Value> {
-    // shortcut: probes configured loopback URLs only, add listener discovery when Rust tracks server ownership.
+fn discover(urls: &[url::Url], owners: &BTreeMap<u32, terminal::Key>) -> Vec<Value> {
+    discover_with_listeners(urls, &listeners::discover(urls, owners))
+}
+
+fn discover_with_listeners(
+    urls: &[url::Url],
+    listeners: &BTreeMap<u16, listeners::Listener>,
+) -> Vec<Value> {
     let client = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_millis(150))
@@ -135,8 +165,7 @@ fn discover(urls: &[url::Url]) -> Vec<Value> {
     let mut servers = BTreeMap::new();
     for url in urls {
         let port = url.port_or_known_default().unwrap_or_default();
-        let host = url.host_str().unwrap_or_default();
-        if servers.contains_key(&(port, host)) {
+        if servers.contains_key(&port) {
             continue;
         }
         let response = match client.get(url.as_str()).call() {
@@ -157,13 +186,42 @@ fn discover(urls: &[url::Url]) -> Vec<Value> {
             });
         if navigation_redirect || html {
             servers.insert(
-                (port, host),
-                json!({"host":host,"port":port,"url":url.as_str(),
-                "processName":null,"pid":null,"terminal":null}),
+                port,
+                server_entry(
+                    port,
+                    url.as_str(),
+                    url.host_str().unwrap_or_default(),
+                    listeners.get(&port),
+                ),
             );
         }
     }
+    for (&port, listener) in listeners {
+        if (listener.agent.is_none() && listener.terminal.is_none()) || servers.contains_key(&port)
+        {
+            continue;
+        }
+        let fallback = format!("http://localhost:{port}");
+        let url = urls
+            .iter()
+            .find(|url| url.port_or_known_default() == Some(port))
+            .map_or(fallback.as_str(), url::Url::as_str);
+        servers.insert(port, server_entry(port, url, "localhost", Some(listener)));
+    }
     servers.into_values().collect()
+}
+
+fn server_entry(port: u16, url: &str, host: &str, listener: Option<&listeners::Listener>) -> Value {
+    json!({
+        "host": if listener.is_some() { "localhost" } else { host },
+        "port": port,
+        "url": url,
+        "terminal": listener.and_then(|listener| listener.terminal.as_ref()).map(terminal::Key::owner),
+        "pid": listener.and_then(|listener| listener.pid),
+        "agent": listener.and_then(|listener| listener.agent.as_ref())
+            .map(|thread| json!({"threadId": thread})),
+        "processName": listener.and_then(|listener| listener.name.as_deref()),
+    })
 }
 
 pub(super) async fn update(
@@ -187,7 +245,15 @@ pub(super) async fn update(
             stream.kind.clone(),
             ready
                 && (stream.previous.is_none()
-                    || matches!(stream.kind, Kind::Auth | Kind::Discovery(_) | Kind::ProviderAuth(_) | Kind::ProviderInstall(_))),
+                    || matches!(
+                        stream.kind,
+                        Kind::Auth
+                            | Kind::Discovery(_)
+                            | Kind::Terminal
+                            | Kind::ProviderAuth(_)
+                            | Kind::ProviderInstall(_)
+                    )),
+            if ready { stream.output.take() } else { None },
         ));
     }
     let authority = authority.clone();
@@ -196,13 +262,16 @@ pub(super) async fn update(
         let mut scopes = BTreeMap::new();
         requests
             .into_iter()
-            .map(|(id, kind, ready)| {
+            .map(|(id, kind, ready, mut output)| {
                 let scope = kind.scope();
                 let allowed = *scopes
                     .entry(scope)
                     .or_insert_with(|| authority.has_scope(&sid, scope));
                 let mut result = if !allowed {
                     Err(scope_denied(&id, scope))
+                } else if let Some(stream) = output.as_mut() {
+                    let values = authority.terminals.output(stream);
+                    Ok((!values.is_empty()).then(|| json!(values)))
                 } else if ready {
                     kind.snapshot(&authority, &sid)
                         .map_err(|error| failure(&id, error))
@@ -212,7 +281,7 @@ pub(super) async fn update(
                 if matches!(result, Ok(Some(_))) && !authority.has_scope(&sid, scope) {
                     result = Err(scope_denied(&id, scope));
                 }
-                (id, result)
+                (id, result, output)
             })
             .collect::<Vec<_>>()
     })
@@ -220,7 +289,10 @@ pub(super) async fn update(
     else {
         return false;
     };
-    for (id, result) in updates {
+    for (id, result, output) in updates {
+        if let Some(output) = output {
+            streams.get_mut(&id).unwrap().output = Some(output);
+        }
         let frame = match result {
             Err(frame) => {
                 streams.remove(&id);
@@ -231,21 +303,35 @@ pub(super) async fn update(
                 if stream.previous.as_ref() == Some(&value) {
                     continue;
                 }
-                stream.previous = Some(value.clone());
-                stream.waiting_for_ack = true;
-                let item = match stream.kind {
+                let before = stream.previous.replace(value.clone());
+                let items = match stream.kind {
                     Kind::Auth => {
                         stream.revision += 1;
-                        json!({"version":1,"revision":stream.revision,"type":"snapshot","payload":value})
+                        vec![
+                            json!({"version":1,"revision":stream.revision,"type":"snapshot","payload":value}),
+                        ]
                     }
                     Kind::Discovery(_) => {
                         let now =
                             chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
-                        json!({"servers":value,"scannedAt":now.to_rfc3339(),"configuredUrlProbing":true})
+                        vec![
+                            json!({"servers":value,"scannedAt":now.to_rfc3339(),"configuredUrlProbing":true}),
+                        ]
                     }
-                    _ => value,
+                    Kind::TerminalOutput(_) => {
+                        stream.previous = None;
+                        value.as_array().cloned().unwrap_or_default()
+                    }
+                    Kind::Terminal if before.is_some() => {
+                        terminal_changes(&before.unwrap(), &value)
+                    }
+                    _ => vec![value],
                 };
-                json!({"_tag":"Chunk","requestId":id,"values":[item]})
+                if items.is_empty() {
+                    continue;
+                }
+                stream.waiting_for_ack = true;
+                json!({"_tag":"Chunk","requestId":id,"values":items})
             }
             Ok(None) => continue,
         };
@@ -254,4 +340,94 @@ pub(super) async fn update(
         }
     }
     true
+}
+
+fn terminal_changes(before: &Value, after: &Value) -> Vec<Value> {
+    fn by_key(value: &Value) -> BTreeMap<(&str, &str), &Value> {
+        value["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|terminal| {
+                Some((
+                    (
+                        terminal["threadId"].as_str()?,
+                        terminal["terminalId"].as_str()?,
+                    ),
+                    terminal,
+                ))
+            })
+            .collect()
+    }
+    let before = by_key(before);
+    let after = by_key(after);
+    let removals = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .map(|(thread, terminal)| json!({"type":"remove","threadId":thread,"terminalId":terminal}));
+    let upserts = after
+        .iter()
+        .filter(|(key, value)| before.get(*key) != Some(*value))
+        .map(|(_, terminal)| json!({"type":"upsert","terminal":terminal}));
+    removals.chain(upserts).collect()
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[test]
+    fn lists_owned_unconfigured_listeners_without_sending_http() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let listeners = BTreeMap::from([(
+            port,
+            listeners::Listener {
+                pid: Some(std::process::id()),
+                name: None,
+                agent: Some("agent-thread".into()),
+                terminal: None,
+            },
+        )]);
+
+        let visible = discover_with_listeners(&[], &listeners);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["url"], format!("http://localhost:{port}"));
+        assert_eq!(visible[0]["agent"]["threadId"], "agent-thread");
+    }
+
+    #[test]
+    fn configured_loopback_aliases_share_listener_metadata() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let urls = [
+            format!("http://127.0.0.1:{port}/preview"),
+            format!("http://localhost:{port}/preview"),
+        ]
+        .map(|raw| configured_url(&raw).unwrap());
+        let visible = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 1024];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            discover(&urls, &BTreeMap::new())
+        });
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["url"], urls[0].as_str());
+        #[cfg(any(windows, target_os = "linux"))]
+        if std::env::var("T3CODE_PORT_DISCOVERY").as_deref() != Ok("0") {
+            assert_eq!(visible[0]["pid"], std::process::id());
+            assert!(visible[0]["processName"].is_string());
+        }
+    }
 }

@@ -1685,6 +1685,12 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             "SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id='browser-discarded-message'",
             [], |row| row.get(0),
         ).unwrap();
+        let queued_intent: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.inputIntent') FROM orchestration_v2_projection_turn_items
+             WHERE turn_item_id='item:browser-discarded-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(queued_intent, "queued_turn");
         let cancel = json!({"type":"queued-run.cancel","commandId":"browser-cancel-queued",
             "threadId":"browser-thread","runId":discarded_run});
         for (key, value) in [("threadId", "browser-claude"), ("runId", held_run.as_str())] {
@@ -1853,6 +1859,16 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         assert_eq!(projection["_tag"], "Success");
         assert!(!projection["value"]["visibleTurnItems"].as_array().unwrap().iter()
             .any(|item| item["item"]["runId"] == discarded_run));
+        db.execute(
+            "UPDATE orchestration_v2_projection_turn_items
+             SET payload_json=json_set(payload_json,'$.inputIntent','turn_start')
+             WHERE turn_item_id='item:browser-discarded-message'",
+            [],
+        ).unwrap();
+        let legacy = rpc("after-legacy-cancel", "orchestration.getThreadProjection", &json!({"threadId":"browser-thread"}));
+        assert_eq!(legacy["_tag"], "Success");
+        assert!(!legacy["value"]["visibleTurnItems"].as_array().unwrap().iter()
+            .any(|item| item["item"]["runId"] == discarded_run));
 
         let switch = json!({"type":"thread.model-selection.set","commandId":"switch-to-claude",
             "threadId":"browser-thread","modelSelection":{"instanceId":"claudeAgent","model":"fixture-model","options":[]}});
@@ -1943,7 +1959,17 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
 fn wait(db:&Connection,rid:&str,expected:&str){
     let end=Instant::now()+Duration::from_secs(20);
     loop{
-        let(state,reason):(String,Option<String>)=db.query_row("SELECT state,error FROM native_provider_jobs WHERE run_id=?1",[rid],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let result = db.query_row("SELECT state,error FROM native_provider_jobs WHERE run_id=?1", [rid], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        });
+        let (state, reason) = match result {
+            Err(error) if Instant::now() < end && matches!(error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) => {
+                thread::sleep(Duration::from_millis(60));
+                continue;
+            }
+            result => result.unwrap_or_else(|error| panic!("reading state for job {rid}: {error}")),
+        };
         if state==expected{return}
         assert!(state!="failed" && Instant::now()<end,"job {rid}: {state}: {reason:?}");
         thread::sleep(Duration::from_millis(60));

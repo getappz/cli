@@ -151,7 +151,7 @@ struct Link<'a> {
     stack: Option<()>,
 }
 
-fn links(json: &str, at: &str) -> Result<String> {
+pub(crate) fn links(json: &str, at: &str) -> Result<String> {
     let v: Value = serde_json::from_str(json)?;
     let (repo, number, url) = fields(&v).ok_or("Invalid legacy pull request")?;
     if v.get("projectId")

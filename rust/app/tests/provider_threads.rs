@@ -1694,6 +1694,153 @@ fn scoped_socket(home: &Path, bin: &Path, scopes: &[&str])
 }
 
 #[test]
+fn worktree_launches_run_the_project_setup_script() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    for path in [&bin, &project] {
+        fs::create_dir(path).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&project)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    fs::write(project.join("workspace"), "Setup").unwrap();
+    git(&["init", "-b", "main"]);
+    git(&["add", "workspace"]);
+    git(&["commit", "-m", "Workspace"]);
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({"providerInstances": {"codex": {"config": {"binaryPath": provider}}}}).to_string(),
+    )
+    .unwrap();
+    let mut host = Some(server(home, &bin));
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let project_id: String =
+        db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+    let windows = cfg!(windows);
+    // Each script works in the new worktree and leaves files there to show how far it got.
+    let marks = |marks: &[&str], pause: u32, exit: u32| {
+        let mut steps = vec![];
+        for (index, mark) in marks.iter().enumerate() {
+            if index > 0 && pause > 0 {
+                steps.push(if windows { format!("Start-Sleep -Seconds {pause}") } else { format!("sleep {pause}") });
+            }
+            steps.push(if windows {
+                format!("Set-Content -LiteralPath {mark} -Value $env:T3CODE_PROJECT_ROOT")
+            } else {
+                format!("printf %s \"$T3CODE_PROJECT_ROOT\" > {mark}")
+            });
+        }
+        steps.push(format!("exit {exit}"));
+        steps.join(if windows { "; " } else { " && " })
+    };
+    let launch = |id: &str, command: String, hold: bool| -> (String, std::path::PathBuf) {
+        let mut script = json!({"id": "setup", "name": "Setup", "command": command, "icon": "configure",
+            "runOnWorktreeCreate": true});
+        if hold {
+            script["async"] = json!(false);
+        }
+        let mut rpc = scoped_rpc(home, &bin, &["orchestration:read", "orchestration:operate", "settings:write"]);
+        let saved = rpc("server.updateSettings", &json!({"patch": {
+            "projectSettingsOverrides": {&project_id: {"defaultProjectScripts": [script]}}
+        }}));
+        assert_eq!(saved["_tag"], "Success", "{}", saved["cause"]);
+        let launched = rpc("orchestration.launchThread", &json!({
+            "commandId": format!("{id}-launch"), "threadId": id, "projectId": project_id,
+            "title": "Setup thread", "modelSelection": {"instanceId": "codex", "model": "fixture-model"},
+            "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": format!("t3/{id}")},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "initialMessage": {"messageId": format!("{id}-message"), "text": "fixture first", "attachments": []}
+        }));
+        assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
+        db.query_row(
+            "SELECT j.run_id, json_extract(t.payload_json,'$.worktreePath')
+             FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t USING(thread_id)
+             WHERE j.thread_id=?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, std::path::PathBuf::from(row.get::<_, String>(1)?))),
+        )
+        .unwrap()
+    };
+    let appears = |path: &Path| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            assert!(Instant::now() < end, "{} never appeared", path.display());
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let held = |run: &str| -> bool {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM native_provider_setup_waits WHERE run_id=?1)", [run], |row| row.get(0))
+            .unwrap()
+    };
+    let job = |run: &str| -> (String, Option<String>) {
+        db.query_row("SELECT state, error FROM native_provider_jobs WHERE run_id=?1", [run], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+    };
+
+    // The default script doesn't hold the agent; it still runs in the worktree with the project root.
+    let (run, worktree) = launch("async-setup", marks(&["setup-ran"], 0, 0), false);
+    assert!(!held(&run));
+    wait(&db, &run, "completed");
+    appears(&worktree.join("setup-ran"));
+    assert_eq!(
+        fs::read_to_string(worktree.join("setup-ran")).unwrap().trim(),
+        project.to_str().unwrap()
+    );
+
+    // A script that isn't async holds the agent until it exits.
+    let (run, worktree) = launch("held-setup", marks(&["setup-started", "setup-done"], 3, 0), true);
+    appears(&worktree.join("setup-started"));
+    assert!(held(&run));
+    assert_eq!(job(&run).0, "queued");
+    wait(&db, &run, "completed");
+    assert!(worktree.join("setup-done").exists());
+    assert!(!held(&run));
+
+    // One that fails fails the launch, and no agent starts.
+    let (run, _) = launch("failed-setup", marks(&["setup-failed"], 0, 3), true);
+    wait(&db, &run, "failed");
+    assert_eq!(job(&run).1.as_deref(), Some("Setup script exited with 3."));
+    let status: String = db
+        .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+
+    // A server that stops while it holds a launch fails it on restart instead of starting the agent.
+    let (run, worktree) = launch("restarted-setup", marks(&["setup-started", "setup-done"], 4, 0), true);
+    appears(&worktree.join("setup-started"));
+    assert!(held(&run));
+    host.take();
+    host = Some(server(home, &bin));
+    wait(&db, &run, "failed");
+    assert!(job(&run).1.unwrap().starts_with("The server stopped before this thread's setup script finished"));
+    assert!(!held(&run));
+    let turns: i64 = db
+        .query_row("SELECT count(*) FROM orchestration_v2_projection_runs WHERE status='completed'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(turns, 2);
+    drop(host);
+    // The interrupted script may still be finishing; let it end before the temporary folder goes.
+    let end = Instant::now() + Duration::from_secs(10);
+    while !worktree.join("setup-done").exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

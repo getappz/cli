@@ -102,7 +102,6 @@ fn start(dir: &Path, input: &Value, environment: &str) -> Result<Value> {
 
 pub(super) fn prepare_workspace(
     tx: &Transaction,
-    dir: &Path,
     project: &str,
     strategy: &Value,
 ) -> Result<Option<(Option<PathBuf>, Option<String>)>> {
@@ -116,10 +115,10 @@ pub(super) fn prepare_workspace(
         value.as_str().map(str::trim).filter(|branch| !branch.is_empty() && !branch.starts_with('-'))
             .ok_or("Invalid workflow workspace branch")
     }).transpose()?;
-    let (root, scripts): (String, String) = tx.query_row(
-        "SELECT workspace_root, coalesce(scripts_json, '[]') FROM projection_projects WHERE project_id=?1",
+    let root: String = tx.query_row(
+        "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
         [project],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
     let root = Path::new(&root);
     let current_branch = |path: &Path| {
@@ -134,10 +133,6 @@ pub(super) fn prepare_workspace(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(error.into()),
     };
-    let saved_scripts: Vec<Value> = serde_json::from_str(&scripts)?;
-    let config_scripts = project_file["scripts"].as_array().into_iter().flatten();
-    let has_setup_script = |script: &Value| script["runOnWorktreeCreate"] == true;
-    let local_setup = saved_scripts.iter().chain(config_scripts).any(has_setup_script);
     if existing {
         let path = strategy["worktreePath"].as_str().map(str::trim).map(Path::new)
             .filter(|path| path.is_absolute() && path.is_dir())
@@ -151,29 +146,11 @@ pub(super) fn prepare_workspace(
         {
             return Err(format!("The existing workflow worktree is not on {expected}").into());
         }
-        let config = settings(dir)?;
-        let override_scripts = config["projectSettingsOverrides"][project]["defaultProjectScripts"].as_array();
-        let legacy = config["projectScriptOverrides"].get(project);
-        let launch_scripts = override_scripts.map(Vec::as_slice).or_else(|| {
-            if config["projectSettingsFolded"] == true || legacy.is_some_and(Value::is_null) {
-                return config["defaultProjectScripts"].as_array().map(Vec::as_slice);
-            }
-            legacy.and_then(Value::as_array).map(Vec::as_slice).or_else(|| {
-                if saved_scripts.is_empty() {
-                    config["defaultProjectScripts"].as_array().map(Vec::as_slice)
-                } else {
-                    Some(saved_scripts.as_slice())
-                }
-            })
-        });
-        if local_setup || launch_scripts.is_some_and(|scripts| scripts.iter().any(has_setup_script)) {
-            return Err("Workflow worktree setup scripts require server workspace preparation".into());
-        }
         return Ok(Some((Some(path.to_owned()), branch)));
     }
     // A new worktree is the project launch's own; only what that launch can't prepare is refused.
-    if !project_file["worktreeLayout"].is_null() || local_setup {
-        return Err("Workflow worktrees with a layout or setup scripts require server workspace preparation".into());
+    if !project_file["worktreeLayout"].is_null() {
+        return Err("Workflow worktrees with a layout require server workspace preparation".into());
     }
     super::launch_worktree::validate(strategy)?;
     Ok(None)

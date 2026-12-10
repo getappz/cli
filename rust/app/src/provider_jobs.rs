@@ -30,6 +30,7 @@ mod idle_compaction;
 mod lean_ctx;
 mod managed;
 mod merge_back;
+pub(crate) mod organize;
 mod projection;
 mod run_output;
 pub(crate) use run_output::submit_output;
@@ -386,6 +387,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
         return settlement::dispatch(dir, input, authorized, |_| {});
+    }
+    if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
+        return organize::dispatch(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);

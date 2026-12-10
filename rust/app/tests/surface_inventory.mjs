@@ -277,6 +277,7 @@ export function inventory() {
         "single-word typo title search",
       ],
       t3_queue: ["queue list", "queue read", "read-only queue write"],
+      t3_thread_organize: ["thread organize"],
       t3_attachment_prepare_upload: ["MCP attachment preparation and scoped discard"],
       t3_attachment_discard: ["MCP attachment preparation and scoped discard"],
     },

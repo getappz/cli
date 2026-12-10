@@ -75,13 +75,13 @@ export function projectCloneProgressSummary(
 
 /** @public */
 export function managedUpdatesMessage(organization: string, resolve: M = mFallback): string {
-  return resolve(msg`${{ organization }} manages T3 Code updates.`);
+  return resolve(msg`${{ organization }} manages Appz Studio updates.`);
 }
 
 /** @public */
 export function managedNightlyDeniedMessage(organization: string, resolve: M = mFallback): string {
   return resolve(
-    msg`${{ organization }} manages T3 Code updates. Only stable releases can be installed.`,
+    msg`${{ organization }} manages Appz Studio updates. Only stable releases can be installed.`,
   );
 }
 

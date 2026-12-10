@@ -46,7 +46,7 @@ fn probe(binary: &Path, environment: Environment) -> Option<PathBuf> {
             "{}",
             json!({
                 "jsonrpc":"2.0","id":1,"method":"initialize",
-                "params":{"clientInfo":{"name":"t3_code","title":"T3 Code","version":"1"},
+                "params":{"clientInfo":{"name":"t3_code","title":"Appz Studio","version":"1"},
                           "capabilities":{"requestedCapabilities":[]}}
             })
         )

@@ -500,7 +500,7 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         (!recover || recovered)
       )
         break;
-      if (output.includes("T3 Code listening at") && name.startsWith("rust"))
+      if (output.includes("Appz Studio listening at") && name.startsWith("rust"))
         listeningAt ??= Date.now();
       if (Date.now() >= deadline || (listeningAt && Date.now() - listeningAt > 15_000))
         throw new Error(`${name} did not install the relay link: ${output}`);

@@ -51,6 +51,7 @@ pub(crate) mod usage;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OPERATE_SCOPE: &str = "orchestration:operate";
 const READ_SCOPE: &str = "orchestration:read";
+const MCP_RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 
 struct Config {
     state_dir: PathBuf,
@@ -209,6 +210,7 @@ struct Ready {
     client: Option<PathBuf>,
     development: Option<Arc<development::Development>>,
     authority: Option<Arc<auth::Authority>>,
+    codex: Option<Arc<crate::provider_run::CodexPool>>,
     preview: Option<Arc<preview::Preview>>,
 }
 mod trial;
@@ -265,6 +267,83 @@ fn dpop_authorization(headers: &HeaderMap) -> Option<&str> {
         .ok()?
         .split_once(' ')?;
     scheme.eq_ignore_ascii_case("DPoP").then(|| token.trim())
+}
+
+fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    if host.contains(|c: char| c.is_whitespace() || "/\\?#@".contains(c)) {
+        return None;
+    }
+    let scheme = if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|v| v == "https")
+    {
+        "https"
+    } else {
+        "http"
+    };
+    let url = url::Url::parse(&format!("{scheme}://{host}")).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
+fn mcp_discovery(path: &str, headers: &HeaderMap) -> Option<Response> {
+    let issuer = || mcp_public_origin(headers).unwrap_or_else(|| "http://localhost".into());
+    let scopes = [READ_SCOPE, OPERATE_SCOPE];
+    let metadata = match path {
+        MCP_RESOURCE_METADATA | "/.well-known/oauth-protected-resource" => {
+            let issuer = issuer();
+            json!({
+                "resource": format!("{issuer}/mcp"),
+                "authorization_servers": [issuer],
+                "scopes_supported": scopes,
+                "bearer_methods_supported": ["header"],
+                "resource_name": "T3 Code",
+            })
+        }
+        "/.well-known/oauth-authorization-server" => {
+            let issuer = issuer();
+            // shortcut: discovery matches Node's metadata, browser authorization still needs its own handler.
+            json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/oauth/mcp/authorize"),
+                "token_endpoint": format!("{issuer}/oauth/mcp/token"),
+                "registration_endpoint": format!("{issuer}/oauth/mcp/register"),
+                "revocation_endpoint": format!("{issuer}/oauth/mcp/revoke"),
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": scopes,
+                "authorization_response_iss_parameter_supported": true,
+            })
+        }
+        _ => return None,
+    };
+    Some(Json(metadata).into_response())
+}
+
+fn mcp_rejection(oauth_origin: Option<&str>, invalid_token: bool) -> Response {
+    let mut challenge = String::from("Bearer");
+    if let Some(origin) = oauth_origin {
+        challenge.push_str(&format!(
+            " resource_metadata=\"{origin}{MCP_RESOURCE_METADATA}\""
+        ));
+    }
+    if invalid_token {
+        if oauth_origin.is_some() {
+            challenge.push(',');
+        }
+        challenge.push_str(" error=\"invalid_token\"");
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::CACHE_CONTROL, "no-store"), (header::WWW_AUTHENTICATE, &challenge)],
+        Json(json!({
+            "error": "invalid_mcp_credential",
+            "message": "A valid T3 Code MCP credential is required.",
+        })),
+    )
+        .into_response()
 }
 
 fn session_cookie(name: &str, token: &str) -> String {
@@ -373,7 +452,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
-            "T3 Code is starting",
+            "Appz Studio is starting",
         )
             .into_response();
     };
@@ -390,6 +469,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         descriptor["capabilities"]["agentActivityPublishing"] =
             activity_publishing(&ready.connect_dir).await.into();
         return Json(descriptor).into_response();
+    }
+    if request.method() == Method::GET
+        && let Some(response) = mcp_discovery(path, request.headers())
+    {
+        return response;
     }
     if let Some(authority) = &ready.authority {
         if request.method() == Method::POST && path == "/oauth/token" {
@@ -411,17 +495,21 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
-        if local && path.starts_with("/oauth/mcp/") && request.method() == Method::POST {
+        if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
+            || request.method() == Method::POST && path.starts_with("/oauth/mcp/")) {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
         if local && path == "/mcp" {
             let Some(token) = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
+                .and_then(|v| v.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+                .map(|(_, token)| token.trim())
+                .filter(|token| !token.is_empty())
                 .map(str::to_owned)
             else {
-                return rejection(&request);
+                return mcp_rejection(mcp_public_origin(headers).as_deref(), false);
             };
             if token.starts_with(preview::TOKEN_PREFIX) {
                 if !headers.contains_key(header::ORIGIN) && let Some(preview) = &ready.preview {
@@ -429,11 +517,14 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 }
                 return rejection(&request);
             }
+            // Node omits the OAuth prompt for launched agents, whose tokens have no dot.
+            let offer_oauth = token.contains('.');
             let a = authority.clone();
             let Ok(Some(mut principal)) =
                 tokio::task::spawn_blocking(move || a.mcp_principal(&token).ok()).await
             else {
-                return rejection(&request);
+                let oauth_origin = offer_oauth.then(|| mcp_public_origin(headers)).flatten();
+                return mcp_rejection(oauth_origin.as_deref(), true);
             };
             if let Some(header) = headers.get("t3-mode-limit") {
                 let modes = [
@@ -805,7 +896,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if !compatible {
             return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
         }
-        if let Some(authority) = &ready.authority {
+        if let (Some(authority), Some(codex)) = (&ready.authority, &ready.codex) {
             let publishing = activity_publishing(&ready.connect_dir).await;
             let mut lifecycle = ready.lifecycle.as_ref().clone();
             for event in lifecycle.as_array_mut().expect("lifecycle events") {
@@ -816,6 +907,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 authority.clone(),
                 ready.rpc_config.clone(),
                 Arc::new(lifecycle),
+                codex.clone(),
                 request,
             )
             .await;
@@ -844,7 +936,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if ready.development.is_some() {
             return development::waiting_for_build();
         }
-        return (StatusCode::NOT_FOUND, "T3 Code web client is not installed").into_response();
+        return (StatusCode::NOT_FOUND, "Appz Studio web client is not installed").into_response();
     };
     let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -993,7 +1085,7 @@ pub(crate) struct StateDirOwned(PathBuf);
 
 impl std::fmt::Display for StateDirOwned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "A T3 Code server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.", self.0.display())
+        write!(f, "A Appz Studio server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.", self.0.display())
     }
 }
 
@@ -1111,7 +1203,7 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"T3 Code".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
+    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"Appz Studio".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
@@ -1119,6 +1211,7 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
+        descriptor["capabilities"]["threadForceStop"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
@@ -1198,6 +1291,7 @@ async fn run(config: Config) -> Result<()> {
         client,
         development,
         authority: authority.clone(),
+        codex: provider_workers.as_ref().map(|workers| workers.codex.clone()),
         preview,
     };
     tmp.persist(&state)?;
@@ -1232,7 +1326,7 @@ async fn run(config: Config) -> Result<()> {
                 .map_err(|error| error.to_string())
         })
     });
-    println!("T3 Code listening at {origin}");
+    println!("Appz Studio listening at {origin}");
     if config.browser {
         let target = if local_pairing {
             auth::startup_url(&dir, &origin)?

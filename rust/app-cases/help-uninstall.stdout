@@ -5,7 +5,7 @@ USAGE
   t3 uninstall [flags]
 
 FLAGS
-  --base-dir string    Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
+  --base-dir string    Explicit Appz Studio data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).
   --yes, -y            Remove everything without asking. Required from a script, where there is no prompt.
 
 GLOBAL FLAGS

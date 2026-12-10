@@ -26,6 +26,7 @@ impl Edit<'_> {
                AND message.message_id=json_extract(run.payload_json,'$.userMessageId') AND message.role='user'
              WHERE job.run_id=?1 AND job.thread_id=?2 AND run.thread_id=?2
                AND job.state='queued' AND run.status='queued'
+               AND NOT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=job.run_id)
                AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
                AND project.archived_at IS NULL AND project.deleted_at IS NULL",
             params![self.run_id, self.thread_id], |row| Ok((row.get(0)?, row.get(1)?)),

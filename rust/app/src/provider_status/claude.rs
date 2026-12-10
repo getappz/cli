@@ -128,7 +128,7 @@ impl Status {
             if enabled {
                 "Claude provider status has not been checked in this session yet."
             } else {
-                "Claude is disabled in T3 Code settings."
+                "Claude is disabled in Appz Studio settings."
             },
         )
     }
@@ -628,7 +628,7 @@ pub(super) fn cli_version(output: &str) -> Option<String> {
     VERSION.captures(output).map(|found| found[1].to_owned())
 }
 
-/// `SettingsEnv`: the `env` values T3 Code reads from Claude's settings.
+/// `SettingsEnv`: the `env` values Appz Studio reads from Claude's settings.
 #[derive(Default)]
 struct SettingsEnv {
     base_url: Option<String>,
@@ -1059,7 +1059,7 @@ mod tests {
         assert_eq!(disabled["status"], "disabled");
         assert_eq!(
             disabled["message"],
-            "Claude is disabled in T3 Code settings."
+            "Claude is disabled in Appz Studio settings."
         );
     }
 

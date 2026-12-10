@@ -120,7 +120,7 @@ fn refuses_an_existing_home_owner_or_open_database() {
         .unwrap();
     let o = f.run(&["--fix"]);
     assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("Stop the T3 Code server"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Stop the Appz Studio server"));
     assert_eq!(
         db.pragma_query_value(None, "auto_vacuum", |r| r.get::<_, i64>(0))
             .unwrap(),

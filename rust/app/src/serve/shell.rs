@@ -1,6 +1,8 @@
 use super::{Arc, Connection, Duration, Path, Value, json};
 use rusqlite::OpenFlags;
 
+mod family;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(super) fn open(dir: &Path) -> Result<Connection> {
@@ -20,6 +22,15 @@ pub(super) fn snapshot(dir: &Path, archived: bool) -> Result<Value> {
     let snapshot = read_snapshot(&tx, archived, false)?;
     tx.commit()?;
     Ok(snapshot)
+}
+
+pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
+    let db = open(dir)?;
+    let tx = db.unchecked_transaction()?;
+    let sequence = snapshot_sequence(&tx)?;
+    let threads = read_threads(&tx, false, Some(thread_id), false)?;
+    tx.commit()?;
+    Ok(json!({"snapshotSequence": sequence, "threads": threads}))
 }
 
 #[derive(Default)]
@@ -61,14 +72,33 @@ impl Feed {
 }
 
 fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<Value> {
-    let sequence: i64 = db.query_row(
+    let sequence = snapshot_sequence(db)?;
+    let projects = crate::project_cli::shell_projects(db)?;
+    let threads = read_threads(db, archived, None, for_activity)?;
+    let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":sequence,"projects":projects,
+        "threads":threads});
+    if !archived {
+        snapshot["archivedThreads"] = json!([]);
+    }
+    Ok(snapshot)
+}
+
+fn snapshot_sequence(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
         "SELECT coalesce(max(sequence),0)
          FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
          WHERE aggregate_kind = 'project' OR (application_event_version = 2 AND aggregate_kind = 'thread')",
         [],
         |row| row.get(0),
-    )?;
-    let projects = crate::project_cli::shell_projects(db)?;
+    )
+}
+
+fn read_threads(
+    db: &Connection,
+    archived: bool,
+    family_of: Option<&str>,
+    for_activity: bool,
+) -> Result<Vec<Value>> {
     let mut query = db.prepare_cached(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
                 latest.requested_at AS run_requested_at, latest.completed_at AS run_completed_at,
@@ -80,6 +110,9 @@ fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<
                  ORDER BY ordinal DESC LIMIT 1) AS active_run,
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
                  WHERE m.thread_id=t.thread_id AND m.role='user') AS latest_user_at,
+                (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
+                 WHERE m.thread_id=t.thread_id AND m.role='user'
+                   AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user')='user') AS latest_authored_at,
                 (SELECT count(*) FROM orchestration_v2_projection_turn_items i
                  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
                  WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back') AS item_count,
@@ -111,7 +144,7 @@ fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<
                        AND m.updated_at > coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at)
                    )))
                  ORDER BY card.updated_at DESC, card.turn_item_id DESC LIMIT 1) AS waiting_card,
-                CASE WHEN ?2 AND latest.status='completed' AND activity.run_id IS NULL THEN
+                CASE WHEN ?3 AND latest.status='completed' AND activity.run_id IS NULL THEN
                   (SELECT json_group_array(json(task.value))
                    FROM orchestration_v2_projection_provider_threads p,
                         json_each(p.payload_json, '$.pendingBackgroundTasks') task
@@ -129,19 +162,39 @@ fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<
              AND status IN ('preparing', 'starting', 'running', 'waiting') ORDER BY ordinal DESC LIMIT 1
          )
          WHERE (t.archived_at IS NOT NULL) = ?1 AND t.deleted_at IS NULL
-         ORDER BY t.updated_at DESC, t.thread_id ASC",
+           AND (?2 IS NULL OR CASE WHEN json_valid(t.payload_json)
+                 THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (
+                 SELECT CASE WHEN json_valid(member.payload_json)
+                     THEN json_extract(member.payload_json, '$.lineage.rootThreadId') END
+                 FROM orchestration_v2_projection_threads member WHERE member.thread_id=?2))
+         ORDER BY CASE WHEN ?2 IS NOT NULL THEN t.updated_at END ASC,
+                  t.updated_at DESC, t.thread_id ASC",
     )?;
-    let mut rows = query.query([archived, for_activity])?;
+    let mut rows = query.query(rusqlite::params![archived, family_of, for_activity])?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
-        threads.push(thread(row)?);
+        let mut value = thread(row)?;
+        if family_of.is_some() {
+            let saved: Value = serde_json::from_str(&row.get::<_, String>("payload_json")?)?;
+            value["latestUserAuthoredMessageAt"] = row.get::<_, Option<String>>("latest_authored_at")?.into();
+            value["pullRequests"] = saved.get("pullRequests").cloned().unwrap_or_else(|| json!([]));
+            value["pendingGuestMessageCount"] = json!(0);
+            for field in ["latestRunBackgroundWake", "latestRunStopRequested", "blockedOnThreadWait"] {
+                value[field] = json!(false);
+            }
+            for field in [
+                "autoSettleDisabledAt", "lastError", "lastErrorClass", "lastErrorCode",
+                "lastTitleRegeneration", "lastVisitedAt", "limitRecovery", "opens", "pinOrderKey",
+                "pinnedAt", "snoozedAt", "snoozedUntil", "titleRegeneration", "unsettledAt",
+                "usageLimitResetAt",
+            ] {
+                value[field] = saved[field].clone();
+            }
+            family::populate(db, &saved, &mut value)?;
+        }
+        threads.push(value);
     }
-    let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":sequence,"projects":projects,
-        "threads":threads});
-    if !archived {
-        snapshot["archivedThreads"] = json!([]);
-    }
-    Ok(snapshot)
+    Ok(threads)
 }
 
 fn thread(row: &rusqlite::Row<'_>) -> Result<Value> {

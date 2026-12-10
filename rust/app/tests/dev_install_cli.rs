@@ -15,7 +15,7 @@ fn dev_install_needs_a_checkout() {
     let outside = tempfile::tempdir().unwrap();
     let (ok, stderr) = dev_install(outside.path(), &["--dry-run"]);
     assert!(!ok);
-    assert!(stderr.contains("Run t3 dev-install inside a T3 Code checkout"), "{stderr}");
+    assert!(stderr.contains("Run t3 dev-install inside a Appz Studio checkout"), "{stderr}");
 }
 
 #[test]

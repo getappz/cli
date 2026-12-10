@@ -102,6 +102,14 @@ pub(crate) struct Completed {
     pub completed_at: Option<String>,
     pub context_tokens: Option<u64>,
 }
+
+pub(crate) enum SteerEvent<'a> {
+    Poll,
+    Acknowledged { queued_run: &'a str, accepted: bool },
+}
+
+type SteerControl<'a> =
+    dyn FnMut(SteerEvent<'_>) -> Result<Option<(String, String)>, String> + 'a;
 /// Claude Code no longer has the conversation behind `--resume`, so asking again cannot work.
 pub(crate) const CONVERSATION_LOST: &str = "Claude can no longer resume this conversation. \
     The next message starts a new session without the earlier conversation.";
@@ -565,8 +573,9 @@ pub(crate) fn run(
     codex: (&CodexPool, &str),
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
+    steering: Option<&mut SteerControl<'_>>,
 ) -> Result<Completed, String> {
-    run_with_transport(turn, Some(codex), active, emit)
+    run_with_transport(turn, Some(codex), active, emit, steering)
 }
 
 pub(crate) fn run_exec(
@@ -574,7 +583,7 @@ pub(crate) fn run_exec(
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    run_with_transport(turn, None, active, emit)
+    run_with_transport(turn, None, active, emit, None)
 }
 
 fn run_with_transport(
@@ -582,6 +591,7 @@ fn run_with_transport(
     codex: Option<(&CodexPool, &str)>,
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
+    steering: Option<&mut SteerControl<'_>>,
 ) -> Result<Completed, String> {
     use crate::observability::{Exit, Kind, Level, Span};
     let (name, driver) = match turn.provider {
@@ -598,7 +608,7 @@ fn run_with_transport(
     );
     let result = match codex {
         Some((pool, instance)) if turn.provider == Provider::Codex => {
-            codex_turn::run(pool, instance, turn, active, emit)
+            codex_turn::run(pool, instance, turn, active, emit, steering)
         }
         _ => run_turn(turn, active, emit),
     };
@@ -1113,12 +1123,12 @@ mod tests {
                 large_items += 1;
             }
             Ok(())
-        }).unwrap();
+        }, None).unwrap();
         assert_eq!(large_items, 17);
         assert_eq!(completed.text, "Codex response");
         turn.prompt = "fixture malformed".into();
         assert_eq!(
-            run(&turn, (&pool, "codex"), || true, |_| Ok(())).err().as_deref(),
+            run(&turn, (&pool, "codex"), || true, |_| Ok(()), None).err().as_deref(),
             Some(CODEX_JSON_ERROR)
         );
         let fixture_mode = dir.path().join("codex-app-server-fixture");

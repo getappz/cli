@@ -29,7 +29,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/thread/handlers.ts",
     "rustSource": "rust/app/src/mcp_server/queue.rs",
-    "evidence": "Paired fixtures cover list, read, and read-only write denial. Rust supports edit, reorder, and cancel for external full-access clients and active agents in their own thread. Cross-thread agent writes and promote_to_steer remain gaps."
+    "evidence": "The HTTP fixture covers list, read, and read-only write denial. The paired local Codex fixture covers cross-thread edit, reorder, cancel, runtime/interaction mode and link-scope checks, inactive callers, and promotion of a plain queued message into an active native turn. Rust keeps the queued entry on provider rejection. Rich input, other providers, and specialized Node promotion paths remain gaps."
   },
   {
     "surface": "http",

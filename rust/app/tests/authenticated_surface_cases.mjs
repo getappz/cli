@@ -408,9 +408,16 @@ async function checkNativeQueueWrites(home, origin) {
        FROM orchestration_v2_projection_runs WHERE thread_id='root';
      COMMIT`,
   );
-  db.exec(`INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
+  db.exec(`BEGIN IMMEDIATE;
+    INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
     SELECT 'agent-fixture',thread_id,project_id,selection,mode,prompt,'running'
-    FROM native_provider_jobs WHERE run_id='queued-1'`);
+    FROM native_provider_jobs WHERE run_id='queued-1';
+    INSERT INTO orchestration_v2_projection_runs
+      (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+    SELECT 'agent-fixture',thread_id,3,provider,provider_instance_id,'running',requested_at,
+      json_set(payload_json,'$.id','agent-fixture','$.ordinal',3,'$.status','running')
+    FROM orchestration_v2_projection_runs WHERE run_id='queued-1';
+    COMMIT`);
   const token = await localFixtureCredential(home, "full-access");
   const agentToken = await localFixtureCredential(home, "full-access", true);
   const queue = (args) => toolResult(origin, token, "t3_queue", { threadId: "root", ...args });
@@ -419,7 +426,7 @@ async function checkNativeQueueWrites(home, origin) {
   const signOut = await queue({ action: "edit", ...action, text: " /LOGOUT " });
   NodeAssert.equal(signOut.isError, true);
   const denied = await agentQueue({ action: "cancel", ...action, threadId: "outside" });
-  NodeAssert.match(denied.content[0].text, /Access denied/);
+  NodeAssert.equal(denied.isError, true);
   NodeAssert.ok(
     (await agentQueue({ action: "edit", ...action, text: "Updated fixture" })).sequence > 500,
   );

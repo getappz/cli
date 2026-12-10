@@ -8,10 +8,17 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
+import { checkQueueSteering } from "./queue_steering_cases.mjs";
 
-const [build] = process.argv.slice(2);
+const queue = process.argv.includes("--queue");
+const [build] = process.argv.slice(2).filter((arg) => arg !== "--queue");
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
-const peer = NodeURL.fileURLToPath(new URL("./fixtures/codex_turn_peer.mjs", import.meta.url));
+const peer = NodeURL.fileURLToPath(
+  new URL(
+    queue ? "./fixtures/queue_steering_peer.mjs" : "./fixtures/codex_turn_peer.mjs",
+    import.meta.url,
+  ),
+);
 const scratch = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-codex-turn-"));
 const cwd = NodePath.join(scratch, "workspace");
 NodeFS.mkdirSync(cwd);
@@ -41,7 +48,13 @@ NodeFS.writeFileSync(
 );
 NodeChildProcess.execFileSync("rustc", [launcher, "-o", provider]);
 const env = {
-  ...process.env,
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key),
+    ),
+  ),
+  HOME: home,
+  USERPROFILE: home,
   T3CODE_HOME: home,
   CODEX_HOME: NodePath.join(home, "codex"),
   PATH: scratch + NodePath.delimiter + process.env.PATH,
@@ -54,16 +67,11 @@ const env = {
   T3_CODEX_TURN_GATE: gate,
   T3_CODEX_START_TOOL: startTool,
 };
-for (const name of Object.keys(env)) {
-  if (/^(?:T3CODE_RUST_|RUST_ANYTHING_)/i.test(name)) delete env[name];
-}
 const fallback = NodePath.join(scratch, "fallback.log");
 if (build) {
   NodeFS.writeFileSync(fallback, "");
   env.RUST_ANYTHING_FALLBACK_LOG = fallback;
   env.T3_OBSCURA_EXE = provider;
-  delete env.T3_TAURI_PREVIEW_BACKEND;
-  for (const key of ["RELAY", "SECRET", "GATES"]) delete env["T3_STANDALONE_PREVIEW_" + key];
 }
 NodeFS.writeFileSync(
   NodePath.join(home, "userdata", "settings.json"),
@@ -149,6 +157,27 @@ try {
       await NodeTimersPromises.setTimeout(30);
     }
   }
+  if (queue) {
+    await checkQueueSteering({ build, cli, cwd, gate, home, status, trace, waitFor });
+    if (build) NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "");
+  } else {
+    await checkTurn(db, status, waitFor, (value) => {
+      observation = value;
+    });
+  }
+} finally {
+  NodeFS.writeFileSync(startTool, "");
+  NodeFS.writeFileSync(gate, "");
+  child.kill();
+  await closed;
+  await NodeFS.promises
+    .rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    .catch((error) => {
+      if (error.code !== "EBUSY" && error.code !== "EPERM") throw error;
+    });
+}
+
+async function checkTurn(db, status, waitFor, observe) {
   const fresh = cli(
     "thread",
     "start",
@@ -180,7 +209,7 @@ try {
       .get(fresh.runId);
   const progress = await waitFor(() => {
     const command = commandItem();
-    observation = command;
+    observe(command);
     if (command?.status === "running" && (!build || command.output === "fixture\n")) {
       return { text, tool: "running" };
     }
@@ -312,14 +341,4 @@ try {
   );
   NodeAssert.default.deepEqual(outcome, expected);
   console.log(JSON.stringify(outcome, null, 2));
-} finally {
-  NodeFS.writeFileSync(startTool, "");
-  NodeFS.writeFileSync(gate, "");
-  child.kill();
-  await closed;
-  await NodeFS.promises
-    .rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-    .catch((error) => {
-      if (error.code !== "EBUSY" && error.code !== "EPERM") throw error;
-    });
 }

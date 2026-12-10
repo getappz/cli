@@ -96,6 +96,7 @@ pub(super) fn run(
     turn: &Turn,
     mut active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
+    steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -136,7 +137,7 @@ pub(super) fn run(
             (server, session)
         }
     };
-    let result = run_on(&mut server, turn, session, sandbox, startup, active, emit);
+    let result = run_on(&mut server, turn, session, sandbox, startup, active, emit, steering);
     if let Ok(completed) = &result {
         pool.put(key, server, completed.session_id.clone());
     }
@@ -198,6 +199,7 @@ fn run_on(
     startup: Instant,
     mut active: impl FnMut() -> bool,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
+    mut steering: Option<&mut super::SteerControl<'_>>,
 ) -> Result<Completed, String> {
     if !active() {
         return Err("Provider turn canceled".into());
@@ -233,6 +235,8 @@ fn run_on(
     let mut read_id = None;
     let mut cancel_deadline = None;
     let mut interrupt_sent = false;
+    let mut pending_steer: Option<(u64, String)> = None;
+    let mut next_steer_poll = Instant::now();
     loop {
         let now = Instant::now();
         if !active() {
@@ -248,6 +252,19 @@ fn run_on(
         } else if now >= end || (turn_id.is_none() && now >= startup) {
             return Err("Provider turn timed out".into());
         }
+        if cancel_deadline.is_none() && pending_steer.is_none() && now >= next_steer_poll
+            && let (Some(native_turn), Some(control)) = (&turn_id, &mut steering)
+        {
+            next_steer_poll = now + Duration::from_millis(200);
+            if let Some((queued_run, text)) = control(super::SteerEvent::Poll)? {
+                let id = server.next_id();
+                server.send(json!({"id":id,"method":"turn/steer","params":{
+                    "threadId":session,"expectedTurnId":native_turn,
+                    "input":[{"type":"text","text":text,"text_elements":[]}]
+                }}))?;
+                pending_steer = Some((id, queued_run));
+            }
+        }
         if cancel_deadline.is_none() && turn_id.is_some() && now >= next_read {
             let id = server.next_id();
             server.send(json!({"id":id,"method":"thread/read","params":{"threadId":session,"includeTurns":true}}))?;
@@ -261,6 +278,16 @@ fn run_on(
             Err(_) if cancel_deadline.is_some() => return Err("Provider turn canceled".into()),
             Err(error) => return Err(error),
         };
+        if frame["method"].is_null()
+            && pending_steer.as_ref().is_some_and(|(id, _)| frame["id"] == *id)
+            && let Some((_, queued_run)) = pending_steer.take()
+            && let Some(control) = &mut steering
+        {
+            let accepted = AppServer::result(frame).ok()
+                .and_then(|result| result["turnId"].as_str().map(str::to_owned)) == turn_id;
+            control(super::SteerEvent::Acknowledged { queued_run: &queued_run, accepted })?;
+            continue;
+        }
         if read_id.is_some() && read_id == frame["id"].as_u64() && frame["method"].is_null() {
             read_id = None;
             next_read = now + quiet_interval;

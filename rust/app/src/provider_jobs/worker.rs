@@ -115,6 +115,7 @@ pub(crate) fn prepare(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    tx.execute_batch(queue_steer::SCHEMA).map_err(|e| e.to_string())?;
     let active = tx
         .prepare("SELECT run_id FROM native_provider_jobs WHERE state='running'")
         .and_then(|mut q| {
@@ -648,6 +649,13 @@ fn execute(
     let mut seen = String::new();
     let mut native: Option<provider_turn::Native> = None;
     let mut assistant_messages = std::collections::HashMap::<String, String>::new();
+    let mut steering = |event: provider_run::SteerEvent<'_>| -> std::result::Result<_, String> {
+        match event {
+            provider_run::SteerEvent::Poll => queue_steer::next(&db, rid),
+            provider_run::SteerEvent::Acknowledged { queued_run, accepted } =>
+                queue_steer::finish(&db, tid, rid, queued_run, accepted).map(|()| None),
+        }.map_err(|error| error.to_string())
+    };
     let result = provider_run::run(&turn, (codex, instance), active, |event| {
         let mut apply = || -> Result<()> {
             match event {
@@ -711,7 +719,7 @@ fn execute(
             seen = text.clone();
         }
         Ok(())
-    });
+    }, Some(&mut steering));
     if result.as_ref().is_err_and(|error| error == provider_run::CONVERSATION_LOST) {
         if turn.resume_cursor.is_some() {
             return Err("Claude no longer has the session for the selected checkpoint".into());
@@ -789,6 +797,7 @@ fn end(
     if changed != 1 {
         return Ok(());
     }
+    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let open_messages = tx.prepare(
         "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
          FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",

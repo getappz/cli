@@ -18,7 +18,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_list", "List threads in a project."),
     ("t3_thread_read", "Read a thread and its timeline."),
     ("t3_thread_search", "Search active threads by metadata and message text."),
-    ("t3_queue", "List, read, edit, cancel, or reorder queued thread messages."),
+    ("t3_queue", "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn."),
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
@@ -91,7 +91,7 @@ fn tool_schema(name: &str) -> Value {
         }
         "t3_queue" => {
             props["action"] = json!({"type":"string","enum":queue::ACTIONS});
-            for key in ["threadId", "queuedRunId", "text"] {
+            for key in ["threadId", "queuedRunId", "targetRunId", "text"] {
                 props[key] = string.clone();
             }
             props["beforeRunId"] = json!({"type":["string","null"]});

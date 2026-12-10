@@ -179,6 +179,7 @@ fn dispatch_command(
             let changed = tx.execute(
                 "UPDATE native_provider_jobs SET state='cancelled'
                  WHERE run_id=?1 AND thread_id=?2 AND state='queued'
+                   AND NOT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=?1)
                    AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
                      WHERE run_id=?1 AND thread_id=?2 AND status='queued')",
                 params![run_id, thread_id],
@@ -252,6 +253,12 @@ fn reorder(
     before_run_id: Option<&str>,
     at: &str,
 ) -> Result<()> {
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=?1)",
+        [run_id], |row| row.get::<_, bool>(0),
+    )? {
+        return Err("The queued message is being sent as steering.".into());
+    }
     let mut runs = tx
         .prepare(
             "SELECT r.run_id,json_extract(r.payload_json,'$.queuePosition') AS position

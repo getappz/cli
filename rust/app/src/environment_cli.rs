@@ -24,11 +24,17 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
         return true;
     }
     p.scopes.iter().any(|s| s == "orchestration:read")
-        && matches!(
+        && (matches!(
             tool,
-            "t3_project_list" | "t3_thread_list" | "t3_thread_read" | "t3_thread_wait"
-                | "t3_attachment_prepare_upload" | "t3_attachment_discard"
-        )
+            "t3_project_list"
+                | "t3_thread_list"
+                | "t3_thread_read"
+                | "t3_thread_wait"
+                | "list_scheduled_tasks"
+                | "t3_attachment_prepare_upload"
+                | "t3_attachment_discard"
+        ) || (p.schedule_write
+            && matches!(tool, "schedule_task" | "delete_scheduled_task" | "run_scheduled_task_now")))
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()
 }
@@ -127,6 +133,106 @@ fn post(addr: &str, endpoint: &str, value: &Value) -> Result<Value> {
             .send_bytes(&serde_json::to_vec(value)?),
     )
 }
+
+/// Only stored, unexpired links can receive a schedule request. Confirm the peer's
+/// identity before the credential leaves this server.
+pub(crate) fn remote_schedule(
+    dir: &Path, id: &str, tool: &str, args: &Value, mode: &str, plan: bool,
+) -> std::result::Result<Value, String> {
+    let list = || -> Result<Value> {
+        if !enabled(dir) {
+            return Err(OFF.into());
+        }
+        let db = Connection::open_with_flags(
+            dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let (secret, urls, access): (String, String, String) = db.query_row(
+            "SELECT secret_name,urls_json,access FROM peer_environment_links
+             WHERE environment_id=?1 AND fenced=1 AND expires_at>?2",
+            params![id, iso(current_ms())?], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.ok_or("No active link to that environment.")?;
+        if tool != "list_scheduled_tasks" && access != "full-access" {
+            return Err("Changing scheduled tasks in a linked environment requires a full-access link.".into());
+        }
+        let urls: Vec<String> = serde_json::from_str(&urls)?;
+        let primary = urls.first().ok_or("The link has no address.").and_then(|url| {
+            origin(url).map_err(|_| "The link has no valid address.")
+        })?;
+        let target = urls.iter().filter_map(|url| origin(url).ok())
+            .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
+            .find(|url| probe(url).is_ok_and(|v| {
+                v["environmentId"] == id && v["capabilities"]["linkFence"] == true
+                    && v["capabilities"]["mcpModeLimitHeader"] == true
+            }))
+            .ok_or("The linked environment could not be reached.")?;
+        let token = fs::read_to_string(secret_file(dir, &secret)?)?;
+        let transport = agent();
+        let version = "2025-06-18";
+        let mode = if mode == "read-only" { "approval-required" } else { mode };
+        let limit = format!("{mode}/{}", if plan { "plan" } else { "default" });
+        let send = |message: Value, session: Option<&str>| {
+            let mut request = transport.post(&format!("{target}/mcp"))
+                .set("Authorization", &format!("Bearer {}", token.trim()))
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json, text/event-stream")
+                .set("t3-mode-limit", &limit);
+            if let Some(session) = session {
+                request = request.set("mcp-session-id", session).set("mcp-protocol-version", version);
+            }
+            request.send_bytes(message.to_string().as_bytes()).map_err(|error| match error {
+                ureq::Error::Status(status, _) => format!("The peer refused the MCP request (HTTP {status})."),
+                _ => "The peer stopped answering.".into(),
+            })
+        };
+        let initialized = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"T3 Code","version":env!("CARGO_PKG_VERSION")}
+        }}), None)?;
+        if initialized.status() != 200 {
+            return Err("The peer did not initialize MCP.".into());
+        }
+        let session = initialized.header("mcp-session-id").map(str::to_owned);
+        let notified = send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}), session.as_deref())?;
+        if notified.status() != 202 {
+            return Err("The peer did not accept the MCP session.".into());
+        }
+        let response = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":tool,"arguments":args
+        }}), session.as_deref())?;
+        if response.status() != 200 {
+            return Err("The peer did not answer the schedule request.".into());
+        }
+        let event_stream = response.content_type() == "text/event-stream";
+        let mut bytes = String::new();
+        response.into_reader().take(1024 * 1024).read_to_string(&mut bytes)?;
+        let reply: Value = if event_stream {
+            bytes.lines().filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .find(|message| message["id"] == 2).ok_or("The peer returned no tool result.")?
+        } else {
+            serde_json::from_str(&bytes)?
+        };
+        let result = &reply["result"];
+        if reply["id"] != 2 {
+            return Err("The peer returned an invalid schedule reply.".into());
+        }
+        if result["isError"] == true {
+            return Err(result["content"][0]["text"].as_str()
+                .unwrap_or("The linked environment refused the schedule request.").to_owned().into());
+        }
+        let data = &result["structuredContent"];
+        let valid = match tool {
+            "list_scheduled_tasks" => data["tasks"].is_array(),
+            "run_scheduled_task_now" => data["taskId"] == args["taskId"] && data["taskId"].is_string(),
+            _ => data["scheduledTaskId"].is_string(),
+        };
+        if !valid {
+            return Err("The peer returned an invalid schedule result.".into());
+        }
+        Ok(data.clone())
+    };
+    list().map_err(|error| error.to_string())
+}
+
 pub(crate) fn access(s: &str) -> Option<Vec<&'static str>> {
     let mut scopes = vec!["orchestration:read"];
     match s {

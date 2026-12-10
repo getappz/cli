@@ -70,6 +70,10 @@ impl Subscriptions {
         self.active.contains_key(id) || self.desktop.contains_key(id)
     }
 
+    pub(super) fn start_terminal(&mut self, id: &RpcId, stream: crate::serve::terminal::Output, scope: &'static str) {
+        self.desktop.insert(id.clone(), desktop::Subscription::terminal(stream, scope));
+    }
+
     pub(super) fn start_desktop(&mut self, id: &RpcId, input: &Value) -> bool {
         let Some(stream) = desktop::Subscription::new(input) else {
             return false;

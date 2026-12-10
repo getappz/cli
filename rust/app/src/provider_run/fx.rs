@@ -52,6 +52,7 @@ pub(super) fn run(
     let mut command = Command::new(&turn.executable);
     command.args(ARGS).current_dir(&turn.cwd);
     turn.apply_environment(&mut command);
+    turn.mark_preview_owner(&mut command);
     let agent = Connection::start(&mut command)
         .map_err(|error| format!("fx could not start: {error}"))?;
     let mut session = Session {

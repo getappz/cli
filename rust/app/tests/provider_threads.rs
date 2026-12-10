@@ -1959,7 +1959,17 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
 fn wait(db:&Connection,rid:&str,expected:&str){
     let end=Instant::now()+Duration::from_secs(20);
     loop{
-        let(state,reason):(String,Option<String>)=db.query_row("SELECT state,error FROM native_provider_jobs WHERE run_id=?1",[rid],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let result = db.query_row("SELECT state,error FROM native_provider_jobs WHERE run_id=?1", [rid], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        });
+        let (state, reason) = match result {
+            Err(error) if Instant::now() < end && matches!(error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) => {
+                thread::sleep(Duration::from_millis(60));
+                continue;
+            }
+            result => result.unwrap_or_else(|error| panic!("reading state for job {rid}: {error}")),
+        };
         if state==expected{return}
         assert!(state!="failed" && Instant::now()<end,"job {rid}: {state}: {reason:?}");
         thread::sleep(Duration::from_millis(60));

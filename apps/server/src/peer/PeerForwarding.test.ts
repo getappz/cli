@@ -237,7 +237,11 @@ const boxProjects = (seen: Ref.Ref<Seen>) =>
  * OAuth. `linkSession` is filled in once A links, so B's fixture thread reads
  * as one that link started.
  */
-const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
+const serveBox = (
+  seen: Ref.Ref<Seen>,
+  linkSession: Ref.Ref<string>,
+  listSchedules?: ScheduledTaskService.ScheduledTaskService["Service"]["list"],
+) =>
   servePeer(
     box,
     Layer.mergeAll(
@@ -265,7 +269,11 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
       ),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
-      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+      Layer.provide(
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)(
+          listSchedules === undefined ? {} : { list: listSchedules },
+        ),
+      ),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(ServerSettings.layerTest()),
@@ -695,6 +703,51 @@ it.effect("runs any tool that takes a linked environment there", () =>
         threadId: "thread:laptop-full",
         runtimeMode: "full-access",
       });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("routes schedule reads and fences foreign schedule writes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const reads = yield* Ref.make(0);
+      const b = yield* serveBox(yield* Ref.make<Seen>(nothingSeen), yield* Ref.make(""), () =>
+        Ref.update(reads, (count) => count + 1).pipe(Effect.as({ tasks: [], timeZone: "UTC" })),
+      );
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "auto");
+      const target = { environmentId: box.environmentId };
+      const listed = yield* a.callAsClient("list_scheduled_tasks", target);
+      expect(listed.structuredContent).toEqual({ tasks: [] });
+      expect(yield* Ref.get(reads)).toBe(1);
+
+      for (const [name, args] of [
+        [
+          "schedule_task",
+          {
+            projectId: boxProject,
+            prompt: "Plan the report.",
+            schedule: { type: "interval", everyMs: 60_000 },
+          },
+        ],
+        ["schedule_task", { scheduledTaskId: "fixture", enabled: false }],
+        ["delete_scheduled_task", { scheduledTaskId: "fixture" }],
+        ["run_scheduled_task_now", { taskId: "fixture" }],
+      ] as const) {
+        const refused = yield* a.call("thread:laptop-full", name, { ...target, ...args });
+        expect(refused.isError, name).toBe(true);
+        expect(failureOf(refused).message, name).toContain("linked environment");
+      }
+      expect(yield* Ref.get(reads)).toBe(1);
+
+      // With a full-access link the destination handler looks up the task.
+      yield* linkTo(a.links, b, "full-access");
+      const missing = yield* a.call("thread:laptop-full", "run_scheduled_task_now", {
+        ...target,
+        taskId: "fixture",
+      });
+      expect(failureOf(missing).message).toBe("The scheduled task was not found.");
+      expect(yield* Ref.get(reads)).toBe(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

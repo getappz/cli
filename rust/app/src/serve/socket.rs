@@ -234,10 +234,14 @@ fn dispatch_command(
     else {
         return exit(id, None);
     };
-    let dispatched =
-        crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, || {
-            authority.has_scope(session, OPERATE_SCOPE)
-        });
+    let authorized = || authority.has_scope(session, OPERATE_SCOPE);
+    let dispatched = if matches!(command_type, "thread.settle" | "thread.unsettle") {
+        crate::provider_jobs::settlement::dispatch(authority.dir(), payload, authorized, |thread| {
+            authority.terminals.close_on_settle(thread);
+        })
+    } else {
+        crate::provider_jobs::dispatch_browser_command(authority.dir(), payload, authorized)
+    };
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
@@ -556,6 +560,54 @@ async fn process(
                             Some(()) => exit(id, Some(Value::Null)),
                             None => exit(id, None),
                         }
+                    }
+                } else if let Some(
+                    method @ ("terminal.open" | "terminal.close" | "terminal.write"
+                    | "terminal.resize" | "terminal.clear" | "terminal.observe"
+                    | "terminal.attach"),
+                ) = input["tag"].as_str()
+                {
+                    let scope = if method == "terminal.observe" {
+                        "terminal:read"
+                    } else {
+                        "terminal:operate"
+                    };
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let method = method.to_owned();
+                    let result = tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return Err(scope_denied(&request_id, scope));
+                        }
+                        let result =
+                            if matches!(method.as_str(), "terminal.observe" | "terminal.attach") {
+                                a.terminals.subscribe(&method, &payload).map(Ok)
+                            } else {
+                                a.terminals.rpc(&method, &payload).map(Err)
+                            };
+                        if !a.has_scope(&session, scope) {
+                            return Err(scope_denied(&request_id, scope));
+                        }
+                        result.map_err(|error| {
+                            if error.is_null() {
+                                exit(&request_id, None)
+                            } else {
+                                failure(&request_id, error)
+                            }
+                        })
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(Ok(stream))) => {
+                            streams.start_terminal(id, stream, scope);
+                            rpc.finish(Exit::Success);
+                            continue;
+                        }
+                        Ok(Ok(Err(value))) => exit(id, Some(value)),
+                        Ok(Err(reply)) => reply,
+                        Err(_) => exit(id, None),
                     }
                 } else if let Some(
                     method @ ("filesystem.getMetadata"

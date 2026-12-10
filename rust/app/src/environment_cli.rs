@@ -129,16 +129,6 @@ fn agent() -> ureq::Agent {
         .timeout(Duration::from_secs(6))
         .build()
 }
-fn response(response: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
-    let r = response.map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("The peer refused the request (HTTP {code})."),
-        _ => "The peer stopped answering.".to_owned(),
-    })?;
-    if !(200..300).contains(&r.status()) {
-        return Err("Peer redirects are refused.".into());
-    }
-    Ok(serde_json::from_reader(r.into_reader().take(1024 * 1024))?)
-}
 /// How long a peer gets to answer: a loopback one should answer at once.
 fn probe_timeout(origin: &str) -> Duration {
     let local = Url::parse(origin)
@@ -226,14 +216,6 @@ fn probe_within(addr: &str, within: Duration) -> Result<Value> {
 fn probe(addr: &str) -> Result<Value> {
     let within = origin(addr).map(|o| probe_timeout(&o))?;
     probe_within(addr, within)
-}
-fn post(addr: &str, endpoint: &str, value: &Value) -> Result<Value> {
-    response(
-        agent()
-            .post(&format!("{addr}{endpoint}"))
-            .set("Content-Type", "application/json")
-            .send_bytes(&serde_json::to_vec(value)?),
-    )
 }
 
 /// Only stored, unexpired links can receive a schedule request. Confirm the peer's

@@ -897,7 +897,7 @@ fn execute(
                                 projection::update_assistant(tx, &tid_owned, &rid_owned, &mid, &text, streaming, &at)?;
                             } else if !text.is_empty() {
                                 let mid = id();
-                                projection::message_state(tx, &tid_owned, &rid_owned, &mid, "assistant", "provider", &text, &[], None, None, &at, streaming, None, None)?;
+                                projection::message_state(tx, &tid_owned, &rid_owned, &mid, "assistant", "provider", &text, &[], None, None, &at, streaming, None, None, None)?;
                                 if let Some(native_ref) = &native_ref {
                                     provider_turn::claim(tx, native_ref, &mid, &at)?;
                                 }
@@ -1042,7 +1042,7 @@ fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<O
         return Ok(None);
     }
     let mid = id();
-    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, &now())?;
+    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, None, &now())?;
     Ok(Some(mid))
 }
 

@@ -280,6 +280,7 @@ export function inventory() {
       t3_thread_organize: ["thread organize"],
       t3_attachment_prepare_upload: ["MCP attachment preparation and scoped discard"],
       t3_attachment_discard: ["MCP attachment preparation and scoped discard"],
+      t3_thread_send_attachments: ["MCP attachment send, upload errors and restart"],
     },
   };
 

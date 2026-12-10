@@ -38,6 +38,7 @@ pub(crate) mod approvals;
 mod provider_turn;
 mod queue_steer;
 pub(crate) use queue_steer::{reorders_only, unpark};
+pub(crate) mod send_attachments;
 pub(crate) mod settlement;
 mod title;
 mod visit;
@@ -233,6 +234,15 @@ struct BrowserIds<'a> {
     worktree: Option<(&'a Path, &'a str)>,
     scheduled: Option<&'a ScheduledDispatch<'a>>,
     workflow_origin: Option<&'a Value>,
+    agent: Option<&'a AgentSend<'a>>,
+}
+
+/// A message an agent sends for itself, bounded by its credential.
+struct AgentSend<'a> {
+    ceiling: &'a str,
+    sender: Option<&'a str>,
+    /// Files the target thread already holds, which may be sent again.
+    existing: &'a [Value],
 }
 
 /// An automation firing: the thread and its message record the task they came from.
@@ -274,6 +284,7 @@ pub(crate) fn dispatch_scheduled(dir: &Path, args: &Value, task: &ScheduledDispa
         worktree: None,
         scheduled: Some(task),
         workflow_origin: None,
+        agent: None,
     };
     submit_browser(dir, if launch { "t3_thread_launch" } else { "t3_thread_send" }, &args, &browser, || true)
         .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
@@ -337,6 +348,7 @@ pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() ->
         worktree: None,
         scheduled: None,
         workflow_origin: None,
+        agent: None,
     };
     if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
         .into_iter()
@@ -472,6 +484,7 @@ pub(crate) fn dispatch_browser_command(
         worktree: None,
         scheduled: None,
         workflow_origin: None,
+        agent: None,
     };
     let args = json!({"threadId":command.thread_id,"message":command.text,"mode":mode,"design":command.design});
     submit_browser(dir, "t3_thread_send", &args, &browser, authorized)
@@ -494,6 +507,7 @@ pub(crate) fn project_submission(
         worktree: workspace.map(|(path, branch, _)| (path, branch)),
         scheduled: None,
         workflow_origin: None,
+        agent: None,
     };
     let scopes = ["orchestration:operate".into()];
     match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser), false)? {
@@ -768,13 +782,14 @@ fn submit_browser(
     let mut db = open(dir)?;
     let scopes = ["orchestration:operate".into()];
     let mut claimed = ClaimedAttachments::default();
+    let ceiling = browser.agent.map_or("full-access", |agent| agent.ceiling);
     if !browser.attachments.is_empty() {
         if !authorized() {
             return Err("Missing orchestration permission".into());
         }
         let mut prepare = || -> Result<PreparedSubmission> {
             let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let result = prepare_submission(&read, dir, tool, args, &scopes, "full-access", Some(browser), false)?;
+            let result = prepare_submission(&read, dir, tool, args, &scopes, ceiling, Some(browser), false)?;
             read.commit()?;
             Ok(result)
         };
@@ -782,7 +797,8 @@ fn submit_browser(
             PreparedSubmission::Replay(result) => return Ok(result),
             PreparedSubmission::New(plan) => plan.thread,
         };
-        claimed = match ClaimedAttachments::stage(dir, &thread, browser.message, browser.attachments, &[]) {
+        let existing = browser.agent.map_or(&[][..], |agent| agent.existing);
+        claimed = match ClaimedAttachments::stage(dir, &thread, browser.message, browser.attachments, existing) {
             Ok(claimed) => claimed,
             Err(error) => {
                 // A concurrent retry may have committed before the client removed its uploads.
@@ -802,7 +818,7 @@ fn submit_browser(
     }
     let mut workspace = None;
     let result = submit_tx(
-        &tx, dir, tool, args, &scopes, "full-access", Some(browser), &mut claimed,
+        &tx, dir, tool, args, &scopes, ceiling, Some(browser), &mut claimed,
         Some(&mut workspace), &authorized,
     )?;
     tx.commit()?;
@@ -1268,7 +1284,7 @@ fn submit_tx(
         }
         if let Some((target, current)) = delivery {
             projection::message(tx, &tid, &target, &mid, "user", source, text,
-                &claimed.metadata, context.as_ref(), None, &at)?;
+                &claimed.metadata, context.as_ref(), None, browser.and_then(|b|b.agent).map(|agent|agent.sender), &at)?;
             if restart {
                 let replacement = if browser.is_none() { &current } else { &selection };
                 tx.execute("INSERT INTO native_provider_restarts(run_id,message_id,prompt,selection)
@@ -1282,7 +1298,7 @@ fn submit_tx(
             out["delivery"] = if restart { "restarted" } else { "steered" }.into();
         } else {
             projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, fresh, output_schema, &at)?;
-            projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),&at)?;
+            projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),browser.and_then(|b|b.agent).map(|agent|agent.sender),&at)?;
             if title.is_some() && browser.is_some_and(|browser| browser.input["generateTitle"] == true) {
                 title::begin(tx, &tid, &rid, &at)?;
             }

@@ -36,11 +36,7 @@ pub(super) async fn upgrade(
     let deny = rejection(&request);
     let connection = request.extensions().get::<Handoff>().cloned();
     let headers = request.headers();
-    if request.method() != Method::GET
-        || !same_origin(headers, &authority.origin)
-        || headers.contains_key(header::AUTHORIZATION)
-        || headers.contains_key("dpop")
-    {
+    if request.method() != Method::GET || headers.contains_key(header::AUTHORIZATION) {
         return deny;
     }
     let http_sources =
@@ -61,10 +57,26 @@ pub(super) async fn upgrade(
         return deny;
     }
     let ticket = ticket.into_owned();
-    let a = authority.clone();
-    let Ok(Some(sid)) = tokio::task::spawn_blocking(move || a.rpc_session(&ticket).ok()).await
-    else {
+    let mut query_proofs = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .filter_map(|(key, value)| (key == "dpop").then_some(value.into_owned()));
+    let query_proof = query_proofs.next();
+    if query_proofs.next().is_some() {
         return deny;
+    }
+    let proof = match headers.get("dpop") {
+        Some(value) => match value.to_str() {
+            Ok(value) => Some(value.to_owned()),
+            Err(_) => return deny,
+        },
+        None => query_proof,
+    };
+    let local = same_origin(headers, &authority.origin);
+    let url = auth::connect_exchange::proof_url(&request);
+    let a = authority.clone();
+    let sid = match tokio::task::spawn_blocking(move || a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)).await {
+        Ok(Ok(sid)) => sid,
+        Ok(Err(reason)) => return auth_rejection(&request, Some(reason)),
+        Err(_) => return deny,
     };
     let (mut parts, _) = request.into_parts();
     let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {

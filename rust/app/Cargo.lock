@@ -2189,7 +2189,9 @@ dependencies = [
  "pulldown-cmark",
  "qrcodegen",
  "regex",
+ "ring",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2207,6 +2209,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zstd",
 ]

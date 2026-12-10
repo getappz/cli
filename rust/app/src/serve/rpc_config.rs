@@ -28,6 +28,7 @@ const ORDINARY_SETTINGS: &[&str] = &[
     "providerModelPreferences",
     "pullRequestMergeMethod",
     "removeAgentCreditsOnMerge",
+    "requireConnectDeviceApproval",
     "responseStreamingMode",
     "reviewGuidesEnabled",
     "sidebarAutoSettleAfterDays",

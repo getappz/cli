@@ -19,7 +19,7 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
 pub(super) fn snapshot(dir: &Path, archived: bool) -> Result<Value> {
     let db = open(dir)?;
     let tx = db.unchecked_transaction()?;
-    let snapshot = read_snapshot(&tx, archived)?;
+    let snapshot = read_snapshot(&tx, archived, false)?;
     tx.commit()?;
     Ok(snapshot)
 }
@@ -28,7 +28,7 @@ pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
     let db = open(dir)?;
     let tx = db.unchecked_transaction()?;
     let sequence = snapshot_sequence(&tx)?;
-    let threads = read_threads(&tx, false, Some(thread_id))?;
+    let threads = read_threads(&tx, false, Some(thread_id), false)?;
     tx.commit()?;
     Ok(json!({"snapshotSequence": sequence, "threads": threads}))
 }
@@ -41,6 +41,14 @@ pub(super) struct Feed {
 
 impl Feed {
     pub(super) fn read(&mut self, dir: &Path) -> Result<Arc<Value>> {
+        self.read_with_activity(dir, false)
+    }
+
+    pub(super) fn read_with_activity(
+        &mut self,
+        dir: &Path,
+        for_activity: bool,
+    ) -> Result<Arc<Value>> {
         if self.db.is_none() {
             self.db = Some(open(dir)?);
         }
@@ -52,7 +60,7 @@ impl Feed {
             tx.commit()?;
             return Ok(snapshot.clone());
         }
-        let next = read_snapshot(&tx, false)?;
+        let next = read_snapshot(&tx, false, for_activity)?;
         tx.commit()?;
         let snapshot = match self.snapshot.take() {
             Some((_, previous)) if *previous == next => previous,
@@ -63,10 +71,10 @@ impl Feed {
     }
 }
 
-fn read_snapshot(db: &Connection, archived: bool) -> Result<Value> {
+fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<Value> {
     let sequence = snapshot_sequence(db)?;
     let projects = crate::project_cli::shell_projects(db)?;
-    let threads = read_threads(db, archived, None)?;
+    let threads = read_threads(db, archived, None, for_activity)?;
     let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":sequence,"projects":projects,
         "threads":threads});
     if !archived {
@@ -85,7 +93,12 @@ fn snapshot_sequence(db: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
-fn read_threads(db: &Connection, archived: bool, family_of: Option<&str>) -> Result<Vec<Value>> {
+fn read_threads(
+    db: &Connection,
+    archived: bool,
+    family_of: Option<&str>,
+    for_activity: bool,
+) -> Result<Vec<Value>> {
     let visibility = crate::thread_history::LOCAL_VISIBILITY;
     let mut query = db.prepare_cached(&format!(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
@@ -112,7 +125,35 @@ fn read_threads(db: &Connection, archived: bool, family_of: Option<&str>) -> Res
                       WHEN 'message' THEN 'false' ELSE 'true' END))
                  FROM orchestration_v2_projection_runtime_requests q
                  WHERE q.thread_id=t.thread_id AND q.status='pending'
-                 ORDER BY (q.kind='user_input'), q.created_at DESC LIMIT 1) AS pending_request
+                 ORDER BY (q.kind='user_input'), q.created_at DESC, q.runtime_request_id DESC
+                 LIMIT 1) AS pending_request,
+                (SELECT json_object('id', card.turn_item_id, 'kind', 'user_input',
+                    'createdAt', coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at),
+                    'blocking', json('true'), 'userOnly', json('true'))
+                 FROM orchestration_v2_projection_turn_items card
+                 WHERE card.thread_id=t.thread_id AND card.node_id IS NOT NULL AND card.status='waiting'
+                   AND ((card.type='secret_request' AND EXISTS (
+                     SELECT 1 FROM orchestration_v2_projection_runs r
+                     WHERE r.run_id=card.run_id AND r.status IN ('preparing','starting','running','waiting')
+                   )) OR (card.type='link_request' AND NOT EXISTS (
+                     SELECT 1 FROM orchestration_v2_projection_runs r
+                     WHERE r.thread_id=t.thread_id AND r.status='completed'
+                       AND r.requested_at > coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at)
+                   ) AND NOT EXISTS (
+                     SELECT 1 FROM orchestration_v2_projection_messages m
+                     WHERE m.thread_id=t.thread_id AND m.role='user'
+                       AND json_extract(m.payload_json, '$.createdBy')='user'
+                       AND m.updated_at > coalesce(json_extract(card.payload_json, '$.startedAt'), card.updated_at)
+                   )))
+                 ORDER BY card.updated_at DESC, card.turn_item_id DESC LIMIT 1) AS waiting_card,
+                CASE WHEN ?3 AND latest.status='completed' AND activity.run_id IS NULL THEN
+                  (SELECT json_group_array(json(task.value))
+                   FROM orchestration_v2_projection_provider_threads p,
+                        json_each(p.payload_json, '$.pendingBackgroundTasks') task
+                   WHERE p.thread_id=t.thread_id AND
+                     (t.active_provider_thread_id IS NULL OR p.provider_thread_id=t.active_provider_thread_id)
+                     AND json_extract(task.value,'$.taskId') <> '')
+                END AS pending_background_tasks
          FROM orchestration_v2_projection_threads t
          LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = (
              SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id
@@ -133,7 +174,7 @@ fn read_threads(db: &Connection, archived: bool, family_of: Option<&str>) -> Res
         published_message = crate::legacy_history::published_message(),
         published_item = crate::legacy_history::published_event("i.thread_id", "i.turn_item_id"),
     ))?;
-    let mut rows = query.query(rusqlite::params![archived, family_of])?;
+    let mut rows = query.query(rusqlite::params![archived, family_of, for_activity])?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;
@@ -190,10 +231,23 @@ fn thread(row: &rusqlite::Row<'_>) -> Result<Value> {
     if selection.get("instanceId").is_none() && selection.is_object() {
         selection["instanceId"] = text("provider_instance_id")?.into();
     }
-    let pending = text("pending_request")?
+    let mut pending = text("pending_request")?
         .as_deref()
         .map(serde_json::from_str::<Value>)
         .transpose()?;
+    if pending
+        .as_ref()
+        .is_none_or(|request| request["kind"] == "user_input")
+        && let Some(card) = text("waiting_card")?
+    {
+        let card: Value = serde_json::from_str(&card)?;
+        if pending
+            .as_ref()
+            .is_none_or(|request| card["createdAt"].as_str() >= request["createdAt"].as_str())
+        {
+            pending = Some(card);
+        }
+    }
     let activity_status = text("activity_status")?;
     let item_count = row.get::<_, i64>("item_count")?;
     // shortcut: the shell counts local items until attempt visibility and inherited history are ported.
@@ -217,6 +271,9 @@ fn thread(row: &rusqlite::Row<'_>) -> Result<Value> {
         "archivedAt":text("archived_at")?, "deletedAt":text("deleted_at")?,
         "settledOverride":saved["settledOverride"], "settledAt":saved["settledAt"],
     });
+    if let Some(tasks) = text("pending_background_tasks")? {
+        thread["pendingBackgroundTasks"] = serde_json::from_str(&tasks)?;
+    }
     for field in [
         "pullRequests",
         "linkedPullRequest",

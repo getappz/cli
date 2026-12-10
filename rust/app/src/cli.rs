@@ -23,36 +23,60 @@ fn use_color() -> bool {
 
 pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
     let (command, flags) = args.split_first()?;
-    let command = command.to_str().filter(|c| matches!(*c, "serve" | "start"))?;
-    let (name, value) = match flags {
-        [option] => {
-            let option = option.to_str()?;
-            option
-                .split_once('=')
-                .map_or((option, None), |(name, value)| (name, Some(value)))
+    let command = command
+        .to_str()
+        .filter(|c| matches!(*c, "serve" | "start"))?;
+    let mut values = BTreeMap::new();
+    let mut flags = flags.iter().peekable();
+    while let Some(flag) = flags.next() {
+        let flag = flag.to_str()?;
+        if flag == "--" {
+            break;
         }
-        [option, value] => {
-            let value = value.to_str()?;
-            // Other flag-shaped tokens have their own parser diagnostics.
-            if value.starts_with('-') && !value.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
-                return None;
+        let (name, inline) = flag
+            .split_once('=')
+            .map_or((flag, None), |(name, value)| (name, Some(value)));
+        if !matches!(
+            name,
+            "--mode"
+                | "--port"
+                | "--host"
+                | "--base-dir"
+                | "--dev-url"
+                | "--bootstrap-fd"
+                | "--tailscale-serve-port"
+        ) {
+            continue;
+        }
+        let value = inline.or_else(|| {
+            let next = flags.peek()?.to_str()?;
+            let value_token =
+                !next.starts_with('-') || next.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+            if value_token {
+                flags.next()?.to_str()
+            } else {
+                None
             }
-            (option.to_str()?, Some(value))
-        }
-        _ => return None,
-    };
+        });
+        values.insert(name, value);
+    }
+    // Effect validates these flags in command schema order.
+    let error = ["--mode", "--port"]
+        .into_iter()
+        .find_map(|name| serve_flag_error(name, *values.get(name)?))?;
+    Some(emit_usage_error(command, &error))
+}
+
+fn serve_flag_error(name: &str, value: Option<&str>) -> Option<String> {
     if name == "--mode" {
         let value =
             value.filter(|value| !value.is_empty() && !value.chars().any(char::is_control))?;
         if matches!(value, "web" | "desktop") {
             return None;
         }
-        return Some(emit_usage_error(command, &format!(
+        return Some(format!(
             "Invalid value for flag --mode: \"{value}\". Expected: \"web\" | \"desktop\""
-        )));
-    }
-    if name != "--port" {
-        return None;
+        ));
     }
     let finite = "Expected a string representing a finite number";
     let message = match value {
@@ -84,7 +108,7 @@ pub fn invalid_serve_flag(args: &[OsString]) -> Option<ExitCode> {
             format!("Invalid value for flag --port: \"{value}\". {expected}")
         }
     };
-    Some(emit_usage_error(command, &message))
+    Some(message)
 }
 
 pub(crate) fn emit_usage_error(command: &str, message: &str) -> ExitCode {

@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod activity;
+mod connect_activity;
 mod desktop_providers;
 mod workspace_files;
 mod development;
@@ -201,6 +202,8 @@ fn parse_port(text: &str) -> Result<u16> {
 }
 
 struct Ready {
+    connect_dir: PathBuf,
+    connector: crate::connect_cli::reachability::ConnectorState,
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
@@ -214,7 +217,23 @@ struct Ready {
 mod trial;
 type Shared = Arc<OnceLock<Ready>>;
 
+async fn activity_publishing(dir: &Path) -> bool {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::connect_cli::relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some())
+    })
+    .await
+    .unwrap_or_default()
+}
+
 fn rejection(request: &Request) -> Response {
+    auth_rejection(request, None)
+}
+
+fn auth_rejection(request: &Request, failure: Option<&str>) -> Response {
+    if failure == Some("replay_store") {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let presented = request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().contains_key(header::COOKIE)
         || request.uri().query().is_some_and(|q| {
@@ -226,11 +245,29 @@ fn rejection(request: &Request) -> Response {
         "missing_credential"
     };
     let trace = Uuid::new_v4().simple().to_string();
-    let mut response = (StatusCode::UNAUTHORIZED, Json(json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":reason,"traceId":trace}))).into_response();
+    let mut body = json!({"_tag":"EnvironmentAuthInvalidError","code":"auth_invalid","reason":reason,"traceId":trace});
+    if let Some(failure) = failure.filter(|reason| *reason != "invalid_credential") {
+        body["dpopFailureReason"] = failure.into();
+    }
+    let mut response = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if dpop_authorization(request.headers()).is_some() {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("DPoP"));
+    }
     response
+}
+
+fn dpop_authorization(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    scheme.eq_ignore_ascii_case("DPoP").then(|| token.trim())
 }
 
 fn mcp_public_origin(headers: &HeaderMap) -> Option<String> {
@@ -383,7 +420,7 @@ fn http_attributes(request: &Request) -> Value {
     if let Some(port) = port {
         extra.insert("server.port".into(), port.into());
     }
-    if let Some(query) = uri.query() {
+    if uri.path() != "/ws" && let Some(query) = uri.query() {
         extra.insert("url.query".into(), query.into());
     }
     if let Some(agent) = header(header::USER_AGENT) {
@@ -421,9 +458,18 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             .into_response();
     };
     let path = request.uri().path();
+    if request.method() == Method::POST
+        && matches!(path, "/api/t3-connect/health" | "/api/t3-connect/mint-credential")
+    {
+        let mint = path.ends_with("/mint-credential");
+        return connect_request(&ready.connect_dir, &ready.descriptor, request, mint).await;
+    }
     let read = request.method() == Method::GET || request.method() == Method::HEAD;
     if read && path == "/.well-known/t3/environment" {
-        return Json(&ready.descriptor).into_response();
+        let mut descriptor = ready.descriptor.clone();
+        descriptor["capabilities"]["agentActivityPublishing"] =
+            activity_publishing(&ready.connect_dir).await.into();
+        return Json(descriptor).into_response();
     }
     if request.method() == Method::GET
         && let Some(response) = mcp_discovery(path, request.headers())
@@ -431,6 +477,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         return response;
     }
     if let Some(authority) = &ready.authority {
+        if request.method() == Method::POST && path == "/oauth/token" {
+            return auth::connect_exchange::handle(authority.clone(), request).await;
+        }
         // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
@@ -622,7 +671,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         let thread_snapshot = (request.method() == Method::GET)
             .then(|| thread_detail::http_route(path)).flatten();
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
-        if local && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files) {
+        let reachability = request.method() == Method::POST && path == "/api/connect/reachability";
+        let dpop_token = dpop_authorization(headers);
+        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -680,7 +731,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     .into_response();
             }
             let bearer = authorization.is_some();
-            let token = if let Some(header) = authorization {
+            let token = if let Some(token) = dpop_token {
+                Some(token.to_owned())
+            } else if let Some(header) = authorization {
                 header
                     .to_str()
                     .ok()
@@ -689,26 +742,61 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             } else {
                 token
             };
+            let proof = dpop_token.and_then(|_| headers.get("dpop").and_then(|value| value.to_str().ok()).map(str::to_owned));
+            let url = dpop_token.and_then(|_| auth::connect_exchange::proof_url(&request));
+            let method = request.method().clone();
+            let uses_dpop = dpop_token.is_some();
+            let authenticate = move |a: &auth::Authority, token: &str| {
+                if uses_dpop {
+                    a.dpop_session(token, proof.as_deref(), &method, url.as_ref())
+                } else if bearer {
+                    a.bearer(token).map_err(|_| "invalid_credential")
+                } else {
+                    a.session(token).map_err(|_| "invalid_credential")
+                }
+            };
+            if reachability {
+                let Some(token) = token else { return rejection(&request) };
+                let a = authority.clone();
+                let authorization = tokio::task::spawn_blocking(move || {
+                    let session = authenticate(&a, &token)?;
+                    Ok::<_, &str>(session["sessionId"].as_str().is_some_and(|sid| a.has_scope(sid, "relay:read")))
+                }).await;
+                return match authorization {
+                    Ok(Ok(true)) => {
+                        let result = ready.connector.check(&ready.connect_dir).await;
+                        ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+                    }
+                    Ok(Ok(false)) => (StatusCode::FORBIDDEN, Json(json!({
+                        "_tag": "EnvironmentScopeRequiredError",
+                        "code": "insufficient_scope",
+                        "requiredScope": "relay:read",
+                        "traceId": Uuid::new_v4().simple().to_string()
+                    }))).into_response(),
+                    Ok(Err(reason)) => auth_rejection(&request, Some(reason)),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
             if read && path == "/api/auth/clients" {
                 let deny = rejection(&request);
                 let Some(token) = token else { return deny };
                 let a = authority.clone();
                 let reply = tokio::task::spawn_blocking(move || {
-                    let session = if bearer { a.bearer(&token) } else { a.session(&token) }
-                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                    let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
+                    let session = authenticate(&a, &token)
+                        .map_err(|reason| (StatusCode::UNAUTHORIZED, Some(reason)))?;
+                    let sid = session["sessionId"].as_str().ok_or((StatusCode::UNAUTHORIZED, None))?;
                     if !a.has_scope(sid, "access:read") {
-                        return Err(StatusCode::FORBIDDEN);
+                        return Err((StatusCode::FORBIDDEN, None));
                     }
-                    a.clients(sid).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                    a.clients(sid).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, None))
                 })
                 .await;
                 return match reply {
                     Ok(Ok(clients)) => {
                         ([(header::CACHE_CONTROL, "no-store")], Json(clients)).into_response()
                     }
-                    Ok(Err(StatusCode::UNAUTHORIZED)) => deny,
-                    Ok(Err(code)) => code.into_response(),
+                    Ok(Err((StatusCode::UNAUTHORIZED, reason))) => auth_rejection(&request, reason),
+                    Ok(Err((code, _))) => code.into_response(),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
@@ -718,8 +806,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let query = request.uri().query().unwrap_or_default().to_owned();
                 let a = authority.clone();
                 let reply = tokio::task::spawn_blocking(move || {
-                    let session = if bearer { a.bearer(&token) } else { a.session(&token) }
-                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+                    let session = authenticate(&a, &token)
+                        .map_err(|reason| if reason == "replay_store" { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::UNAUTHORIZED })?;
                     let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
                     if !a.has_scope(sid, "orchestration:read") {
                         return Err(StatusCode::FORBIDDEN);
@@ -767,30 +855,29 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let a = authority.clone();
                 // Re-set the cookie so its expiry follows the renewed session.
                 let refreshed = (read && !bearer).then(|| session_cookie(&a.cookie, &token));
-                if let Ok(Some(mut session)) = tokio::task::spawn_blocking(move || {
-                    if bearer {
-                        a.bearer(&token).ok()
-                    } else {
-                        a.session(&token).ok()
+                match tokio::task::spawn_blocking(move || authenticate(&a, &token)).await {
+                    Ok(Ok(mut session)) => {
+                        if read {
+                            session.as_object_mut().unwrap().remove("proofKeyThumbprint");
+                            session["auth"] = ready.session["auth"].clone();
+                        } else if let Ok(ticket) = authority
+                            .ticket(&session, path.strip_prefix("/api/auth/websocket-ticket/"))
+                        {
+                            session = ticket;
+                        } else {
+                            return rejection(&request);
+                        }
+                        let mut response =
+                            ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
+                        if let Some(value) = refreshed.and_then(|v| v.parse().ok()) {
+                            response.headers_mut().insert(header::SET_COOKIE, value);
+                        }
+                        return response;
                     }
-                })
-                .await
-                {
-                    if read {
-                        session["auth"] = ready.session["auth"].clone();
-                    } else if let Ok(ticket) =
-                        authority.ticket(&session, path.strip_prefix("/api/auth/websocket-ticket/"))
-                    {
-                        session = ticket;
-                    } else {
-                        return rejection(&request);
+                    Ok(Err(reason)) if !read || reason == "replay_store" => {
+                        return auth_rejection(&request, Some(reason));
                     }
-                    let mut response =
-                        ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response();
-                    if let Some(value) = refreshed.and_then(|v| v.parse().ok()) {
-                        response.headers_mut().insert(header::SET_COOKIE, value);
-                    }
-                    return response;
+                    _ => {}
                 }
             }
         }
@@ -811,6 +898,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             return (StatusCode::UPGRADE_REQUIRED, Json(json!({"code":"orchestration_protocol_incompatible","message":"Update this client to one that supports orchestration protocol 2.","orchestrationProtocolVersion":2}))).into_response();
         }
         if let (Some(authority), Some(codex)) = (&ready.authority, &ready.codex) {
+            let publishing = activity_publishing(&ready.connect_dir).await;
+            ready.lifecycle.set_activity_publishing(publishing);
             return socket::upgrade(
                 authority.clone(),
                 ready.rpc_config.clone(),
@@ -892,6 +981,40 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         Ok(res) => res.map(Body::new),
         Err(never) => match never {},
     }
+}
+
+async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint: bool) -> Response {
+    use crate::connect_cli::relay::{self, Reply};
+    let Ok(body) = axum::body::to_bytes(request.into_body(), 32 * 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(proof) = payload["proof"].as_str().map(str::trim).filter(|proof| !proof.is_empty()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let dir = dir.to_path_buf();
+    let mut descriptor = descriptor.clone();
+    let proof = proof.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let require_approval = rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
+        descriptor["capabilities"]["agentActivityPublishing"] =
+            relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some()).into();
+        relay::signed_request(&dir, &descriptor, &proof, mint, require_approval).map_err(|_| ())
+    }).await;
+    let operation = if mint { "mint" } else { "health" };
+    let (status, tag, message) = match outcome {
+        Ok(Ok(Reply::Ok(body))) => return (
+            [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+            Json(body),
+        ).into_response(),
+        Ok(Ok(Reply::Rejected)) => (StatusCode::UNAUTHORIZED, "EnvironmentHttpUnauthorizedError", format!("Invalid cloud {operation} request.")),
+        Ok(Ok(Reply::Replayed)) => (StatusCode::CONFLICT, "EnvironmentHttpConflictError", format!("Cloud {operation} request was already consumed.")),
+        Ok(Ok(Reply::Unlinked)) => (StatusCode::INTERNAL_SERVER_ERROR, "EnvironmentHttpInternalServerError", "T3 Connect is not linked.".into()),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "EnvironmentHttpInternalServerError", "Could not process the T3 Connect request.".into()),
+    };
+    (status, Json(json!({"_tag":tag,"message":message}))).into_response()
 }
 
 fn assets() -> Option<PathBuf> {
@@ -1177,6 +1300,8 @@ async fn run(config: Config) -> Result<()> {
     }));
     lifecycle.publish("ready", ready_payload);
     let ready = Ready {
+        connect_dir: dir.clone(),
+        connector: Default::default(),
         descriptor,
         session,
         rpc_config,
@@ -1211,6 +1336,14 @@ async fn run(config: Config) -> Result<()> {
         // The catalog lists each Codex instance as pending until its probe has answered.
         crate::provider_status::start(dir.clone());
     }
+    let connect_startup = local_address.ip().is_loopback().then(|| {
+        let dir = dir.clone();
+        let descriptor = shared.get().expect("server ready").descriptor.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::connect_cli::relay::start(&dir, local_address, &descriptor)
+                .map_err(|error| error.to_string())
+        })
+    });
     println!("Appz Studio listening at {origin}");
     if config.browser {
         let target = if local_pairing {
@@ -1220,12 +1353,14 @@ async fn run(config: Config) -> Result<()> {
         };
         open_browser(&target);
     }
-    tokio::select! {
-        result = server => result??,
-        () = crate::project_coordination::schedule::run(&dir), if local_pairing => {}
-        () = scheduled_tasks::run(&dir), if local_pairing => {}
-        () = limit_sources::poll(&dir, authority.as_ref()) => {}
-        () = gc::run(dir.clone()), if local_pairing => {}
+    let mut connector = None;
+    let server_result = tokio::select! {
+        result = server => Some(result),
+        () = crate::project_coordination::schedule::run(&dir), if local_pairing => None,
+        () = scheduled_tasks::run(&dir), if local_pairing => None,
+        () = limit_sources::poll(&dir, authority.as_ref()) => None,
+        () = gc::run(dir.clone()), if local_pairing => None,
+        () = connect_activity::run(&dir, &id) => None,
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}
@@ -1241,12 +1376,38 @@ async fn run(config: Config) -> Result<()> {
                 }));
             }
             std::future::pending::<()>().await;
-        } => {}
+        } => None,
+        () = async {
+            if let Some(startup) = connect_startup {
+                match startup.await {
+                    Ok(Ok(started)) => {
+                        connector = started;
+                        if let Some(child) = &mut connector
+                            && let Err(error) = child.run(&dir, &shared.get().expect("server ready").connector, &id).await
+                        {
+                            eprintln!("T3 Connect connector failed: {error}");
+                        }
+                    }
+                    Ok(Err(error)) => eprintln!("T3 Connect startup failed: {error}"),
+                    Err(error) => eprintln!("T3 Connect startup task failed: {error}"),
+                }
+            }
+            std::future::pending::<()>().await;
+        } => None,
+    };
+    if let Some(connector) = connector {
+        let release = tokio::task::spawn_blocking(move || connector.release(&dir).map_err(|error| error.to_string())).await;
+        if let Ok(Err(error)) = release {
+            eprintln!("T3 Connect shutdown failed: {error}");
+        }
+    }
+    if let Some(result) = server_result {
+        result??;
     }
     Ok(())
 }
 
-fn open_browser(origin: &str) {
+pub(crate) fn open_browser(origin: &str) {
     #[cfg(windows)]
     let result = std::process::Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", origin])

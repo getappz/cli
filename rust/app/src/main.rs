@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod claude_watch;
 mod cli;
+mod connect_cli;
 mod auth_cli;
 mod browser_cli;
 mod codex_install;
@@ -222,6 +223,9 @@ fn main() -> ExitCode {
         };
     }
     if let Some(result) = design_cli::dispatch(&argv[1..]) {
+        return result;
+    }
+    if let Some(result) = connect_cli::dispatch(&argv[1..]) {
         return result;
     }
     if let Some(help) = cli::help(&argv[1..]) {

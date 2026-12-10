@@ -199,9 +199,12 @@ impl Status {
     fn log(&self) -> PathBuf {
         crate::observability::logs_dir(&self.base.join("userdata")).join("boot-service.log")
     }
+    fn connect(&self) -> Result<Option<crate::connect_cli::SetupStatus>> {
+        crate::connect_cli::setup_status(&self.base.join("userdata")).map_err(|err| err.to_string())
+    }
     fn json(&self) -> Result<Value> {
         Ok(
-            json!({"service":{"supported":self.unit.is_some(),"installed":self.installed(),"installedVersion":if self.installed(){self.version.as_deref()}else{None},"otherBaseDir":self.other()},"connect":null,"lan":{"enabled":self.lan()?,"inheritedDefault":self.inherited(),"hostOverride":self.variables.get("T3CODE_HOST")}}),
+            json!({"service":{"supported":self.unit.is_some(),"installed":self.installed(),"installedVersion":if self.installed(){self.version.as_deref()}else{None},"otherBaseDir":self.other()},"connect":self.connect()?,"lan":{"enabled":self.lan()?,"inheritedDefault":self.inherited(),"hostOverride":self.variables.get("T3CODE_HOST")}}),
         )
     }
 }
@@ -254,7 +257,19 @@ fn show_status(s: &Status, base: Option<&str>, change_hint: bool) -> Result<()> 
     } else {
         "off".into()
     };
-    println!("  {:15}{service}\n  {:15}{lan}", "Service", "Local network");
+    let connect = s.connect()?;
+    println!("  {:15}{service}", "Service");
+    if let Some(connect) = connect {
+        let access = if connect.enabled {
+            "on · your T3 account".to_owned()
+        } else if connect.revoked {
+            format!("off · link revoked. Run `{}`.", hint("connect", base))
+        } else {
+            "off".to_owned()
+        };
+        println!("  {:15}{access}", "T3 Connect");
+    }
+    println!("  {:15}{lan}", "Local network");
     if !s.variables.contains_key("T3CODE_HOST") && s.lan()? {
         println!(
             "\nAnyone on your LAN or tailnet can reach the port. A pairing code is the only lock."
@@ -302,6 +317,7 @@ struct Options {
     yes: bool,
     lan: Option<bool>,
     connect: Option<bool>,
+    headless: bool,
     downgrade: bool,
     undo: bool,
 }
@@ -312,6 +328,7 @@ fn parse(args: &[OsString], command: &str) -> Result<Options> {
         yes: false,
         lan: None,
         connect: None,
+        headless: false,
         downgrade: false,
         undo: false,
     };
@@ -341,9 +358,7 @@ fn parse(args: &[OsString], command: &str) -> Result<Options> {
                 );
             }
             "--json" if command == "status" => o.json = boolean()?,
-            "--headless" if command == "up" => {
-                boolean()?;
-            }
+            "--headless" if command == "up" => o.headless = boolean()?,
             "--yes" if command == "up" || command == "protect" => o.yes = boolean()?,
             "--undo" if command == "protect" => o.undo = boolean()?,
             "--allow-downgrade" if command == "install" || command == "update" => {
@@ -433,6 +448,24 @@ fn run(first: &str, command: &str, flags: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn connect_setup(base: Option<OsString>, headless: bool) -> ExitCode {
+    let mut options = Vec::new();
+    if let Some(base) = base {
+        options.extend([OsString::from("--base-dir"), base]);
+    }
+    options.push("--connect".into());
+    if headless {
+        options.push("--headless".into());
+    }
+    match run("up", "up", &options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn up(s: &Status, o: &Options) -> Result<()> {
     use std::io::{IsTerminal, Write};
     if let Some(other) = s.other() {
@@ -442,9 +475,13 @@ fn up(s: &Status, o: &Options) -> Result<()> {
             arg(&other.to_string_lossy())
         ));
     }
-    if o.connect == Some(true) {
+    let connect_setup = s.connect()?;
+    if o.connect == Some(true) && connect_setup.is_none() {
         return Err("T3 Connect is unavailable in this build.".into());
     }
+    let connect_before = connect_setup.as_ref().is_some_and(|status| status.enabled);
+    let connect = o.connect.unwrap_or(connect_before);
+    let connect_changed = connect != connect_before;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal() && !o.yes;
     let mut lan = o.lan.unwrap_or(s.lan()?);
     if o.connect.is_none() && o.lan.is_none() && !o.yes {
@@ -484,7 +521,7 @@ fn up(s: &Status, o: &Options) -> Result<()> {
             }
         }
     }
-    let changed = lan != s.lan()?;
+    let changed = lan != s.lan()? || connect_changed;
     let active = s.installed() && s.unit.as_ref().is_some_and(|p| manager::running(p));
     if interactive && changed && active {
         print!("Apply changes and restart? Running agent turns will stop. [Y/n] ");
@@ -522,21 +559,42 @@ fn up(s: &Status, o: &Options) -> Result<()> {
         });
         manager::write(&s.base.join("service.env"), next.as_bytes())?;
     }
-    if !s.installed() && !lan {
+    let state_dir = s.base.join("userdata");
+    if !connect
+        && (connect_before
+            || (o.connect == Some(false) && connect_setup.is_some_and(|status| status.revoked)))
+    {
+        crate::connect_cli::disable_service_connect(&state_dir)?;
+    }
+    if !s.installed() && !lan && !connect {
         println!(
             "Remote access is off. Run `{}` to use Appz Studio here.",
             hint("", o.base.as_deref())
         );
         return Ok(());
     }
-    let service_result = if !s.installed() {
-        manager::change("install", s, o)
-    } else if !active || changed {
-        manager::change("restart", s, o)
-    } else {
-        Ok(())
-    };
+    let mut enabled = None;
+    let service_result = (|| {
+        if connect_changed && connect {
+            enabled = Some(crate::connect_cli::prepare_service_setup(
+                &state_dir, o.headless,
+            )?);
+        }
+        if !s.installed() {
+            manager::change("install", s, o)
+        } else if !active || changed {
+            manager::change("restart", s, o)
+        } else {
+            Ok(())
+        }
+    })();
     if let Err(e) = service_result {
+        if let Some(prior_publish_only) = enabled
+            && let Err(error) =
+                crate::connect_cli::roll_back_service_connect(&state_dir, prior_publish_only)
+        {
+            eprintln!("Could not restore T3 Connect settings after the service failed: {error}");
+        }
         // Only a previously installed service can still be using the old setting.
         if s.installed() {
             if let Some(before) = before {
@@ -555,7 +613,7 @@ fn up(s: &Status, o: &Options) -> Result<()> {
             "\nRun `{}`. Use the code on your other device.",
             hint("pair", o.base.as_deref())
         );
-    } else {
+    } else if !connect {
         println!("\nRemote access is off. Appz Studio still runs here in the background.");
     }
     Ok(())

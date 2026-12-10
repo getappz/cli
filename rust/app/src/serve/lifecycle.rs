@@ -33,6 +33,30 @@ impl Lifecycle {
         });
     }
 
+    pub(super) fn set_activity_publishing(&self, enabled: bool) {
+        self.events.send_if_modified(|snapshot| {
+            let stale = snapshot.as_array().is_some_and(|events| {
+                events.iter().any(|event| {
+                    event["payload"]["environment"].is_object()
+                        && event["payload"]["environment"]["capabilities"]["agentActivityPublishing"]
+                            != enabled
+                })
+            });
+            if stale {
+                for event in Arc::make_mut(snapshot)
+                    .as_array_mut()
+                    .expect("lifecycle event array")
+                {
+                    if event["payload"]["environment"].is_object() {
+                        event["payload"]["environment"]["capabilities"]["agentActivityPublishing"] =
+                            enabled.into();
+                    }
+                }
+            }
+            stale
+        });
+    }
+
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Value>> {
         self.events.subscribe()
     }

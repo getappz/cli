@@ -58,7 +58,7 @@ export function VaultSettings({ environmentId }: { readonly environmentId: Envir
       (!creating || (Array.from(secret).length >= 12 && secret === confirmation));
 
   return (
-    <SettingsSection title={gt`T3 Code Vault`}>
+    <SettingsSection title={gt`Appz Studio Vault`}>
       <SettingsRow
         title={ready ? gt`Vault unlocked` : locked ? gt`Vault locked` : gt`Built-in vault`}
         description={
@@ -67,7 +67,7 @@ export function VaultSettings({ environmentId }: { readonly environmentId: Envir
             : locked
               ? gt`Enter your recovery passphrase to restore access through the server’s OS keyring.`
               : ready
-                ? gt`Save a named credential, then select T3 Code Vault as its source in a credential field.`
+                ? gt`Save a named credential, then select Appz Studio Vault as its source in a credential field.`
                 : status?.status === "unavailable"
                   ? gt`The vault helper is unavailable on this server.`
                   : undefined

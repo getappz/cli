@@ -334,7 +334,7 @@ pub(super) fn api_account(spec: &Probe, settings: &Value, item: &mut Value) {
                 return None;
             }
             let session: Value = serde_json::from_str(settings["signIns"][host].as_str()?).ok()?;
-            nonempty(&session["accessToken"]).map(|token| ("T3 Code for GitHub", token.to_owned()))
+            nonempty(&session["accessToken"]).map(|token| ("Appz Studio for GitHub", token.to_owned()))
         })
         .or_else(|| {
             vars.iter().find_map(|&v| {
@@ -356,8 +356,8 @@ pub(super) fn api_account(spec: &Probe, settings: &Value, item: &mut Value) {
                     "Using the token saved in Settings; it overrides {} and the {} login.",
                     vars[0], spec.exe
                 )
-            } else if source == "T3 Code for GitHub" {
-                "Signed in with T3 Code for GitHub.".into()
+            } else if source == "Appz Studio for GitHub" {
+                "Signed in with Appz Studio for GitHub.".into()
             } else {
                 format!(
                     "Using {source} from the server environment; it overrides the account chosen in Settings."

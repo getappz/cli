@@ -408,7 +408,7 @@ fn finish(
         println!("{text}")
     }
     if status == "waiting" {
-        eprintln!("Thread {id} is waiting for an answer. Open it in T3 Code to respond.");
+        eprintln!("Thread {id} is waiting for an answer. Open it in Appz Studio to respond.");
         return Ok(2);
     }
     if status != "completed" {

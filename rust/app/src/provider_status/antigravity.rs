@@ -111,7 +111,7 @@ impl Auth {
 // Compatibility
 
 /// `resolveProviderCompatibility` for Antigravity over the bundled manifest: the rating of
-/// `version` by the policy for this T3 Code release, and the version it recommends.
+/// `version` by the policy for this Appz Studio release, and the version it recommends.
 fn advisory(version: &str) -> Option<(String, Option<String>)> {
     let manifest: Value =
         serde_json::from_str(crate::provider_jobs::MODEL_MANIFEST).unwrap_or(Value::Null);
@@ -190,7 +190,7 @@ pub(crate) fn runtime_refusal(version: &str, executable: &Executable) -> Option<
     {
         let target = recommended.unwrap_or_else(|| "a newer version".into());
         return Some(format!(
-            "Antigravity {version} does not work with this T3 Code release. {action} to {target}, then retry."
+            "Antigravity {version} does not work with this Appz Studio release. {action} to {target}, then retry."
         ));
     }
     let (major, minor, patch) = OPEN_MODEL_ACCESS_RELEASE;
@@ -198,7 +198,7 @@ pub(crate) fn runtime_refusal(version: &str, executable: &Executable) -> Option<
         .is_some_and(|parsed| parsed < OPEN_MODEL_ACCESS_RELEASE)
         .then(|| {
             format!(
-                "Antigravity {version} only serves allowlisted editors, not T3 Code. {action} to {major}.{minor}.{patch} or newer, then retry."
+                "Antigravity {version} only serves allowlisted editors, not Appz Studio. {action} to {major}.{minor}.{patch} or newer, then retry."
             )
         })
 }
@@ -288,7 +288,7 @@ fn completed_release(versions: &Path, release: &str) -> Result<Executable, Strin
     // Releases before the Antigravity CLI (an ACP server with a harness) no longer run.
     if record["releaseId"] == release && record["executable"]["name"] != cli_name() {
         return Err(format!(
-            "Antigravity {version} predates the Antigravity CLI and no longer works with this T3 Code release. Update it in Antigravity setup."
+            "Antigravity {version} predates the Antigravity CLI and no longer works with this Appz Studio release. Update it in Antigravity setup."
         ));
     }
     let bytes = record["executable"]["bytes"]
@@ -424,7 +424,7 @@ pub(crate) fn resolve_executable(
             .is_some_and(|(status, _)| matches!(status.as_str(), "broken" | "unsupported"))
         {
             return Err(format!(
-                "Antigravity {version} no longer works with this T3 Code release. Update it in Antigravity setup."
+                "Antigravity {version} no longer works with this Appz Studio release. Update it in Antigravity setup."
             ));
         }
         return Ok(installed);
@@ -1130,7 +1130,7 @@ impl Status {
         });
         if !enabled {
             fields["status"] = "disabled".into();
-            fields["message"] = "Antigravity is disabled in T3 Code settings.".into();
+            fields["message"] = "Antigravity is disabled in Appz Studio settings.".into();
             return fields;
         }
         let Some(probe) = &self.probe else {
@@ -1268,11 +1268,11 @@ mod tests {
         // The manifest rates anything before 1.5.0 broken for this release.
         assert_eq!(
             runtime_refusal("agy_acp_server_1.4.5", &managed).unwrap(),
-            "Antigravity agy_acp_server_1.4.5 does not work with this T3 Code release. Update it in Antigravity setup to >=1.5.22 <2, then retry."
+            "Antigravity agy_acp_server_1.4.5 does not work with this Appz Studio release. Update it in Antigravity setup to >=1.5.22 <2, then retry."
         );
         let refusal = runtime_refusal("1.5.0", &external).unwrap();
         assert!(
-            refusal.starts_with("Antigravity 1.5.0 only serves allowlisted editors, not T3 Code. Update the Antigravity executable at ")
+            refusal.starts_with("Antigravity 1.5.0 only serves allowlisted editors, not Appz Studio. Update the Antigravity executable at ")
                 && refusal.ends_with(" to 1.5.1 or newer, then retry."),
             "{refusal}"
         );
@@ -1360,11 +1360,11 @@ mod tests {
             (found.version.as_deref(), found.managed),
             (Some("1.5.22"), true)
         );
-        // A release this T3 Code no longer runs is withdrawn.
+        // A release this Appz Studio no longer runs is withdrawn.
         std::fs::write(directory.join(".install-complete.json"), record("1.4.5")).unwrap();
         assert_eq!(
             resolve_executable(base.path(), "", &[]).unwrap_err(),
-            "Antigravity 1.4.5 no longer works with this T3 Code release. Update it in Antigravity setup."
+            "Antigravity 1.4.5 no longer works with this Appz Studio release. Update it in Antigravity setup."
         );
     }
 

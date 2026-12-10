@@ -339,7 +339,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
-            "T3 Code is starting",
+            "Appz Studio is starting",
         )
             .into_response();
     };
@@ -754,7 +754,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if ready.development.is_some() {
             return development::waiting_for_build();
         }
-        return (StatusCode::NOT_FOUND, "T3 Code web client is not installed").into_response();
+        return (StatusCode::NOT_FOUND, "Appz Studio web client is not installed").into_response();
     };
     let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -869,7 +869,7 @@ pub(crate) struct StateDirOwned(PathBuf);
 
 impl std::fmt::Display for StateDirOwned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "A T3 Code server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.", self.0.display())
+        write!(f, "A Appz Studio server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.", self.0.display())
     }
 }
 
@@ -987,7 +987,7 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"T3 Code".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
+    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"Appz Studio".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     let local_pairing = !remote && crate::policy_cli::installed_policy()?.is_none();
@@ -1098,7 +1098,7 @@ async fn run(config: Config) -> Result<()> {
         // The catalog lists each Codex instance as pending until its probe has answered.
         crate::provider_status::start(dir.clone());
     }
-    println!("T3 Code listening at {origin}");
+    println!("Appz Studio listening at {origin}");
     if config.browser {
         let target = if local_pairing {
             auth::startup_url(&dir, &origin)?

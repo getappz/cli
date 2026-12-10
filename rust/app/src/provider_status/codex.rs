@@ -124,7 +124,7 @@ impl Status {
             if enabled {
                 "Codex provider status has not been checked in this session yet."
             } else {
-                "Codex is disabled in T3 Code settings."
+                "Codex is disabled in Appz Studio settings."
             },
         )
     }
@@ -464,10 +464,10 @@ fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String], 
     crate::codex_managed::apply_environment(&mut command, environment, launch_args);
     // The CLI and desktop apps share Codex's model cache; the originator keeps ours apart.
     if environment_value(environment, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none() {
-        command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "T3 Code");
+        command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Appz Studio");
     }
     command.env("MISE_OFFLINE", "1").arg("app-server").args(launch_args);
-    let client = json!({"clientInfo":{"name":"T3 Code","title":"T3 Code","version":env!("CARGO_PKG_VERSION")},
+    let client = json!({"clientInfo":{"name":"Appz Studio","title":"Appz Studio","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}});
     let timeout = timeout(PROBE_TIMEOUT_MS);
     let spawned_ms = SystemTime::now()
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(disabled["status"], "disabled");
         assert_eq!(
             disabled["message"],
-            "Codex is disabled in T3 Code settings."
+            "Codex is disabled in Appz Studio settings."
         );
         assert_eq!(disabled["installed"], false);
     }

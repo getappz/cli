@@ -223,7 +223,7 @@ fn failed_pkce_verification_cannot_mint_or_replay_a_grant(){
     use sha2::{Sha256,Digest};
     let tmp=tempfile::tempdir().unwrap();let b=Host::start(tmp.path(),"target");let redirect="http://127.0.0.1/t3code-peer-link";let verifier="a".repeat(43);
     let post=|endpoint:&str,v:Value|->Value{let r=ureq::post(&format!("{}{endpoint}",b.url)).set("Content-Type","application/json").send_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();serde_json::from_str(&r.into_string().unwrap()).unwrap()};
-    let registration=post("/oauth/mcp/register",json!({"client_name":"T3 Code · test","redirect_uris":[redirect],"software_id":"t3code-peer-link"}));
+    let registration=post("/oauth/mcp/register",json!({"client_name":"Appz Studio · test","redirect_uris":[redirect],"software_id":"t3code-peer-link"}));
     assert_eq!(registration["software_id"],"t3code-peer-link","{registration}");
     let cid=registration["client_id"].as_str().unwrap();let resource=format!("{}/mcp",b.url);let pairing=b.credential(Some("orchestration:read"));
     let approval=post("/oauth/mcp/decision",json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":B64.encode(Sha256::digest(verifier.as_bytes())),"code_challenge_method":"S256","state":"state","resource":resource},"decision":{"_tag":"pairing-code","access":"read-only","code":pairing}}));

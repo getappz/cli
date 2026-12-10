@@ -51,7 +51,7 @@ impl Update {
         {
             return Err(rejected(
                 id,
-                "Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.",
+                "Remote updates require the Appz Studio background service. Run `t3 service install` on the server machine.",
             ));
         }
         let version = input.target_version.trim();

@@ -249,13 +249,14 @@ fn check(dir: &Path, root: &Path, files: &[PathBuf]) -> BTreeMap<PathBuf, Checke
                     line: None,
                 }),
                 Ok(report) => match report.get(file) {
-                    Some(Value::Object(entry)) if entry.contains_key("workflows") => Ok(entry
-                        ["workflows"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|tag| tag.as_str().map(str::to_owned))
-                        .collect()),
+                    Some(Value::Object(entry)) if entry.contains_key("workflows") => {
+                        Ok(entry["workflows"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|tag| tag.as_str().map(str::to_owned))
+                            .collect())
+                    }
                     Some(entry) => Err(Problem {
                         message: entry["problem"].as_str().unwrap_or_default().to_owned(),
                         line: line_in(entry["stack"].as_str().unwrap_or_default(), &name),
@@ -277,7 +278,9 @@ fn check(dir: &Path, root: &Path, files: &[PathBuf]) -> BTreeMap<PathBuf, Checke
 fn line_in(stack: &str, name: &str) -> Option<u64> {
     stack.split(name).skip(1).find_map(|rest| {
         let digits = rest.strip_prefix(':')?;
-        let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
         digits[..end].parse().ok()
     })
 }
@@ -331,9 +334,9 @@ pub(super) fn started() {
 pub(super) fn failed(error: &str) {
     let mut state = STATE.lock().unwrap();
     state.pending.clear();
-    state
-        .between
-        .push(Problem::new(format!("The workflow engine did not start: {error}")));
+    state.between.push(Problem::new(format!(
+        "The workflow engine did not start: {error}"
+    )));
     state.loads += 1;
     state.revision += 1;
 }
@@ -360,7 +363,9 @@ pub(crate) fn read(dir: &Path) -> Value {
         .iter()
         .filter(|entry| {
             !entry.starts_with('.')
-                && [".ts", ".mts", ".js", ".mjs"].iter().any(|ext| entry.ends_with(ext))
+                && [".ts", ".mts", ".js", ".mjs"]
+                    .iter()
+                    .any(|ext| entry.ends_with(ext))
                 && !is_definition(entry)
         })
         .map(|entry| Problem {
@@ -422,7 +427,10 @@ fn refusal(problems: Vec<Problem>) -> Value {
 }
 
 /// What is wrong with the folder once `change` is made to the files that run.
-fn would_break(dir: &Path, change: impl FnOnce(&mut BTreeMap<String, Vec<String>>)) -> Vec<Problem> {
+fn would_break(
+    dir: &Path,
+    change: impl FnOnce(&mut BTreeMap<String, Vec<String>>),
+) -> Vec<Problem> {
     let before = STATE.lock().unwrap().running.clone();
     let mut files = before.clone();
     change(&mut files);
@@ -544,7 +552,9 @@ pub(crate) fn remove(dir: &Path, host: &super::Host, name: &str) -> Value {
         return refusal(problems);
     }
     if let Err(error) = fs::remove_file(target.directory.join(name)) {
-        return refusal(vec![Problem::new(format!("Could not delete {name}: {error}"))]);
+        return refusal(vec![Problem::new(format!(
+            "Could not delete {name}: {error}"
+        ))]);
     }
     taken(dir, host, name)
 }
@@ -556,7 +566,12 @@ mod tests {
     fn files(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
         entries
             .iter()
-            .map(|(name, tags)| (name.to_string(), tags.iter().map(|tag| tag.to_string()).collect()))
+            .map(|(name, tags)| {
+                (
+                    name.to_string(),
+                    tags.iter().map(|tag| tag.to_string()).collect(),
+                )
+            })
             .collect()
     }
 
@@ -570,12 +585,18 @@ mod tests {
             problems[0].0.message,
             "one@1 is defined twice, in a.ts and c.ts. A workflow's name and version name one body."
         );
-        assert_eq!((problems[0].1.clone(), problems[0].2), (vec!["a.ts".into(), "c.ts".into()], true));
+        assert_eq!(
+            (problems[0].1.clone(), problems[0].2),
+            (vec!["a.ts".into(), "c.ts".into()], true)
+        );
         assert_eq!(
             problems[1].0.message,
             "two@1 is no longer defined, and 2 of its runs have not ended. Keep that version until they end, or cancel them first."
         );
-        assert_eq!((problems[1].1.clone(), problems[1].2), (vec!["b.ts".into()], false));
+        assert_eq!(
+            (problems[1].1.clone(), problems[1].2),
+            (vec!["b.ts".into()], false)
+        );
     }
 
     #[test]

@@ -1638,9 +1638,18 @@ fn workflow_definitions_are_read_checked_saved_and_deleted_over_rpc() {
     let mut host = cli(home, &bin);
     host.env("T3CODE_WORKFLOWS", &definitions);
     let _server = server_with_command(home, host);
-    let mut rpc = scoped_rpc(home, &bin, &["filesystem:read", "terminal:operate"]);
+    let mut ws = scoped_socket(home, &bin, &["filesystem:read", "terminal:operate"]);
+    // A save answers once the engine has taken it: a check and a boot, slow in a debug build.
+    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    }
+    let mut next = 0;
     let mut call = |tag: &str, input: Value| {
-        let exit = rpc(tag, &input);
+        next += 1;
+        let request = json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]});
+        ws.send(tungstenite::Message::Text(request.to_string().into())).unwrap();
+        let response: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        let exit = response["exit"].clone();
         assert_eq!(exit["_tag"], "Success", "{tag}: {exit}");
         exit["value"].clone()
     };

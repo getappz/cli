@@ -403,7 +403,6 @@
       "t3_project_delete",
       "t3_project_read",
       "t3_project_update",
-      "t3_theme_set",
       "t3_thread_configure",
       "t3_thread_handoff",
       "t3_thread_import",

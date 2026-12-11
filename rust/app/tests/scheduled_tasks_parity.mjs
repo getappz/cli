@@ -13,6 +13,7 @@ import { desktopDiscoveryCases } from "./desktop_discovery_cases.mjs";
 import { scheduledMcpIsolationCases } from "./scheduled_mcp_isolation_cases.mjs";
 import { scheduledPlanCases } from "./scheduled_plan_cases.mjs";
 import { linkedScheduleCases } from "./linked_schedule_cases.mjs";
+import { peerLinkRpcCases } from "./peer_link_rpc_cases.mjs";
 import { terminalLifecycleCases } from "./terminal_lifecycle_cases.mjs";
 
 // Real Node and Rust servers, disposable profiles, identical authenticated RPC requests.
@@ -28,6 +29,7 @@ const modes = args.filter((arg) =>
     "--plan",
     "--managed-plan",
     "--linked-schedules",
+    "--peer-links",
   ].includes(arg),
 );
 const compareWorkspace = modes.includes("--workspace");
@@ -38,6 +40,7 @@ const mcpIsolation = modes.includes("--mcp-isolation");
 const managedPlan = modes.includes("--managed-plan");
 const plan = managedPlan || modes.includes("--plan");
 const linkedSchedules = modes.includes("--linked-schedules");
+const peerLinks = modes.includes("--peer-links");
 if (args[0] === "--compare") {
   NodeAssert.ok(args[1], "Pass the Rust t3 executable");
   const script = NodeURL.fileURLToPath(import.meta.url);
@@ -66,7 +69,9 @@ if (args[0] === "--compare") {
               ? "scheduled plan execution"
               : linkedSchedules
                 ? "linked scheduling"
-                : "scheduled-task lifecycle";
+                : peerLinks
+                  ? "peer link RPC"
+                  : "scheduled-task lifecycle";
   console.log(`Node and Rust match ${expected.length} ${suite} checks.`);
   process.exit(0);
 }
@@ -90,7 +95,7 @@ if (managedPlan) env.T3CODE_DEV_MANAGED_POLICY_PATH = policyPath;
 if (terminal) {
   env.T3CODE_TERMINAL_SHELL = process.execPath;
 }
-if (terminal || plan || linkedSchedules) {
+if (terminal || plan || linkedSchedules || peerLinks) {
   env.HOME = base;
   env.USERPROFILE = base;
 }
@@ -189,6 +194,7 @@ async function start(profile = { base, workspace, env, native }, peer, authentic
         "orchestration:operate",
         ...(desktop || terminal ? ["--scope", "terminal:read"] : []),
         ...(terminal ? ["--scope", "terminal:operate"] : []),
+        ...(peerLinks ? ["--scope", "access:read", "--scope", "access:write"] : []),
         "--base-dir",
         base,
       ],
@@ -548,7 +554,7 @@ try {
     await NodeFSP.writeFile(pending, JSON.stringify(value));
     await NodeFSP.rename(pending, policyPath);
   };
-  if (mcpIsolation || terminal || plan || linkedSchedules) {
+  if (mcpIsolation || terminal || plan || linkedSchedules || peerLinks) {
     if (plan)
       NodeAssert.ok(
         planBinary && NodePath.isAbsolute(planBinary),
@@ -558,7 +564,7 @@ try {
     await NodeFSP.writeFile(
       NodePath.join(base, "userdata", "settings.json"),
       JSON.stringify({
-        ...(linkedSchedules ? { linkedEnvironmentsEnabled: true } : {}),
+        ...(linkedSchedules || peerLinks ? { linkedEnvironmentsEnabled: true } : {}),
         defaultModelSelection: { instanceId: "codex", model: "gpt-5.4" },
         providerInstances: {
           codex: {
@@ -627,6 +633,8 @@ try {
       };
     }
     output.push(...(await scheduledPlanCases({ base, rpc, success, workspace, managed })));
+  } else if (peerLinks) {
+    output.push(...(await peerLinkRpcCases({ base, env, origin, repo, rpc, start, success })));
   } else if (linkedSchedules) {
     output.push(
       ...(await linkedScheduleCases({ base, env, native, origin, repo, start, success })),

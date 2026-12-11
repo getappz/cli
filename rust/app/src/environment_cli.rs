@@ -426,11 +426,7 @@ impl ProjectPeer {
     }
 }
 fn label() -> String {
-    ["T3CODE_ENVIRONMENT_LABEL", "COMPUTERNAME", "HOSTNAME"]
-        .into_iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Appz Studio".into())
+    crate::host_label::label(&std::env::current_dir().unwrap_or_default())
 }
 fn link(
     db: &mut Connection,

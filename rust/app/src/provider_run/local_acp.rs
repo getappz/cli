@@ -8,6 +8,7 @@ use super::{
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -55,6 +56,102 @@ impl Options {
         self
     }
 }
+
+/// The agent's command: the registry distribution the instance names, or its local command.
+fn launch(
+    options: &Options,
+    provider: super::Provider,
+    executable: &Path,
+    environment: &[(String, String)],
+    active: &impl Fn() -> bool,
+) -> Result<Command, String> {
+    if let Some((base, config)) = &options.registry {
+        return registry::command(base, config, executable, environment, active);
+    }
+    let mut command = Command::new(super::binary(executable)?);
+    if provider == super::Provider::OpenCode {
+        command.arg("acp");
+    } else {
+        command.args(&options.args);
+    }
+    Ok(command)
+}
+
+/// Node's ACP management runtime: a fresh agent process, initialized without signing in, that
+/// answers management requests until it is dropped. Requests the agent makes are declined, so
+/// it gets no URL sign-in, file or terminal access.
+pub(crate) struct Agent {
+    connection: Connection,
+    /// The agent's `initialize` result.
+    pub(crate) initialized: Value,
+    deadline: Instant,
+}
+
+impl Agent {
+    pub(crate) fn start(
+        options: &Options,
+        executable: &Path,
+        environment: &[(String, String)],
+        cwd: &Path,
+        active: &impl Fn() -> bool,
+    ) -> Result<Self, Failure> {
+        let mut command =
+            launch(options, super::Provider::LocalAcp, executable, environment, active)
+                .map_err(Failure::Stopped)?;
+        command.current_dir(cwd);
+        super::apply_environment(&mut command, environment);
+        let connection = Connection::start(&mut command)
+            .map_err(|_| Failure::Stopped("Could not start local ACP command".into()))?;
+        let mut agent = Self {
+            connection,
+            initialized: Value::Null,
+            deadline: Instant::now() + MANAGEMENT_TIMEOUT,
+        };
+        agent.initialized = agent.call(
+            "initialize",
+            json!({
+                "protocolVersion":1,
+                "clientCapabilities":{
+                    "auth":{"terminal":false},
+                    "fs":{"readTextFile":false,"writeTextFile":false},
+                    "terminal":false,
+                },
+                "clientInfo":{"name":"t3-code-session-manager","version":"0.0.0"},
+            }),
+            active,
+        )?;
+        if agent.initialized["protocolVersion"] != 1 {
+            return Err(Failure::Stopped(
+                "Local ACP agent does not support protocol version 1".into(),
+            ));
+        }
+        Ok(agent)
+    }
+
+    /// Whether the agent advertises `capability`, a pointer into its `agentCapabilities`.
+    pub(crate) fn supports(&self, capability: &str) -> bool {
+        self.initialized["agentCapabilities"]
+            .pointer(capability)
+            .is_some_and(|value| !value.is_null())
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        active: &impl Fn() -> bool,
+    ) -> Result<Value, Failure> {
+        let decline = |connection: &mut Connection, incoming| match incoming {
+            Incoming::Request { id, .. } => connection.decline(id),
+            Incoming::Notification { .. } => Ok(()),
+        };
+        self.connection
+            .request_while(method, params, self.deadline, active, decline)
+    }
+}
+
+/// Node's `MANAGEMENT_TIMEOUT`.
+const MANAGEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn command_args(value: Option<&Value>) -> Result<Vec<String>, String> {
     match value {
@@ -114,20 +211,7 @@ pub(super) fn run(
     let cwd = cwd.to_str().ok_or("Invalid local ACP workspace")?;
     let active = RefCell::new(active);
     let active = || (active.borrow_mut())();
-    let mut command = if let Some((base, config)) = &options.registry {
-        registry::command(base, config, turn, &active)?
-    } else {
-        let mut command = Command::new(super::binary(&turn.executable)?);
-        match turn.provider {
-            super::Provider::OpenCode => {
-                command.arg("acp");
-            }
-            _ => {
-                command.args(&options.args);
-            }
-        }
-        command
-    };
+    let mut command = launch(options, turn.provider, &turn.executable, &turn.environment, &active)?;
     if !active() {
         return Err(super::CANCELED.into());
     }

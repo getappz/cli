@@ -530,6 +530,8 @@ const presents = (run, status, error = {}) => ({
   lastErrorClass: null,
   lastErrorCode: null,
   usageLimitResetAt: null,
+  latestRunStopRequested: false,
+  latestRunBackgroundWake: false,
   ...error,
 });
 const failed = (run) =>
@@ -611,6 +613,19 @@ const shellCases = {
     { toolName: "mcp__t3-code__t3_thread_wait" },
     { type: "command_execution", input: "sleep 1" },
   ]),
+  // A stop the user asked for, and a run that only a background update started.
+  stopped: {
+    runs: [{ status: "interrupted", items: [{ type: "run_interrupt_request", message: "Stop" }] }],
+    expected: presents("stopped-1", "interrupted", { latestRunStopRequested: true }),
+  },
+  woken: {
+    runs: [{ status: "completed", wake: true }],
+    expected: presents("woken-1", "completed", { latestRunBackgroundWake: true }),
+  },
+  joined: {
+    runs: [{ status: "completed", wake: true, steered: true }],
+    expected: presents("joined-1", "completed"),
+  },
 };
 
 function waits(id, blockedOnThreadWait, items) {
@@ -662,6 +677,34 @@ function seedOwedTask(db, threadId, runId, finishedAt) {
       childThreadId: null,
       prompt: "Look around",
       result: "Done",
+    }),
+  );
+}
+
+function seedMessage(db, threadId, runId, messageId, index, fields) {
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_messages
+      (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+      VALUES (?,?,?,NULL,'user',0,?,?,?)`,
+  ).run(
+    messageId,
+    threadId,
+    runId,
+    at(index),
+    at(index),
+    JSON.stringify({
+      id: messageId,
+      threadId,
+      runId,
+      nodeId: null,
+      role: "user",
+      text: "Update",
+      attachments: [],
+      streaming: false,
+      creationSource: "server",
+      createdAt: at(index),
+      updatedAt: at(index),
+      ...fields,
     }),
   );
 }
@@ -742,9 +785,20 @@ function seedHistory(state, threadId, { runs, sessionError }) {
           updatedAt: startedAt,
           toolName: item.toolName,
           input: item.input ?? {},
+          message: item.message,
         }),
       );
     });
+    if (run.wake) {
+      seedMessage(db, threadId, id, id + "-message", index, {
+        createdBy: "agent",
+        notification: { source: { kind: "monitor" }, outcome: "updated", summary: "Changed" },
+      });
+    }
+    // A follow-up the user steered into the run makes it theirs again.
+    if (run.steered) {
+      seedMessage(db, threadId, id, id + "-steer", index, { createdBy: "user" });
+    }
     if (run.idleCompaction) {
       db.prepare(
         `INSERT INTO orchestration_v2_projection_messages

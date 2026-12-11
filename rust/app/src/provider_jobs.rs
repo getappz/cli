@@ -55,6 +55,7 @@ pub(crate) use catalog::{
     instance_config, instances, valid_instance_id, with_custom_models,
 };
 mod launch_worktree;
+pub(crate) mod link_request;
 mod worktree_freshness;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);

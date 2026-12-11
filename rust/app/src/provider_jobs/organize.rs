@@ -75,6 +75,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
                 return Err(format!("Thread {thread_id} has running delegated tasks. Wait for them or cancel them before archiving.").into());
             }
             archive(&mut next, &at);
+            super::link_request::close_pending(&tx, thread_id, &at)?;
             "thread.archived"
         }
         "thread.unarchive" => {
@@ -241,7 +242,7 @@ fn archive(thread: &mut Value, at: &str) {
 
 /// Records the event, then restores the `updatedAt` the command decided on: several of these
 /// leave it unchanged, which `projection::event` alone would not.
-fn save_thread(
+pub(super) fn save_thread(
     tx: &Transaction,
     thread_id: &str,
     event: &str,

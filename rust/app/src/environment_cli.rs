@@ -571,6 +571,15 @@ fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "lastError": r.get::<_, Option<String>>(7)?,
     }))
 }
+/// Node's `PeerLinkRequests.usableLink`: an expired link needs a new pairing code.
+pub(crate) fn live_link(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");
+    Ok(db
+        .query_row(&sql, [id], link_row)
+        .optional()?
+        .filter(|l| l["expiresAt"].as_str() > Some(now.as_str())))
+}
 fn stored_link(db: &Connection, id: &str) -> Result<Option<Value>> {
     let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");
     Ok(db.query_row(&sql, [id], link_row).optional()?)

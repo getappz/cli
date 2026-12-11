@@ -1371,8 +1371,12 @@ function requestStatus(port, path, options) {
 async function exerciseAccess(port, accessToken, sign, otherDevice) {
   const origin = `http://127.0.0.1:${port}`;
   const ath = (token) => NodeCrypto.createHash("sha256").update(token).digest("base64url");
-  const proof = (path, method, token, keys) =>
-    sign(origin.replace("http:", "https:") + path, { htm: method, ath: ath(token) }, keys);
+  const proof = (path, method, token, keys, extra) =>
+    sign(
+      origin.replace("http:", "https:") + path,
+      { htm: method, ath: ath(token), ...extra },
+      keys,
+    );
   async function auth(path, dpop, method = "GET") {
     const response = await fetch(origin + path, {
       method,
@@ -1415,6 +1419,13 @@ async function exerciseAccess(port, accessToken, sign, otherDevice) {
     [proof(ticketPath, "POST", accessToken, otherDevice), "key_mismatch"],
     [proof(ticketPath, "POST", "another-token"), "token_mismatch"],
     [proof(ticketPath, "GET", accessToken), "request_mismatch"],
+    // Two faults: both servers report the earlier check.
+    [proof(ticketPath, "GET", accessToken, otherDevice), "key_mismatch"],
+    [proof(ticketPath, "GET", "another-token"), "request_mismatch"],
+    [proof(ticketPath, "POST", "another-token", otherDevice), "key_mismatch"],
+    [proof(ticketPath, "POST", "another-token", undefined, { iat: 1 }), "token_mismatch"],
+    [proof(ticketPath, "POST", accessToken, otherDevice, { iat: 1 }), "key_mismatch"],
+    [proof(ticketPath, "POST", accessToken, undefined, { htu: undefined }), "invalid_proof"],
   ]) {
     const denied = await auth(ticketPath, dpop, "POST");
     NodeAssert.default.equal(denied.status, 401, JSON.stringify(denied.body));

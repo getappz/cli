@@ -40,6 +40,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
+    ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
 ];
 fn tool_schema(name: &str) -> Value {
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
@@ -134,6 +135,9 @@ fn tool_schema(name: &str) -> Value {
             }
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
+        }
+        "t3_theme_read" => {
+            props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
         }
         "t3_submit_output" => {
             props["json"] = string.clone();
@@ -260,7 +264,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             // This tool's refusals carry their own code.
             let coded = matches!(
                 tool.as_str(),
-                "t3_thread_send_attachments" | "t3_thread_organize" | "html_render"
+                "t3_thread_send_attachments" | "t3_thread_organize" | "html_render" | "t3_theme_read"
             );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -307,6 +311,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 // Only a thread's agent can render, read-only runs included.
                 if tool == "html_render" {
                     return html_render::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_theme_read" {
+                    return crate::theme_cli::mcp::read(&dir, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_workflow" {

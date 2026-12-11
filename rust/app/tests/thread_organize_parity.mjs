@@ -838,6 +838,57 @@ for (const [name, native] of [
           ]),
         ),
       );
+
+      // Lookups for threads the shell may have left out.
+      for (const [threadId, worktreePath] of [
+        ["lookup-drive", "C:\\Fixture\\Tree"],
+        ["lookup-drive-slash", "c:/fixture/tree/"],
+        ["lookup-posix", "/fixture/Tree"],
+        ["lookup-archived", "/fixture/Tree"],
+        ["lookup-deleted", "/fixture/Tree"],
+      ]) {
+        seedThread(state, threadId, {
+          worktreePath,
+          ...(threadId === "lookup-archived" ? { archivedAt: seededAt } : {}),
+        });
+      }
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id=?",
+        ).run(seededAt, "lookup-deleted");
+      }
+      const lookup = async (method, payload) => {
+        const exit = await dispatch(context, payload, "orchestration." + method);
+        NodeAssert.equal(exit._tag, "Success", method + " " + JSON.stringify(exit));
+        return exit.value;
+      };
+      const threadIds = ["lookup-posix", "lookup-archived", "lookup-deleted", "lookup-missing"];
+      NodeAssert.deepEqual(await lookup("getThreadTitles", { threadIds }), {
+        "lookup-posix": "lookup-posix",
+        "lookup-archived": "lookup-archived",
+      });
+      NodeAssert.deepEqual(await lookup("getThreadTitles", { threadIds: [] }), {});
+      NodeAssert.deepEqual(await lookup("getThreadLinkMetadata", { threadIds }), {
+        "lookup-posix": { title: "lookup-posix", projectId: "organize-project" },
+        "lookup-archived": { title: "lookup-archived", projectId: "organize-project" },
+      });
+      for (const [worktreePath, expected] of [
+        ["C:/FIXTURE/Tree", ["lookup-drive", "lookup-drive-slash"]],
+        ["/fixture/Tree/", ["lookup-posix"]],
+        ["/fixture/tree", []],
+        ["/fixture/elsewhere", []],
+      ]) {
+        NodeAssert.deepEqual(
+          await lookup("getWorktreeThreadIds", { worktreePath }),
+          { threadIds: expected },
+          worktreePath,
+        );
+      }
+      NodeAssert.equal(
+        (await dispatch(context, {}, "server.getConfig")).value.threadLinkMetadata,
+        true,
+      );
     }),
   );
 }

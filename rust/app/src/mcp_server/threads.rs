@@ -673,7 +673,11 @@ fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<
         });
     let link = hosted_link(env, id);
     let (status, tasks) = status_and_background_work(db, id, &t, run.as_ref(), active.as_ref())?;
-    let mut v = json!({"threadId":id,"projectId":t["projectId"],"title":t["title"],"link":link.as_str(),"createdBy":t["createdBy"],"creationSource":t["creationSource"],"status":status,"latestRunId":run.as_ref().map(|r|&r.0),"providerInstanceId":t["modelSelection"]["instanceId"],"model":t["modelSelection"]["model"],"runtimeMode":t["runtimeMode"],"interactionMode":t["interactionMode"],"linkedPullRequest":t["linkedPullRequest"],"pullRequests":[],"pullRequestCount":0,"openPullRequestCount":0,"settled":settled,"settledAt":if settled{&t["settledAt"]}else{&Value::Null},"snoozed":snoozed,"snoozedUntil":if snoozed{&t["snoozedUntil"]}else{&Value::Null},"pinned":!t["pinnedAt"].is_null(),"blockedOnThreadWait":false,"pendingBackgroundTasks":tasks,"parentThreadId":t["lineage"]["parentThreadId"],"relationshipToParent":t["lineage"]["relationshipToParent"],"itemCount":count,"createdAt":t["createdAt"],"updatedAt":t["updatedAt"]});
+    let blocked = match &active {
+        Some((run, _)) => crate::serve::shell::latest::blocked_on_thread_wait(db, id, run)?,
+        None => false,
+    };
+    let mut v = json!({"threadId":id,"projectId":t["projectId"],"title":t["title"],"link":link.as_str(),"createdBy":t["createdBy"],"creationSource":t["creationSource"],"status":status,"latestRunId":run.as_ref().map(|r|&r.0),"providerInstanceId":t["modelSelection"]["instanceId"],"model":t["modelSelection"]["model"],"runtimeMode":t["runtimeMode"],"interactionMode":t["interactionMode"],"linkedPullRequest":t["linkedPullRequest"],"pullRequests":[],"pullRequestCount":0,"openPullRequestCount":0,"settled":settled,"settledAt":if settled{&t["settledAt"]}else{&Value::Null},"snoozed":snoozed,"snoozedUntil":if snoozed{&t["snoozedUntil"]}else{&Value::Null},"pinned":!t["pinnedAt"].is_null(),"blockedOnThreadWait":blocked,"pendingBackgroundTasks":tasks,"parentThreadId":t["lineage"]["parentThreadId"],"relationshipToParent":t["lineage"]["relationshipToParent"],"itemCount":count,"createdAt":t["createdAt"],"updatedAt":t["updatedAt"]});
     if !t["delegatedFrom"].is_null() {
         v["delegatedFrom"] = t["delegatedFrom"].clone()
     }

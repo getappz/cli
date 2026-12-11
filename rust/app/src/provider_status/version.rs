@@ -316,8 +316,10 @@ mod tests {
         #[cfg(unix)]
         {
             let script = bin.join("npm");
+            // PATH holds only `bin`, so the script uses shell builtins alone.
             std::fs::write(&script, format!(
-                "#!/bin/sh\necho \"$* $npm_config_cache\" >> '{}'\ncat '{}'\n", log.display(), answer.display())).unwrap();
+                "#!/bin/sh\necho \"$* $npm_config_cache\" >> '{}'\nIFS= read -r answer < '{}'\nprintf '%s' \"$answer\"\n",
+                log.display(), answer.display())).unwrap();
             let mut permissions = std::fs::metadata(&script).unwrap().permissions();
             std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
             std::fs::set_permissions(&script, permissions).unwrap();

@@ -578,16 +578,16 @@ mod tests {
         crate::migrations::startup::standalone(&dir.path().join("statev2.sqlite"), |_| Ok(())).unwrap();
         let _workers = worker::prepare(dir.path(), None).unwrap();
         fs::write(dir.path().join("environment-id"), "env-here").unwrap();
-        fs::write(dir.path().join("settings.json"), r#"{"linkedEnvironmentsEnabled":true}"#).unwrap();
+        fs::write(dir.path().join("settings.json"), r#"{"linkedEnvironmentsEnabled":true,"providerInstances":{"codex":{"driver":"codex","enabled":true}}}"#).unwrap();
         let mut db = open(dir.path()).unwrap();
         let at = now();
-        let selection = json!({"instanceId":"pi","model":"default"});
+        let selection = json!({"instanceId":"codex","model":"gpt-5"});
         let tx = db.transaction().unwrap();
         tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
             VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.path().to_str(), at]).unwrap();
-        projection::create_thread(&tx, "thread", "project", "Thread", &selection, "pi", "full-access", "default",
+        projection::create_thread(&tx, "thread", "project", "Thread", &selection, "codex", "full-access", "default",
             "web", None, None, None, None, &at).unwrap();
-        projection::create_run(&tx, "thread", "run", "message", &selection, "pi", "running", false, None, &at).unwrap();
+        projection::create_run(&tx, "thread", "run", "message", &selection, "codex", "running", false, None, &at).unwrap();
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(session_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT);
              INSERT INTO native_agent_mcp_sessions(session_id,thread_id,run_id) VALUES('session','thread','run');

@@ -1,5 +1,5 @@
 use super::*;
-mod script;
+pub(super) mod script;
 
 pub(crate) fn dispatch(
     dir: &Path,

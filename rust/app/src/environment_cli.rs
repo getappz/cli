@@ -33,7 +33,9 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
                 | "list_scheduled_tasks"
                 | "t3_attachment_prepare_upload"
                 | "t3_attachment_discard"
-        ) || (p.schedule_write
+        ) || (p.scopes.iter().any(|s| s == "orchestration:operate")
+            && matches!(tool, "t3_thread_launch" | "t3_thread_send"))
+            || (p.schedule_write
             && matches!(tool, "schedule_task" | "delete_scheduled_task" | "run_scheduled_task_now")))
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()

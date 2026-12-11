@@ -48,6 +48,7 @@ pub(crate) mod preview;
 pub(crate) mod pull_request_ci;
 pub(crate) mod pull_request_inbox;
 pub(crate) mod pull_request_list;
+pub(crate) mod pull_request_options;
 pub(crate) mod pull_request_merge;
 pub(crate) mod pull_request_read;
 pub(crate) mod pull_request_respond;

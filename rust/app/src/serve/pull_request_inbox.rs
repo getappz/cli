@@ -26,14 +26,14 @@ const GITHUB_ACTIONS: [&str; 9] = [
     "delete-branch",
 ];
 
-struct Repository {
-    key: String,
-    host: String,
-    repository: String,
-    project_id: String,
-    project_title: String,
-    kind: &'static str,
-    browsable: bool,
+pub(super) struct Repository {
+    pub(super) key: String,
+    pub(super) host: String,
+    pub(super) repository: String,
+    pub(super) project_id: String,
+    pub(super) project_title: String,
+    pub(super) kind: &'static str,
+    pub(super) browsable: bool,
 }
 
 fn kind_of(forge: Option<Forge>) -> &'static str {
@@ -49,7 +49,7 @@ fn kind_of(forge: Option<Forge>) -> &'static str {
     }
 }
 
-fn repositories(dir: &Path, payload: &Value) -> Result<Vec<Repository>, Value> {
+pub(super) fn repositories(dir: &Path, payload: &Value) -> Result<Vec<Repository>, Value> {
     let db = crate::serve::shell::open(dir)
         .map_err(|e| operation_error("list", &format!("Database error: {e}")))?;
     let projects = crate::project_cli::shell_projects(&db)
@@ -101,7 +101,7 @@ fn repositories(dir: &Path, payload: &Value) -> Result<Vec<Repository>, Value> {
 }
 
 /// What a failed host read says, in the words the client shows.
-fn detail(error: &Value) -> String {
+pub(super) fn detail(error: &Value) -> String {
     error["requirement"]
         .as_str()
         .or_else(|| error["detail"].as_str())
@@ -170,6 +170,26 @@ fn entry(node: &Value, repository: &Repository, viewer: &str, observed_at: u64) 
         ("labels".to_owned(), json!(labels)),
     ]);
     entry
+}
+
+/// Runs `read` over the items, a few at a time, and returns the answers in order.
+pub(super) fn in_parallel<T: Sync, R: Send>(items: &[T], read: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let read = &read;
+    items
+        .chunks(CONCURRENCY)
+        .flat_map(|chunk| {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|item| scope.spawn(move || read(item)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("a read does not panic"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
 }
 
 struct Read {
@@ -286,26 +306,15 @@ pub(super) fn list(dir: &Path, payload: &Value) -> Result<Value, Value> {
         .map_or(0, |since| since.as_millis() as u64);
     let mut entries = Vec::new();
     let mut next = serde_json::Map::new();
-    for chunk in readable.chunks(CONCURRENCY) {
-        let reads: Vec<Read> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|repository| {
-                    let login = viewers[&repository.host].as_str().unwrap_or_default();
-                    scope.spawn(move || read(dir, payload, repository, login, observed_at))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("a list read does not panic"))
-                .collect()
-        });
-        for (repository, read) in chunk.iter().zip(reads) {
-            entries.extend(read.entries);
-            errors.extend(read.error);
-            if let Some(cursor) = read.next {
-                next.insert(repository.key.clone(), json!(cursor));
-            }
+    let reads = in_parallel(&readable, |repository| {
+        let login = viewers[&repository.host].as_str().unwrap_or_default();
+        read(dir, payload, repository, login, observed_at)
+    });
+    for (repository, read) in readable.iter().zip(reads) {
+        entries.extend(read.entries);
+        errors.extend(read.error);
+        if let Some(cursor) = read.next {
+            next.insert(repository.key.clone(), json!(cursor));
         }
     }
     entries.sort_by(|left, right| right["updatedAt"].as_str().cmp(&left["updatedAt"].as_str()));

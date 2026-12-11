@@ -1,4 +1,4 @@
-use super::{pull_request_inbox, pull_request_merge, pull_request_review};
+use super::{pull_request_inbox, pull_request_merge, pull_request_options, pull_request_review};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -706,7 +706,7 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         "pullRequests.preview" => preview(dir, payload),
         "pullRequests.list" => pull_request_inbox::list(dir, payload),
         "pullRequests.listStats" => Ok(json!({ "stats": [] })),
-        "pullRequests.filterOptions" => Ok(json!({ "authors": [], "labels": [] })),
+        "pullRequests.filterOptions" => pull_request_options::filter_options(dir, payload),
         "pullRequests.routing" => Ok(json!({ "routes": [] })),
         "pullRequests.routingIdentity" => routing_identity(dir, payload),
         "pullRequests.comment" => comment(dir, payload),

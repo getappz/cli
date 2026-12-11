@@ -611,7 +611,7 @@ fn cli(home:&Path,bin:&Path)->Command{
 }
 fn cli_with_executable(home: &Path, bin: &Path, executable: &Path) -> Command {
     let mut cmd = Command::new(executable);
-    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
+    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("npm_config_registry","http://127.0.0.1:9").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }
 fn command(home:&Path,bin:&Path,args:&[&str])->String{

@@ -11765,7 +11765,9 @@
       }
     ]
   ],
+  "2f2ea701220e5166": ["Updated ", ["time"]],
   "748868c96e771b99": "Select an environment to see limits.",
+  "aa660c4ae131089d": "Syncing subscription limits…",
   "51aa0219340d940c": "No provider on the selected environments reports subscription limits.",
   "1d27750e85c2b8dc": "Account",
   "d0fa717d49d42313": "Hide account email",

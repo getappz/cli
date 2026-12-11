@@ -681,6 +681,38 @@ pub(crate) fn exhausted_codex_window(dir: &Path, id: &str, instance: &Value) -> 
         .cloned()
 }
 
+/// Returns `(max_used_percent, soonest_reset_ms)` for any cached provider instance.
+pub(crate) fn instance_usage_percent(
+    dir: &Path,
+    id: &str,
+    instance: &Value,
+) -> Option<(f64, Option<i64>)> {
+    let report = get(dir, id, instance)?;
+    let limits = &report["usageLimits"];
+    let now = now();
+    let checked = timestamp(&limits["checkedAt"])?;
+    if now.saturating_sub(checked) > 60_000 {
+        return None;
+    }
+    let windows = limits["windows"].as_array()?;
+    let mut max_used: Option<f64> = None;
+    let mut reset_ms: Option<i64> = None;
+    for window in windows {
+        let Some(used) = window["usedPercent"].as_f64() else {
+            continue;
+        };
+        let window_reset = timestamp(&window["resetsAt"]);
+        if window_reset.is_some_and(|r| r <= now) {
+            continue;
+        }
+        if max_used.is_none_or(|cur| used > cur) {
+            max_used = Some(used);
+            reset_ms = window_reset;
+        }
+    }
+    max_used.map(|used| (used, reset_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

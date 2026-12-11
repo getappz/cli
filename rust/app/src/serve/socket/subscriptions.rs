@@ -78,8 +78,13 @@ impl Subscriptions {
         self.desktop.insert(id.clone(), desktop::Subscription::handoff(handoff));
     }
 
-    pub(super) fn start_desktop(&mut self, id: &RpcId, input: &Value) -> bool {
-        let Some(stream) = desktop::Subscription::new(input) else {
+    pub(super) fn start_desktop(
+        &mut self,
+        id: &RpcId,
+        input: &Value,
+        authority: &auth::Authority,
+    ) -> bool {
+        let Some(stream) = desktop::Subscription::new(input, authority) else {
             return false;
         };
         self.desktop.insert(id.clone(), stream);
@@ -403,6 +408,11 @@ impl Subscriptions {
             if !caught_up && !replayed && items.is_empty() && (!unchanged || probed || commands_changed) {
                 items.push(match (&stream.previous, stream.kind) {
                     (Some(previous), Kind::Runs { changes: true }) => changes(previous, value),
+                    (Some(previous), Kind::Config)
+                        if !commands_changed && only_keybindings_changed(previous, value) =>
+                    {
+                        json!({"version":1,"type":"keybindingsUpdated","payload":{"keybindings":value["keybindings"],"issues":value["issues"]}})
+                    }
                     (_, Kind::Config) => {
                         let mut config = rpc_config::snapshot(authority.dir(), config, value.as_ref().clone());
                         if stream.usage_commands && let Some(coverage) = &coverage {
@@ -468,6 +478,12 @@ fn lifecycle_items(snapshot: &Value, previous: Option<&Value>) -> Vec<Value> {
         .filter(|event| event["sequence"].as_u64().is_some_and(|sequence| sequence > after))
         .cloned()
         .collect()
+}
+
+fn only_keybindings_changed(previous: &Value, next: &Value) -> bool {
+    let same = |key: &str| previous[key] == next[key];
+    ["settings", "providers", "editors"].into_iter().all(same)
+        && !(same("keybindings") && same("issues"))
 }
 
 #[cfg(test)]

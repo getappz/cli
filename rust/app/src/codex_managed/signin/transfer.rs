@@ -163,7 +163,9 @@ impl SignIn {
         let failed = ("start", "Could not start sign-in. Try again.");
         let secrets = dir.join("secrets");
         std::fs::create_dir_all(&secrets).map_err(|_| failed)?;
-        let home = tempfile::Builder::new().prefix("chatgpt-handoff-").tempdir_in(secrets).map_err(|_| failed)?;
+        let home = tempfile::Builder::new().prefix(HANDOFF_PREFIX).tempdir_in(secrets).map_err(|_| failed)?;
+        let lock = std::fs::File::create(home.path().join(HANDOFF_LOCK)).map_err(|_| failed)?;
+        lock.try_lock().map_err(|_| failed)?;
         let sign_in = Arc::new(SignIn { discovery: self.discovery.clone(), ..SignIn::default() });
         let hint = request.profile.as_ref().and_then(|profile| profile.get("idTokenHint")).and_then(Value::as_str).map(str::to_owned);
         if let Some(mut registration) = request.profile {
@@ -173,7 +175,34 @@ impl SignIn {
         sign_in.begin(home.path(), &request.instance, &request.owner, Some("chatgpt"), Some(&request.return_url), false,
             // The handoff signs in to its own temporary store, so no session uses it yet.
             Some(request.environment_id), hint, || Ok(()))?;
-        Ok(Handoff { sign_in, home, instance: request.instance, owner: request.owner })
+        Ok(Handoff { sign_in, _lock: lock, home, instance: request.instance, owner: request.owner })
+    }
+}
+
+const HANDOFF_PREFIX: &str = "chatgpt-handoff-";
+const HANDOFF_LOCK: &str = ".handoff.lock";
+
+/// Removes handoff stores a crash left behind. A live handoff holds its lock, so it is skipped;
+/// a store without a lock file is skipped while young, since its handoff may still be creating it.
+pub(crate) fn remove_stale_handoffs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir.join("secrets")) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(HANDOFF_PREFIX)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let stale = match std::fs::OpenOptions::new().read(true).write(true).open(path.join(HANDOFF_LOCK)) {
+            // A handoff only locks the store it just created, so an unlocked one never becomes live again.
+            Ok(lock) => lock.try_lock().is_ok(),
+            Err(_) => entry.metadata().and_then(|meta| meta.modified()).ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(60)),
+        };
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -187,6 +216,8 @@ pub(crate) struct HandoffRequest {
 
 pub(crate) struct Handoff {
     sign_in: Arc<SignIn>,
+    // Declared before `home` so the lock closes before the store is deleted.
+    _lock: std::fs::File,
     home: tempfile::TempDir,
     instance: String,
     owner: String,

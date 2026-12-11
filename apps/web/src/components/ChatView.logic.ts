@@ -1449,16 +1449,15 @@ export type ComposerSendSnapshot = ReturnType<typeof snapshotComposerSend>;
 /** Derived from the persisted run phase, so a starting run still reads as work after a reload. */
 export function deriveTimelineWorking(input: {
   readonly phase: SessionPhase;
+  readonly runtimeStatus?: string | null;
   readonly isSendBusy: boolean;
   readonly isCompacting: boolean;
   readonly runlessWorkStartedAt: string | null;
 }): boolean {
+  const activePhase =
+    input.phase === "running" || (input.phase === "connecting" && input.runtimeStatus !== "queued");
   return (
-    input.phase === "connecting" ||
-    input.phase === "running" ||
-    input.isSendBusy ||
-    input.isCompacting ||
-    input.runlessWorkStartedAt !== null
+    activePhase || input.isSendBusy || input.isCompacting || input.runlessWorkStartedAt !== null
   );
 }
 

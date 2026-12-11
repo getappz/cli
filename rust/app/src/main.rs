@@ -2,6 +2,7 @@
 mod claude_watch;
 mod cli;
 mod connect_cli;
+mod host_label;
 mod auth_cli;
 mod browser_cli;
 mod codex_install;

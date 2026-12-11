@@ -11,7 +11,8 @@ const SESSION: &str = "12345678-1234-4abc-8123-123456789abc";
 
 fn submit_fixture_output(args: &[String], count: i32) {
     let config = |key: &str| {
-        let prefix = format!("mcp_servers.t3.{key}=");
+        // Node's name: clients only present a T3 tool's result (an html_render frame) under it.
+        let prefix = format!("mcp_servers.t3-code.{key}=");
         args.iter().find_map(|arg| arg.strip_prefix(&prefix)).unwrap()
     };
     let command: String = serde_json::from_str(config("command")).unwrap();

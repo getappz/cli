@@ -502,8 +502,10 @@ fn execute(
                 } else {
                     item["config"].clone()
                 };
-                provider_run::LocalAcpOptions::new(&config, &selection)
-                    .map(|options| options.with_registry(dir, &config))
+                provider_run::LocalAcpOptions::new(&config, &selection).map(|options| {
+                    let options = options.with_registry(dir, &config);
+                    if provider == Provider::LocalAcp { options.with_url_auth(dir, instance) } else { options }
+                })
             }).transpose()?;
         (policy, provider, executable, item, environment, antigravity, local_acp)
     };

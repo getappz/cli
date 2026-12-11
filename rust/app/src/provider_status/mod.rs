@@ -12,6 +12,7 @@ mod codex_models;
 mod fx;
 mod kiro;
 pub(crate) mod semver;
+mod url_auth;
 
 use crate::provider_run::Provider;
 use serde_json::Value;
@@ -44,6 +45,10 @@ pub(crate) use antigravity::{
     runtime_refusal as antigravity_runtime_refusal, session_started as antigravity_session_started,
     session_update as antigravity_session_update, sign_in_required as antigravity_sign_in_required,
     usage_limits as antigravity_limits,
+};
+pub(crate) use url_auth::{
+    accept as accept_url_auth, action as url_auth_action, is_elicitation,
+    request as request_url_auth,
 };
 use claude::{cli_version, drain};
 
@@ -437,6 +442,17 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 }
             }
             _ => {}
+        }
+    }
+    drop(statuses);
+    // Only a live request shows, as Node's `applyAcpRegistryUrlAuthAction` does.
+    for provider in providers.iter_mut().filter(|p| p["enabled"] == true && p["driver"] == "acpRegistry") {
+        let action = provider["instanceId"].as_str().and_then(|id| url_auth::current(dir, id));
+        if let Some(auth) = provider["auth"].as_object_mut() {
+            match action {
+                Some(action) => auth.insert("action".into(), action),
+                None => auth.remove("action"),
+            };
         }
     }
 }

@@ -108,7 +108,7 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(candidate("t3_background_wait").status, "absent");
   NodeAssert.equal(candidate("acp-mcp-call").status, "implemented");
   NodeAssert.ok(candidateTriage.every(({ status }) => status !== "unverified"));
-  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 18);
+  NodeAssert.equal(reviewedGaps.find((entry) => entry.status === "stub").relatedNames.length, 15);
   NodeAssert.ok(!withoutRustRpcLiteral.includes("terminal.open"));
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.getThreadFamily"));
   NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_thread_search"));

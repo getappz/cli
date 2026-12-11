@@ -5,8 +5,7 @@ mod git;
 
 use serde_json::{Value, json};
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -44,7 +43,9 @@ static ACTION: Mutex<()> = Mutex::new(());
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn now() -> String {
@@ -192,16 +193,22 @@ fn work(
     destination: PathBuf,
     run: Arc<AtomicBool>,
 ) {
-    let result = git::run(&url, fallback.as_deref(), &destination, &run, &mut |progress| {
-        change(&run, |tracked| {
-            tracked.spoke = Instant::now();
-            tracked.snapshot["stage"] = progress.stage.into();
-            tracked.snapshot["percent"] = json!(progress.percent);
-            tracked.snapshot["detail"] =
-                json!(progress.detail.map(|detail| clamp(&detail, DETAIL_MAX)));
-            tracked.snapshot["stalled"] = false.into();
-        });
-    });
+    let result = git::run(
+        &url,
+        fallback.as_deref(),
+        &destination,
+        &run,
+        &mut |progress| {
+            change(&run, |tracked| {
+                tracked.spoke = Instant::now();
+                tracked.snapshot["stage"] = progress.stage.into();
+                tracked.snapshot["percent"] = json!(progress.percent);
+                tracked.snapshot["detail"] =
+                    json!(progress.detail.map(|detail| clamp(&detail, DETAIL_MAX)));
+                tracked.snapshot["stalled"] = false.into();
+            });
+        },
+    );
     let (phase, error) = match &result {
         Ok(()) => ("done", None),
         Err(_) if run.load(Ordering::SeqCst) => ("cancelled", None),
@@ -264,7 +271,10 @@ fn find(dir: &Path, id: &str) -> Option<(String, PathBuf)> {
         .find(|tracked| tracked.dir == dir && project_id(tracked) == id)
         .map(|tracked| {
             (
-                tracked.snapshot["phase"].as_str().unwrap_or_default().to_owned(),
+                tracked.snapshot["phase"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 tracked.destination.clone(),
             )
         })
@@ -316,7 +326,9 @@ fn start(dir: &Path, input: &Value) -> Result<Value, Value> {
         )
     })?;
     let remote = git::redact_url(&url);
-    let urls = repository["url"].as_str().zip(repository["sshUrl"].as_str());
+    let urls = repository["url"]
+        .as_str()
+        .zip(repository["sshUrl"].as_str());
     let fallback = git::fallback(protocol, &url, urls).map(Arc::new);
     let cwd = destination.to_string_lossy().into_owned();
 

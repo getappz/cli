@@ -170,11 +170,12 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
     else {
         return exit(id, None);
     };
-    if let Some(message) = super::project_clones::refusal(authority.dir(), project_id) {
+    // Node answers its clients with this text, whatever stopped the launch.
+    if super::project_clones::refusal(authority.dir(), project_id).is_some() {
         return failure(
             id,
             json!({"_tag":"OrchestrationV2ThreadLaunchError","commandId":command_id,
-                "projectId":project_id,"message":message}),
+                "projectId":project_id,"message":"Failed to launch thread"}),
         );
     }
     let launched = crate::provider_jobs::launch_browser(authority.dir(), payload, || {

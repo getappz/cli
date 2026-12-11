@@ -989,6 +989,10 @@ fn prepare_submission(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("Missing thread title")?;
+        // A project still being cloned has no files to work on yet.
+        if let Some(message) = crate::serve::project_clones::refusal(dir, target) {
+            return Err(message.into());
+        }
         let(root,project_selection):(String,Option<String>)=db.query_row("SELECT workspace_root,default_model_selection_json FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL AND archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if !Path::new(&root).is_absolute() || !Path::new(&root).is_dir() {
             return Err("Project workspace is unavailable".into());

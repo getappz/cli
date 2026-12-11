@@ -39,19 +39,16 @@ static AUTH_REJECTED: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)(authentication failed|could not read Username|could not read Password|permission denied \([a-z-]+(,[a-z-]+)*\)|permission denied, please try again)",
     )
 });
-static HOST_KEY: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)host key verification failed"));
+static HOST_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)host key verification failed"));
 /// Git misreads `@` in a pathless URL's query as userinfo.
 static PATHLESS_QUERY: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)^([a-z][a-z0-9+.-]*://[^/?#]+)\?"));
 static SCP_URL: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^(?:[^@/\s]+@)?(\[[^\]@/\s]+\]|[^:/\s\[\]]+):(.+)$"));
-static SSH_URL: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"^ssh://(?:[^/\s]*@)?(\[[^\]@/\s]+\]|[^@:/\s]+)(:\d+)?/(.+)$")
-});
-static HTTPS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"^https?://(?:[^/\s]*@)?(\[[^\]@/\s]+\]|[^@:/\s]+)(:\d+)?/(.+)$")
-});
+static SSH_URL: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^ssh://(?:[^/\s]*@)?(\[[^\]@/\s]+\]|[^@:/\s]+)(:\d+)?/(.+)$"));
+static HTTPS_URL: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^https?://(?:[^/\s]*@)?(\[[^\]@/\s]+\]|[^@:/\s]+)(:\d+)?/(.+)$"));
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Progress {
@@ -72,7 +69,10 @@ pub(super) fn parse_progress(line: &str) -> Option<Progress> {
         ("Filtering content", "checkout"),
     ];
     let line = line.trim();
-    let stage = STAGES.iter().find(|(prefix, _)| line.starts_with(prefix))?.1;
+    let stage = STAGES
+        .iter()
+        .find(|(prefix, _)| line.starts_with(prefix))?
+        .1;
     let bare = Progress {
         stage,
         percent: None,
@@ -345,11 +345,18 @@ fn clone_once(
         .env("GIT_PROGRESS_DELAY", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LANGUAGE", "C");
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
         command.env_remove(key);
     }
     if ssh_fallback {
-        command.env("SSH_ASKPASS", "").env("SSH_ASKPASS_REQUIRE", "never");
+        command
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never");
     }
     // Dropping the tree kills git and its transport helpers.
     let mut tree = Tree::new(&mut command).map_err(|_| failure(FAILED))?;
@@ -473,7 +480,11 @@ pub(super) fn run(
 mod tests {
     use super::*;
 
-    fn progress(stage: &'static str, percent: Option<u64>, detail: Option<&str>) -> Option<Progress> {
+    fn progress(
+        stage: &'static str,
+        percent: Option<u64>,
+        detail: Option<&str>,
+    ) -> Option<Progress> {
         Some(Progress {
             stage,
             percent,
@@ -504,7 +515,10 @@ mod tests {
             redact_url("https://me:secret@example.com/a/b.git"),
             "https://example.com/a/b.git"
         );
-        assert_eq!(redact_url("git@github.com:a/b.git"), "git@github.com:a/b.git");
+        assert_eq!(
+            redact_url("git@github.com:a/b.git"),
+            "git@github.com:a/b.git"
+        );
         assert_eq!(
             redact_text("fatal: unable to access 'https://me:pw@host/a.git?token=x': nope"),
             "fatal: unable to access 'https://host/a.git': nope"

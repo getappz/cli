@@ -290,9 +290,6 @@
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
-      "projectClone.cancel",
-      "projectClone.retry",
-      "projectClone.start",
       "projects.createFromThread",
       "provider.auth.respond",
       "provider.mcpSignIn.complete",
@@ -440,7 +437,6 @@
       "sourceControl.signInStart",
       "sourceControl.signInWait",
       "subscribeDeviceState",
-      "subscribeProjectClones",
       "subscribeTerminalMetadata",
       "subscribeWorktreeSetup"
     ]
@@ -520,5 +516,16 @@
     "rustSource": "rust/app/src/serve/socket/subscriptions/vcs.rs",
     "rustDispatch": "socket.rs -> Subscriptions::start -> vcs::update",
     "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. No pull request, source control provider or branch change totals, and no background fetch."
+  },
+  {
+    "surface": "rpc",
+    "name": "projectClone.start",
+    "relatedNames": ["projectClone.cancel", "projectClone.retry", "subscribeProjectClones"],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/project/ProjectCloneTracker.ts",
+    "nodeDispatch": "ProjectCloneTracker and SourceControlRepositoryService.cloneRepository",
+    "rustSource": "rust/app/src/serve/project_clones.rs",
+    "rustDispatch": "socket.rs -> project_clones::handle; desktop.rs -> project_clones::list",
+    "evidence": "project_clone_parity.mjs pairs replies and snapshots with Node over a local remote, on Windows. Repository lookup is GitHub only, asset URLs do not report a pending checkout, and no remote host, LFS download or protocol fallback was run."
   }
 ]

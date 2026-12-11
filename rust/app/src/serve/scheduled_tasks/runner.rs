@@ -13,9 +13,12 @@ use std::{
     collections::BTreeSet,
     panic::AssertUnwindSafe,
     path::Path,
-    sync::Mutex,
-    time::{Duration, SystemTime},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
+
+static SCHEDULED_LOAD_GATE: LazyLock<Mutex<crate::auto_router::LoadGate>> =
+    LazyLock::new(|| Mutex::new(crate::auto_router::LoadGate::new(Duration::from_secs(45))));
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -339,6 +342,16 @@ fn list_due(db: &Connection, now: DateTime<Utc>) -> Result<Vec<(Task, DateTime<U
 }
 
 fn run_due_tasks(db: &mut Connection, context: &Context) -> Result<()> {
+    let resources = crate::auto_router::SystemResources::sample(
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+    );
+    let can_dispatch = SCHEDULED_LOAD_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .can_dispatch(&resources, Instant::now());
+    if !can_dispatch {
+        return Ok(());
+    }
     let now = (context.now)();
     for (task, due_at) in list_due(db, now)? {
         // A missed slot does not skip a later one the server is back in time for.

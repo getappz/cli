@@ -9,7 +9,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
-import { checkQueueSteering } from "./queue_steering_cases.mjs";
+import { checkQueuePromotion, checkQueueSteering } from "./queue_steering_cases.mjs";
 
 const queue = process.argv.includes("--queue");
 const forceStop = process.argv.includes("--force-stop");
@@ -82,6 +82,11 @@ NodeFS.writeFileSync(
         return;
     }
     if args.first().map(String::as_str) == Some("exec") {
+        // A one-shot turn, which compaction uses, stays open until the server stops it.
+        if !args.iter().any(|arg| arg == "--output-last-message") {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return;
+        }
         let output = args.iter().position(|arg| arg == "--output-last-message").unwrap();
         assert!(args.iter().any(|arg| arg == "--ephemeral"));
         assert!(args.iter().any(|arg| arg == "read-only"));
@@ -324,10 +329,13 @@ try {
     }
   }
   if (queue) {
-    await checkQueueSteering({ build, cli, cwd, gate, home, status, trace, waitFor });
+    const context = { build, cli, cwd, gate, home, status, trace, waitFor };
+    await checkQueueSteering(context);
+    await checkQueuePromotion({ ...context, origin, rpc: rpcOnce });
     if (build) NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "");
   } else if (forceStop) {
     await checkForceStop(db, status, waitFor);
+    await checkForceStopApprovals(db, status, waitFor);
     if (build) NodeAssert.default.equal(NodeFS.readFileSync(fallback, "utf8"), "");
   } else {
     await checkTurn(db, status, waitFor, (value) => {
@@ -1603,6 +1611,69 @@ async function rpcOnce(tag, payload, scope = "orchestration:operate") {
   } finally {
     socket.close();
   }
+}
+
+// A force stop ends the provider session, so an approval given for that session must be asked again.
+async function checkForceStopApprovals(db, status, waitFor) {
+  const assert = NodeAssert.default;
+  const pending = (runId) =>
+    db
+      .prepare(
+        `SELECT q.runtime_request_id AS id FROM orchestration_v2_projection_runtime_requests q
+         JOIN orchestration_v2_projection_nodes n USING(node_id)
+         WHERE n.run_id=? AND q.status='pending'`,
+      )
+      .get(runId)?.id;
+  const approve = async (threadId, requestId, commandId) => {
+    const exit = await rpcOnce("orchestration.dispatchCommand", {
+      type: "runtime-request.respond",
+      commandId,
+      threadId,
+      requestId,
+      decision: "acceptForSession",
+    });
+    assert.equal(exit._tag, "Success", JSON.stringify(exit));
+  };
+  const asking = cli(
+    "thread",
+    "start",
+    cwd,
+    "parity legacy session",
+    "--provider",
+    "codex",
+    "--model",
+    "gpt-5.6-luna",
+  );
+  const send = (prompt) => cli("thread", "send", asking.threadId, prompt);
+  const first = await waitFor(() => pending(asking.runId), "Approval was not requested");
+  await approve(asking.threadId, first, "force-stop-approve");
+  await waitFor(() => status(asking.runId) === "completed", "Approved turn did not finish");
+  const reused = send("parity legacy reused");
+  await waitFor(() => status(reused.runId) === "completed", "Session approval was not reused");
+  const held = send("parity cancel");
+  await waitFor(
+    () =>
+      db
+        .prepare(
+          `SELECT 1 FROM orchestration_v2_projection_runs r
+           JOIN orchestration_v2_projection_provider_turns t
+             ON t.run_attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
+           WHERE r.run_id=? AND t.status='running'`,
+        )
+        .get(held.runId),
+    "Held turn did not start",
+  );
+  const stopped = await rpcOnce("orchestration.forceStopThread", {
+    threadId: asking.threadId,
+    runId: held.runId,
+  });
+  assert.equal(stopped._tag, "Success", JSON.stringify(stopped));
+  await waitFor(() => status(held.runId) === "interrupted", "Force-stop did not settle");
+  const again = send("parity legacy reused");
+  const second = await waitFor(() => pending(again.runId), "Force stop kept the session approval");
+  await approve(asking.threadId, second, "force-stop-approve-again");
+  await waitFor(() => status(again.runId) === "completed", "Re-approved turn did not finish");
+  console.log("Force-stop discards the session's approvals");
 }
 
 async function checkForceStop(db, status, waitFor) {

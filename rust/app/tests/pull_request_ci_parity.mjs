@@ -29,7 +29,13 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   const readOnly = await client("read-only");
   const listed = await full.tools();
   const forgeTools = ["ci_logs", "ci_rerun", "pull_request_list", "pull_request_read"];
-  for (const name of [...forgeTools, "pull_request_respond", "pull_request_update"]) {
+  const writeTools = [
+    "pull_request_respond",
+    "pull_request_update",
+    "pull_request_review",
+    "pull_request_merge",
+  ];
+  for (const name of [...forgeTools, ...writeTools]) {
     const tool = listed.find((entry) => entry.name === name);
     seen["listed " + name] = tool
       ? {
@@ -56,6 +62,19 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   await step("read only update", "pull_request_update", { title: "x" }, readOnly);
   await step("update bad state", "pull_request_update", { state: "merged" });
   await step("update no labels", "pull_request_update", { addLabels: [] });
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  await step("approve without a head", "pull_request_review", { verdict: "approve" });
+  await step("review without a verdict", "pull_request_review", { body: "x" });
+  await step("review without a thread", "pull_request_review", { verdict: "comment" });
+  await step("read only review", "pull_request_review", { verdict: "comment" }, readOnly);
+  await step("review bad line", "pull_request_review", {
+    verdict: "comment",
+    comments: [{ path: "a", line: 0, body: "b" }],
+  });
+  await step("merge without a head", "pull_request_merge", {});
+  await step("merge without a thread", "pull_request_merge", { expectedHeadSha: sha });
+  await step("read only merge", "pull_request_merge", { expectedHeadSha: sha }, readOnly);
+  await step("merge bad method", "pull_request_merge", { expectedHeadSha: sha, method: "force" });
   await step("resolve without a thread id", "pull_request_respond", { body: "x", resolved: true });
   await step("respond without a thread", "pull_request_respond", { body: "x" });
   await step("read only respond", "pull_request_respond", { body: "x" }, readOnly);

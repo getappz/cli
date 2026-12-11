@@ -1,3 +1,4 @@
+use super::{pull_request_merge, pull_request_review};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -99,7 +100,7 @@ fn unavailable_error(reason: &str, provider: Option<&str>, requirement: Option<&
     err
 }
 
-fn operation_error(operation: &str, detail: &str) -> Value {
+pub(super) fn operation_error(operation: &str, detail: &str) -> Value {
     json!({
         "_tag": "PullRequestOperationError",
         "operation": operation,
@@ -1200,15 +1201,15 @@ fn run_action(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let number = payload["number"].as_u64().unwrap_or(0);
     let action = payload["action"].as_str().unwrap_or("");
     match action {
-        "merge" => {
-            let method = payload["mergeMethod"].as_str().unwrap_or("squash");
-            github_rest(
-                "PUT",
-                &project.host,
-                &token,
-                &format!("/repos/{}/pulls/{number}/merge", project.repository),
-                Some(json!({ "merge_method": method })),
-            )?;
+        "merge" | "enable-auto-merge" | "disable-auto-merge" => {
+            let (owner, name) = split_repo(&project.repository)?;
+            let repository = pull_request_merge::Repository {
+                host: &project.host,
+                owner,
+                name,
+                project_id: &project.id,
+            };
+            pull_request_merge::run(dir, &token, &repository, payload, action)?;
         }
         "close" => {
             github_rest(
@@ -1321,12 +1322,26 @@ fn submit_review(dir: &Path, payload: &Value) -> Result<Value, Value> {
         _ => "COMMENT",
     };
     let body = payload["body"].as_str().unwrap_or("");
+    let comments: Vec<Value> = payload["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(pull_request_review::rest_comment)
+        .collect();
+    let mut review = json!({ "event": event, "body": body, "comments": comments });
+    let pull = format!("/repos/{}/pulls/{number}", project.repository);
+    if let Some(expected) = payload["expectedHeadSha"].as_str() {
+        let current = github_rest("GET", &project.host, &token, &pull, None)?;
+        let head = current["head"]["sha"].as_str().unwrap_or("");
+        pull_request_merge::moved_head(head, expected, "submitReview")?;
+        review["commit_id"] = head.into();
+    }
     github_rest(
         "POST",
         &project.host,
         &token,
-        &format!("/repos/{}/pulls/{number}/reviews", project.repository),
-        Some(json!({ "event": event, "body": body })),
+        &format!("{pull}/reviews"),
+        Some(review),
     )?;
     Ok(Value::Null)
 }

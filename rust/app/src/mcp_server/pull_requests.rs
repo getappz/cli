@@ -2,8 +2,8 @@
 use crate::{
     provider_jobs::pull_request_links,
     serve::{
-        auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_read,
-        pull_request_respond, pull_request_update,
+        auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_merge,
+        pull_request_read, pull_request_respond, pull_request_review, pull_request_update,
     },
 };
 use serde_json::{Value, json};
@@ -41,6 +41,14 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
     (
         "pull_request_read",
         "Read a PR's state and check counts. `include` adds detail.",
+    ),
+    (
+        "pull_request_review",
+        "Submit a review: approve, request changes, or comment, with optional line comments. Approving needs expectedHeadSha (headSha in pull_request_read). Refuses if the head moved from it.",
+    ),
+    (
+        "pull_request_merge",
+        "Merge a PR. Refuses if the head moved from expectedHeadSha (headSha in pull_request_read).",
     ),
     (
         "pull_request_update",
@@ -95,6 +103,28 @@ pub(super) fn schema(name: &str) -> Value {
             "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
             "repository":text,"reviewThreadId":text,"body":text,
             "resolved":{"type":"boolean"}},"required":required});
+    }
+    if name == "pull_request_review" {
+        let line = json!({"type":"integer","exclusiveMinimum":0});
+        let comment = json!({"type":"object","properties":{"path":text,"line":line,
+            "startLine":line,"side":{"type":"string","enum":["new","old"],
+                "description":"Default new. old: line numbers in the base, for removed lines."},
+            "body":text},"required":["path","line","body"]});
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
+            "repository":text,
+            "verdict":{"type":"string","enum":["comment","approve","request-changes"]},
+            "expectedHeadSha":text,"body":{"type":"string"},
+            "comments":{"type":"array","items":comment,"maxItems":50}},"required":["verdict"]});
+    }
+    if name == "pull_request_merge" {
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
+            "repository":text,"expectedHeadSha":text,
+            "method":{"type":"string","enum":["merge","squash","rebase","fast-forward"]},
+            "auto":{"type":"boolean","description":"Merge when required checks pass, including later pushes."},
+            "stack":{"type":"boolean","description":"Merge this PR and every open stack layer below it at once."}},
+            "required":["expectedHeadSha"]});
     }
     if name == "pull_request_update" {
         let names = json!({"type":"array","items":text,"minItems":1,"maxItems":25});
@@ -171,8 +201,30 @@ fn valid(name: &str, args: &Value) -> bool {
                     )
                 })
             }),
-            "includeResolved" | "resolved" | "ready" => value.is_boolean(),
-            "body" if name == "pull_request_update" => value.is_string(),
+            "includeResolved" | "resolved" | "ready" | "auto" | "stack" => value.is_boolean(),
+            "body" if matches!(name, "pull_request_update" | "pull_request_review") => {
+                value.is_string()
+            }
+            "verdict" => matches!(
+                value.as_str(),
+                Some("comment" | "approve" | "request-changes")
+            ),
+            "method" => matches!(
+                value.as_str(),
+                Some("merge" | "squash" | "rebase" | "fast-forward")
+            ),
+            "expectedHeadSha" => filled(value),
+            "comments" => value.as_array().is_some_and(|comments| {
+                let line = |value: &Value| value.as_u64().is_some_and(|n| n > 0);
+                comments.len() <= 50
+                    && comments.iter().all(|comment| {
+                        filled(&comment["path"])
+                            && filled(&comment["body"])
+                            && line(&comment["line"])
+                            && (comment["startLine"].is_null() || line(&comment["startLine"]))
+                            && matches!(comment["side"].as_str(), None | Some("new" | "old"))
+                    })
+            }),
             "reviewThreadId" | "body" | "title" => filled(value),
             "addLabels" | "removeLabels" | "requestReviewers" => value
                 .as_array()
@@ -243,6 +295,24 @@ pub(super) fn call(
         }
         let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
         return pull_request_respond::call(dir, &args, &target).map_err(failed);
+    }
+    if tool == "pull_request_review" {
+        let failed = |message| refusal(("invalid_request", message));
+        if args["verdict"] == "approve" && args["expectedHeadSha"].is_null() {
+            return Err(failed("Approving needs expectedHeadSha: the headSha pull_request_read reported for the commits you reviewed.".to_owned()));
+        }
+        let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
+        return pull_request_review::call(dir, &args, &target).map_err(failed);
+    }
+    if tool == "pull_request_merge" {
+        let failed = |message| refusal(("invalid_request", message));
+        if args["stack"] == true {
+            return Err(failed(
+                "This server cannot merge a stack yet. Merge it without stack.".to_owned(),
+            ));
+        }
+        let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
+        return pull_request_merge::call(dir, &args, &target).map_err(failed);
     }
     if tool == "pull_request_update" {
         let failed = |message| refusal(("invalid_request", message));

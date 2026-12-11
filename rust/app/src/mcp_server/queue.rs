@@ -193,7 +193,17 @@ fn mutate(
     }
     .into();
     let target_run = (input.action == "promote_to_steer").then_some(input.target_run_id.as_deref()).flatten();
-    let authorized = || authorize_write(db, principal, caller, thread, target_run).is_ok();
+    let queued_run = (input.action == "promote_to_steer").then_some(run);
+    let authorized = || authorize_write(db, principal, caller, thread, target_run, queued_run).is_ok();
+    // A parked message later reaches a turn the editor may not be allowed to write to, and a
+    // command never steers one, so either edit leaves it an ordinary queued message.
+    if input.action == "edit" {
+        let unrestricted = authorize_write(db, principal, caller, thread, None, None)
+            .map_err(|error| error.to_string())?;
+        if !unrestricted || command["text"].as_str().is_some_and(|text| text.trim_start().starts_with('/')) {
+            crate::provider_jobs::unpark(dir, run).map_err(|error| error.to_string())?;
+        }
+    }
     crate::provider_jobs::dispatch_browser_command(dir, &command, authorized)
         .map_err(|error| error.to_string().into())
 }
@@ -204,7 +214,8 @@ fn authorize_write(
     caller: Option<&str>,
     thread: &str,
     target_run: Option<&str>,
-) -> Result<()> {
+    queued_run: Option<&str>,
+) -> Result<bool> {
     use crate::provider_jobs::rank;
 
     if !db.query_row(
@@ -254,19 +265,31 @@ fn authorize_write(
             return Err("Access denied.".into());
         }
     }
-    if let Some(run) = target_run {
-        let (mode, target_interaction): (String, String) = db.query_row(
+    // A parked message is delivered later, into a turn whose modes are not recorded yet,
+    // so only a caller allowed any turn may park one.
+    let unrestricted = runtime == rank("full-access")? && interaction == "default";
+    if let (Some(run), Some(queued)) = (target_run, queued_run)
+        && !crate::provider_jobs::reorders_only(db, queued, run)?
+    {
+        let started: Option<(String, String)> = db.query_row(
             "SELECT json_extract(a.payload_json,'$.startedModes.runtimeMode'),
                     json_extract(a.payload_json,'$.startedModes.interactionMode')
              FROM orchestration_v2_projection_runs r
              JOIN orchestration_v2_projection_run_attempts a
                ON a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
-             WHERE r.thread_id=?1 AND r.run_id=?2 AND a.status='running'",
+             JOIN orchestration_v2_projection_provider_turns t
+               ON t.run_attempt_id=a.attempt_id AND t.status='running'
+             WHERE r.thread_id=?1 AND r.run_id=?2 AND a.status='running'
+               AND NOT EXISTS(SELECT 1 FROM native_provider_restarts s WHERE s.run_id=r.run_id)",
             params![thread, run], |row| Ok((row.get(0)?,row.get(1)?)),
-        )?;
-        if !within_limits(&mode, &target_interaction)? {
-            return Err("Access denied.".into());
+        ).optional()?;
+        match started {
+            Some((mode, target_interaction)) if !within_limits(&mode, &target_interaction)? => {
+                return Err("Access denied.".into());
+            }
+            None if !unrestricted => return Err("Access denied.".into()),
+            _ => {}
         }
     }
-    Ok(())
+    Ok(unrestricted)
 }

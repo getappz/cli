@@ -539,8 +539,32 @@ fn a_handoff_signs_in_privately_and_exports_the_profile() {
     assert!(valid_transfer(&finished["profile"]));
     // Nothing reaches this environment's own slots, and the private store goes with the stream.
     assert!(!account::slot(dir, "codex").exists());
+    remove_stale_handoffs(dir);
+    assert_eq!(std::fs::read_dir(dir.join("secrets")).unwrap().count(), 1, "a live handoff keeps its store");
     drop(handoff);
     assert_eq!(std::fs::read_dir(dir.join("secrets")).unwrap().count(), 0);
+}
+
+#[test]
+fn startup_removes_only_handoff_stores_a_crash_left_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let secrets = home.path().join("secrets");
+    let store = |name: &str, lock: bool| {
+        let path = secrets.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("auth.json"), "{}").unwrap();
+        lock.then(|| std::fs::File::create(path.join(".handoff.lock")).unwrap())
+    };
+    drop(store("chatgpt-handoff-crashed", true));
+    let live = store("chatgpt-handoff-live", true).unwrap();
+    live.try_lock().unwrap();
+    store("chatgpt-handoff-starting", false);
+    store("codex", false);
+    remove_stale_handoffs(home.path());
+    let mut left: Vec<_> = std::fs::read_dir(&secrets).unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["chatgpt-handoff-live", "chatgpt-handoff-starting", "codex"]);
 }
 
 #[test]

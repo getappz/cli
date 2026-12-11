@@ -11,6 +11,59 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "cursor_signin.rs"]
+pub(crate) mod signin;
+
+/// Node's `loginFailureDetail` texts; any other worker error stays generic.
+const LOGIN_FAILURES: [&str; 3] = [
+    "Grok Build signed you in but could not create an API key. Your team's settings may restrict API keys: ask a team admin, or add CURSOR_API_KEY in provider settings.",
+    "Grok Build sign-in failed or timed out. Check that this machine can reach Grok Build, then start sign-in again.",
+    "Grok Build sign-in failed. Start sign-in again.",
+];
+
+/// Runs the SDK browser sign-in in its own worker; stopping drops the worker and its unsaved result.
+pub(crate) fn login(
+    api_key_name: &str,
+    deadline: Instant,
+    active: impl Fn() -> bool,
+    mut on_url: impl FnMut(&str),
+) -> Result<Value, &'static str> {
+    let mut command = worker_command().map_err(|_| {
+        "Grok Build SDK worker is missing. Use the CLI archive or set T3CODE_CURSOR_SDK_WORKER."
+    })?;
+    let mut worker =
+        Connection::start(&mut command).map_err(|_| "Could not start the Grok Build SDK worker")?;
+    let lost = |error| match error {
+        Failure::TimedOut => "Grok Build sign-in expired. Start sign-in again.",
+        Failure::Stopped(_) => "Grok Build sign-in was cancelled.",
+        _ => "Grok Build SDK worker disconnected",
+    };
+    worker
+        .write(&json!({"id":1,"type":"login","apiKeyName":api_key_name}))
+        .map_err(lost)?;
+    loop {
+        let frame = worker.receive(deadline, &active).map_err(lost)?;
+        match frame["type"].as_str() {
+            Some("loginUrl") if frame["loginId"] == 1 => {
+                if let Some(url) = frame["url"].as_str().filter(|url| !url.is_empty()) {
+                    on_url(url);
+                }
+            }
+            Some("response") if frame["id"] == 1 => {
+                if frame["ok"] == true {
+                    return Ok(frame["result"].clone());
+                }
+                let message = frame["error"]["cause"]["message"].as_str();
+                return Err(LOGIN_FAILURES
+                    .into_iter()
+                    .find(|detail| Some(*detail) == message)
+                    .unwrap_or(LOGIN_FAILURES[2]));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct Launch {
     key: String,
     thread: String,

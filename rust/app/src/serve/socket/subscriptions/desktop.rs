@@ -2,7 +2,7 @@ use super::super::{
     Arc, READ_SCOPE, RpcId, Value, WebSocket, auth, failure, json, reply_frame, scope_denied,
 };
 mod listeners;
-use crate::serve::terminal;
+use crate::serve::{preview_sessions, terminal};
 
 use std::{
     collections::BTreeMap,
@@ -73,10 +73,11 @@ pub(super) struct Subscription {
     waiting_for_ack: bool,
     next_scan: Instant,
     output: Option<terminal::Output>,
+    events: Option<preview_sessions::Events>,
 }
 
 impl Subscription {
-    pub(super) fn new(input: &Value) -> Option<Self> {
+    pub(super) fn new(input: &Value, authority: &auth::Authority) -> Option<Self> {
         let payload = input["payload"].as_object()?;
         let kind = match input["tag"].as_str()? {
             "subscribeAuthAccess" => Kind::Auth,
@@ -105,6 +106,8 @@ impl Subscription {
             "subscribeTerminalMetadata" => Kind::Terminal,
             _ => return None,
         };
+        // Subscribed here, so no change between this request and the next frame is missed.
+        let events = matches!(kind, Kind::Preview).then(|| authority.previews.subscribe());
         Some(Self {
             kind,
             previous: None,
@@ -112,6 +115,7 @@ impl Subscription {
             waiting_for_ack: false,
             next_scan: Instant::now(),
             output: None,
+            events,
         })
     }
 
@@ -123,6 +127,7 @@ impl Subscription {
             waiting_for_ack: false,
             next_scan: Instant::now(),
             output: None,
+            events: None,
         }
     }
 
@@ -134,6 +139,7 @@ impl Subscription {
             waiting_for_ack: false,
             next_scan: Instant::now(),
             output: Some(output),
+            events: None,
         }
     }
 
@@ -361,7 +367,20 @@ pub(super) async fn update(
                     chunk
                 }
             }
-            Ok(None) => continue,
+            Ok(None) => {
+                let stream = streams.get_mut(&id).unwrap();
+                let items: Vec<Value> = match &mut stream.events {
+                    Some(events) if !stream.waiting_for_ack => {
+                        std::iter::from_fn(|| events.try_recv().ok()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if items.is_empty() {
+                    continue;
+                }
+                stream.waiting_for_ack = true;
+                json!({"_tag":"Chunk","requestId":id,"values":items})
+            }
         };
         if socket.send(reply_frame(frame)).await.is_err() {
             return false;

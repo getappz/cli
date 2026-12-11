@@ -52,6 +52,20 @@
         // Keep this small boot-time copy in sync with the built-in palettes so
         // the selected theme is visible before the app has mounted.
         const BUILT_IN_THEME_PALETTES = {
+          cloudflare: {
+            light: {
+              background: "#ffffff",
+              foreground: "#1d1f20",
+              accent: "#f6821f",
+              chrome: "#f9f9fa",
+            },
+            dark: {
+              background: "#0f1115",
+              foreground: "#f3f4f6",
+              accent: "#f6821f",
+              chrome: "#16181d",
+            },
+          },
           "t3-chat": {
             light: {
               background: "oklch(0.982446 0.010114 325.653)",
@@ -133,6 +147,7 @@
           "system",
           "light",
           "dark",
+          "cloudflare",
           "t3-chat",
           "grove",
           "ocean",
@@ -228,12 +243,29 @@
             "t3-ember": "ember",
             "t3-iris": "iris",
           };
+          const DEFAULT_THEME_ID = "cloudflare";
           const isLegacyT3ChatDark = storedTheme === "t3-chat-dark";
-          const themeId =
-            storedTheme === null ? "" : (LEGACY_THEME_IDS[storedTheme] ?? storedTheme);
           const legacyMode = isLegacyT3ChatDark ? "dark" : null;
+          const rawThemeId =
+            storedTheme === null ? "" : (LEGACY_THEME_IDS[storedTheme] ?? storedTheme);
+          const rawBuiltInModes = BUILT_IN_THEME_MODES[rawThemeId] ?? null;
+          const rawCustomTheme = rawBuiltInModes ? null : findCustomTheme(rawThemeId);
+          const rawThemeModes =
+            rawBuiltInModes ??
+            (rawCustomTheme
+              ? ["light", "dark"].filter(
+                  (mode) => mode === rawCustomTheme.appearance || rawCustomTheme.variants?.[mode],
+                )
+              : null);
+          const isKnownTheme =
+            storedTheme === "light" ||
+            storedTheme === "dark" ||
+            storedTheme === "system" ||
+            rawThemeModes !== null;
+          const theme = isKnownTheme && storedTheme ? storedTheme : DEFAULT_THEME_ID;
+          const themeId = isKnownTheme && storedTheme ? rawThemeId : DEFAULT_THEME_ID;
           const builtInModes = BUILT_IN_THEME_MODES[themeId] ?? null;
-          const customTheme = builtInModes ? null : findCustomTheme(themeId);
+          const customTheme = builtInModes ? null : rawCustomTheme;
           const themeModes =
             builtInModes ??
             (customTheme
@@ -241,13 +273,7 @@
                   (mode) => mode === customTheme.appearance || customTheme.variants?.[mode],
                 )
               : null);
-          const isKnownTheme =
-            storedTheme === "light" ||
-            storedTheme === "dark" ||
-            storedTheme === "system" ||
-            themeModes !== null;
-          const theme = isKnownTheme && storedTheme ? storedTheme : "system";
-          const isThemed = isKnownTheme && themeModes !== null;
+          const isThemed = themeModes !== null;
           const baseAppearance = customTheme ? customTheme.appearance : "light";
           const systemMode = prefersDark ? "dark" : "light";
           const storedAppearanceMode = window.localStorage.getItem(
@@ -262,7 +288,7 @@
               ? "system"
               : storedFollowSystem === "false"
                 ? preferenceMode
-                : theme === "system"
+                : theme === "system" || theme === DEFAULT_THEME_ID
                   ? "system"
                   : preferenceMode;
           // A valid mix half for the wanted appearance takes over: it decides

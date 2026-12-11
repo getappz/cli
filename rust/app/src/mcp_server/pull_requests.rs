@@ -3,7 +3,7 @@ use crate::{
     provider_jobs::pull_request_links,
     serve::{
         auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_read,
-        pull_request_respond,
+        pull_request_respond, pull_request_update,
     },
 };
 use serde_json::{Value, json};
@@ -41,6 +41,10 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
     (
         "pull_request_read",
         "Read a PR's state and check counts. `include` adds detail.",
+    ),
+    (
+        "pull_request_update",
+        "Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready (false: back to draft).",
     ),
     (
         "pull_request_respond",
@@ -91,6 +95,16 @@ pub(super) fn schema(name: &str) -> Value {
             "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
             "repository":text,"reviewThreadId":text,"body":text,
             "resolved":{"type":"boolean"}},"required":required});
+    }
+    if name == "pull_request_update" {
+        let names = json!({"type":"array","items":text,"minItems":1,"maxItems":25});
+        let mut reviewers = names.clone();
+        reviewers["description"] = "Logins, or org/team for a team.".into();
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
+            "repository":text,"title":text,"body":{"type":"string"},"ready":{"type":"boolean"},
+            "state":{"type":"string","enum":["open","closed"]},"addLabels":names,
+            "removeLabels":names,"requestReviewers":reviewers},"required":required});
     }
     if name.starts_with("ci_") {
         let mut props = json!({"environmentId":{"type":"string"},
@@ -157,8 +171,15 @@ fn valid(name: &str, args: &Value) -> bool {
                     )
                 })
             }),
-            "includeResolved" | "resolved" => value.is_boolean(),
-            "reviewThreadId" | "body" => filled(value),
+            "includeResolved" | "resolved" | "ready" => value.is_boolean(),
+            "body" if name == "pull_request_update" => value.is_string(),
+            "reviewThreadId" | "body" | "title" => filled(value),
+            "addLabels" | "removeLabels" | "requestReviewers" => value
+                .as_array()
+                .is_some_and(|names| (1..=25).contains(&names.len()) && names.iter().all(filled)),
+            "state" if name == "pull_request_update" => {
+                matches!(value.as_str(), Some("open" | "closed"))
+            }
             "state" => matches!(value.as_str(), Some("all" | "open" | "closed" | "merged")),
             "involvement" => matches!(value.as_str(), Some("all" | "reviewing" | "authored")),
             "query" => {
@@ -222,6 +243,14 @@ pub(super) fn call(
         }
         let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
         return pull_request_respond::call(dir, &args, &target).map_err(failed);
+    }
+    if tool == "pull_request_update" {
+        let failed = |message| refusal(("invalid_request", message));
+        if let Some(why) = pull_request_update::nothing_to_do(&args) {
+            return Err(failed(why.to_owned()));
+        }
+        let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
+        return pull_request_update::call(dir, &args, &target).map_err(failed);
     }
     if tool.starts_with("ci_") {
         let failed = |message| refusal(("invalid_request", message));

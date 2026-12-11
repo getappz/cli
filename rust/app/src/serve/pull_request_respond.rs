@@ -19,45 +19,59 @@ pub(crate) fn nothing_to_do(args: &Value) -> Option<&'static str> {
     }
 }
 
+/// A `pullRequests.*` write or read on the target, with its failure in the tool's words.
+pub(super) fn send(
+    dir: &Path,
+    target: &Target,
+    tag: &str,
+    operation: &str,
+    extra: Value,
+) -> Result<Value, String> {
+    let mut payload = json!({"projectId":target.project_id,"repository":target.repository,
+        "number":target.number,"host":target.host,"allowStale":false});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        payload[key] = value.clone();
+    }
+    pull_requests::handle(dir, tag, &payload).map_err(|error| {
+        let detail = error["requirement"]
+            .as_str()
+            .or_else(|| error["detail"].as_str())
+            .or_else(|| error["reason"].as_str())
+            .unwrap_or("GitHub request failed.");
+        format!("Pull request operation {operation} failed: {detail}")
+    })
+}
+
+/// A write must not land on a PR the thread opened from another branch.
+pub(super) fn check_branch(dir: &Path, target: &Target) -> Result<(), String> {
+    let Some(expected) = &target.expect_head else {
+        return Ok(());
+    };
+    let detail = send(dir, target, "pullRequests.detail", "read", json!({}))?;
+    if *expected != detail["headBranch"] {
+        return Err(pull_request_ci::BRANCH_HAS_NONE.into());
+    }
+    Ok(())
+}
+
 /// The error is the tool's whole message. Arguments have passed their schema.
 pub(crate) fn call(dir: &Path, args: &Value, target: &Target) -> Result<Value, String> {
-    let reference = json!({"projectId":target.project_id,"repository":target.repository,
-        "number":target.number,"host":target.host,"allowStale":false});
-    let send = |tag: &str, operation: &str, extra: &[(&str, &Value)]| {
-        let mut payload = reference.clone();
-        for (key, value) in extra {
-            payload[*key] = (*value).clone();
-        }
-        pull_requests::handle(dir, tag, &payload).map_err(|error| {
-            let detail = error["requirement"]
-                .as_str()
-                .or_else(|| error["detail"].as_str())
-                .or_else(|| error["reason"].as_str())
-                .unwrap_or("GitHub request failed.");
-            format!("Pull request operation {operation} failed: {detail}")
-        })
-    };
-    if let Some(expected) = &target.expect_head {
-        let detail = send("pullRequests.detail", "respond", &[])?;
-        if *expected != detail["headBranch"] {
-            return Err(pull_request_ci::BRANCH_HAS_NONE.into());
-        }
-    }
+    check_branch(dir, target)?;
+    let send = |tag: &str, operation: &str, extra: Value| send(dir, target, tag, operation, extra);
     let (body, thread, resolved) = (&args["body"], &args["reviewThreadId"], &args["resolved"]);
     if body.is_string() {
         if thread.is_string() {
-            let extra = [("threadId", thread), ("body", body)];
-            send("pullRequests.replyToThread", "replyToThread", &extra)?;
+            let extra = json!({"threadId":thread,"body":body});
+            send("pullRequests.replyToThread", "replyToThread", extra)?;
         } else {
-            send("pullRequests.comment", "comment", &[("body", body)])?;
+            send("pullRequests.comment", "comment", json!({"body":body}))?;
         }
     }
     if resolved.is_boolean() {
-        let extra = [("threadId", thread), ("resolved", resolved)];
         send(
             "pullRequests.setThreadResolution",
             "setThreadResolution",
-            &extra,
+            json!({"threadId":thread,"resolved":resolved}),
         )
         .map_err(|error| {
             if body.is_null() {

@@ -1237,6 +1237,22 @@ fn run_action(dir: &Path, payload: &Value) -> Result<Value, Value> {
                 Some(json!({})),
             )?;
         }
+        "ready" | "draft" => {
+            let (owner, name) = split_repo(&project.repository)?;
+            let data = github_graphql(
+                &project.host,
+                &token,
+                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }",
+                json!({ "owner": owner, "name": name, "number": number }),
+            )?;
+            let id = &data["repository"]["pullRequest"]["id"];
+            let mutation = if action == "ready" {
+                "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { id } } }"
+            } else {
+                "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { id } } }"
+            };
+            github_graphql(&project.host, &token, mutation, json!({ "id": id }))?;
+        }
         _ => return Err(operation_error("runAction", &format!("Unsupported action: {action}"))),
     }
     Ok(Value::Null)
@@ -1642,7 +1658,11 @@ fn set_labels(dir: &Path, payload: &Value) -> Result<Value, Value> {
         )?;
     } else {
         for label in changed {
-            let encoded = url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>();
+            // A path segment: a form encoding would send a space as a literal `+`.
+            let encoded = percent_encoding::utf8_percent_encode(
+                &label,
+                percent_encoding::NON_ALPHANUMERIC,
+            );
             let _ = github_rest(
                 "DELETE",
                 &project.host,

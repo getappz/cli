@@ -29,7 +29,7 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   const readOnly = await client("read-only");
   const listed = await full.tools();
   const forgeTools = ["ci_logs", "ci_rerun", "pull_request_list", "pull_request_read"];
-  for (const name of [...forgeTools, "pull_request_respond"]) {
+  for (const name of [...forgeTools, "pull_request_respond", "pull_request_update"]) {
     const tool = listed.find((entry) => entry.name === name);
     seen["listed " + name] = tool
       ? {
@@ -51,6 +51,11 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   await step("zero number", "ci_logs", { number: 0 });
   await step("list without a thread", "pull_request_list", {});
   await step("respond with nothing", "pull_request_respond", {});
+  await step("update nothing", "pull_request_update", {});
+  await step("update without a thread", "pull_request_update", { body: "" });
+  await step("read only update", "pull_request_update", { title: "x" }, readOnly);
+  await step("update bad state", "pull_request_update", { state: "merged" });
+  await step("update no labels", "pull_request_update", { addLabels: [] });
   await step("resolve without a thread id", "pull_request_respond", { body: "x", resolved: true });
   await step("respond without a thread", "pull_request_respond", { body: "x" });
   await step("read only respond", "pull_request_respond", { body: "x" }, readOnly);

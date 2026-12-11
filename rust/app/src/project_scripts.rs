@@ -111,6 +111,15 @@ pub(crate) fn settle_command(settings: &Value, project: &str, stored: &Value) ->
     script["command"].as_str().map(str::to_owned)
 }
 
+pub(crate) fn setup_script(settings: &Value, project: &str, stored: &Value) -> Option<Value> {
+    let scripts = scripts(resolve(settings, project, stored))?;
+    let found = scripts
+        .as_array()?
+        .iter()
+        .find(|script| script["runOnWorktreeCreate"] == true)?;
+    Some(found.clone())
+}
+
 pub(crate) fn expose(saved: &Value, client: &mut Value) {
     client[DEFAULTS] = scripts(&saved[DEFAULTS]).unwrap_or_else(|| json!([]));
     client[FOLDED] = json!(saved[FOLDED] == true);

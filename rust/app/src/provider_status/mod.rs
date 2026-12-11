@@ -13,6 +13,7 @@ mod fx;
 mod kiro;
 pub(crate) mod semver;
 mod url_auth;
+mod version;
 
 use crate::provider_run::Provider;
 use serde_json::Value;
@@ -80,6 +81,8 @@ type Key = (PathBuf, String);
 /// Each probed instance's status and when it was checked.
 static STATUSES: LazyLock<Mutex<BTreeMap<Key, (Probed, String)>>> = LazyLock::new(Mutex::default);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The latest release each npm-published instance's last lookup found.
+static LATEST: LazyLock<Mutex<BTreeMap<Key, version::Latest>>> = LazyLock::new(Mutex::default);
 
 /// Changes whenever a probe stores a result.
 pub(crate) fn generation() -> u64 {
@@ -281,18 +284,77 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                 );
                 let checked_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let status = environment
-                    .and_then(|environment| probe_instance(dir, &instance, &environment))
-                    .unwrap_or_else(Probed::ConfigurationError);
+                let (status, environment) = match environment {
+                    Ok(environment) => (
+                        probe_instance(dir, &instance, &environment)
+                            .unwrap_or_else(Probed::ConfigurationError),
+                        environment,
+                    ),
+                    Err(error) => (Probed::ConfigurationError(error), Vec::new()),
+                };
+                let lookup = latest_lookup(dir, &instance, &status, environment);
                 STATUSES
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .insert((dir.to_owned(), instance.id.clone()), (status, checked_at));
                 GENERATION.fetch_add(1, Ordering::Release);
                 span.finish(crate::observability::Exit::Success);
+                if let Some(lookup) = lookup {
+                    // Detached: a status never waits on the registry; the advisory follows it.
+                    thread::spawn(lookup);
+                }
             });
         }
     });
+}
+
+/// What looks up the latest release after a probe (Node's `enrichProviderSnapshotWithVersionAdvisory`),
+/// or `None` when Node would not: the setting is off, or no installed version was found. Either
+/// way the previous answer is dropped.
+fn latest_lookup(
+    dir: &Path,
+    instance: &crate::provider_jobs::Instance,
+    status: &Probed,
+    environment: Vec<(String, String)>,
+) -> Option<impl FnOnce() + Send + 'static> {
+    let key = (dir.to_owned(), instance.id.clone());
+    LATEST.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
+    let package = version::package(instance.provider.driver())?;
+    let fields = match status {
+        Probed::Codex(status) => status.fields(true, ""),
+        Probed::Claude(status) => status.fields(true, ""),
+        _ => return None,
+    };
+    let current = fields["version"].as_str().filter(|_| fields["installed"] == true)?;
+    let checks = crate::serve::rpc_config::get_settings(dir)["enableProviderUpdateChecks"] != false;
+    if !checks || current.is_empty() || crate::codex_managed::managed(&instance.settings) {
+        return None;
+    }
+    let install_path = crate::provider_run::binary_on_instance_path(
+        instance.provider,
+        PathBuf::from(&instance.binary),
+        &environment,
+    )
+    .and_then(|binary| crate::provider_run::binary(&binary))
+    .ok()
+    .and_then(|binary| std::fs::canonicalize(binary).ok())
+    .map(|path| dunce_path(&path));
+    let dir = dir.to_owned();
+    Some(move || {
+        let version = version::latest(&dir, package, &environment, version::REGISTRY);
+        let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        LATEST
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, version::Latest { version, checked_at, install_path });
+        changed();
+    })
+}
+
+/// A canonical path as the user would write it, without Windows' verbatim prefix.
+fn dunce_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").map_or(text.clone(), str::to_owned)
 }
 
 fn probe_instance(
@@ -353,12 +415,14 @@ pub(crate) fn start(dir: PathBuf) {
 /// version can run, from the pending ones, and its slash commands.
 pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
     let statuses = STATUSES.lock().unwrap_or_else(|error| error.into_inner());
+    let latest = LATEST.lock().unwrap_or_else(|error| error.into_inner());
     let claude_catalog = LazyLock::new(crate::provider_jobs::claude_catalog);
     for provider in providers.iter_mut().filter(|p| p["enabled"] == true) {
         let Some(id) = provider["instanceId"].as_str() else {
             continue;
         };
-        let Some((probed, checked_at)) = statuses.get(&(dir.to_owned(), id.to_owned())) else {
+        let key = (dir.to_owned(), id.to_owned());
+        let Some((probed, checked_at)) = statuses.get(&key) else {
             continue;
         };
         match (provider["driver"].as_str(), probed) {
@@ -443,6 +507,15 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
             }
             _ => {}
         }
+        let Some(entry) = provider.as_object_mut() else {
+            continue;
+        };
+        if entry.get("driver").and_then(Value::as_str).and_then(version::package).is_some() {
+            let current = entry.get("version").and_then(Value::as_str).filter(|_| entry.get("installed") == Some(&Value::Bool(true)));
+            let advisory = version::advisory(current, latest.get(&key), checked_at);
+            entry.insert("versionAdvisory".into(), advisory);
+        }
+        version::apply_compatibility(entry);
     }
     drop(statuses);
     // Only a live request shows, as Node's `applyAcpRegistryUrlAuthAction` does.
@@ -522,11 +595,40 @@ mod tests {
         // Other instances and drivers keep their pending status.
         assert_eq!(providers[1]["status"], "warning");
         assert_eq!(providers[2]["status"], "warning");
+        // No lookup yet: the advisory knows only the probed version.
+        assert_eq!(providers[0]["versionAdvisory"]["status"], "unknown");
+        assert_eq!(providers[0]["versionAdvisory"]["currentVersion"], "1.2.3");
+        assert!(providers[1].get("versionAdvisory").is_none());
+        LATEST.lock().unwrap().insert(
+            (dir.to_owned(), "probed".into()),
+            version::Latest { version: Some("1.3.0".into()), checked_at: "later".into(), install_path: None },
+        );
+        overlay(dir, &mut providers[..1]);
+        assert_eq!(providers[0]["versionAdvisory"]["status"], "behind_latest");
+        assert_eq!(providers[0]["versionAdvisory"]["checkedAt"], "later");
         // A disabled instance keeps saying so, whatever an earlier probe found.
         let mut disabled = [entry("probed", "codex")];
         disabled[0]["enabled"] = json!(false);
         overlay(dir, &mut disabled);
         assert_eq!(disabled[0]["status"], "warning");
+    }
+
+    #[test]
+    fn update_checks_off_or_no_installed_version_looks_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let instance = |id: &str| crate::provider_jobs::Instance {
+            id: id.into(), provider: Provider::Codex, enabled: true, binary: "codex".into(), settings: json!({}),
+        };
+        let ready = Probed::Codex(codex::ready_for_tests());
+        assert!(latest_lookup(dir.path(), &instance("on"), &ready, Vec::new()).is_some());
+        let missing = Probed::Claude(claude::missing_for_tests());
+        assert!(latest_lookup(dir.path(), &instance("missing"), &missing, Vec::new()).is_none());
+        std::fs::write(dir.path().join("settings.json"), r#"{"enableProviderUpdateChecks":false}"#).unwrap();
+        // A stale answer goes with the setting.
+        let key = (dir.path().to_owned(), "on".to_owned());
+        LATEST.lock().unwrap().insert(key.clone(), version::Latest { version: None, checked_at: "then".into(), install_path: None });
+        assert!(latest_lookup(dir.path(), &instance("on"), &ready, Vec::new()).is_none());
+        assert!(!LATEST.lock().unwrap().contains_key(&key));
     }
 
     #[test]

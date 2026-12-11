@@ -62,7 +62,10 @@ async function until(what, check) {
   while (true) {
     const value = await check();
     if (value) return value;
-    NodeAssert.ok(Date.now() < deadline, `${what} did not happen\n${logs}`);
+    NodeAssert.ok(
+      Date.now() < deadline,
+      `${typeof what === "function" ? what() : what} did not happen\n${logs}`,
+    );
     await NodeTimersPromises.setTimeout(250);
   }
 }
@@ -167,11 +170,16 @@ try {
       ? { ok: exit.value ?? null }
       : { failed: exit.cause?.[0]?.error?._tag, message: exit.cause?.[0]?.error?.message };
   const show = async (runId) => (await workflow("show", runId)).run;
-  const settled = (runId, status) =>
-    until(`run ${runId} ${status}`, async () => {
-      const current = await show(runId);
-      return current.status === status && current;
-    });
+  const settled = (runId, status) => {
+    let last;
+    return until(
+      () => `run ${runId} ${status} (last ${JSON.stringify(last)}; so far ${JSON.stringify(result)})`,
+      async () => {
+        last = await show(runId);
+        return last.status === status && last;
+      },
+    );
+  };
   const result = {};
 
   const asked = (await workflow("start", "asks", "--key", "asks")).run.runId;

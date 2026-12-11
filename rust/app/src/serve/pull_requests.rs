@@ -862,8 +862,9 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let project = require_project(dir, payload)?;
     let number = payload["number"].as_u64().unwrap_or(0);
     let cache_key = (project.host.clone(), project.repository.clone(), number);
+    let allow_stale = payload["allowStale"].as_bool().unwrap_or(true);
     if let Ok(guard) = activity_cache().lock() {
-        if let Some((cached, at)) = guard.get(&cache_key) {
+        if let Some((cached, at)) = guard.get(&cache_key).filter(|_| allow_stale) {
             if at.elapsed() < READ_CACHE_TTL {
                 return Ok(cached.clone());
             }

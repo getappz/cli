@@ -607,6 +607,26 @@ fn force_stopped(db: &Connection, run_id: &str) -> rusqlite::Result<bool> {
         params![run_id, control::FORCE_STOP_REASON], |row| row.get(0))
 }
 
+/// What starting an ACP Registry instance's agent needs, resolved as a turn resolves it: the
+/// policy-adjusted instance, its environment, and its registry or local command.
+pub(crate) fn acp_launch(
+    dir: &Path,
+    instance: &str,
+) -> Result<(PathBuf, Vec<(String, String)>, provider_run::LocalAcpOptions)> {
+    use crate::serve::provider_configuration;
+    let _settings = provider_configuration::lock_settings();
+    let policy = ExecutionPolicy::read(dir)?;
+    let (provider, executable, item) = policy.driver(instance)?;
+    if provider != Provider::LocalAcp {
+        return Err("The provider instance is not an ACP Registry agent".into());
+    }
+    let environment = provider_configuration::environment(dir, instance, &item)?;
+    let executable = provider_run::binary_on_instance_path(provider, executable, &environment)?;
+    let options = provider_run::LocalAcpOptions::new(&item["config"], &json!({}))?
+        .with_registry(dir, &item["config"]);
+    Ok((executable, environment, options))
+}
+
 fn execute(
     dir: &Path,
     rid: &str,

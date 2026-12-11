@@ -490,8 +490,9 @@ fn run(
 }
 
 /// Debug builds only, for crash tests: once a statement containing
-/// `T3CODE_TEST_WORKFLOW_EXIT_AFTER` (whitespace collapsed) has been committed, the server exits
-/// at once, without destructors or the engine's next write.
+/// `T3CODE_TEST_WORKFLOW_EXIT_AFTER` (whitespace collapsed) has changed rows and been committed,
+/// the server exits at once, without destructors or the engine's next write. A replay that
+/// changes nothing, such as a restart ending an ended run again, does not count.
 #[cfg(debug_assertions)]
 fn exit_after(db: &Connection, sql: &str, armed: &Cell<bool>) {
     static AT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
@@ -501,7 +502,7 @@ fn exit_after(db: &Connection, sql: &str, armed: &Cell<bool>) {
     });
     let Some(at) = AT.as_deref() else { return };
     let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    if sql.contains(at) {
+    if sql.contains(at) && db.changes() > 0 {
         armed.set(true);
     }
     if armed.get() && db.is_autocommit() {

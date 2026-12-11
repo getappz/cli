@@ -419,8 +419,18 @@ fn windowed(db: &Connection, id: &str, cursor: &Cursor) -> Result<Option<Window>
     } else {
         return Ok(None);
     };
-    let entries = history::tail(db, id, &bound, WINDOW)?;
-    let more = entries.len() == WINDOW;
+    tail_window(db, id, &bound, WINDOW).map(Some)
+}
+
+/// The last `rows` rows before `bound`, and whether anything precedes them.
+fn tail_window(
+    db: &Connection,
+    id: &str,
+    bound: &history::Bound<'_>,
+    rows: usize,
+) -> Result<Window> {
+    let entries = history::tail(db, id, bound, rows)?;
+    let more = entries.len() == rows;
     let earlier_turns = more
         && !entries.iter().any(|entry| entry.starts_turn)
         && history::has_turn_before(
@@ -432,11 +442,11 @@ fn windowed(db: &Connection, id: &str, cursor: &Cursor) -> Result<Option<Window>
                 inclusive: false,
             },
         )?;
-    Ok(Some(Window {
+    Ok(Window {
         entries,
         earlier_turns,
         more,
-    }))
+    })
 }
 
 fn required_interrupts(
@@ -807,7 +817,25 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
     }
 
     let sequence = sequence(db, id)?;
-    let mut entries = history::visible(db, id)?;
+    // A bounded open shows the newest rows, and the cohort reads at most 502 of them.
+    let latest = if bounded && !deferred && history::is_standalone(db, id)? {
+        Some(tail_window(
+            db,
+            id,
+            &history::Bound {
+                ordinal: i64::MAX,
+                id: "",
+                inclusive: false,
+            },
+            503,
+        )?)
+    } else {
+        None
+    };
+    let (mut entries, earlier_turns) = match latest {
+        Some(window) => (window.entries, window.earlier_turns),
+        None => (history::visible(db, id)?, false),
+    };
     if bounded && deferred && entries.iter().any(|entry| entry.starts_turn) {
         let end = entries.len();
         entries = fold_history(db, entries, end, 150, None)?;
@@ -911,7 +939,7 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
             Some(budget),
             None,
             false,
-            false,
+            earlier_turns,
         )?;
         let mut items: Vec<_> = window
             .iter()

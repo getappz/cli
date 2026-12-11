@@ -2,7 +2,7 @@
 //! (apps/server/src/orchestration-v2/workflowScriptQuery.ts, workflowFileRead.ts).
 
 use serde_json::{Value, json};
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 const BYTE_CAP: u64 = 256 * 1024;
 
@@ -32,7 +32,12 @@ fn read_contained(script: &str, root: &Path) -> Result<Value, (&'static str, Str
         return Err(("not-js", shown));
     }
     let failed = |_| ("read-failed", shown.clone());
-    let mut file = File::open(&resolved).map_err(failed)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // libuv opens with FILE_FLAG_BACKUP_SEMANTICS, so a directory opens and fails as not a file.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0200_0000);
+    let mut file = options.open(&resolved).map_err(failed)?;
     let meta = file.metadata().map_err(failed)?;
     if !meta.is_file() {
         return Err(("not-regular-file", shown));

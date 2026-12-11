@@ -24,6 +24,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentPresentations } from "./presentation";
 import { serverEnvironment } from "./server";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "./session";
+import { readCachedUsageSummary, writeCachedUsageSummaries } from "./usageCache";
 import { m } from "../i18n/messages";
 
 export const USAGE_BACKGROUND_REFRESH_MS = 5_000;
@@ -186,6 +187,33 @@ function deriveSelection(
   };
 }
 
+function hydrateCachedUsage(
+  selectedEnvironments: readonly EnvironmentUsageStatus[],
+  input: UsageSummaryInput,
+  selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
+  hiddenProviders: ReadonlySet<UsageProviderKind>,
+): RetainedUsage | null {
+  if (selectedEnvironments.length === 0) return null;
+  let cachedWindow: UsageSummaryInput | null = null;
+  const cachedEnvironments = selectedEnvironments.map((environment) => {
+    const cached = readCachedUsageSummary(environment.environmentId, input);
+    if (!cached) return environment;
+    if (cachedWindow === null) cachedWindow = cached.window;
+    return {
+      ...environment,
+      summary: cached.summary,
+    };
+  });
+  if (cachedWindow === null) return null;
+  return {
+    window: cachedWindow,
+    merged: mergeAnsweredUsage(withoutProviders(cachedEnvironments, hiddenProviders)),
+    environments: cachedEnvironments,
+    selection: selectedEnvironmentIds,
+    hidden: hiddenProviders,
+  };
+}
+
 export function useUsage(
   input: UsageSummaryInput,
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null = null,
@@ -277,8 +305,10 @@ export function useUsage(
   ).length;
   const isPending = answeredCount === 0 && stillReporting > 0;
 
-  const [lastAnswered, setLastAnswered] = useState<RetainedUsage | null>(() =>
-    registry.get(lastAnsweredUsageAtom),
+  const [lastAnswered, setLastAnswered] = useState<RetainedUsage | null>(
+    () =>
+      registry.get(lastAnsweredUsageAtom) ??
+      hydrateCachedUsage(selectedEnvironments, input, selectedEnvironmentIds, hiddenProviders),
   );
   if (
     answeredCount > 0 &&
@@ -295,16 +325,37 @@ export function useUsage(
       hidden: hiddenProviders,
     });
   }
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists last answered usage to the keepAlive atom outside render
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists last answered usage to the keepAlive atom and localStorage outside render
   useEffect(() => {
     if (lastAnswered !== null) {
       registry.set(lastAnsweredUsageAtom, lastAnswered);
     }
   }, [registry, lastAnswered]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists fresh server usage summaries to localStorage outside render
+  useEffect(() => {
+    const freshEntries = rawEnvironments.flatMap((environment) =>
+      environment.summary === null
+        ? []
+        : [
+            {
+              environmentId: environment.environmentId,
+              window: input,
+              summary: environment.summary,
+            },
+          ],
+    );
+    if (freshEntries.length > 0) {
+      writeCachedUsageSummaries(freshEntries);
+    }
+  }, [rawEnvironments, input]);
+  const cachedFallback =
+    lastAnswered === null && isPending
+      ? hydrateCachedUsage(selectedEnvironments, input, selectedEnvironmentIds, hiddenProviders)
+      : null;
   const kept =
     lastAnswered?.selection === selectedEnvironmentIds && lastAnswered.hidden === hiddenProviders
       ? lastAnswered
-      : null;
+      : cachedFallback;
   const fresh = { window: input, merged, environments: selectedEnvironments };
   const shown = isPending ? kept : fresh;
 

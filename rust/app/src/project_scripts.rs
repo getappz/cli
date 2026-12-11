@@ -146,6 +146,51 @@ pub(crate) fn expose(saved: &Value, client: &mut Value) {
     }
 }
 
+/// What a project mutation saves to that project's override.
+pub(crate) enum ProjectDefaults {
+    /// Sets (`Some`) or clears (`None`) fields, keeping the others.
+    Set(Vec<(&'static str, Option<Value>)>),
+    /// The project was deleted. Only the cleanup rule for its threads' worktrees stays.
+    Forget,
+}
+
+pub(crate) fn save_project(
+    saved: &mut Value,
+    project: &str,
+    defaults: &ProjectDefaults,
+) -> Option<()> {
+    let ProjectDefaults::Set(changes) = defaults else {
+        if let Some(overrides) = saved.get_mut(OVERRIDES).and_then(Value::as_object_mut) {
+            match overrides
+                .get(project)
+                .and_then(|entry| entry.get("worktreeCleanup"))
+                .cloned()
+            {
+                Some(cleanup) => {
+                    overrides.insert(project.into(), json!({"worktreeCleanup":cleanup}));
+                }
+                None => {
+                    overrides.shift_remove(project);
+                }
+            }
+        }
+        return Some(());
+    };
+    let mut entry: Map<String, Value> = entries(&saved[OVERRIDES][project])
+        .filter(|(key, value)| override_field(key, value).is_some())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    for (field, value) in changes {
+        match value {
+            Some(value) => entry.insert((*field).into(), value.clone()),
+            None => entry.shift_remove(*field),
+        };
+    }
+    let mut patched = Map::new();
+    patched.insert(project.into(), entry.into());
+    patch(saved, OVERRIDES, &patched.into())
+}
+
 pub(crate) fn patch(saved: &mut Value, key: &str, value: &Value) -> Option<()> {
     if key == DEFAULTS {
         saved[DEFAULTS] = scripts(value)?;
@@ -235,7 +280,7 @@ fn nonempty(value: &str) -> Option<&str> {
     (!value.trim().is_empty() && value == value.trim() && !value.contains('\0')).then_some(value)
 }
 
-fn scripts(value: &Value) -> Option<Value> {
+pub(crate) fn scripts(value: &Value) -> Option<Value> {
     let mut cleaned = Vec::new();
     for script in value.as_array()? {
         for key in ["id", "name", "command"] {

@@ -44,7 +44,8 @@ fn db(path: &Path) -> Result<Connection> {
     db.set_prepared_statement_cache_capacity(100);
     let _ = db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     );
     Ok(db)
 }

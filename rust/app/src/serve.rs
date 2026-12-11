@@ -29,9 +29,11 @@ pub(crate) mod acp_registry;
 mod activity;
 mod connect_activity;
 mod desktop_providers;
+mod workspace_entries;
 mod workspace_files;
+mod workspace_search;
 mod development;
-mod diagnostics;
+pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
 pub(crate) mod git_vcs;
@@ -40,11 +42,14 @@ mod lifecycle;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
+mod npm_release;
+mod otlp_check;
 pub(crate) mod preview;
+mod preview_sessions;
 mod pull_requests;
 mod source_control;
 mod rpc_config;
-pub(crate) use rpc_config::idle_compaction_mode;
+pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
@@ -488,7 +493,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
-            return scheduled_tasks::hook(authority.dir(), request).await;
+            return scheduled_tasks::hook(authority, request).await;
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
@@ -1469,6 +1474,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
+    #[cfg(windows)]
+    crate::provider_run::windows::keep_std_handles_private();
     let result = config(args, root).and_then(|config| {
         let runtime = tokio::runtime::Runtime::new()?;
         let result = runtime.block_on(run_with_owner(config));

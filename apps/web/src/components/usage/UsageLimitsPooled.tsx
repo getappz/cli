@@ -684,9 +684,11 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
 export function UsageLimitsPooled({
   presentations,
   now,
+  syncing = false,
 }: {
   readonly presentations: Parameters<typeof collectLimitAccounts>[0];
   readonly now: number;
+  readonly syncing?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -703,7 +705,11 @@ export function UsageLimitsPooled({
       externalLinks.length === 0 &&
       quotaSources.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          <T>No provider on the selected environments reports subscription limits.</T>
+          {syncing ? (
+            <T>Syncing subscription limits…</T>
+          ) : (
+            <T>No provider on the selected environments reports subscription limits.</T>
+          )}
         </p>
       ) : null}
       <SegmentPopoverContext value={segmentPopover}>

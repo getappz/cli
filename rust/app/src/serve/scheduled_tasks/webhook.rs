@@ -1761,11 +1761,12 @@ fn request_headers(map: &axum::http::HeaderMap) -> Vec<(String, String)> {
 
 /// A request to `/api/hooks/...`: answered the way Node's webhook route answers it.
 pub(in crate::serve) async fn http(
-    dir: &Path,
+    authority: &Arc<crate::serve::auth::Authority>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::http::{Method, StatusCode, header};
     use axum::response::IntoResponse;
+    let dir = authority.dir();
     let (parts, body) = request.into_parts();
     let Some((hook_id, token)) = route(parts.uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1799,6 +1800,9 @@ pub(in crate::serve) async fn http(
     let Ok(_in_flight) = IN_FLIGHT.try_acquire() else {
         return busy_answer();
     };
+    if hook_id.starts_with(WORKFLOW_HOOK_PREFIX) {
+        return workflow_hook(authority.clone(), parts, body, hook_id, token).await;
+    }
     // A request that names no hook with this token never costs its body.
     let opened = {
         let (dir, hook_id, token) = (dir.to_owned(), hook_id.clone(), token.clone());
@@ -1865,6 +1869,89 @@ pub(in crate::serve) async fn http(
             error_answer(500, "internal_error", "error")
         }
     }
+}
+
+/// Hook ids of workflows start with this (`HOOK_PREFIX` in Node's `Workflows.ts`).
+const WORKFLOW_HOOK_PREFIX: &str = "wf-";
+
+/// A request to a workflow's hook: the engine checks the token and starts the run, as in Node's
+/// `webhookRoute.ts`. It answers only once the run is stored, so a sender that hears nothing may
+/// send again. Not ported: the relay's delivery id, which Node keys a relayed retry by.
+async fn workflow_hook(
+    authority: Arc<crate::serve::auth::Authority>,
+    parts: axum::http::request::Parts,
+    body: axum::body::Body,
+    hook_id: String,
+    token: String,
+) -> axum::response::Response {
+    let bytes = match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY_BYTES))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return error_answer(413, "body_too_large_or_unreadable", "body_too_large"),
+        Err(_) => return error_answer(408, "request_timeout", "timeout"),
+    };
+    if webhook_policy_block().is_some() {
+        return error_answer(403, "blocked_by_policy", "blocked_by_policy");
+    }
+    let headers: serde_json::Map<String, Value> = request_headers(&parts.headers)
+        .into_iter()
+        .map(|(name, value)| (name, value.into()))
+        .collect();
+    let call = json!({
+        "action": "deliver",
+        "hookId": hook_id,
+        "token": token,
+        "request": {
+            "method": parts.method.as_str(),
+            "headers": headers,
+            "query": parts.uri.query().unwrap_or_default(),
+            "body": decode_body(&bytes),
+        },
+    });
+    let started = tokio::task::spawn_blocking(move || {
+        authority.workflows.call(authority.dir(), call)
+    })
+    .await;
+    match started {
+        Ok(Ok(Some(reply))) => workflow_hook_answer(&reply),
+        // Workflows off, or none defined: a hook answers as one that is not there.
+        Ok(Ok(None)) => error_answer(404, "hook_not_found", "not_found"),
+        Ok(Err(error)) if error == crate::mcp_server::WORKFLOWS_OFF => {
+            error_answer(404, "hook_not_found", "not_found")
+        }
+        Ok(Err(error)) => {
+            eprintln!("Workflow hook delivery failed: {error}");
+            error_answer(500, "internal_error", "error")
+        }
+        Err(error) => {
+            eprintln!("Workflow hook delivery failed: {error}");
+            error_answer(500, "internal_error", "error")
+        }
+    }
+}
+
+fn workflow_hook_answer(reply: &Value) -> axum::response::Response {
+    if let Some(run_id) = reply["runId"].as_str() {
+        return answer(202, json!({ "runId": run_id }), "accepted", &[]);
+    }
+    if let Some(problem) = reply["invalid"].as_str() {
+        return answer(
+            400,
+            json!({ "error": "invalid_request", "problem": problem }),
+            "invalid",
+            &[],
+        );
+    }
+    if reply["busy"] == true {
+        return answer(
+            429,
+            json!({ "error": "rate_limited" }),
+            "rate_limited",
+            &[("retry-after", "60")],
+        );
+    }
+    error_answer(404, "hook_not_found", "not_found")
 }
 
 fn respond(reply: Reply) -> axum::response::Response {
@@ -2057,6 +2144,7 @@ mod tests {
                     now: &now,
                     dispatch: &dispatch,
                     retry_delay: StdDuration::ZERO,
+                    admit: &|| true,
                 };
                 run_delivery(
                     &mut self.db,
@@ -2085,6 +2173,7 @@ mod tests {
                 now: &now,
                 dispatch: &dispatch,
                 retry_delay: StdDuration::ZERO,
+                admit: &|| true,
             };
             dispatch_pending(&mut self.db, &context).unwrap();
         }

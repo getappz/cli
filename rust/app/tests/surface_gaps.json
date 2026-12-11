@@ -282,14 +282,11 @@
       "orchestration.subscribeCommandOutput",
       "orchestration.subscribePromptSuggestion",
       "peerLinks.answerRequest",
-      "peerLinks.link",
-      "peerLinks.list",
       "peerLinks.pairClient",
       "peerLinks.pairLink",
       "peerLinks.subscribeThread",
       "peerLinks.threadHistoryPage",
       "peerLinks.threadItem",
-      "peerLinks.unlink",
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
@@ -326,7 +323,6 @@
       "server.updateProvider",
       "shell.openInEditor",
       "subscribeHtmlPreviewTheme",
-      "subscribeVcsBranch",
       "threadHandoff.adopt",
       "threadHandoff.cancel",
       "threadHandoff.options",
@@ -448,9 +444,7 @@
       "subscribeDeviceState",
       "subscribeProjectClones",
       "subscribeTerminalMetadata",
-      "subscribeVcsStatus",
-      "subscribeWorktreeSetup",
-      "vcs.refreshBranch"
+      "subscribeWorktreeSetup"
     ]
   },
   {
@@ -506,5 +500,16 @@
     "rustSource": "rust/app/src/mcp_server/project.rs",
     "rustDispatch": "project::call",
     "evidence": "project_tools_parity.mjs pairs outside-client calls with Node, on Windows. Creating a project from only a title is refused, linked callers are still refused, and a clone stops after 60 s."
+  },
+  {
+    "surface": "rpc",
+    "name": "subscribeVcsStatus",
+    "relatedNames": ["subscribeVcsBranch", "vcs.refreshBranch"],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
+    "nodeDispatch": "streamStatus, streamBranchStatus and refreshBranchStatus",
+    "rustSource": "rust/app/src/serve/socket/subscriptions/vcs.rs",
+    "rustDispatch": "socket.rs -> Subscriptions::start -> vcs::update",
+    "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. No pull request, source control provider or branch change totals, and no background fetch."
   }
 ]

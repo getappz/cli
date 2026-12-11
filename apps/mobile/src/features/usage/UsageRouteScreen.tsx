@@ -323,6 +323,7 @@ function UsageScreen(props: {
                   failedLabels={limits.failedLabels}
                   selectedEnvironmentIds={selectedEnvironmentIds}
                   wide={wide}
+                  syncing={limits.syncing}
                 />
               ) : (
                 <>

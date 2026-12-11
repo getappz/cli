@@ -3,14 +3,17 @@ use super::pull_requests::{github_graphql, github_token};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const LIST_QUERY: &str = r#"
+pub(super) const LIST_QUERY: &str = r#"
 query PullRequestList($search: String!, $first: Int!, $after: String) {
   search(query: $search, type: ISSUE, first: $first, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
-        number title url state isDraft headRefName baseRefName updatedAt mergedAt reviewDecision
-        author { login }
+        number title url state isDraft headRefName baseRefName createdAt updatedAt mergedAt
+        mergeable reviewDecision
+        author { login avatarUrl __typename ... on User { name } }
+        labels(first: 20) { nodes { name color description } }
+        reviewRequests(first: 25) { nodes { requestedReviewer { ... on User { login } } } }
         latestReviews(first: 20) { nodes { state isMinimized } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
@@ -19,8 +22,65 @@ query PullRequestList($search: String!, $first: Int!, $after: String) {
 }
 "#;
 
+/// A label or login as a qualifier value; quotes would let it add qualifiers of its own.
+fn qualifier(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "").trim())
+}
+
+/// The qualifiers Node derives from the list's filters.
+fn filter_terms(filters: &Value) -> Vec<String> {
+    let names = |group: &Value| -> Vec<String> {
+        group
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(qualifier)
+            .collect()
+    };
+    let mut terms = Vec::new();
+    for group in filters["labels"].as_array().into_iter().flatten() {
+        let held = names(group);
+        if !held.is_empty() {
+            // Commas within a qualifier mean OR to GitHub.
+            terms.push(format!("label:{}", held.join(",")));
+        }
+    }
+    terms.extend(
+        names(&filters["excludedLabels"])
+            .iter()
+            .map(|label| format!("-label:{label}")),
+    );
+    if let Some(author) = filters["author"].as_str().map(str::trim) {
+        let me = author.eq_ignore_ascii_case("me") || author.eq_ignore_ascii_case("@me");
+        terms.push(if me {
+            "author:@me".into()
+        } else {
+            format!("author:{}", qualifier(author))
+        });
+    }
+    match filters["draft"].as_str() {
+        Some("only") => terms.push("draft:true".into()),
+        Some("hide") => terms.push("draft:false".into()),
+        _ => {}
+    }
+    match filters["review"].as_str() {
+        Some("approved") => terms.push("review:approved".into()),
+        Some("changes-requested") => terms.push("review:changes_requested".into()),
+        Some("review-required") => terms.push("review:required".into()),
+        Some("none") => terms.push("review:none".into()),
+        _ => {}
+    }
+    match filters["checks"].as_str() {
+        Some("passing") => terms.push("status:success".into()),
+        Some("failing") => terms.push("status:failure".into()),
+        _ => {}
+    }
+    terms
+}
+
 /// The search Node runs. A quoted query cannot add qualifiers of its own.
-fn search(args: &Value, repository: &str) -> String {
+pub(super) fn search(args: &Value, repository: &str) -> String {
     let mut terms = vec!["is:pr".to_owned()];
     match args["state"].as_str().unwrap_or("open") {
         "open" => terms.push("is:open".into()),
@@ -37,6 +97,7 @@ fn search(args: &Value, repository: &str) -> String {
         let query = query.trim().replace('\\', "\\\\").replace('"', "\\\"");
         terms.push(format!("\"{query}\""));
     }
+    terms.extend(filter_terms(&args["filters"]));
     terms.push("sort:updated-desc".into());
     terms.push(format!("repo:{repository}"));
     terms.join(" ")
@@ -66,7 +127,7 @@ fn review_decision(node: &Value) -> Option<&'static str> {
     summarized
 }
 
-fn row(node: &Value) -> Value {
+pub(super) fn row(node: &Value) -> Value {
     let state = match node["state"].as_str() {
         _ if node["mergedAt"].is_string() => "merged",
         Some("MERGED") => "merged",
@@ -136,6 +197,12 @@ mod tests {
                 "o/r"
             ),
             r#"is:pr is:closed is:unmerged review-requested:@me "a\" repo:x/y" sort:updated-desc repo:o/r"#
+        );
+        let filters = json!({"filters":{"labels":[["a\"b","c"]],"excludedLabels":["x"],
+            "author":"@Me","draft":"hide","review":"changes-requested","checks":"passing"}});
+        assert_eq!(
+            search(&filters, "o/r"),
+            r#"is:pr is:open label:"ab","c" -label:"x" author:@me draft:false review:changes_requested status:success sort:updated-desc repo:o/r"#
         );
     }
 

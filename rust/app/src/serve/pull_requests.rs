@@ -1,4 +1,4 @@
-use super::{pull_request_merge, pull_request_review};
+use super::{pull_request_inbox, pull_request_merge, pull_request_review};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -116,7 +116,7 @@ struct ProjectInfo {
     repository: String,
 }
 
-fn parse_github_remote(remote: &str) -> Option<(String, String)> {
+pub(super) fn parse_github_remote(remote: &str) -> Option<(String, String)> {
     let trimmed = remote.trim().trim_end_matches(".git");
     if let Some(rest) = trimmed.strip_prefix("git@") {
         let (host, repo) = rest.split_once(':')?;
@@ -704,7 +704,7 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         "pullRequests.checks" => checks(dir, payload),
         "pullRequests.summary" => summary(dir, payload),
         "pullRequests.preview" => preview(dir, payload),
-        "pullRequests.list" => list(dir, payload),
+        "pullRequests.list" => pull_request_inbox::list(dir, payload),
         "pullRequests.listStats" => Ok(json!({ "stats": [] })),
         "pullRequests.filterOptions" => Ok(json!({ "authors": [], "labels": [] })),
         "pullRequests.routing" => Ok(json!({ "routes": [] })),
@@ -1088,75 +1088,6 @@ fn preview(dir: &Path, payload: &Value) -> Result<Value, Value> {
         "isDraft": d["isDraft"],
         "createdAt": d["createdAt"],
         "author": d["author"],
-    }))
-}
-
-fn list(dir: &Path, payload: &Value) -> Result<Value, Value> {
-    let db = crate::serve::shell::open(dir)
-        .map_err(|e| operation_error("list", &format!("Database error: {e}")))?;
-    let projects = crate::project_cli::shell_projects(&db)
-        .map_err(|e| operation_error("list", &format!("Failed to list projects: {e}")))?;
-    let mut items = Vec::new();
-    let state_filter = payload["state"].as_str().unwrap_or("open");
-    let gh_state = match state_filter {
-        "closed" | "merged" => "closed",
-        "all" => "all",
-        _ => "open",
-    };
-
-    for proj in &projects {
-        let Some(id) = proj["id"].as_str() else { continue };
-        let Some(root) = proj["workspaceRoot"].as_str() else { continue };
-        let Some((host, repo)) = super::git_vcs::origin_remote_url(Path::new(root))
-            .and_then(|u| parse_github_remote(&u))
-        else {
-            continue;
-        };
-        let Ok(token) = github_token(dir, &host) else { continue };
-        if let Ok(Value::Array(arr)) = github_rest(
-            "GET",
-            &host,
-            &token,
-            &format!("/repos/{repo}/pulls?state={gh_state}&per_page=30"),
-            None,
-        ) {
-            for pr in arr {
-                let merged = !pr["merged_at"].is_null();
-                let st = if merged {
-                    "merged"
-                } else if pr["state"].as_str() == Some("closed") {
-                    "closed"
-                } else {
-                    "open"
-                };
-                if state_filter != "all" && st != state_filter {
-                    continue;
-                }
-                items.push(json!({
-                    "provider": "github",
-                    "projectId": id,
-                    "repository": repo,
-                    "number": pr["number"],
-                    "title": pr["title"],
-                    "url": pr["html_url"],
-                    "state": st,
-                    "isDraft": pr["draft"].as_bool().unwrap_or(false),
-                    "headBranch": pr["head"]["ref"],
-                    "baseBranch": pr["base"]["ref"],
-                    "updatedAt": pr["updated_at"],
-                    "author": {
-                        "login": pr["user"]["login"],
-                        "name": null,
-                        "avatarUrl": pr["user"]["avatar_url"],
-                    },
-                }));
-            }
-        }
-    }
-    Ok(json!({
-        "items": items,
-        "nextCursor": null,
-        "errors": [],
     }))
 }
 

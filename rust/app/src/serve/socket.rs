@@ -1224,29 +1224,57 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "orchestration.getThreadFamily" {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "orchestration.getThreadFamily"
+                            | "orchestration.getThreadTitles"
+                            | "orchestration.getThreadLinkMetadata"
+                            | "orchestration.getWorktreeThreadIds"
+                    )
+                ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
-                    let thread_id = input["payload"]["threadId"].as_str().map(str::to_owned);
+                    let tag = input["tag"].as_str().unwrap().to_owned();
+                    let payload = input["payload"].clone();
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, READ_SCOPE) {
                             return read_denied(&request_id);
                         }
-                        let Some(thread_id) = thread_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                        else {
-                            return failure(
-                                &request_id,
-                                json!({
-                                    "_tag":"OrchestrationV2GetShellSnapshotError",
-                                    "message":"Invalid thread identifier"
-                                }),
-                            );
+                        let (result, message) = match tag.as_str() {
+                            "orchestration.getThreadFamily" => {
+                                let Some(thread_id) = payload["threadId"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                else {
+                                    return failure(
+                                        &request_id,
+                                        json!({
+                                            "_tag":"OrchestrationV2GetShellSnapshotError",
+                                            "message":"Invalid thread identifier"
+                                        }),
+                                    );
+                                };
+                                (
+                                    shell::family(a.dir(), thread_id),
+                                    "Failed to load the thread family",
+                                )
+                            }
+                            _ => (
+                                shell::lookup(a.dir(), &tag, &payload),
+                                match tag.as_str() {
+                                    "orchestration.getThreadTitles" => {
+                                        "Failed to load thread titles"
+                                    }
+                                    "orchestration.getThreadLinkMetadata" => {
+                                        "Failed to load thread link metadata"
+                                    }
+                                    _ => "Failed to load the worktree's threads",
+                                },
+                            ),
                         };
-                        let result = shell::family(a.dir(), thread_id);
                         if !a.has_scope(&session, READ_SCOPE) {
                             return read_denied(&request_id);
                         }
@@ -1256,7 +1284,7 @@ async fn process(
                                 &request_id,
                                 json!({
                                     "_tag":"OrchestrationV2GetShellSnapshotError",
-                                    "message":"Failed to load the thread family"
+                                    "message":message
                                 }),
                             ),
                         }

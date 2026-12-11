@@ -55,6 +55,76 @@ pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
     })
 }
 
+/// `getThreadTitles`, `getThreadLinkMetadata` and `getWorktreeThreadIds`.
+pub(super) fn lookup(dir: &Path, tag: &str, input: &Value) -> Result<Value> {
+    with_cached_reader(dir, |db| {
+        if tag == "orchestration.getWorktreeThreadIds" {
+            return worktree_threads(db, input["worktreePath"].as_str().map_or("", str::trim));
+        }
+        let ids = &input["threadIds"];
+        if !ids
+            .as_array()
+            .is_some_and(|ids| ids.iter().all(Value::is_string))
+        {
+            return Err("Invalid thread identifiers".into());
+        }
+        let titles_only = tag == "orchestration.getThreadTitles";
+        let mut query = db.prepare_cached(
+            "SELECT thread_id,title,project_id FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = query.query([ids.to_string()])?;
+        let mut found = serde_json::Map::new();
+        while let Some(row) = rows.next()? {
+            let title: String = row.get(1)?;
+            let value = if titles_only {
+                json!(title)
+            } else {
+                json!({"title":title,"projectId":row.get::<_, Option<String>>(2)?})
+            };
+            found.insert(row.get(0)?, value);
+        }
+        Ok(found.into())
+    })
+}
+
+/// The unarchived threads on one checkout, matching paths as Node does.
+fn worktree_threads(db: &Connection, path: &str) -> Result<Value> {
+    if path.is_empty() {
+        return Err("Invalid worktree path".into());
+    }
+    let key = |path: &str| {
+        let path = path.trim();
+        crate::project_cli::windows_key(path).unwrap_or_else(|| {
+            let separators: &[char] = if path.starts_with('/') {
+                &['/']
+            } else {
+                &['/', '\\']
+            };
+            path.trim_end_matches(separators).to_owned()
+        })
+    };
+    let wanted = key(path);
+    // The first comparison is the one the worktree index covers; `key` settles the exact match.
+    let mut query = db.prepare_cached(
+        r"SELECT thread_id,json_extract(payload_json,'$.worktreePath')
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL AND archived_at IS NULL
+            AND CASE WHEN json_valid(payload_json)
+              THEN lower(rtrim(replace(trim(json_extract(payload_json, '$.worktreePath')), '\', '/'), '/'))
+            END = lower(rtrim(replace(trim(?1), '\', '/'), '/'))
+          ORDER BY updated_at ASC, thread_id ASC",
+    )?;
+    let mut rows = query.query([path])?;
+    let mut ids = Vec::<String>::new();
+    while let Some(row) = rows.next()? {
+        if key(&row.get::<_, String>(1)?) == wanted {
+            ids.push(row.get(0)?);
+        }
+    }
+    Ok(json!({"threadIds":ids}))
+}
+
 #[derive(Default)]
 pub(super) struct Feed {
     db: Option<Connection>,

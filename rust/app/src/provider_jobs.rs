@@ -17,7 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
-mod catalog;
+pub(crate) mod catalog;
 mod control;
 pub(crate) mod interactive;
 mod checkpoint;
@@ -32,6 +32,7 @@ mod managed;
 mod merge_back;
 pub(crate) mod organize;
 mod projection;
+pub(crate) mod pull_request_links;
 mod run_output;
 pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
@@ -40,6 +41,7 @@ mod queue_steer;
 pub(crate) use queue_steer::{reorders_only, unpark};
 pub(crate) mod send_attachments;
 pub(crate) mod settlement;
+mod setup_script;
 mod title;
 mod visit;
 mod worker;
@@ -185,7 +187,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
 pub(crate) use control::{force_stop, stop_instance_sessions};
-pub(crate) use worker::{prepare, settled_epoch, wait_settled};
+pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
 
 static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
     std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
@@ -213,7 +215,7 @@ pub(crate) fn submit(
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
-        let mut workspace = None;
+        let mut workspace = setup_script::Launch::default();
         let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), &|| true)?;
         if tool == "t3_thread_launch"
             && let Some(thread) = result["threadId"].as_str()
@@ -222,7 +224,7 @@ pub(crate) fn submit(
             stamp_link_origin(&tx, thread, &origin)?;
         }
         tx.commit()?;
-        if let Some(workspace) = workspace { workspace.keep(); }
+        workspace.keep(dir);
         worker::notify();claimed.keep();
         if let Some(thread) = result["threadId"].as_str() {
             publish_projection(thread);
@@ -427,6 +429,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
+    }
+    if pull_request_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
+        return pull_request_links::dispatch(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);
@@ -840,13 +845,13 @@ fn submit_browser(
     if !authorized() {
         return Err("Missing orchestration permission".into());
     }
-    let mut workspace = None;
+    let mut workspace = setup_script::Launch::default();
     let result = submit_tx(
         &tx, dir, tool, args, &scopes, ceiling, Some(browser), &mut claimed,
         Some(&mut workspace), &authorized,
     )?;
     tx.commit()?;
-    if let Some(workspace) = workspace { workspace.keep(); }
+    workspace.keep(dir);
     worker::notify();
     claimed.keep();
     if let Some(thread) = result["threadId"].as_str() {
@@ -1229,7 +1234,7 @@ fn records(context: Option<&Value>) -> &[Value] {
 fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
     browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
-    mut workspace: Option<&mut Option<launch_worktree::Checkout>>, authorized: &dyn Fn() -> bool,
+    mut workspace: Option<&mut setup_script::Launch>, authorized: &dyn Fn() -> bool,
 ) -> Result<Value> {
     let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser, false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
@@ -1237,10 +1242,11 @@ fn submit_tx(
     };
     let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
+    let mut setup = None;
     if let Some(title) = &title {
         let workflow = browser.is_some_and(|browser| browser.workflow_origin.is_some());
         let workflow_workspace = if workflow {
-            workflow::prepare_workspace(tx, dir, &project, &args["workspaceStrategy"])?
+            workflow::prepare_workspace(tx, &project, &args["workspaceStrategy"])?
         } else {
             None
         };
@@ -1253,20 +1259,15 @@ fn submit_tx(
         let strategy = if workflow_workspace.is_some() { &no_strategy } else { &args["workspaceStrategy"] };
         let existing = browser.and_then(|b| b.worktree);
         if existing.is_none() && strategy["type"] == "worktree" {
-            let checkout = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
-            *checkout = Some(launch_worktree::Checkout::create(
+            let launch = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
+            launch.checkout = Some(launch_worktree::Checkout::create(
                 tx, dir, &project, root, strategy,
                 browser.is_some_and(|b| b.scheduled.is_some()), authorized,
             )?);
-            // A fetched base can bring submodules the project checkout doesn't have.
-            if workflow
-                && let Some(checkout) = checkout.as_ref()
-                && checkout.location().0.join(".gitmodules").try_exists()?
-            {
-                return Err("Workflow worktrees with submodules require server workspace preparation".into());
-            }
         }
-        let (worktree, branch) = existing.or_else(|| workspace.as_deref().and_then(Option::as_ref)
+        // Node waits on the script only for a worktree its launch prepared or reused.
+        let observed = existing.is_some() || workspace.as_deref().is_some_and(|launch| launch.checkout.is_some());
+        let (worktree, branch) = existing.or_else(|| workspace.as_deref().and_then(|launch| launch.checkout.as_ref())
             .map(launch_worktree::Checkout::location)).unzip();
         let worktree = match strategy["worktreePath"].as_str() {
             Some(path) if strategy["type"] == "existing_worktree" && worktree.is_none() => {
@@ -1287,6 +1288,10 @@ fn submit_tx(
             Some((path, branch)) => (path.as_deref(), branch.as_deref()),
             None => (worktree, branch.or(current_branch.as_deref())),
         };
+        // An agent below full access doesn't run the project's own commands, as in Node.
+        if let Some(path) = worktree.filter(|_| ceiling == "full-access") {
+            setup = setup_script::plan(tx, dir, &project, &tid, path, observed)?;
+        }
         let interaction = args["interactionMode"].as_str().unwrap_or("default");
         projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             interaction,
@@ -1370,6 +1375,9 @@ fn submit_tx(
                 title::begin(tx, &tid, &rid, &at)?;
             }
             tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
+            if let Some(setup) = setup.as_mut() {
+                setup.hold(tx, &rid)?;
+            }
             if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {
                 tx.execute("INSERT INTO native_provider_fresh_sessions(run_id) VALUES(?1)", [&rid])?;
             }
@@ -1386,6 +1394,9 @@ fn submit_tx(
                 out["delivery"] = if status == "queued" { "queued" } else { "started" }.into();
             }
         }
+    }
+    if let Some(launch) = workspace {
+        launch.setup = setup;
     }
     if title.is_some() {
         out["projectId"] = project.into();

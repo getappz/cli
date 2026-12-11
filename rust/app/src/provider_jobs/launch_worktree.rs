@@ -256,6 +256,7 @@ pub(super) struct Checkout {
     container: Option<tempfile::TempDir>,
     path: PathBuf,
     branch: String,
+    submodules: Option<String>,
     worktrees: Vec<Worktree>,
 }
 
@@ -280,10 +281,18 @@ impl Checkout {
             .prefix("thread-")
             .tempdir_in(parent)?;
         let path = container.path().join("checkout");
+        let config = super::settings(dir)?;
+        // A project override that is present wins, even when null; null defers to t3.json.
+        let submodules = config["projectSettingsOverrides"][project]
+            .get("worktreeSubmodules")
+            .unwrap_or(&config["worktreeSubmodules"])
+            .as_str()
+            .map(str::to_owned);
         let mut checkout = Self {
             container: Some(container),
             path,
             branch,
+            submodules,
             worktrees: Vec::new(),
         };
         if let Some(plan) = task_folder::Plan::read(tx, project, &root, strategy)? {
@@ -319,10 +328,11 @@ impl Checkout {
             commit,
             added: false,
         });
-        self.worktrees
-            .last_mut()
-            .unwrap()
-            .provision(remote_base.as_deref(), authorized)
+        self.worktrees.last_mut().unwrap().provision(
+            remote_base.as_deref(),
+            self.submodules.as_deref(),
+            authorized,
+        )
     }
 
     pub(super) fn location(&self) -> (&Path, &str) {
@@ -381,6 +391,7 @@ impl Worktree {
     fn provision(
         &mut self,
         remote_base: Option<&str>,
+        submodules: Option<&str>,
         authorized: &dyn Fn() -> bool,
     ) -> Result<()> {
         fs::create_dir_all(self.path.parent().ok_or("Missing worktree parent")?)?;
@@ -420,7 +431,38 @@ impl Worktree {
             ],
         )
         .map_err(|_| "Could not record the thread worktree base")?;
-        Ok(())
+        self.update_submodules(submodules, authorized)
+    }
+
+    /// `worktree add` leaves submodules empty, so they are filled the way the Node server does.
+    fn update_submodules(&self, setting: Option<&str>, authorized: &dyn Fn() -> bool) -> Result<()> {
+        const MODES: [&str; 3] = ["recursive", "top-level", "none"];
+        // HEAD, not the working tree: sparse patterns can leave .gitmodules and t3.json out.
+        let Ok(listed) = git_project_value(&self.path, &["ls-tree", "HEAD", "--", ".gitmodules"])
+        else {
+            return Ok(());
+        };
+        if listed.is_empty() {
+            return Ok(());
+        }
+        let mode = match setting.filter(|mode| MODES.contains(mode)) {
+            Some(mode) => mode.to_owned(),
+            None => git_project_value(&self.path, &["show", "HEAD:t3.json"])
+                .ok()
+                .and_then(|source| crate::theme_cli::parse_settings(&source))
+                .and_then(|file| file["worktreeSubmodules"].as_str().map(str::to_owned))
+                .filter(|mode| MODES.contains(&mode.as_str()))
+                .unwrap_or_else(|| "recursive".into()),
+        };
+        if mode == "none" {
+            return Ok(());
+        }
+        let mut command = checkpoint::git(&self.path);
+        command.args(["-c", "core.hooksPath=/dev/null", "submodule", "update", "--init"]);
+        if mode == "recursive" {
+            command.arg("--recursive");
+        }
+        checked_git(&mut command, "Could not initialize the thread worktree's submodules", authorized)
     }
 
     fn cleanup(&self) -> bool {
@@ -428,7 +470,7 @@ impl Worktree {
             return true;
         }
         let removed = checkpoint::git(&self.root)
-            .args(["-c", "core.hooksPath=/dev/null", "worktree", "remove", "--"])
+            .args(["-c", "core.hooksPath=/dev/null", "worktree", "remove", "--force", "--"])
             .arg(&self.path)
             .output()
             .is_ok_and(|output| output.status.success());

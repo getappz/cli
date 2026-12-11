@@ -58,7 +58,7 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()
 }
-pub(super) fn enabled(dir: &Path) -> bool {
+pub(crate) fn enabled(dir: &Path) -> bool {
     let Ok(policy) = policy_cli::installed_policy() else {
         return false;
     };

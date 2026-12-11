@@ -296,7 +296,7 @@ pub(super) fn run_now(dir: &Path, id: &str) -> Result<Option<String>> {
         now: &now,
         dispatch: &|task, fire| dispatch(dir, task, fire),
         retry_delay: Duration::from_millis(500),
-        admit: &load_gate_admits,
+        admit: &scheduled_load_gate_allows,
     };
     run_task(&mut db, &context, &task, Trigger::Manual).map_err(
         |error| -> Box<dyn std::error::Error + Send + Sync> {
@@ -344,14 +344,32 @@ fn list_due(db: &Connection, now: DateTime<Utc>) -> Result<Vec<(Task, DateTime<U
     Ok(due)
 }
 
-fn load_gate_admits() -> bool {
-    let resources = crate::auto_router::SystemResources::sample(
-        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len(),
-    );
-    SCHEDULED_LOAD_GATE
+fn scheduled_load_gate_allows() -> bool {
+    let scheduled_active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let provider_active = crate::provider_jobs::active_turn_count();
+    let resources = crate::auto_router::SystemResources::sample(scheduled_active + provider_active);
+    let mut gate = SCHEDULED_LOAD_GATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .can_dispatch(&resources, Instant::now())
+        .unwrap_or_else(|e| e.into_inner());
+    let was_gated = gate.is_gated();
+    let allowed = gate.can_dispatch(&resources, Instant::now());
+    if !allowed && gate.is_gated() && !was_gated {
+        let span = crate::observability::Span::start(
+            "scheduled_tasks.load_gate",
+            crate::observability::Kind::Internal,
+            json!({
+                "gate.blocked": true,
+                "resources.pressure": resources.pressure,
+                "resources.activeJobs": resources.active_jobs,
+                "resources.recommendedMaxWorkers": resources.recommended_max_workers(),
+                "resources.freeRamMb": resources.free_ram_mb,
+                "resources.cpuUsagePct": resources.cpu_usage_pct,
+            }),
+            None,
+        );
+        span.finish(crate::observability::Exit::Success);
+    }
+    allowed
 }
 
 fn run_due_tasks(db: &mut Connection, context: &Context) -> Result<()> {
@@ -360,6 +378,9 @@ fn run_due_tasks(db: &mut Connection, context: &Context) -> Result<()> {
     }
     let now = (context.now)();
     for (task, due_at) in list_due(db, now)? {
+        if !(context.admit)() {
+            break;
+        }
         // A missed slot does not skip a later one the server is back in time for.
         let slot = if task.schedule.is_missed(due_at, now) {
             task.schedule.current_slot(now, context.zone)
@@ -491,7 +512,7 @@ pub(super) fn with_context<T>(
         now: &now,
         dispatch: &|task, fire| dispatch(dir, task, fire),
         retry_delay: Duration::from_millis(500),
-        admit: &load_gate_admits,
+        admit: &scheduled_load_gate_allows,
     };
     run(&mut db, &context)
 }

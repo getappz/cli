@@ -2,6 +2,8 @@ use super::{Arc, Connection, Duration, Path, Value, json};
 use rusqlite::OpenFlags;
 
 mod family;
+pub(crate) mod latest;
+pub(crate) use family::pending_work;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -146,7 +148,9 @@ fn read_threads(
                 json_extract(activity.payload_json, '$.startedAt') AS activity_started_at,
                 (SELECT run_id FROM orchestration_v2_projection_runs
                  WHERE thread_id=t.thread_id AND status IN ('preparing', 'starting', 'running')
+                   AND NOT {silent_run}
                  ORDER BY ordinal DESC LIMIT 1) AS active_run,
+                {error_columns},
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
                  WHERE m.thread_id=t.thread_id AND m.role='user' AND {published_message}) AS latest_user_at,
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
@@ -256,13 +260,11 @@ fn read_threads(
                     AND stop_request.type = 'run_interrupt_request' AND stop_request.status <> 'cancelled'
                 ) AS latest_stop_requested
          FROM orchestration_v2_projection_threads t
-         LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = (
-             SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id
-             ORDER BY ordinal DESC LIMIT 1
-         )
+         LEFT JOIN orchestration_v2_projection_runs latest ON latest.run_id = {latest_run}
          LEFT JOIN orchestration_v2_projection_runs activity ON activity.run_id = (
              SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id
-             AND status IN ('preparing', 'starting', 'running', 'waiting') ORDER BY ordinal DESC LIMIT 1
+             AND status IN ('preparing', 'starting', 'running', 'waiting') AND NOT {silent_run}
+             ORDER BY ordinal DESC LIMIT 1
          )
          WHERE (t.archived_at IS NOT NULL) = ?1 AND t.deleted_at IS NULL
            AND (?2 IS NULL OR CASE WHEN json_valid(t.payload_json)
@@ -272,6 +274,9 @@ fn read_threads(
                  FROM orchestration_v2_projection_threads member WHERE member.thread_id=?2))
          ORDER BY CASE WHEN ?2 IS NOT NULL THEN t.updated_at END ASC,
                   t.updated_at DESC, t.thread_id ASC",
+        silent_run = latest::silent("orchestration_v2_projection_runs"),
+        latest_run = latest::run_id(),
+        error_columns = latest::error_columns(),
         published_message = published_message,
         item_pub_filter = item_pub_filter,
     ))?;
@@ -310,9 +315,6 @@ fn read_threads(
             }
             for field in [
                 "autoSettleDisabledAt",
-                "lastError",
-                "lastErrorClass",
-                "lastErrorCode",
                 "lastTitleRegeneration",
                 "lastVisitedAt",
                 "limitRecovery",
@@ -323,7 +325,6 @@ fn read_threads(
                 "snoozedUntil",
                 "titleRegeneration",
                 "unsettledAt",
-                "usageLimitResetAt",
             ] {
                 value[field] = saved[field].clone();
             }
@@ -410,6 +411,8 @@ fn thread(row: &rusqlite::Row<'_>) -> Result<Value> {
             thread[field] = value.clone();
         }
     }
+    let failure = text("failure_item")?;
+    latest::set_error(&mut thread, failure.as_deref(), text("session_error")?);
     Ok(thread)
 }
 

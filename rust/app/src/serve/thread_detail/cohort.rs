@@ -49,10 +49,12 @@ impl Cohort {
                 .map(|row| &row.id)
                 .collect::<Vec<_>>(),
         )?;
+        // CROSS JOIN keeps the wanted ids outermost; the planner otherwise reads the whole
+        // thread once for each of them.
         let ids: Value = serde_json::from_str(&db.query_row(
             "WITH selected AS (
                 SELECT i.turn_item_id, i.run_id, i.type FROM json_each(?2) wanted
-                JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id=wanted.value
+                CROSS JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id=wanted.value
                 WHERE i.thread_id=?1
              ), retained AS (
                 SELECT turn_item_id FROM selected

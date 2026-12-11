@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 mod browser;
 #[path = "signin/transfer.rs"]
 mod transfer;
-pub(crate) use transfer::{Handoff, HandoffRequest, reconnect_profile, valid_profile, valid_transfer};
+pub(crate) use transfer::{Handoff, HandoffRequest, reconnect_profile, remove_stale_handoffs, valid_profile, valid_transfer};
 
 pub(super) type Failure = (&'static str, &'static str);
 

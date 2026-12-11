@@ -648,11 +648,15 @@ fn persist(dir: &Path, store: &Store) {
     }
 }
 
-pub(crate) fn stored_key(dir: &Path, instance: &str) -> Option<String> {
+/// Node's `ProviderCredentialStore.make("cursor", instance)` slot.
+pub(crate) fn credential_slot(dir: &Path, instance: &str) -> std::path::PathBuf {
     let hash = digest(&format!("6:cursor{instance}"));
-    let path = dir
-        .join("secrets")
-        .join(format!("provider-auth-{hash}.bin"));
+    dir.join("secrets")
+        .join(format!("provider-auth-{hash}.bin"))
+}
+
+pub(crate) fn stored_key(dir: &Path, instance: &str) -> Option<String> {
+    let path = credential_slot(dir, instance);
     let credentials: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     if credentials["version"] != 1
         || !credentials["backendUrl"].is_string()

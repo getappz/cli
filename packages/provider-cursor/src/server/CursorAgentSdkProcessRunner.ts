@@ -366,6 +366,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               }
               return Effect.void;
             }
+            case "loginUrl":
+              return Effect.void;
             case "startupPhase":
               return activeRuns.get(parsed.sendId)?.onStartupPhase?.(parsed.phase) ?? Effect.void;
             case "runDone": {

@@ -71,11 +71,11 @@ pub(in super::super) fn approval_outcome(
     if allow || turn.delivery_scope.is_none() {
         return Ok(permission_outcome(params, allow));
     }
-    let mut choices = super::super::local_acp::permission_choices(&params["options"]);
-    // Antigravity labels certain persistent grants with additional security warnings.
-    if turn.provider == super::super::Provider::Antigravity {
-        choices.retain(|choice| choice.0 != "acceptAlways");
-    }
+    let (mut choices, warning) = if turn.provider == super::super::Provider::Antigravity {
+        antigravity_choices(&params["options"])
+    } else {
+        (super::super::local_acp::permission_choices(&params["options"]), None)
+    };
     choices.push(("cancel", "Cancel", ""));
     let title = params["toolCall"]["title"].as_str().unwrap_or("ACP requests permission");
     let input = &params["toolCall"]["rawInput"];
@@ -84,13 +84,49 @@ pub(in super::super) fn approval_outcome(
         .or_else(|| input["CommandLine"].as_str())
         .or_else(|| input["path"].as_str());
     let message = detail.map(|detail| format!("{title}\n{detail}"));
-    let choice = super::super::approve(turn, message.as_deref().unwrap_or(title), &choices, &|| active());
+    let prompt = message.as_deref().unwrap_or(title);
+    let choice = super::super::approve_with_warning(turn, prompt, &choices, warning.as_deref(), &|| active());
     let selected = match choice {
         Err(error) if error != super::super::CANCELED => return Err(super::Failure::Stopped(error)),
         choice => choice.ok().flatten().filter(|id| !id.is_empty()),
     };
     Ok(selected.map_or_else(|| permission_outcome(&Value::Null, false),
         |option| json!({"outcome":{"outcome":"selected","optionId":option}})))
+}
+
+/// Node's `antigravityApprovalOptions`: "Allow for this thread" answers with the agent's
+/// `allow_always`, which Antigravity itself remembers, and carries its shell/web security warning.
+fn antigravity_choices(options: &Value) -> (Vec<(&'static str, &'static str, &str)>, Option<String>) {
+    let options = options.as_array().map(Vec::as_slice).unwrap_or_default();
+    let of_kind = |kind: &str| {
+        options.iter().find(|option| {
+            option["kind"] == kind && option["optionId"].as_str().is_some_and(|id| !id.trim().is_empty())
+        })
+    };
+    let mut choices = Vec::new();
+    let mut warning = None;
+    for (kind, decision, label) in [
+        ("allow_once", "accept", "Allow once"),
+        ("allow_always", "acceptForSession", "Allow for this thread"),
+        ("reject_once", "decline", "Deny"),
+    ] {
+        let Some(option) = of_kind(kind) else { continue };
+        if kind == "allow_always" {
+            let meta = &option["_meta"]["agy.security.warning"];
+            warning = [&meta["message"], &meta["title"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|text| !text.is_empty())
+                .map(|text| if text.chars().count() > 512 {
+                    format!("{}...", text.chars().take(509).collect::<String>())
+                } else {
+                    text.to_owned()
+                });
+        }
+        choices.push((decision, label, option["optionId"].as_str().unwrap_or_default()));
+    }
+    (choices, warning)
 }
 
 /// What the turn has said so far.
@@ -328,5 +364,32 @@ mod tests {
             permission_outcome(&json!({}), true),
             json!({"outcome":{"outcome":"cancelled"}})
         );
+    }
+    #[test]
+    fn antigravity_offers_a_thread_grant_with_its_security_warning() {
+        let long = "w".repeat(600);
+        let options = json!([
+            {"optionId":"once","kind":"allow_once","name":"Allow"},
+            {"optionId":"remember-this-command","kind":"allow_always","name":"Allow always",
+             "_meta":{"agy.security.warning":{"title":"Shell access","message":"  Runs any command.  "}}},
+            {"optionId":"no","kind":"reject_once","name":"Reject"}
+        ]);
+        let (choices, warning) = antigravity_choices(&options);
+        assert_eq!(choices, vec![
+            ("accept", "Allow once", "once"),
+            ("acceptForSession", "Allow for this thread", "remember-this-command"),
+            ("decline", "Deny", "no"),
+        ]);
+        assert_eq!(warning.as_deref(), Some("Runs any command."));
+
+        let titled = json!([{"optionId":"always","kind":"allow_always",
+            "_meta":{"agy.security.warning":{"title":"Web access","message":" "}}}]);
+        assert_eq!(antigravity_choices(&titled).1.as_deref(), Some("Web access"));
+        let bounded = json!([{"optionId":"always","kind":"allow_always",
+            "_meta":{"agy.security.warning":{"message":long}}}]);
+        let warning = antigravity_choices(&bounded).1.unwrap();
+        assert_eq!((warning.chars().count(), warning.ends_with("...")), (512, true));
+        let blank = json!([{"optionId":" ","kind":"allow_always"},{"optionId":"no","kind":"reject_once"}]);
+        assert_eq!(antigravity_choices(&blank), (vec![("decline", "Deny", "no")], None));
     }
 }

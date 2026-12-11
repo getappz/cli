@@ -1290,7 +1290,7 @@ mod tests {
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
-                        serde_json::json!({"item":item["type"],"status":item["status"]})
+                        serde_json::json!({"item":item.get("item_type").unwrap_or(&item["type"]),"status":item["status"]})
                     }
                 });
                 Ok(())
@@ -1307,7 +1307,7 @@ mod tests {
                 serde_json::json!({"started":"kiro-session"}),
                 serde_json::json!({"item":"reasoning","status":"completed"}),
                 serde_json::json!({"text":"Kiro response"}),
-                serde_json::json!({"item":"command_execution","status":"in_progress"}),
+                serde_json::json!({"item":"command_execution","status":"pending"}),
                 serde_json::json!({"item":"command_execution","status":"completed"}),
                 serde_json::json!({"text":"Kiro done"}),
             ]
@@ -1390,7 +1390,7 @@ mod tests {
                     Event::Started(session) => serde_json::json!({"started":session}),
                     Event::AssistantText(text) | Event::AssistantOutput { text, .. } => serde_json::json!({"text":text}),
                     Event::Item(item) => {
-                        serde_json::json!({"item":item["type"],"status":item["status"]})
+                        serde_json::json!({"item":item.get("item_type").unwrap_or(&item["type"]),"status":item["status"]})
                     }
                 });
                 Ok(())
@@ -1407,7 +1407,7 @@ mod tests {
             [
                 serde_json::json!({"started":"fx-session"}),
                 serde_json::json!({"text":"fx response"}),
-                serde_json::json!({"item":"command_execution","status":"in_progress"}),
+                serde_json::json!({"item":"command_execution","status":"pending"}),
                 serde_json::json!({"item":"command_execution","status":"completed"}),
                 serde_json::json!({"text":"fx done"}),
             ]

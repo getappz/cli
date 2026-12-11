@@ -17,7 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
-mod catalog;
+pub(crate) mod catalog;
 mod control;
 pub(crate) mod interactive;
 mod checkpoint;

@@ -1,7 +1,8 @@
 //! Which run a listed thread presents, and the error shown with it, as Node's shell query
 //! decides them. The SQL expects the thread row to be aliased `t`.
 
-use super::Value;
+use super::{Connection, Result, Value};
+use crate::serve::thread_detail::calls_t3_tool;
 
 /// Node's `isSilentRunForShell`: idle compactions stay out of the shell unless they fail.
 pub(crate) fn silent(run: &str) -> String {
@@ -81,6 +82,39 @@ pub(crate) fn run_id() -> String {
         earlier_silent = silent("earlier"),
         candidate_silent = silent("candidate"),
     )
+}
+
+/// Node's `deriveBlockedOnThreadWait`: the running turn is executing nothing but waits on
+/// other threads. App-owned subagent rows track the child, including the one being waited for.
+pub(crate) fn blocked_on_thread_wait(db: &Connection, thread: &str, run: &str) -> Result<bool> {
+    let mut query = db.prepare_cached(
+        "SELECT i.type, json_extract(i.payload_json, '$.toolName'),
+                json_extract(i.payload_json, '$.input.mode')
+         FROM orchestration_v2_projection_turn_items i
+         JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
+         WHERE i.thread_id=?1 AND i.run_id=?2 AND r.status='running'
+           AND i.status IN ('running', 'waiting')
+           AND i.type IN ('command_execution', 'dynamic_tool', 'subagent', 'file_change',
+                          'file_search', 'web_search', 'compaction')
+           AND NOT (i.type='subagent'
+             AND coalesce(json_extract(i.payload_json, '$.origin'), '')='app_owned')",
+    )?;
+    let mut rows = query.query([thread, run])?;
+    let mut waiting = false;
+    while let Some(row) = rows.next()? {
+        let name: Option<String> = row.get(1)?;
+        let mode: Option<String> = row.get(2)?;
+        let waits = row.get::<_, String>(0)? == "dynamic_tool"
+            && name.is_some_and(|name| {
+                calls_t3_tool(&name, "t3_thread_wait")
+                    || mode.as_deref() == Some("wait") && calls_t3_tool(&name, "delegate_task")
+            });
+        if !waits {
+            return Ok(false);
+        }
+        waiting = true;
+    }
+    Ok(waiting)
 }
 
 /// Columns `set_error` reads, for a query joining the presented run as `latest`.

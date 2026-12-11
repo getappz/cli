@@ -25,6 +25,7 @@ use tower_http::services::ServeFile;
 use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
+mod acp_registry;
 mod activity;
 mod connect_activity;
 mod desktop_providers;
@@ -56,6 +57,7 @@ pub(crate) mod shell;
 mod socket;
 mod terminal;
 mod thread_detail;
+pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
 pub(crate) mod usage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -1234,7 +1236,7 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":env::var("T3CODE_ENVIRONMENT_LABEL").ok().filter(|s|!s.trim().is_empty()).or_else(||env::var("COMPUTERNAME").ok()).or_else(||env::var("HOSTNAME").ok()).unwrap_or_else(||"Appz Studio".into()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
+    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     let managed_policy = crate::policy_cli::installed_policy()?;

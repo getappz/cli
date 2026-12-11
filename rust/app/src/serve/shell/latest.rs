@@ -84,7 +84,6 @@ pub(crate) fn run_id() -> String {
     )
 }
 
-/// Columns `set_error` reads, for a query joining the presented run as `latest`.
 /// Node's `deriveBlockedOnThreadWait`: the running turn is executing nothing but waits on
 /// other threads. App-owned subagent rows track the child, including the one being waited for.
 pub(crate) fn blocked_on_thread_wait(db: &Connection, thread: &str, run: &str) -> Result<bool> {
@@ -118,6 +117,7 @@ pub(crate) fn blocked_on_thread_wait(db: &Connection, thread: &str, run: &str) -
     Ok(waiting)
 }
 
+/// Columns `set_error` reads, for a query joining the presented run as `latest`.
 pub(super) fn error_columns() -> String {
     format!(
         "{SESSION_ERROR} AS session_error,

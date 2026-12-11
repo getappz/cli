@@ -5,13 +5,14 @@ use super::Value;
 #[path = "tool_output.rs"]
 mod tool_metadata;
 pub(in crate::serve) use tool_metadata::calls_t3_tool;
+pub(crate) use tool_metadata::compact;
 
 const MAX_DETAIL_STRING_BYTES: usize = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES: usize = 16_384;
 const MAX_ON_DEMAND_BYTES: usize = 256 * 1024;
 const TRUNCATION_MARKER: &str = "\n\u{2026} output truncated for transport";
 
-fn truncate(value: &str, max: usize) -> String {
+pub(crate) fn truncate(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_owned();
     }

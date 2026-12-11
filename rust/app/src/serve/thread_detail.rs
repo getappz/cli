@@ -12,6 +12,7 @@ pub(super) use compact::{BodyDeduper, Encoding};
 mod wire;
 pub(in crate::serve) use wire::calls_t3_tool;
 use wire::items as wire_items;
+pub(crate) use wire::{compact, truncate};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

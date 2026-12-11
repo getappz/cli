@@ -19,7 +19,7 @@ use std::{
 };
 mod catalog;
 mod control;
-mod interactive;
+pub(crate) mod interactive;
 mod checkpoint;
 mod citations;
 mod context;

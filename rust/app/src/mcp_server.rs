@@ -32,6 +32,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_wait", "Wait for a thread or a specific run."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
+    ("t3_thread_interrupt","Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
@@ -139,6 +140,13 @@ fn tool_schema(name: &str) -> Value {
             }
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
+        }
+        "t3_thread_interrupt" => {
+            for k in ["threadId", "runId", "reason", "clientRequestId"] {
+                props[k] = string.clone()
+            }
+            props["stop"] = json!({"type":"boolean"});
+            required.push("threadId");
         }
         "t3_theme_read" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
@@ -278,7 +286,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 || matches!(
                     tool.as_str(),
                     "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read" | "t3_theme_set"
-                        | "t3_thread_launch" | "t3_thread_send"
+                        | "t3_thread_launch" | "t3_thread_send" | "t3_thread_interrupt"
                 );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -351,6 +359,20 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                         link_origin::assert_same_link(&db, &principal, thread)?;
                     }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
+                }
+                if tool == "t3_thread_interrupt" {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    if crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)? {
+                        return Err("Plan mode cannot use this native thread mutation.".into());
+                    }
+                    if let Some(thread) = args["threadId"].as_str() {
+                        let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                            .map_err(|e| e.to_string())?;
+                        link_origin::assert_same_link(&db, &principal, thread)?;
+                    }
+                    return crate::provider_jobs::interrupt::mcp_call(&dir, &principal, &args);
                 }
                 if tool == "t3_submit_output" {
                     return crate::provider_jobs::submit_output(&dir, &principal, &args).map_err(|e| e.to_string());

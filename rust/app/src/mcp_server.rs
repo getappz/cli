@@ -297,7 +297,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if pull_requests::serves(&tool) {
-                    if tool != "list_thread_pull_requests" && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                    if !pull_requests::reads(&tool) && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);

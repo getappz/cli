@@ -1,0 +1,88 @@
+// `ci_logs` and `ci_rerun`, refused before any forge call (the server can find a local `gh` login).
+// A Node MCP client cannot be bound to a thread, so those cases are Rust only.
+//   node rust/app/tests/pull_request_ci_parity.mjs <Rust binary> [node|rust]
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import { outcome, paired, seedProject, seedThread } from "./mcp_parity.mjs";
+
+const noBranchPullRequest =
+  "This thread's branch has no known PR. Pass number, or open one with pull_request_create.";
+
+paired("pull request CI tools", async ({ native, home, state, client }, seen) => {
+  const checkout = async (name, remote) => {
+    const cwd = NodePath.join(home, name);
+    await NodeFSP.mkdir(cwd);
+    for (const args of [
+      ["init", "-q"],
+      ["remote", "add", "origin", remote],
+    ]) {
+      NodeChildProcess.execFileSync("git", args, { cwd, windowsHide: true });
+    }
+    return cwd;
+  };
+  seedProject(state, await checkout("github", "git@github.com:Acme/App.git"));
+  seedProject(state, await checkout("gitlab", "git@gitlab.com:g/p.git"), "gitlab-project");
+
+  const full = await client("full-access");
+  const readOnly = await client("read-only");
+  const listed = await full.tools();
+  for (const name of ["ci_logs", "ci_rerun"]) {
+    const tool = listed.find((entry) => entry.name === name);
+    seen["listed " + name] = tool
+      ? {
+          description: tool.description,
+          properties: Object.keys(tool.inputSchema.properties).sort(),
+          required: [...(tool.inputSchema.required ?? [])].sort(),
+        }
+      : null;
+  }
+
+  const step = async (label, tool, args, who = full) => {
+    seen[label] = outcome(await who.call(tool, args));
+  };
+  await step("logs without a thread", "ci_logs", {});
+  await step("rerun without a thread", "ci_rerun", { number: 1 });
+  await step("read only rerun", "ci_rerun", { number: 1 }, readOnly);
+  await step("zero lines", "ci_logs", { tailLines: 0 });
+  await step("too many lines", "ci_logs", { tailLines: 2001 });
+  await step("zero number", "ci_logs", { number: 0 });
+
+  if (!native) return;
+
+  seedThread(state, "bare", { branch: "feature" });
+  seedThread(state, "elsewhere", {
+    branch: "feature",
+    pullRequests: [
+      {
+        host: "github.com",
+        repository: "acme/app",
+        number: 1,
+        url: "https://github.com/acme/app/pull/1",
+        source: "created",
+        snapshot: { headBranch: "another" },
+        stack: null,
+      },
+    ],
+  });
+  seedThread(state, "gitlab", {
+    projectId: "gitlab-project",
+    branchPullRequest: {
+      repository: "g/p",
+      number: 2,
+      url: "https://gitlab.com/g/p/-/merge_requests/2",
+    },
+  });
+  seedThread(state, "orphan", { projectId: "gone" });
+
+  const from = async (thread, args = {}) =>
+    outcome(await (await client("full-access", thread)).call("ci_logs", args)).text;
+  NodeAssert.equal(await from("bare"), noBranchPullRequest);
+  NodeAssert.equal(await from("elsewhere"), noBranchPullRequest);
+  NodeAssert.equal(
+    await from("orphan", { repository: "acme/app", number: 1 }),
+    "No project in this environment is a checkout of acme/app, so its pull requests cannot be read here. Add one with t3_project_create.",
+  );
+  NodeAssert.equal(await from("gitlab"), "This server reads CI checks only on GitHub.");
+});

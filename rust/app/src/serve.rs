@@ -40,6 +40,7 @@ mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
 pub(crate) mod preview;
+pub(crate) mod pull_request_ci;
 mod pull_requests;
 mod source_control;
 mod rpc_config;

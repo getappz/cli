@@ -1,5 +1,8 @@
 //! Schemas and dispatch for the pull request tools.
-use crate::{provider_jobs::pull_request_links, serve::auth::McpPrincipal};
+use crate::{
+    provider_jobs::pull_request_links,
+    serve::{auth::McpPrincipal, pull_request_ci},
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -24,7 +27,20 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
         "list_thread_pull_requests",
         "List a thread's PRs, with last known state and stack order (bottom to top). Not an end-of-work check.",
     ),
+    (
+        "ci_logs",
+        "Read the tail of a PR's failing check logs, or one named check's.",
+    ),
+    (
+        "ci_rerun",
+        "Re-run a PR's failing checks, or one named check.",
+    ),
 ];
+
+/// Whether the tool changes nothing, so read access is enough.
+pub(super) fn reads(name: &str) -> bool {
+    matches!(name, "list_thread_pull_requests" | "ci_logs")
+}
 
 pub(super) fn serves(name: &str) -> bool {
     TOOLS.iter().any(|(tool, _)| *tool == name)
@@ -36,6 +52,16 @@ pub(super) fn schema(name: &str) -> Value {
         json!({"type":"array","items":{"type":"string","enum":["open","closed","merged"]}});
     let mut props = json!({"environmentId":{"type":"string"},"threadId":{"type":"string","description":"Thread. Default: this thread."}});
     let mut required: Vec<&str> = Vec::new();
+    if name.starts_with("ci_") {
+        let mut props = json!({"environmentId":{"type":"string"},
+            "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
+            "repository":text,"check":text});
+        if name == "ci_logs" {
+            props["tailLines"] =
+                json!({"type":"integer","minimum":1,"maximum":2000,"description":"Default: 200."});
+        }
+        return json!({"type":"object","properties":props,"required":required});
+    }
     match name {
         "link_pull_requests" => {
             props["urls"] = json!({"type":"array","items":text,"minItems":1});
@@ -81,8 +107,9 @@ fn valid(name: &str, args: &Value) -> bool {
             "states" => value.as_array().is_some_and(|states| {
                 states.iter().all(state) && (name != "unlink_pull_requests" || !states.is_empty())
             }),
+            "tailLines" => value.as_u64().is_some_and(|n| (1..=2000).contains(&n)),
             "cursor" => value.is_string(),
-            "threadId" | "url" | "repository" | "host" => filled(value),
+            "threadId" | "url" | "repository" | "host" | "check" => filled(value),
             _ => true,
         })
 }
@@ -112,6 +139,11 @@ pub(super) fn call(
             "invalid_params",
             format!("Invalid arguments for {tool}"),
         )));
+    }
+    if tool.starts_with("ci_") {
+        let failed = |message| refusal(("invalid_request", message));
+        let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
+        return pull_request_ci::call(dir, tool, &args, &target).map_err(failed);
     }
     let plan = crate::serve::scheduled_tasks::mcp::plan_caller(dir, &principal.session_id)?;
     pull_request_links::mcp_call(dir, tool, &args, principal, plan).map_err(refusal)

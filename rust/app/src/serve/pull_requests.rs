@@ -10,7 +10,7 @@ use std::{
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 const READ_CACHE_TTL: Duration = Duration::from_secs(15);
 
-fn http_agent() -> &'static ureq::Agent {
+pub(super) fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
@@ -328,7 +328,7 @@ fn graphql_endpoint(host: &str) -> String {
     }
 }
 
-fn rest_endpoint(host: &str, path: &str) -> String {
+pub(super) fn rest_endpoint(host: &str, path: &str) -> String {
     if host == "github.com" {
         format!("https://api.github.com{path}")
     } else {

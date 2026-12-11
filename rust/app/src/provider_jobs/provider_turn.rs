@@ -120,10 +120,18 @@ pub(super) fn request(
         "completedAt":null,"updatedAt":at,"type":item_type,"requestId":request});
     if kind == "user_input" {
         let questions = params["questions"].as_array().ok_or("Missing Codex questions")?;
-        let questions: Vec<_> = questions.iter().map(|question| json!({
-            "id":question["id"],"header":question["header"],"question":question["question"],
-            "options":question["options"].as_array().map_or(&[][..], Vec::as_slice),
-        })).collect();
+        let questions: Vec<_> = questions.iter().map(|question| {
+            let mut entry = json!({
+                "id":question["id"],"header":question["header"],"question":question["question"],
+                "options":question["options"].as_array().map_or(&[][..], Vec::as_slice),
+            });
+            for field in ["multiSelect", "allowCustomAnswer"] {
+                if let Some(flag) = question.get(field).filter(|flag| flag.is_boolean()) {
+                    entry[field] = flag.clone();
+                }
+            }
+            entry
+        }).collect();
         item["questions"] = json!(questions);
     } else {
         item["requestKind"] = kind.into();

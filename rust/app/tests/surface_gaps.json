@@ -282,14 +282,11 @@
       "orchestration.subscribeCommandOutput",
       "orchestration.subscribePromptSuggestion",
       "peerLinks.answerRequest",
-      "peerLinks.link",
-      "peerLinks.list",
       "peerLinks.pairClient",
       "peerLinks.pairLink",
       "peerLinks.subscribeThread",
       "peerLinks.threadHistoryPage",
       "peerLinks.threadItem",
-      "peerLinks.unlink",
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
@@ -324,7 +321,6 @@
       "server.updateProvider",
       "shell.openInEditor",
       "subscribeHtmlPreviewTheme",
-      "subscribeVcsBranch",
       "threadHandoff.adopt",
       "threadHandoff.cancel",
       "threadHandoff.options",
@@ -453,9 +449,7 @@
       "subscribeDeviceState",
       "subscribeProjectClones",
       "subscribeTerminalMetadata",
-      "subscribeVcsStatus",
-      "subscribeWorktreeSetup",
-      "vcs.refreshBranch"
+      "subscribeWorktreeSetup"
     ]
   },
   {
@@ -484,5 +478,16 @@
     "rustSource": "rust/app/src/serve/workspace_entries.rs",
     "rustDispatch": "socket.rs -> workspace_entries::handle",
     "evidence": "workspace_files_parity.mjs checks that Rust's matches are among Node's. Node's fff matcher also accepts typos and glob words and orders ties by its own rules."
+  },
+  {
+    "surface": "rpc",
+    "name": "subscribeVcsStatus",
+    "relatedNames": ["subscribeVcsBranch", "vcs.refreshBranch"],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
+    "nodeDispatch": "streamStatus, streamBranchStatus and refreshBranchStatus",
+    "rustSource": "rust/app/src/serve/socket/subscriptions/vcs.rs",
+    "rustDispatch": "socket.rs -> Subscriptions::start -> vcs::update",
+    "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. No pull request, source control provider or branch change totals, and no background fetch."
   }
 ]

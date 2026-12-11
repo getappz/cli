@@ -15,6 +15,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
+pub(crate) mod access;
 pub(crate) mod link_origin;
 mod queue;
 mod search;
@@ -43,6 +44,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
+    ("t3_theme_set", "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only."),
 ];
 fn tool_schema(name: &str) -> Value {
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
@@ -151,6 +153,20 @@ fn tool_schema(name: &str) -> Value {
         }
         "t3_theme_read" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
+        }
+        "t3_theme_set" => {
+            props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$"});
+            props["theme"] = json!({"type":"object","properties":{
+                "version":{"type":"number","enum":[1]},
+                "name":{"type":"string","maxLength":48},
+                "appearance":{"type":"string","enum":["light","dark"]},
+                "canvas":{"type":"string"},
+                "accent":{"type":"string"},
+                "colors":{"type":"object","additionalProperties":{"type":"string"}},
+                "variants":{"type":"object"},
+                "css":{"type":"string","maxLength":100000}
+            },"required":["name","appearance"]});
+            props["appearance"] = json!({"type":"string","enum":["light","dark","system"]});
         }
         "t3_submit_output" => {
             props["json"] = string.clone();
@@ -281,6 +297,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     | "t3_thread_send"
                     | "t3_worktree_status"
                     | "t3_worktree_list"
+                    | "t3_theme_set"
             );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -329,6 +346,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 if tool == "t3_theme_read" {
                     return crate::theme_cli::mcp::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_theme_set" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return crate::theme_cli::mcp::set(&dir, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_workflow" {

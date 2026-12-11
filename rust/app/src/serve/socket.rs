@@ -1099,6 +1099,7 @@ async fn process(
                             | "server.uninstallAcpRegistryManagedBinary"
                             | "server.listAcpRegistrySessions"
                             | "server.deleteAcpRegistrySession"
+                            | "server.importAcpRegistrySession"
                             | "server.listAcpRegistryProviders"
                             | "server.setAcpRegistryProvider"
                             | "server.disableAcpRegistryProvider"
@@ -1118,7 +1119,7 @@ async fn process(
                             "server.searchAcpRegistry"
                             | "server.listAcpRegistrySessions"
                             | "server.listAcpRegistryProviders" => READ_SCOPE,
-                            "server.deleteAcpRegistrySession" => OPERATE_SCOPE,
+                            "server.deleteAcpRegistrySession" | "server.importAcpRegistrySession" => OPERATE_SCOPE,
                             _ => "providers:manage",
                         };
                         let permitted = || a.has_scope(&session, scope);
@@ -1135,6 +1136,7 @@ async fn process(
                         let reply = match tag.as_str() {
                             "server.listAcpRegistrySessions" => acp_registry::list_sessions(a.dir(), &payload, &permitted),
                             "server.deleteAcpRegistrySession" => acp_registry::delete_session(a.dir(), &payload, &permitted),
+                            "server.importAcpRegistrySession" => acp_registry::import_session(a.dir(), &payload, &permitted),
                             "server.listAcpRegistryProviders" => acp_registry::list_providers(a.dir(), &payload, &permitted),
                             "server.setAcpRegistryProvider" => {
                                 acp_registry::configure_provider(a.dir(), &payload, false, stop_sessions, &permitted)

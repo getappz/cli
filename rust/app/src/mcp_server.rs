@@ -18,6 +18,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 pub(crate) mod access;
 mod environment;
 mod mcp_servers;
+pub(crate) mod link_origin;
 mod queue;
 mod search;
 mod threads;
@@ -324,6 +325,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     | "t3_environment_preferences_update"
                     | "t3_mcp_servers_read"
                     | "t3_mcp_server_update"
+                    | "t3_thread_launch"
+                    | "t3_thread_send"
             );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -400,6 +403,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if !principal.scopes.iter().any(|s|s=="orchestration:operate"){return Err("Access denied.".into())}
                     if crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)? {
                         return Err("Plan mode cannot use this native thread mutation.".into());
+                    }
+                    if tool == "t3_thread_send" && let Some(thread) = args["threadId"].as_str() {
+                        let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                            .map_err(|e| e.to_string())?;
+                        link_origin::assert_same_link(&db, &principal, thread)?;
                     }
                     return crate::provider_jobs::submit(&dir,&tool,&args,&principal)
                 }

@@ -30,6 +30,7 @@ import {
 import { ChevronRightIcon } from "lucide-react";
 import { ModelListRow } from "./ModelListRow";
 import { ModelPickerSidebar } from "./ModelPickerSidebar";
+import { getModelUsageLimitReset } from "./ProviderModelPicker.logic";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
 import {
@@ -525,12 +526,32 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     });
   };
 
+  const entryByInstanceId = new Map(instanceEntries.map((entry) => [entry.instanceId, entry]));
+
+  const resolveModelDisabledState = (
+    instanceId: ProviderInstanceId,
+    modelSlug: string,
+  ): { reason: string | null; limitReached: boolean } => {
+    const externalReason = getModelDisabledReason?.(instanceId, modelSlug) ?? null;
+    if (externalReason) {
+      return { reason: externalReason, limitReached: false };
+    }
+    const limit = getModelUsageLimitReset(entryByInstanceId.get(instanceId)?.snapshot, modelSlug);
+    if (!limit) {
+      return { reason: null, limitReached: false };
+    }
+    const reason = limit.resetLabel
+      ? gt`Usage limit reached (resets ${limit.resetLabel})`
+      : gt`Usage limit reached`;
+    return { reason, limitReached: true };
+  };
+
   const handleModelSelect = (
     modelSlug: string,
     instanceId: ProviderInstanceId,
     additive = false,
   ): string | null => {
-    if (getModelDisabledReason?.(instanceId, modelSlug)) {
+    if (resolveModelDisabledState(instanceId, modelSlug).reason) {
       return null;
     }
     const options = modelOptionsByInstance.get(instanceId);
@@ -560,7 +581,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const lockedContinuationGroupKey = props.lockedContinuationGroupKey;
   const canOpenProviderSetup = onOpenProviderSetup !== undefined;
 
-  const entryByInstanceId = new Map(instanceEntries.map((entry) => [entry.instanceId, entry]));
   const matchesLockedProvider = (
     entry: Pick<ProviderInstanceEntry, "driverKind" | "continuationGroupKey">,
   ): boolean => {
@@ -843,7 +863,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   });
 
   const modelJumpModelKeys = visibleModels
-    .filter((model) => !getModelDisabledReason?.(model.instanceId, model.slug))
+    .filter((model) => !resolveModelDisabledState(model.instanceId, model.slug).reason)
     .slice(0, MODEL_PICKER_JUMP_KEYBINDING_COMMANDS.length)
     .map((model) => modelPickerModelKey(model.instanceId, model.slug));
   const allItemKeys = ((): string[] => [
@@ -1210,8 +1230,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 if (!model) {
                   return null;
                 }
-                const disabledReason =
-                  getModelDisabledReason?.(model.instanceId, model.slug) ?? null;
+                const disabledState = resolveModelDisabledState(model.instanceId, model.slug);
                 return (
                   <ModelListRow
                     key={modelKey}
@@ -1235,8 +1254,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     showInstanceBadge={badgedInstanceIds.has(model.instanceId)}
                     showNewBadge={model.badge === "new"}
                     unavailable={model.isUnavailable === true}
+                    limitReached={disabledState.limitReached}
                     jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
-                    disabledReason={disabledReason}
+                    disabledReason={disabledState.reason}
                     onToggleFavorite={toggleFavorite}
                   />
                 );

@@ -419,8 +419,8 @@ fn from_settings(dir: &Path, settings: &Value, claude: &[Value], checked_at: &st
                     Provider::Muse => json!(["approval-required", "full-access"]),
                     Provider::Cursor if cfg!(windows) => json!(["approval-required", "auto", "full-access"]),
                     Provider::Cursor => json!(["approval-required", "auto", "auto-accept-edits", "full-access"]),
-                    Provider::OpenCode if item["config"]["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some() =>
-                        json!(["approval-required", "auto-accept-edits", "full-access"]),
+                    // External and T3-started OpenCode servers share the server API.
+                    Provider::OpenCode => json!(["approval-required", "auto-accept-edits", "full-access"]),
                     _ => json!(["approval-required"]),
                 };
                 entry["supportsConversationRollback"] = false.into();

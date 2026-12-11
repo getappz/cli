@@ -1,6 +1,8 @@
 use super::{Path, SystemTime, Value, env, fs, json, limit_sources};
 use crate::model_selection::{DEFAULT_MODEL_SELECTION, normalize_default};
-use crate::project_scripts::{LEGACY_OVERRIDES, WORKTREE_SETTINGS, normalize_worktree_setting};
+use crate::project_scripts::{
+    LEGACY_OVERRIDES, ProjectDefaults, WORKTREE_SETTINGS, normalize_worktree_setting,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::sync::OnceLock;
 
@@ -683,6 +685,28 @@ fn edit_settings_inner(
         return Ok(client_settings(&settings));
     }
     Err(error())
+}
+
+/// Project defaults resolve from Settings once folded, so a project mutation saves them there too.
+pub(crate) fn save_project_settings(
+    dir: &Path,
+    project: &str,
+    defaults: Option<ProjectDefaults>,
+) -> Result<(), String> {
+    let Some(defaults) = defaults else {
+        return Ok(());
+    };
+    let written = edit_settings(dir, "projectSettingsOverrides", || true, |settings| {
+        crate::project_scripts::save_project(settings, project, &defaults)
+            .ok_or_else(|| settings_error(dir, "normalize"))
+    });
+    match defaults {
+        // Cleanup after a deletion is best-effort, as in Node.
+        ProjectDefaults::Forget => Ok(()),
+        ProjectDefaults::Set(_) => written
+            .map(drop)
+            .map_err(|_| "The project was saved, but its settings could not be written.".into()),
+    }
 }
 
 pub(crate) fn save_settings(

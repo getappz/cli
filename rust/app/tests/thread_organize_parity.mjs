@@ -20,7 +20,8 @@ NodeAssert.ok(
   binary,
   "Usage: node rust/app/tests/thread_organize_parity.mjs <Rust binary> [node|rust]",
 );
-const root = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
+const rootUrl = new URL("../../../", import.meta.url);
+const root = NodeURL.fileURLToPath(rootUrl);
 const source = NodePath.join(root, "apps/server/src/bin.ts");
 const tool = "t3_thread_organize";
 const read = "orchestration:read";
@@ -322,14 +323,120 @@ function seedRun(state, threadId, status, runId = threadId + "-run") {
   );
 }
 
+/** The provider session behind a running turn, which is what Node will not move a thread under. */
+async function seedSession(state, threadId) {
+  const { CodexProviderCapabilitiesV2 } = await import(
+    new URL("apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts", rootUrl)
+  );
+  const id = threadId + "-session";
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_provider_sessions
+      (provider_session_id,thread_id,provider,status,updated_at,payload_json)
+      VALUES (?,?,'codex','running',?,?)`,
+  ).run(
+    id,
+    threadId,
+    seededAt,
+    JSON.stringify({
+      id,
+      driver: "codex",
+      providerInstanceId: "codex",
+      status: "running",
+      cwd: NodePath.dirname(state),
+      model: "gpt-5.4",
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: seededAt,
+      updatedAt: seededAt,
+      lastError: null,
+    }),
+  );
+  db.prepare("INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES (?,?)").run(
+    id,
+    threadId,
+  );
+}
+
+/** A question left pending by a turn that has ended, as `thread.user-input.dismiss` finds it. */
+function seedQuestion(state, threadId, responseCapability) {
+  const runId = threadId + "-run";
+  const nodeId = threadId + "-node";
+  const requestId = threadId + "-request";
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_nodes
+      (node_id,thread_id,run_id,root_node_id,kind,status,runtime_request_id,started_at,payload_json)
+      VALUES (?,?,?,?,'user_input_request','waiting',?,?,?)`,
+  ).run(
+    nodeId,
+    threadId,
+    runId,
+    nodeId,
+    requestId,
+    seededAt,
+    JSON.stringify({
+      id: nodeId,
+      threadId,
+      runId,
+      parentNodeId: null,
+      rootNodeId: nodeId,
+      kind: "user_input_request",
+      status: "waiting",
+      countsForRun: false,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: requestId,
+      checkpointScopeId: null,
+      startedAt: seededAt,
+      completedAt: null,
+    }),
+  );
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_runtime_requests
+      (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+      VALUES (?,?,?,'user_input','pending',?,?)`,
+  ).run(
+    requestId,
+    threadId,
+    nodeId,
+    seededAt,
+    JSON.stringify({
+      id: requestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input",
+      status: "pending",
+      responseCapability,
+      createdAt: seededAt,
+      resolvedAt: null,
+    }),
+  );
+}
+
+function requestState(state, threadId) {
+  using db = open(state);
+  const stored = db
+    .prepare(
+      "SELECT status, payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?",
+    )
+    .get(threadId);
+  return [stored.status, JSON.parse(stored.payload_json).decision ?? null];
+}
+
 function row(state, threadId) {
   using db = open(state);
   const stored = db
     .prepare(
-      "SELECT payload_json, archived_at FROM orchestration_v2_projection_threads WHERE thread_id=?",
+      "SELECT payload_json, archived_at, title, runtime_mode, interaction_mode FROM orchestration_v2_projection_threads WHERE thread_id=?",
     )
     .get(threadId);
-  return { ...JSON.parse(stored.payload_json), archivedColumn: stored.archived_at };
+  return {
+    ...JSON.parse(stored.payload_json),
+    archivedColumn: stored.archived_at,
+    columns: [stored.title, stored.runtime_mode, stored.interaction_mode],
+  };
 }
 
 /** What a command decided, without the clock readings that differ between servers. */
@@ -347,6 +454,16 @@ function shape(state, threadId) {
     archived: set(thread.archivedAt),
     archivedColumn: set(thread.archivedColumn),
     lastVisitedAt: thread.lastVisitedAt ?? null,
+    activeOrderKey: thread.activeOrderKey ?? null,
+    autoSettleDisabled: set(thread.autoSettleDisabledAt),
+    tags: thread.tags ?? [],
+    runtimeMode: thread.runtimeMode,
+    interactionMode: thread.interactionMode,
+    title: thread.title,
+    titleRenamed: thread.titleRenamed === true,
+    branch: thread.branch ?? null,
+    worktreePath: thread.worktreePath ?? null,
+    columns: thread.columns,
     touched: thread.updatedAt !== seededAt,
   };
 }
@@ -473,6 +590,75 @@ for (const [name, native] of [
         NodeAssert.equal(exit._tag, "Success", label + " " + JSON.stringify(exit));
       }
 
+      // Field commands that only a browser or mobile client sends.
+      for (const id of ["fields", "titled", "busy"]) seedThread(state, id);
+      seedRun(state, "busy", "running");
+      await seedSession(state, "busy");
+      for (const [id, capability] of [
+        ["asked", { type: "message" }],
+        ["live", { type: "live", providerSessionId: "session" }],
+      ]) {
+        seedThread(state, id);
+        seedRun(state, id, "completed");
+        seedQuestion(state, id, capability);
+      }
+      const send = async (label, threadId, command) => {
+        const exit = await dispatch(context, { commandId: "field:" + label, threadId, ...command });
+        seen[label] = {
+          result:
+            exit._tag === "Success"
+              ? exit._tag
+              : exit.cause.map((cause) => cause.error?.message ?? cause._tag),
+          thread: shape(state, threadId),
+        };
+      };
+      for (const [label, type, extra] of [
+        ["reorder unpinned", "thread.pin.reorder", { orderKey: "m" }],
+        ["pin fields", "thread.pin", { orderKey: "g" }],
+        ["reorder pin", "thread.pin.reorder", { orderKey: "m" }],
+        ["reorder pinned as active", "thread.active.reorder", { orderKey: "m" }],
+        ["unpin fields", "thread.unpin"],
+        ["reorder active", "thread.active.reorder", { orderKey: "p" }],
+        ["settle fields", "thread.settle"],
+        ["reorder settled", "thread.active.reorder", { orderKey: "q" }],
+        ["auto settle off", "thread.auto-settle.set", { enabled: false }],
+        ["auto settle still off", "thread.auto-settle.set", { enabled: false }],
+        ["auto settle on", "thread.auto-settle.set", { enabled: true }],
+        ["tag", "thread.tag.set", { tag: " later ", tagged: true }],
+        ["tag again", "thread.tag.set", { tag: "later", tagged: true }],
+        ["untag", "thread.tag.set", { tag: "later", tagged: false }],
+        ["runtime mode", "thread.runtime-mode.set", { runtimeMode: "approval-required" }],
+        ["interaction mode", "thread.interaction-mode.set", { interactionMode: "plan" }],
+        ["archive fields", "thread.archive"],
+        ["auto settle archived", "thread.auto-settle.set", { enabled: false }],
+        ["reorder archived", "thread.pin.reorder", { orderKey: "z" }],
+        ["tag archived", "thread.tag.set", { tag: "old", tagged: true }],
+      ]) {
+        await send(label, "fields", { type, ...extra });
+      }
+      for (const [label, threadId, change] of [
+        ["rename", "titled", { title: "  Renamed  " }],
+        ["move", "titled", { branch: "feature/x", worktreePath: "/tmp/x" }],
+        ["stale branch", "titled", { expectedBranch: "main", branch: "other" }],
+        ["matching branch", "titled", { expectedBranch: "feature/x", branch: null }],
+        ["stale worktree", "titled", { expectedWorktreePath: null, worktreePath: null }],
+        ["empty thread", "titled", { expectedEmpty: true, title: "Still empty" }],
+        ["not empty", "main", { expectedEmpty: true, title: "Used" }],
+        ["move while running", "busy", { worktreePath: "/tmp/busy" }],
+        ["rename while running", "busy", { title: "Working" }],
+      ]) {
+        await send(label, threadId, { type: "thread.metadata.update", ...change });
+      }
+      for (const [label, threadId, requestId] of [
+        ["dismiss unknown", "asked", "nope"],
+        ["dismiss live", "live", "live-request"],
+        ["dismiss", "asked", "asked-request"],
+        ["dismiss again", "asked", "asked-request"],
+      ]) {
+        await send(label, threadId, { type: "thread.user-input.dismiss", requestId });
+      }
+      seen["dismissed request"] = requestState(state, "asked");
+
       if (native) {
         // Node binds a thread credential only to a live provider session, so this is Rust only.
         for (const [label, ending, settles] of [
@@ -530,6 +716,8 @@ const presents = (run, status, error = {}) => ({
   lastErrorClass: null,
   lastErrorCode: null,
   usageLimitResetAt: null,
+  latestRunStopRequested: false,
+  latestRunBackgroundWake: false,
   ...error,
 });
 const failed = (run) =>
@@ -602,7 +790,36 @@ const shellCases = {
     listed: "waiting",
     tasks: [{ taskId: "owed-1-task", description: "Look around", kind: "subagent" }],
   },
+  // A running turn whose only work is a wait on another thread is blocked on it.
+  awaiting: waits("awaiting", true, [{ toolName: "mcp__t3-code__t3_thread_wait" }]),
+  delegating: waits("delegating", true, [
+    { toolName: "t3-code.delegate_task", input: { mode: "wait" } },
+  ]),
+  working: waits("working", false, [
+    { toolName: "mcp__t3-code__t3_thread_wait" },
+    { type: "command_execution", input: "sleep 1" },
+  ]),
+  // A stop the user asked for, and a run that only a background update started.
+  stopped: {
+    runs: [{ status: "interrupted", items: [{ type: "run_interrupt_request", message: "Stop" }] }],
+    expected: presents("stopped-1", "interrupted", { latestRunStopRequested: true }),
+  },
+  woken: {
+    runs: [{ status: "completed", wake: true }],
+    expected: presents("woken-1", "completed", { latestRunBackgroundWake: true }),
+  },
+  joined: {
+    runs: [{ status: "completed", wake: true, steered: true }],
+    expected: presents("joined-1", "completed"),
+  },
 };
+
+function waits(id, blockedOnThreadWait, items) {
+  return {
+    runs: [{ status: "running", completed: null, items }],
+    expected: presents(id + "-1", "running", { blockedOnThreadWait }),
+  };
+}
 
 function seedOwedTask(db, threadId, runId, finishedAt) {
   const task = runId + "-task";
@@ -650,6 +867,34 @@ function seedOwedTask(db, threadId, runId, finishedAt) {
   );
 }
 
+function seedMessage(db, threadId, runId, messageId, index, fields) {
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_messages
+      (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+      VALUES (?,?,?,NULL,'user',0,?,?,?)`,
+  ).run(
+    messageId,
+    threadId,
+    runId,
+    at(index),
+    at(index),
+    JSON.stringify({
+      id: messageId,
+      threadId,
+      runId,
+      nodeId: null,
+      role: "user",
+      text: "Update",
+      attachments: [],
+      streaming: false,
+      creationSource: "server",
+      createdAt: at(index),
+      updatedAt: at(index),
+      ...fields,
+    }),
+  );
+}
+
 function seedHistory(state, threadId, { runs, sessionError }) {
   seedThread(state, threadId);
   using db = open(state);
@@ -657,7 +902,8 @@ function seedHistory(state, threadId, { runs, sessionError }) {
     const id = threadId + "-" + (index + 1);
     const status = run.status ?? "failed";
     const startedAt = run.started === null || status === "queued" ? null : at(index);
-    const completedAt = status === "queued" ? null : at(run.completed ?? 10 + index);
+    const completedAt =
+      status === "queued" || run.completed === null ? null : at(run.completed ?? 10 + index);
     db.prepare(
       `INSERT INTO orchestration_v2_projection_runs
         (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
@@ -692,6 +938,53 @@ function seedHistory(state, threadId, { runs, sessionError }) {
       }),
     );
     if (run.owedTask) seedOwedTask(db, threadId, id, completedAt);
+    run.items?.forEach((item, position) => {
+      const itemId = id + "-item-" + position;
+      const type = item.type ?? "dynamic_tool";
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+          VALUES (?,?,?,?,?,?,'running',?,?)`,
+      ).run(
+        itemId,
+        threadId,
+        id,
+        id + "-node",
+        position + 1,
+        type,
+        startedAt,
+        JSON.stringify({
+          id: itemId,
+          threadId,
+          runId: id,
+          nodeId: id + "-node",
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: position + 1,
+          type,
+          status: "running",
+          title: null,
+          startedAt,
+          completedAt: null,
+          updatedAt: startedAt,
+          toolName: item.toolName,
+          input: item.input ?? {},
+          message: item.message,
+        }),
+      );
+    });
+    if (run.wake) {
+      seedMessage(db, threadId, id, id + "-message", index, {
+        createdBy: "agent",
+        notification: { source: { kind: "monitor" }, outcome: "updated", summary: "Changed" },
+      });
+    }
+    // A follow-up the user steered into the run makes it theirs again.
+    if (run.steered) {
+      seedMessage(db, threadId, id, id + "-steer", index, { createdBy: "user" });
+    }
     if (run.idleCompaction) {
       db.prepare(
         `INSERT INTO orchestration_v2_projection_messages
@@ -815,16 +1108,22 @@ for (const [name, native] of [
         session,
       );
       NodeAssert.notEqual(listed.isError, true, JSON.stringify(listed));
-      const row = (status, latestRunId, pendingBackgroundTasks) => ({
+      const row = (status, latestRunId, pendingBackgroundTasks, blockedOnThreadWait) => ({
         status,
         latestRunId,
         pendingBackgroundTasks,
+        blockedOnThreadWait,
       });
       NodeAssert.deepEqual(
         Object.fromEntries(
           listed.structuredContent.threads.map((thread) => [
             thread.threadId,
-            row(thread.status, thread.latestRunId, thread.pendingBackgroundTasks),
+            row(
+              thread.status,
+              thread.latestRunId,
+              thread.pendingBackgroundTasks,
+              thread.blockedOnThreadWait,
+            ),
           ]),
         ),
         Object.fromEntries(
@@ -834,6 +1133,7 @@ for (const [name, native] of [
               history.listed ?? history.expected.status,
               history.expected.latestRunId,
               history.tasks ?? [],
+              history.expected.blockedOnThreadWait ?? false,
             ),
           ]),
         ),

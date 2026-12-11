@@ -220,12 +220,16 @@ fn has_primary_remote(cwd: &Path) -> bool {
         .is_ok_and(|(c, out, _)| c == 0 && out.lines().any(|l| !l.trim().is_empty()))
 }
 
+pub(crate) fn remote_url(cwd: &Path, name: &str) -> Option<String> {
+    let (0, out, _) = git_cmd(cwd, &["remote", "get-url", name]).ok()? else {
+        return None;
+    };
+    Some(out.trim().to_owned()).filter(|url| !url.is_empty())
+}
+
 pub(crate) fn origin_remote_url(cwd: &Path) -> Option<String> {
-    if let Ok((0, out, _)) = git_cmd(cwd, &["remote", "get-url", "origin"]) {
-        let u = out.trim();
-        if !u.is_empty() {
-            return Some(u.to_owned());
-        }
+    if let Some(url) = remote_url(cwd, "origin") {
+        return Some(url);
     }
     if let Ok((0, out, _)) = git_cmd(cwd, &["remote"]) {
         if let Some(first) = out.lines().map(str::trim).find(|l| !l.is_empty()) {

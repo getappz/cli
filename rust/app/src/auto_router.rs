@@ -43,6 +43,11 @@ pub(crate) struct SystemResources {
 impl SystemResources {
     pub(crate) fn sample(active_jobs: usize) -> Self {
         let host = crate::serve::diagnostics::process::sample_host_metrics(Path::new("."));
+        // Integration tests share a loaded CI runner; this keeps the gates off host CPU and
+        // RAM there while the job-count limits still apply.
+        if std::env::var_os("T3CODE_IGNORE_HOST_LOAD").is_some() {
+            return Self::from_metrics(0, 0, host.cpu_count as usize, active_jobs);
+        }
         let mb = 1024 * 1024;
         Self::from_metrics_with_cpu(
             host.available_memory_bytes / mb,

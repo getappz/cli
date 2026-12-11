@@ -1555,6 +1555,29 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("mcpApps.")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    let scope = if matches!(tag.as_str(), "mcpApps.callTool" | "mcpApps.updateModelContext") {
+                        OPERATE_SCOPE
+                    } else {
+                        READ_SCOPE
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::mcp_apps::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some((tag, scope)) = input["tag"]
                     .as_str()
                     .and_then(|tag| Some((tag.to_owned(), preview_sessions::scope(tag)?)))

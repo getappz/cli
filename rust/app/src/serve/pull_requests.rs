@@ -616,6 +616,7 @@ query PullRequestActivity($owner: String!, $name: String!, $number: Int!) {
           startLine
           diffSide
           comments(first: 50) {
+            pageInfo { hasNextPage endCursor }
             nodes {
               id
               body
@@ -697,7 +698,7 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         "pullRequests.reviewGuide" => Ok(Value::Null),
         "pullRequests.detail" => detail(dir, payload),
         "pullRequests.diffFileContents" => diff_file_contents(dir, payload),
-        "pullRequests.threadComments" => Ok(json!({ "comments": [], "nextCursor": null })),
+        "pullRequests.threadComments" => thread_comments(dir, payload),
         "pullRequests.activity" => activity(dir, payload),
         "pullRequests.checks" => checks(dir, payload),
         "pullRequests.summary" => summary(dir, payload),
@@ -928,22 +929,9 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
                     }
                     let thread_comments: Vec<Value> = t["comments"]["nodes"]
                         .as_array()
-                        .map(|cn| {
-                            cn.iter()
-                                .map(|c| {
-                                    json!({
-                                        "id": c["id"],
-                                        "author": map_actor(&c["author"]),
-                                        "body": c["body"].as_str().unwrap_or(""),
-                                        "createdAt": c["createdAt"],
-                                        "editedAt": c["updatedAt"],
-                                        "url": c["url"],
-                                    })
-                                })
-                                .collect()
-                        })
+                        .map(|cn| cn.iter().map(map_thread_comment).collect())
                         .unwrap_or_default();
-                    Some(json!({
+                    let mut thread = json!({
                         "id": t["id"],
                         "path": path,
                         "line": t["line"],
@@ -951,7 +939,11 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
                         "isResolved": t["isResolved"].as_bool().unwrap_or(false),
                         "isOutdated": t["isOutdated"].as_bool().unwrap_or(false),
                         "comments": thread_comments,
-                    }))
+                    });
+                    if let Some(next) = next_cursor(&t["comments"]) {
+                        thread["nextCommentsCursor"] = next.into();
+                    }
+                    Some(thread)
                 })
                 .collect()
         })
@@ -997,6 +989,55 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
         guard.insert(cache_key, (out.clone(), Instant::now()));
     }
     Ok(out)
+}
+
+fn map_thread_comment(node: &Value) -> Value {
+    json!({
+        "id": node["id"],
+        "author": map_actor(&node["author"]),
+        "body": node["body"].as_str().unwrap_or(""),
+        "createdAt": node["createdAt"],
+        "editedAt": node["updatedAt"],
+        "url": node["url"],
+    })
+}
+
+fn next_cursor(connection: &Value) -> Option<&str> {
+    (connection["pageInfo"]["hasNextPage"] == true)
+        .then(|| connection["pageInfo"]["endCursor"].as_str())
+        .flatten()
+}
+
+const THREAD_COMMENTS_QUERY: &str = r#"
+query PullRequestThreadComments($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id body createdAt updatedAt url author { login avatarUrl ... on User { name } } }
+      }
+    }
+  }
+}
+"#;
+
+fn thread_comments(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let token = github_token(dir, &project.host)?;
+    let data = github_graphql(
+        &project.host,
+        &token,
+        THREAD_COMMENTS_QUERY,
+        json!({ "id": payload["threadId"], "after": payload["cursor"] }),
+    )?;
+    let comments = &data["node"]["comments"];
+    let Some(nodes) = comments["nodes"].as_array() else {
+        return Err(operation_error("threadComments", "Review thread not found."));
+    };
+    Ok(json!({
+        "comments": nodes.iter().map(map_thread_comment).collect::<Vec<_>>(),
+        "nextCursor": next_cursor(comments),
+    }))
 }
 
 fn checks(dir: &Path, payload: &Value) -> Result<Value, Value> {

@@ -640,9 +640,10 @@ pub(crate) fn locate(
     let forge =
         forge_urls::forge_for_host(&target.key.host, remote.and_then(|remote| remote.forge));
     if forge != Some(forge_urls::Forge::GitHub) {
-        return Err("This server reads CI checks only on GitHub.".into());
+        return Err("This server reaches pull requests only on GitHub.".into());
     }
     Ok(pull_request_ci::Target {
+        project_id: thread["projectId"].as_str().unwrap_or_default().to_owned(),
         host: target.key.host,
         repository: target.key.repository,
         number: target.key.number,

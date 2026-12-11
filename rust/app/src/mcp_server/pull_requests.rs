@@ -1,7 +1,7 @@
 //! Schemas and dispatch for the pull request tools.
 use crate::{
     provider_jobs::pull_request_links,
-    serve::{auth::McpPrincipal, pull_request_ci, pull_request_list},
+    serve::{auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_read},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -36,6 +36,10 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
         "Re-run a PR's failing checks, or one named check.",
     ),
     (
+        "pull_request_read",
+        "Read a PR's state and check counts. `include` adds detail.",
+    ),
+    (
         "pull_request_list",
         "List PRs in this thread's repository, recently updated first.",
     ),
@@ -45,7 +49,7 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
 pub(super) fn reads(name: &str) -> bool {
     matches!(
         name,
-        "list_thread_pull_requests" | "ci_logs" | "pull_request_list"
+        "list_thread_pull_requests" | "ci_logs" | "pull_request_list" | "pull_request_read"
     )
 }
 
@@ -66,6 +70,14 @@ pub(super) fn schema(name: &str) -> Value {
             "query":{"type":"string","minLength":1,"maxLength":200},
             "limit":{"type":"integer","minimum":1,"maximum":100},
             "cursor":text},"required":required});
+    }
+    if name == "pull_request_read" {
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
+            "repository":text,
+            "include":{"type":"array","items":{"type":"string","enum":["body","checks","threads","comments","diff"]},
+                "description":"threads: unresolved review threads."},
+            "includeResolved":{"type":"boolean"},"cursor":text},"required":required});
     }
     if name.starts_with("ci_") {
         let mut props = json!({"environmentId":{"type":"string"},
@@ -124,6 +136,15 @@ fn valid(name: &str, args: &Value) -> bool {
             }),
             "tailLines" => value.as_u64().is_some_and(|n| (1..=2000).contains(&n)),
             "cursor" if name != "pull_request_list" => value.is_string(),
+            "include" => value.as_array().is_some_and(|sections| {
+                sections.iter().all(|section| {
+                    matches!(
+                        section.as_str(),
+                        Some("body" | "checks" | "threads" | "comments" | "diff")
+                    )
+                })
+            }),
+            "includeResolved" => value.is_boolean(),
             "state" => matches!(value.as_str(), Some("all" | "open" | "closed" | "merged")),
             "involvement" => matches!(value.as_str(), Some("all" | "reviewing" | "authored")),
             "query" => {
@@ -169,6 +190,16 @@ pub(super) fn call(
         let (host, repository) =
             pull_request_links::thread_repository(dir, principal).map_err(failed)?;
         return pull_request_list::call(dir, &args, &host, &repository).map_err(failed);
+    }
+    if tool == "pull_request_read" {
+        let failed = |message| refusal(("invalid_request", message));
+        let cursor = args["cursor"]
+            .as_str()
+            .map(pull_request_read::Cursor::decode)
+            .transpose()
+            .map_err(failed)?;
+        let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
+        return pull_request_read::call(dir, &args, cursor, &target).map_err(failed);
     }
     if tool.starts_with("ci_") {
         let failed = |message| refusal(("invalid_request", message));

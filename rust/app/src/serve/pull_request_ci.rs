@@ -5,6 +5,7 @@ use std::{collections::HashMap, io::Read, path::Path, sync::LazyLock};
 
 /// The pull request a tool call named, once its thread and project are read.
 pub(crate) struct Target {
+    pub project_id: String,
     pub host: String,
     pub repository: String,
     pub number: u64,
@@ -42,7 +43,7 @@ query PullRequestChecks($owner: String!, $name: String!, $number: Int!, $after: 
             statusCheckRollup {
               contexts(first: 100, after: $after) {
                 nodes {
-                  ... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $number) @include(if: $required) }
+                  ... on StatusContext { context state targetUrl description isRequired(pullRequestNumber: $number) @include(if: $required) }
                   ... on CheckRun {
                     name status conclusion startedAt completedAt detailsUrl
                     isRequired(pullRequestNumber: $number) @include(if: $required)
@@ -64,7 +65,9 @@ query PullRequestChecks($owner: String!, $name: String!, $number: Int!, $after: 
 struct Check {
     name: String,
     status: &'static str,
+    description: Option<String>,
     url: Option<String>,
+    required: Option<bool>,
 }
 
 impl Check {
@@ -160,6 +163,8 @@ fn checks_of(raw: &[Value]) -> Vec<Check> {
         let check = Check {
             name: name.to_owned(),
             status,
+            description: trimmed(&raw["description"]).map(str::to_owned),
+            required: raw["isRequired"].as_bool(),
             url: trimmed(&raw["detailsUrl"])
                 .or_else(|| trimmed(&raw["targetUrl"]))
                 .map(str::to_owned),
@@ -515,8 +520,35 @@ fn read_pull_request(
     }
 }
 
-const BRANCH_HAS_NONE: &str =
+pub(super) const BRANCH_HAS_NONE: &str =
     "This thread's branch has no known PR. Pass number, or open one with pull_request_create.";
+
+/// The head commit's checks in the contract's `PullRequestCheck` shape.
+pub(super) fn check_runs(dir: &Path, target: &Target) -> Result<Vec<Value>, String> {
+    let token = token(dir, &target.host, "read")?;
+    let (raw, _) = read_pull_request(&token, target, "read")?;
+    Ok(checks_of(&raw)
+        .into_iter()
+        .map(|check| {
+            let mut shown = json!({"name":check.name,"status":check.status,
+                "description":check.description,"url":check.url});
+            if let Some(required) = check.required {
+                shown["required"] = required.into();
+            }
+            shown
+        })
+        .collect())
+}
+
+fn token(dir: &Path, host: &str, operation: &str) -> Result<String, String> {
+    github_token(dir, host).map_err(|error| {
+        let detail = error["requirement"]
+            .as_str()
+            .or_else(|| error["detail"].as_str())
+            .unwrap_or("No GitHub credential.");
+        failure(operation, detail)
+    })
+}
 
 /// Runs `ci_logs` or `ci_rerun` on a resolved pull request. The error is the tool's whole message.
 pub(crate) fn call(dir: &Path, tool: &str, args: &Value, target: &Target) -> Result<Value, String> {
@@ -525,13 +557,7 @@ pub(crate) fn call(dir: &Path, tool: &str, args: &Value, target: &Target) -> Res
     } else {
         "rerunChecks"
     };
-    let token = github_token(dir, &target.host).map_err(|error| {
-        let detail = error["requirement"]
-            .as_str()
-            .or_else(|| error["detail"].as_str())
-            .unwrap_or("No GitHub credential.");
-        failure(operation, detail)
-    })?;
+    let token = token(dir, &target.host, operation)?;
     let (raw, head) = read_pull_request(&token, target, operation)?;
     if target
         .expect_head

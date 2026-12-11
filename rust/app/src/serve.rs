@@ -42,6 +42,7 @@ mod models;
 pub(crate) mod preview;
 pub(crate) mod pull_request_ci;
 pub(crate) mod pull_request_list;
+pub(crate) mod pull_request_read;
 mod pull_requests;
 mod source_control;
 mod rpc_config;

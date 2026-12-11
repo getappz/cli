@@ -28,7 +28,7 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   const full = await client("full-access");
   const readOnly = await client("read-only");
   const listed = await full.tools();
-  for (const name of ["ci_logs", "ci_rerun", "pull_request_list"]) {
+  for (const name of ["ci_logs", "ci_rerun", "pull_request_list", "pull_request_read"]) {
     const tool = listed.find((entry) => entry.name === name);
     seen["listed " + name] = tool
       ? {
@@ -49,6 +49,9 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   await step("too many lines", "ci_logs", { tailLines: 2001 });
   await step("zero number", "ci_logs", { number: 0 });
   await step("list without a thread", "pull_request_list", {});
+  await step("read without a thread", "pull_request_read", {});
+  await step("read bad section", "pull_request_read", { include: ["reviews"] });
+  await step("read foreign cursor", "pull_request_read", { cursor: "nope" });
   await step("list read only without a thread", "pull_request_list", {}, readOnly);
   await step("list bad state", "pull_request_list", { state: "draft" });
   await step("list bad involvement", "pull_request_list", { involvement: "mine" });
@@ -90,7 +93,7 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
     await from("orphan", { repository: "acme/app", number: 1 }),
     "No project in this environment is a checkout of acme/app, so its pull requests cannot be read here. Add one with t3_project_create.",
   );
-  NodeAssert.equal(await from("gitlab"), "This server reads CI checks only on GitHub.");
+  NodeAssert.equal(await from("gitlab"), "This server reaches pull requests only on GitHub.");
   const gitlab = await client("full-access", "gitlab");
   NodeAssert.equal(
     outcome(await gitlab.call("pull_request_list", {})).text,

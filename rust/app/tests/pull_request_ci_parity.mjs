@@ -28,7 +28,8 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   const full = await client("full-access");
   const readOnly = await client("read-only");
   const listed = await full.tools();
-  for (const name of ["ci_logs", "ci_rerun", "pull_request_list", "pull_request_read"]) {
+  const forgeTools = ["ci_logs", "ci_rerun", "pull_request_list", "pull_request_read"];
+  for (const name of [...forgeTools, "pull_request_respond"]) {
     const tool = listed.find((entry) => entry.name === name);
     seen["listed " + name] = tool
       ? {
@@ -49,6 +50,11 @@ paired("pull request forge tools", async ({ native, home, state, client }, seen)
   await step("too many lines", "ci_logs", { tailLines: 2001 });
   await step("zero number", "ci_logs", { number: 0 });
   await step("list without a thread", "pull_request_list", {});
+  await step("respond with nothing", "pull_request_respond", {});
+  await step("resolve without a thread id", "pull_request_respond", { body: "x", resolved: true });
+  await step("respond without a thread", "pull_request_respond", { body: "x" });
+  await step("read only respond", "pull_request_respond", { body: "x" }, readOnly);
+  await step("respond with a blank body", "pull_request_respond", { body: " " });
   await step("read without a thread", "pull_request_read", {});
   await step("read bad section", "pull_request_read", { include: ["reviews"] });
   await step("read foreign cursor", "pull_request_read", { cursor: "nope" });

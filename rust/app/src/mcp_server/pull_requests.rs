@@ -1,7 +1,10 @@
 //! Schemas and dispatch for the pull request tools.
 use crate::{
     provider_jobs::pull_request_links,
-    serve::{auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_read},
+    serve::{
+        auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_read,
+        pull_request_respond,
+    },
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -38,6 +41,10 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
     (
         "pull_request_read",
         "Read a PR's state and check counts. `include` adds detail.",
+    ),
+    (
+        "pull_request_respond",
+        "Reply to, resolve, or reopen a review thread. Without reviewThreadId, comment on the PR.",
     ),
     (
         "pull_request_list",
@@ -78,6 +85,12 @@ pub(super) fn schema(name: &str) -> Value {
             "include":{"type":"array","items":{"type":"string","enum":["body","checks","threads","comments","diff"]},
                 "description":"threads: unresolved review threads."},
             "includeResolved":{"type":"boolean"},"cursor":text},"required":required});
+    }
+    if name == "pull_request_respond" {
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
+            "repository":text,"reviewThreadId":text,"body":text,
+            "resolved":{"type":"boolean"}},"required":required});
     }
     if name.starts_with("ci_") {
         let mut props = json!({"environmentId":{"type":"string"},
@@ -144,7 +157,8 @@ fn valid(name: &str, args: &Value) -> bool {
                     )
                 })
             }),
-            "includeResolved" => value.is_boolean(),
+            "includeResolved" | "resolved" => value.is_boolean(),
+            "reviewThreadId" | "body" => filled(value),
             "state" => matches!(value.as_str(), Some("all" | "open" | "closed" | "merged")),
             "involvement" => matches!(value.as_str(), Some("all" | "reviewing" | "authored")),
             "query" => {
@@ -200,6 +214,14 @@ pub(super) fn call(
             .map_err(failed)?;
         let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
         return pull_request_read::call(dir, &args, cursor, &target).map_err(failed);
+    }
+    if tool == "pull_request_respond" {
+        let failed = |message| refusal(("invalid_request", message));
+        if let Some(why) = pull_request_respond::nothing_to_do(&args) {
+            return Err(failed(why.to_owned()));
+        }
+        let target = pull_request_links::locate(dir, &args, principal).map_err(failed)?;
+        return pull_request_respond::call(dir, &args, &target).map_err(failed);
     }
     if tool.starts_with("ci_") {
         let failed = |message| refusal(("invalid_request", message));

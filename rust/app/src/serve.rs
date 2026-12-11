@@ -47,6 +47,7 @@ pub(crate) mod preview;
 pub(crate) mod pull_request_ci;
 pub(crate) mod pull_request_list;
 pub(crate) mod pull_request_read;
+pub(crate) mod pull_request_respond;
 mod preview_sessions;
 mod pull_requests;
 mod source_control;

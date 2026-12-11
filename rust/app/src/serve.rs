@@ -52,7 +52,7 @@ pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
-mod shell;
+pub(crate) mod shell;
 mod socket;
 mod terminal;
 mod thread_detail;

@@ -52,6 +52,7 @@ designflare-tokens = { path = "../vendor/designflare/crates/tokens" }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+fancy-regex = "0.18"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"

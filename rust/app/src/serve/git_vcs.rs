@@ -241,8 +241,17 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     Ok(Value::Null)
 }
 
-fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, Value> {
-    let Ok((0, status_out, _)) = git_cmd(cwd, &["status", "--porcelain=v2", "--branch"]) else {
+pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, Value> {
+    // No optional locks: rewriting the index would look like a change to a status stream.
+    let Ok((0, status_out, _)) = git_cmd(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ],
+    ) else {
         return Ok(json!({
             "isRepo": false,
             "hasPrimaryRemote": false,
@@ -300,9 +309,9 @@ fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, 
     if has_tracked_changes {
         let has_head = git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|(c, _, _)| c == 0);
         let diff_args: &[&str] = if has_head {
-            &["diff", "--numstat", "HEAD"]
+            &["--no-optional-locks", "diff", "--numstat", "HEAD"]
         } else {
-            &["diff", "--numstat", "--cached"]
+            &["--no-optional-locks", "diff", "--numstat", "--cached"]
         };
         if let Ok((0, out, _)) = git_cmd(cwd, diff_args) {
             for line in out.lines() {

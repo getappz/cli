@@ -1,0 +1,324 @@
+// Paired Node/Rust cases for subscribeVcsStatus and subscribeVcsBranch over a disposable
+// repository with a local bare remote. No provider runs.
+//
+//   node rust/app/tests/vcs_status_parity.mjs <Rust binary> [node|rust]
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
+
+const [binary, selected] = process.argv.slice(2);
+NodeAssert.ok(binary, "Usage: node rust/app/tests/vcs_status_parity.mjs <Rust binary> [node|rust]");
+// T3_NODE_SOURCE points at a checkout with installed packages when this one has none.
+const root =
+  process.env.T3_NODE_SOURCE ?? NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
+const source = NodePath.join(root, "apps/server/src/bin.ts");
+const scopes = ["orchestration:read", "orchestration:operate"];
+const devCredential = "vcs-status-parity-disposable-credential";
+// Both servers see the same folders at the same paths, built afresh for each.
+const workspace = NodePath.join(
+  await NodeFSP.realpath(NodeOS.tmpdir()),
+  "t3-vcs-parity-" + process.pid,
+);
+const project = NodePath.join(workspace, "project");
+const plain = NodePath.join(workspace, "plain");
+
+function git(cwd, ...args) {
+  NodeChildProcess.execFileSync(
+    "git",
+    ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+    { cwd, stdio: "ignore", windowsHide: true },
+  );
+}
+
+async function seed() {
+  await NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 4 });
+  await NodeFSP.mkdir(project, { recursive: true });
+  await NodeFSP.mkdir(plain);
+  git(workspace, "init", "-q", "--bare", "-b", "main", "origin.git");
+  git(project, "init", "-q", "-b", "main");
+  git(project, "config", "core.autocrlf", "false");
+  await NodeFSP.writeFile(NodePath.join(project, "a.txt"), "one\n");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "first");
+  git(project, "remote", "add", "origin", NodePath.join(workspace, "origin.git"));
+  git(project, "push", "-qu", "origin", "main");
+}
+
+async function withServer(native, run) {
+  const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
+  await NodeEvents.once(reservation, "listening");
+  const { port } = reservation.address();
+  await new Promise((done) => reservation.close(done));
+  const origin = "http://127.0.0.1:" + port;
+  const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-vcs-"));
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR)$/i.test(key),
+    ),
+  );
+  Object.assign(env, {
+    HOME: home,
+    USERPROFILE: home,
+    T3CODE_HOME: home,
+    T3CODE_TELEMETRY_ENABLED: "false",
+    T3CODE_DEV_AUTH_TOKEN: devCredential,
+    RUST_ANYTHING_FALLBACK_LOG: NodePath.join(home, "fallback.log"),
+    CI: "1",
+  });
+  const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
+  argv.push("--no-browser", "--dev-url", "http://127.0.0.1:1");
+  const child = NodeChildProcess.spawn(
+    native ?? process.execPath,
+    native ? argv : [source, ...argv],
+    { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+  const closed = NodeEvents.once(child, "close");
+  void closed.catch(() => {});
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.setEncoding("utf8").on("data", (chunk) => {
+      output = (output + chunk).slice(-4096);
+    });
+  }
+  const request = (path, options) =>
+    fetch(origin + path, { signal: AbortSignal.timeout(10_000), ...options });
+  try {
+    const deadline = Date.now() + 300_000;
+    for (;;) {
+      await Promise.race([
+        NodeTimersPromises.setTimeout(100),
+        closed.then(([code, signal]) => {
+          throw new Error(`Fixture server exited (${code ?? signal})\n${output}`);
+        }),
+      ]);
+      try {
+        const response = await request("/.well-known/t3/environment", {
+          signal: AbortSignal.timeout(1000),
+        });
+        await response.body?.cancel();
+        if (response.ok) break;
+        throw new Error("Readiness response: " + response.status);
+      } catch (error) {
+        if (Date.now() >= deadline) {
+          throw new Error("Fixture server did not start\n" + output, { cause: error });
+        }
+      }
+    }
+    const browser = await request("/api/auth/browser-session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        credential: native
+          ? NodeChildProcess.execFileSync(
+              native,
+              ["pair", "--base-dir", home, ...scopes.flatMap((scope) => ["--scope", scope])],
+              { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
+            )
+              .match(/^Token: (.+)$/m)[1]
+              .trim()
+          : devCredential,
+      }),
+    });
+    NodeAssert.equal(browser.status, 200, await browser.text());
+    await run({
+      state: NodePath.join(home, "userdata"),
+      origin,
+      request,
+      cookie: browser.headers.getSetCookie()[0].split(";", 1)[0],
+    });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed.catch(() => {});
+    await NodeFSP.rm(home, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+  }
+}
+
+async function session({ origin, request, cookie }) {
+  const ticketResponse = await request("/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  NodeAssert.equal(ticketResponse.status, 200);
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  await NodeEvents.once(socket, "open", { signal: AbortSignal.timeout(10_000) });
+  const listeners = new Map();
+  socket.addEventListener("message", (event) => {
+    const frame = JSON.parse(event.data);
+    if (frame._tag === "Ping") return socket.send(JSON.stringify({ _tag: "Pong" }));
+    if (frame._tag === "Chunk") {
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+    }
+    listeners.get(frame.requestId)?.(frame);
+  });
+  let next = 0;
+  const send = (tag, payload, listener) => {
+    const id = String(++next);
+    listeners.set(id, listener);
+    socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload }));
+  };
+  return {
+    close: () => socket.close(),
+    call: (tag, payload) =>
+      new Promise((resolve, reject) => {
+        send(tag, payload, (frame) => frame._tag === "Exit" && resolve(frame.exit));
+        void NodeTimersPromises.setTimeout(30_000, undefined, { ref: false }).then(() =>
+          reject(new Error(tag + " did not answer")),
+        );
+      }),
+    /** Every value the stream has sent, and the exit if it ended. */
+    stream: (tag, payload) => {
+      const seen = { values: [], exit: null };
+      send(tag, payload, (frame) => {
+        if (frame._tag === "Chunk") seen.values.push(...frame.values);
+        else seen.exit = frame.exit;
+      });
+      return seen;
+    },
+  };
+}
+
+/** Waits until `done` holds and the stream has been quiet for a moment. */
+async function settled(stream, done, label) {
+  const deadline = Date.now() + 45_000;
+  let count = -1;
+  let since = Date.now();
+  for (;;) {
+    if (stream.values.length !== count) {
+      count = stream.values.length;
+      since = Date.now();
+    }
+    if (done() && Date.now() - since > 2_500) return;
+    NodeAssert.ok(
+      Date.now() < deadline,
+      label + " never settled: " + JSON.stringify({ values: stream.values, exit: stream.exit }),
+    );
+    await NodeTimersPromises.setTimeout(100);
+  }
+}
+
+// Fields Node adds that Rust does not report yet.
+const extra = [
+  "sourceControlProvider",
+  "branchChanges",
+  "aheadOfDefaultCount",
+  "pr",
+  "refsRevision",
+];
+
+function tidy(half) {
+  if (half === null) return null;
+  const kept = Object.fromEntries(Object.entries(half).filter(([key]) => !extra.includes(key)));
+  if (kept.workingTree) {
+    const { rootPath, files, ...totals } = kept.workingTree;
+    kept.workingTree = {
+      ...totals,
+      ...(rootPath ? { rootPath: NodePath.resolve(rootPath) } : {}),
+      files: [...files].sort((a, b) => a.path.localeCompare(b.path)),
+    };
+  }
+  return kept;
+}
+
+/** What a client holds after the events so far. */
+function held(stream) {
+  let local = null;
+  let remote = null;
+  for (const event of stream.values) {
+    if (event._tag !== "remoteUpdated") local = event.local;
+    if (event._tag !== "localUpdated") remote = event.remote;
+  }
+  return { local: tidy(local), remote: tidy(remote) };
+}
+
+async function scenario(client) {
+  const answers = [];
+  const branch = client.stream("subscribeVcsBranch", { cwd: project });
+  const status = client.stream("subscribeVcsStatus", { cwd: project });
+  const localOnly = client.stream("subscribeVcsStatus", { cwd: project, includeRemote: false });
+  const outside = client.stream("subscribeVcsStatus", { cwd: plain });
+  const outsideBranch = client.stream("subscribeVcsBranch", { cwd: plain });
+
+  const record = async (step, done) => {
+    await settled(status, () => done() && branch.values.length > 0, step);
+    answers.push({ step, status: held(status), branch: branch.values.at(-1) });
+  };
+
+  await record("open", () => held(status).remote !== null);
+  await settled(localOnly, () => localOnly.values.length > 0, "local only");
+  await settled(outside, () => outside.values.length > 0, "outside status");
+  await settled(outsideBranch, () => outsideBranch.values.length > 0, "outside branch");
+  answers.push({
+    step: "variants",
+    snapshot: status.values[0]._tag,
+    localOnly: localOnly.values.map((event) => event._tag),
+    localOnlyHeld: held(localOnly),
+    outside: held(outside),
+    outsideBranch: outsideBranch.values,
+  });
+
+  await NodeFSP.writeFile(NodePath.join(project, "a.txt"), "one\ntwo\n");
+  await client.call("vcs.refreshStatus", { cwd: project });
+  await record("edit and refresh", () => held(status).local?.hasWorkingTreeChanges === true);
+
+  const created = await client.call("vcs.createRef", {
+    cwd: project,
+    refName: "feature",
+    switchRef: true,
+  });
+  NodeAssert.equal(created._tag, "Success", JSON.stringify(created));
+  await record("switch through the server", () => held(status).local?.refName === "feature");
+
+  git(project, "commit", "-qam", "second");
+  await record("commit outside the server", () => branch.values.at(-1)?.refName === "feature");
+
+  git(project, "switch", "-q", "main");
+  await record("switch outside the server", () => held(status).local?.refName === "main");
+
+  git(project, "checkout", "-q", "--detach");
+  await record("detached head", () => held(status).local?.refName === null);
+
+  return answers;
+}
+
+const results = {};
+for (const [label, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && selected !== label) continue;
+  NodeTest.test(label + " VCS status streams", { timeout: 600_000 }, async () => {
+    await seed();
+    await withServer(native, async (context) => {
+      const client = await session(context);
+      try {
+        results[label] = await scenario(client);
+      } finally {
+        client.close();
+      }
+    });
+    if (process.env.T3_PARITY_PRINT)
+      console.log(label, NodeUtil.inspect(results[label], { depth: 8, breakLength: 100 }));
+  });
+}
+
+if (!selected) {
+  NodeTest.test("Node and Rust streamed alike", () => {
+    NodeAssert.ok(results.node && results.rust, "both servers must have run");
+    NodeAssert.deepEqual(results.rust, results.node);
+  });
+}
+
+NodeTest.after(() => NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 4 }));

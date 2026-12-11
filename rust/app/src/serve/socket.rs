@@ -735,7 +735,11 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
-                        match workspace_entries::handle(&a, &tag, &payload) {
+                        let result = workspace_entries::handle(&a, &tag, &payload);
+                        if tag == "projects.writeFile" {
+                            subscriptions::repository_changed();
+                        }
+                        match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
                             Err(error) => failure(&request_id, error),
@@ -801,6 +805,7 @@ async fn process(
                             | "pullRequests.subscribeRefreshes"
                             | "pullRequests.subscribeLinkedThreadRefreshes"
                             | "subscribeVcsStatus"
+                            | "subscribeVcsBranch"
                             | "subscribeWorktreeSetup"
                     )
                 ) {
@@ -1401,6 +1406,9 @@ async fn process(
                         let result = super::git_vcs::handle(&tag, &payload, &a.git_refs);
                         if needs_operate {
                             a.git_refs.invalidate();
+                        }
+                        if needs_operate || tag.starts_with("vcs.refresh") {
+                            subscriptions::repository_changed();
                         }
                         match result {
                             Ok(value) => exit(&request_id, Some(value)),

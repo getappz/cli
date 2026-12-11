@@ -1231,6 +1231,7 @@ async fn process(
                             | "orchestration.getThreadTitles"
                             | "orchestration.getThreadLinkMetadata"
                             | "orchestration.getWorktreeThreadIds"
+                            | "orchestration.getOlderSettledThreads"
                     )
                 ) {
                     let a = authority.clone();
@@ -1262,6 +1263,10 @@ async fn process(
                                     "Failed to load the thread family",
                                 )
                             }
+                            "orchestration.getOlderSettledThreads" => (
+                                shell::older_settled(a.dir(), &payload),
+                                "Failed to load older settled threads",
+                            ),
                             _ => (
                                 shell::lookup(a.dir(), &tag, &payload),
                                 match tag.as_str() {

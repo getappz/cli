@@ -42,7 +42,7 @@ mod models;
 pub(crate) mod preview;
 mod pull_requests;
 mod source_control;
-mod rpc_config;
+pub(crate) mod rpc_config;
 pub(crate) use rpc_config::idle_compaction_mode;
 pub(crate) mod provider_configuration;
 mod provider_secret_reference;
@@ -563,7 +563,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             let expires = principal.link_expires_at.take();
             let mut response =
-                crate::mcp_server::handle(authority.clone(), principal, request).await;
+                crate::mcp_server::handle(authority.clone(), principal, ready.descriptor.clone(), request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }

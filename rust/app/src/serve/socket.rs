@@ -866,6 +866,23 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getWorkflowScript" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        match super::workflow_script::read(&payload) {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "assets.persistChatAttachments" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1102,6 +1119,12 @@ async fn process(
                         "server.searchAcpRegistry"
                             | "server.prepareAcpRegistryAgent"
                             | "server.uninstallAcpRegistryManagedBinary"
+                            | "server.listAcpRegistrySessions"
+                            | "server.deleteAcpRegistrySession"
+                            | "server.listAcpRegistryProviders"
+                            | "server.setAcpRegistryProvider"
+                            | "server.disableAcpRegistryProvider"
+                            | "server.logoutAcpRegistry"
                     )
                 ) && input["payload"].is_object()
                 {
@@ -1110,14 +1133,37 @@ async fn process(
                     let request_id = id.to_owned();
                     let tag = input["tag"].as_str().unwrap_or_default().to_owned();
                     let payload = input["payload"].clone();
+                    let codex = codex.clone();
                     tokio::task::spawn_blocking(move || {
-                        let scope = if tag == "server.searchAcpRegistry" { READ_SCOPE } else { "providers:manage" };
+                        let scope = match tag.as_str() {
+                            "server.searchAcpRegistry"
+                            | "server.listAcpRegistrySessions"
+                            | "server.listAcpRegistryProviders" => READ_SCOPE,
+                            "server.deleteAcpRegistrySession" => OPERATE_SCOPE,
+                            _ => "providers:manage",
+                        };
                         let permitted = || a.has_scope(&session, scope);
                         if !permitted() {
                             return scope_denied(&request_id, scope);
                         }
                         let runner = |kind: &str| crate::provider_run::acp_registry::runner_available(kind, &[]);
+                        // Node's `providerSessionManager.closeInstance` before a credential change.
+                        let stop_sessions = || {
+                            payload["instanceId"].as_str().is_some_and(|instance| {
+                                crate::provider_jobs::stop_instance_sessions(a.dir(), instance, &codex).is_ok()
+                            })
+                        };
                         let reply = match tag.as_str() {
+                            "server.listAcpRegistrySessions" => acp_registry::list_sessions(a.dir(), &payload, &permitted),
+                            "server.deleteAcpRegistrySession" => acp_registry::delete_session(a.dir(), &payload, &permitted),
+                            "server.listAcpRegistryProviders" => acp_registry::list_providers(a.dir(), &payload, &permitted),
+                            "server.setAcpRegistryProvider" => {
+                                acp_registry::configure_provider(a.dir(), &payload, false, stop_sessions, &permitted)
+                            }
+                            "server.disableAcpRegistryProvider" => {
+                                acp_registry::configure_provider(a.dir(), &payload, true, stop_sessions, &permitted)
+                            }
+                            "server.logoutAcpRegistry" => acp_registry::logout(a.dir(), &payload, stop_sessions, &permitted),
                             "server.searchAcpRegistry" => {
                                 acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
                             }
@@ -1224,29 +1270,57 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "orchestration.getThreadFamily" {
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "orchestration.getThreadFamily"
+                            | "orchestration.getThreadTitles"
+                            | "orchestration.getThreadLinkMetadata"
+                            | "orchestration.getWorktreeThreadIds"
+                    )
+                ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
-                    let thread_id = input["payload"]["threadId"].as_str().map(str::to_owned);
+                    let tag = input["tag"].as_str().unwrap().to_owned();
+                    let payload = input["payload"].clone();
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, READ_SCOPE) {
                             return read_denied(&request_id);
                         }
-                        let Some(thread_id) = thread_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                        else {
-                            return failure(
-                                &request_id,
-                                json!({
-                                    "_tag":"OrchestrationV2GetShellSnapshotError",
-                                    "message":"Invalid thread identifier"
-                                }),
-                            );
+                        let (result, message) = match tag.as_str() {
+                            "orchestration.getThreadFamily" => {
+                                let Some(thread_id) = payload["threadId"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                else {
+                                    return failure(
+                                        &request_id,
+                                        json!({
+                                            "_tag":"OrchestrationV2GetShellSnapshotError",
+                                            "message":"Invalid thread identifier"
+                                        }),
+                                    );
+                                };
+                                (
+                                    shell::family(a.dir(), thread_id),
+                                    "Failed to load the thread family",
+                                )
+                            }
+                            _ => (
+                                shell::lookup(a.dir(), &tag, &payload),
+                                match tag.as_str() {
+                                    "orchestration.getThreadTitles" => {
+                                        "Failed to load thread titles"
+                                    }
+                                    "orchestration.getThreadLinkMetadata" => {
+                                        "Failed to load thread link metadata"
+                                    }
+                                    _ => "Failed to load the worktree's threads",
+                                },
+                            ),
                         };
-                        let result = shell::family(a.dir(), thread_id);
                         if !a.has_scope(&session, READ_SCOPE) {
                             return read_denied(&request_id);
                         }
@@ -1256,7 +1330,7 @@ async fn process(
                                 &request_id,
                                 json!({
                                     "_tag":"OrchestrationV2GetShellSnapshotError",
-                                    "message":"Failed to load the thread family"
+                                    "message":message
                                 }),
                             ),
                         }

@@ -241,7 +241,7 @@ fn entries(value: &Value, read: impl Fn(&Value) -> Option<Value>) -> Option<Valu
         .map(Value::Array)
 }
 
-pub(super) fn compact(output: Value, tool: Option<&str>) -> Option<Value> {
+pub(crate) fn compact(output: Value, tool: Option<&str>) -> Option<Value> {
     let thread_read = tool.is_some_and(reads_thread);
     let mut budget = ReadBudget {
         bytes: if thread_read { 128 * 1024 } else { 16_384 },

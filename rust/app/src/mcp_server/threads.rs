@@ -637,8 +637,30 @@ fn list(db: &Connection, env: &str, args: &Value) -> Result<Value> {
 fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<Value>> {
     let Some(raw)=db.query_row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",[id],|r|r.get::<_,String>(0)).optional()? else{return Ok(None)};
     let t: Value = serde_json::from_str(&raw)?;
-    let run=db.query_row("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND NOT(status='queued' AND json_extract(payload_json,'$.queueHeld') IS 1) ORDER BY ordinal DESC LIMIT 1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-    let active=db.query_row("SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('preparing','starting','running','waiting') ORDER BY ordinal DESC LIMIT 1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    let run = db
+        .query_row(
+            &format!(
+                "SELECT latest.run_id,latest.status FROM orchestration_v2_projection_threads t
+                 JOIN orchestration_v2_projection_runs latest ON latest.run_id={}
+                 WHERE t.thread_id=?1",
+                crate::serve::shell::latest::run_id()
+            ),
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let active = db
+        .query_row(
+            &format!(
+                "SELECT run_id,status FROM orchestration_v2_projection_runs AS runs
+                 WHERE thread_id=?1 AND status IN ('preparing','starting','running','waiting')
+                   AND NOT {} ORDER BY ordinal DESC LIMIT 1",
+                crate::serve::shell::latest::silent("runs")
+            ),
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
     let count:i64=db.query_row("SELECT COALESCE((SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id=?1),0)",[id],|r|r.get(0))?;
     let settled = t["settledOverride"] == "settled";
     let snoozed = t["snoozedUntil"]
@@ -650,7 +672,8 @@ fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<
                     .timestamp_millis()
         });
     let link = hosted_link(env, id);
-    let mut v = json!({"threadId":id,"projectId":t["projectId"],"title":t["title"],"link":link.as_str(),"createdBy":t["createdBy"],"creationSource":t["creationSource"],"status":active.as_ref().or(run.as_ref()).map_or("idle",|r|r.1.as_str()),"latestRunId":run.as_ref().map(|r|&r.0),"providerInstanceId":t["modelSelection"]["instanceId"],"model":t["modelSelection"]["model"],"runtimeMode":t["runtimeMode"],"interactionMode":t["interactionMode"],"linkedPullRequest":t["linkedPullRequest"],"pullRequests":[],"pullRequestCount":0,"openPullRequestCount":0,"settled":settled,"settledAt":if settled{&t["settledAt"]}else{&Value::Null},"snoozed":snoozed,"snoozedUntil":if snoozed{&t["snoozedUntil"]}else{&Value::Null},"pinned":!t["pinnedAt"].is_null(),"blockedOnThreadWait":false,"pendingBackgroundTasks":[],"parentThreadId":t["lineage"]["parentThreadId"],"relationshipToParent":t["lineage"]["relationshipToParent"],"itemCount":count,"createdAt":t["createdAt"],"updatedAt":t["updatedAt"]});
+    let (status, tasks) = status_and_background_work(db, id, &t, run.as_ref(), active.as_ref())?;
+    let mut v = json!({"threadId":id,"projectId":t["projectId"],"title":t["title"],"link":link.as_str(),"createdBy":t["createdBy"],"creationSource":t["creationSource"],"status":status,"latestRunId":run.as_ref().map(|r|&r.0),"providerInstanceId":t["modelSelection"]["instanceId"],"model":t["modelSelection"]["model"],"runtimeMode":t["runtimeMode"],"interactionMode":t["interactionMode"],"linkedPullRequest":t["linkedPullRequest"],"pullRequests":[],"pullRequestCount":0,"openPullRequestCount":0,"settled":settled,"settledAt":if settled{&t["settledAt"]}else{&Value::Null},"snoozed":snoozed,"snoozedUntil":if snoozed{&t["snoozedUntil"]}else{&Value::Null},"pinned":!t["pinnedAt"].is_null(),"blockedOnThreadWait":false,"pendingBackgroundTasks":tasks,"parentThreadId":t["lineage"]["parentThreadId"],"relationshipToParent":t["lineage"]["relationshipToParent"],"itemCount":count,"createdAt":t["createdAt"],"updatedAt":t["updatedAt"]});
     if !t["delegatedFrom"].is_null() {
         v["delegatedFrom"] = t["delegatedFrom"].clone()
     }
@@ -675,6 +698,40 @@ fn summary(db: &Connection, env: &str, id: &str, detail: bool) -> Result<Option<
         v["pendingRequestCount"]=db.query_row("SELECT count(*) FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?1 AND status='pending'",[id],|r|r.get::<_,i64>(0))?.into();
     }
     Ok(Some(v))
+}
+
+/// Node's `threadStatus`: awaited background work keeps a thread `waiting` after its turn ends.
+fn status_and_background_work(
+    db: &Connection,
+    id: &str,
+    thread: &Value,
+    latest: Option<&(String, String)>,
+    activity: Option<&(String, String)>,
+) -> Result<(String, Vec<Value>)> {
+    let latest = latest.map_or("idle", |run| run.1.as_str());
+    let mut tasks = crate::serve::shell::pending_work(
+        db,
+        &json!({"id":id,"status":latest,
+            "activeRunId":activity.filter(|run| run.1 != "waiting").map(|run| &run.0),
+            "activeProviderThreadId":thread["activeProviderThreadId"],
+            "pullRequests":thread["pullRequests"]}),
+    )
+    .map_err(|error| error.to_string())?;
+    for task in &mut tasks {
+        if let Some(fields) = task.as_object_mut() {
+            fields.remove("providerInstanceId");
+        }
+    }
+    let held = tasks.iter().any(|task| {
+        task["awaited"] == true
+            || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
+    });
+    let status = match activity {
+        Some(run) => run.1.as_str(),
+        None if held && latest != "failed" => "waiting",
+        None => latest,
+    };
+    Ok((status.to_owned(), tasks))
 }
 
 pub(super) fn hosted_link(env: &str, id: &str) -> String {

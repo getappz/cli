@@ -37,6 +37,7 @@ pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
 mod provider_turn;
 mod queue_steer;
+pub(crate) use queue_steer::{reorders_only, unpark};
 pub(crate) mod send_attachments;
 pub(crate) mod settlement;
 mod title;

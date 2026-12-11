@@ -826,10 +826,11 @@ fn execute(
                  ORDER BY s.rowid LIMIT 1",
                 [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
-            let Some((id, prompt, raw)) = row else {
-                return Ok(queue_steer::next(&db, rid)?
-                    .map(|(id, text)| (id, vec![json!({"type":"text","text":text,"text_elements":[]})])));
+            let row = match row {
+                Some(row) => Some(row),
+                None => queue_steer::next(&db, rid)?,
             };
+            let Some((id, prompt, raw)) = row else { return Ok(None) };
             let message: Value = serde_json::from_str(&raw)?;
             let attachments = message["attachments"].as_array().map_or(&[][..], Vec::as_slice);
             let (prompt, images) = provider_inputs(dir, tid, prompt, attachments, None)?;
@@ -1076,7 +1077,6 @@ fn end(
     if changed != 1 {
         return Ok(());
     }
-    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let open_messages = tx.prepare(
         "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
          FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",
@@ -1122,8 +1122,10 @@ fn end(
         tx.execute("UPDATE native_provider_jobs SET state='queued',error=NULL,prompt=?2,selection=?3 WHERE run_id=?1",
             params![rid, prompt, selection])?;
         tx.execute("DELETE FROM native_provider_fresh_sessions WHERE run_id=?1", [rid])?;
+        // Messages parked on this run wait for the replacement turn.
         return projection::status(tx, rid, "preparing", &at);
     }
+    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let cache_usage = execution.filter(|_| status == "completed").and_then(|execution| {
         let result = &execution.result;
         let tokens = result.context_tokens?;

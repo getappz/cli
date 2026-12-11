@@ -187,6 +187,10 @@ fn stop_native_job(
             "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
             [run_id],
         )?;
+        tx.execute(
+            "DELETE FROM native_provider_setup_waits WHERE run_id=?1",
+            [run_id],
+        )?;
     }
     Ok(())
 }
@@ -365,6 +369,7 @@ fn dispatch_command(
                    AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits
                        JOIN native_provider_jobs AS waiting USING(run_id)
                        WHERE waiting.thread_id=?2 AND waiting.state='queued')
+                   AND NOT EXISTS(SELECT 1 FROM native_provider_setup_waits WHERE thread_id=?2)
                    AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
                        WHERE thread_id=?2 AND status IN ('preparing','starting','running','waiting')))",
                 params![run_id, thread_id], |row| row.get(0),
@@ -392,6 +397,10 @@ fn dispatch_command(
             }
             tx.execute(
                 "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
+                [run_id],
+            )?;
+            tx.execute(
+                "DELETE FROM native_provider_setup_waits WHERE run_id=?1",
                 [run_id],
             )?;
             tx.execute("DELETE FROM native_queued_steers WHERE queued_run_id=?1", [run_id])?;

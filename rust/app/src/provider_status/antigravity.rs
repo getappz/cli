@@ -15,7 +15,6 @@
 mod usage;
 pub(crate) use usage::usage_limits;
 
-use super::semver::satisfies_range;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -110,56 +109,12 @@ impl Auth {
 // ---------------------------------------------------------------------------
 // Compatibility
 
-/// `resolveProviderCompatibility` for Antigravity over the bundled manifest: the rating of
-/// `version` by the policy for this Appz Studio release, and the version it recommends.
+/// The rating of `version` by the policy for this Appz Studio release, and the version it
+/// recommends.
 fn advisory(version: &str) -> Option<(String, Option<String>)> {
-    let manifest: Value =
-        serde_json::from_str(crate::provider_jobs::MODEL_MANIFEST).unwrap_or(Value::Null);
-    let policy = manifest["compatibility"]
-        .as_array()?
-        .iter()
-        .find(|policy| {
-            policy["driver"] == "antigravity"
-                && policy["t3CodeRange"]
-                    .as_str()
-                    .is_some_and(|range| satisfies_range(env!("CARGO_PKG_VERSION"), range))
-        })?;
-    let unprefixed = version.strip_prefix('v').unwrap_or(version);
-    let stable = policy["versionPattern"]
-        .as_str()
-        .and_then(|pattern| regex::Regex::new(pattern).ok())
-        .and_then(|pattern| {
-            pattern
-                .captures(unprefixed)?
-                .get(1)
-                .map(|m| m.as_str().to_owned())
-        })
-        .filter(|stable| !stable.is_empty())
-        .unwrap_or_else(|| unprefixed.to_owned());
-    let plain = stable.split('.').count() == 3
-        && stable
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-    let status = if plain {
-        policy["ranges"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| {
-                entry["range"]
-                    .as_str()
-                    .is_some_and(|range| satisfies_range(&stable, range))
-            })
-            .and_then(|entry| entry["status"].as_str())
-            .unwrap_or("unknown")
-    } else {
-        "unknown"
-    };
-    let recommended = policy["recommendedVersion"]
-        .as_str()
-        .or(policy["recommendedRange"].as_str())
-        .map(str::to_owned);
-    Some((status.to_owned(), recommended))
+    let advisory = super::version::compatibility("antigravity", Some(version))?;
+    let recommended = advisory["recommendedVersion"].as_str().or(advisory["recommendedRange"].as_str());
+    Some((advisory["status"].as_str()?.to_owned(), recommended.map(str::to_owned)))
 }
 
 /// `parseAntigravityVersion`.

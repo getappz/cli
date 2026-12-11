@@ -21588,6 +21588,7 @@
   "8916271b7399914a": ["Redefine ", ["resetsAt"], " · ", ["resetsIn"]],
   "655e5ff47f47156c": ["Redefine ", ["resetsAt"]],
   "c517732cc9303a51": "Usando…",
+  "2f2ea701220e5166": ["Updated ", ["time"]],
   "59e6cdf357f52c19": "A linha mostra onde estaria um consumo uniforme.",
   "82f94ffdb2c10992": "Usar um crédito de redefinição?",
   "2ddc8e12899a5f25": "Usar crédito",
@@ -21626,6 +21627,7 @@
       "v": "v"
     }
   ],
+  "5e2de979de086460": "Syncing subscription limits…",
   "8bd6f07136317c8f": "Nenhum provedor nos ambientes selecionados informa limites de assinatura.",
   "87f5d0c61b335f38": "Veja o uso no ChatGPT com sua conta conectada.",
   "d57eef71f53204b9": "Custo",

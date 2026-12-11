@@ -200,7 +200,36 @@ pub(super) fn run(
                 }
                 Some("question.asked") if admitted && props["sessionID"] == session => {
                     let id = segment(&props["id"]).ok_or("Invalid OpenCode question request")?;
-                    request("POST", &format!("/question/{id}/reject"), None)?;
+                    let asked = props["questions"].as_array().map_or(&[][..], Vec::as_slice);
+                    let questions: Vec<Value> =
+                        asked.iter().enumerate().map(|(index, question)| question_form(index, question)).collect();
+                    let answers = crate::provider_jobs::interactive::ask_question(
+                        turn.delivery_scope.as_ref(),
+                        id,
+                        &questions,
+                        active,
+                    )
+                    .map_err(|_| "Could not process OpenCode question")?;
+                    if !active() {
+                        return Err(super::super::CANCELED.into());
+                    }
+                    match answers {
+                        Some(answers) => {
+                            let replies: Vec<Value> = questions
+                                .iter()
+                                .map(|question| {
+                                    let values = answers.get(question["id"].as_str().unwrap_or_default());
+                                    // OpenCode takes only text answers; uploaded files have no slot.
+                                    json!(values.and_then(Value::as_array).into_iter().flatten()
+                                        .filter(|value| value.is_string()).collect::<Vec<_>>())
+                                })
+                                .collect();
+                            request("POST", &format!("/question/{id}/reply"), Some(json!({"answers":replies})))?;
+                        }
+                        None => {
+                            request("POST", &format!("/question/{id}/reject"), None)?;
+                        }
+                    }
                 }
                 Some("session.error") if admitted && props["sessionID"] == session => {
                     return Err("External OpenCode turn failed".into());
@@ -276,4 +305,63 @@ pub(super) fn run(
         context_tokens: None,
         prompt_cache_expires_at: None,
     })
+}
+
+/// Node's `requestQuestions`: the form a user answers for one OpenCode question.
+fn question_form(index: usize, question: &Value) -> Value {
+    let text = |value: &Value| value.as_str().unwrap_or_default().trim().to_owned();
+    let header = text(&question["header"]);
+    let (mut slug, mut replacing) = (String::new(), false);
+    for c in header.to_lowercase().chars() {
+        let kept = c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+        if kept {
+            slug.push(c);
+        } else if !replacing {
+            slug.push('-');
+        }
+        replacing = !kept;
+    }
+    let fallback = format!("Question {}", index + 1);
+    let prompt = Some(text(&question["question"]))
+        .filter(|prompt| !prompt.is_empty())
+        .or_else(|| Some(header.clone()).filter(|header| !header.is_empty()))
+        .unwrap_or_else(|| fallback.clone());
+    let options: Vec<Value> = question["options"].as_array().into_iter().flatten().map(|option| {
+        let label = Some(text(&option["label"])).filter(|label| !label.is_empty());
+        let description = Some(text(&option["description"])).filter(|text| !text.is_empty());
+        json!({
+            "label": label.clone().unwrap_or_else(|| "Option".into()),
+            "description": description.or(label).unwrap_or_else(|| "Option".into()),
+        })
+    }).collect();
+    let mut form = json!({
+        "id": if header.is_empty() { format!("question-{index}") } else { format!("question-{index}-{slug}") },
+        "header": if header.is_empty() { fallback } else { header },
+        "question": prompt,
+        "options": options,
+    });
+    for (source, field) in [("multiple", "multiSelect"), ("custom", "allowCustomAnswer")] {
+        if let Some(flag) = question[source].as_bool() {
+            form[field] = flag.into();
+        }
+    }
+    form
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_get_node_form_ids_and_fallbacks() {
+        let form = question_form(0, &json!({"header":"  Pick a DB!! ","question":"Which?",
+            "multiple":true,"options":[{"label":"Postgres","description":""}]}));
+        assert_eq!(form["id"], "question-0-pick-a-db-");
+        assert_eq!(form["header"], "Pick a DB!!");
+        assert_eq!(form["multiSelect"], true);
+        assert!(form.get("allowCustomAnswer").is_none());
+        assert_eq!(form["options"][0], json!({"label":"Postgres","description":"Postgres"}));
+        let blank = question_form(2, &json!({"header":"","question":"","options":[]}));
+        assert_eq!(blank, json!({"id":"question-2","header":"Question 3","question":"Question 3","options":[]}));
+    }
 }

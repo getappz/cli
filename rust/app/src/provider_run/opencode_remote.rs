@@ -11,6 +11,7 @@ use std::{
 };
 use url::Url;
 
+pub(super) mod managed;
 mod v1;
 
 pub(super) const SESSION_PREFIX: &str = "opencode-remote:";
@@ -51,20 +52,17 @@ impl Remote {
             }
             _ => return Err("OpenCode server password is unavailable".into()),
         };
-        let variant = selection["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|option| option["id"] == "variant")
-            .and_then(|option| option["value"].as_str())
-            .filter(|variant| !matches!(*variant, "default" | ""))
-            .map(str::to_owned);
-        Ok(Some(Self {
+        let options = selection["options"].as_array().map(Vec::as_slice);
+        Ok(Some(Self::new(url, password, variant(options.unwrap_or_default()))))
+    }
+
+    fn new(url: Url, password: &str, variant: Option<String>) -> Self {
+        Self {
             url,
             authorization: (!password.is_empty())
                 .then(|| format!("Basic {}", STANDARD.encode(format!("opencode:{password}")))),
             variant,
-        }))
+        }
     }
 
     fn request(&self, agent: &ureq::Agent, method: &str, route: &str) -> ureq::Request {
@@ -191,6 +189,16 @@ impl Remote {
     }
 }
 
+/// The model variant a selection's options request, if any.
+pub(super) fn variant(options: &[Value]) -> Option<String> {
+    options
+        .iter()
+        .find(|option| option["id"] == "variant")
+        .and_then(|option| option["value"].as_str())
+        .filter(|variant| !matches!(*variant, "default" | ""))
+        .map(str::to_owned)
+}
+
 fn segment(value: &Value) -> Option<&str> {
     value.as_str().filter(|value| {
         !value.is_empty()
@@ -210,6 +218,31 @@ const PERMISSION_OPTIONS: &[(&str, &str, &str)] = &[
 pub(super) fn run(
     turn: &Turn,
     remote: &Remote,
+    active: impl FnMut() -> bool,
+    emit: impl FnMut(&Event) -> Result<(), String>,
+) -> Result<Completed, String> {
+    let key = format!(
+        "{SESSION_PREFIX}{:x}:",
+        Sha256::digest(remote.url.as_str().trim_end_matches('/'))
+    );
+    let previous = turn
+        .resume
+        .as_deref()
+        .map(|session| {
+            session
+                .strip_prefix(&key)
+                .ok_or("The external OpenCode connection changed since this conversation started")
+        })
+        .transpose()?;
+    run_session(turn, remote, &key, previous, active, emit)
+}
+
+/// Runs a turn whose stored session IDs start with `key`; `previous` is the stored ID without it.
+fn run_session(
+    turn: &Turn,
+    remote: &Remote,
+    key: &str,
+    previous: Option<&str>,
     active: impl FnMut() -> bool,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
@@ -261,19 +294,6 @@ pub(super) fn run(
             Ok::<_, &str>(model)
         })
         .transpose()?;
-    let key = format!(
-        "{SESSION_PREFIX}{:x}:",
-        Sha256::digest(remote.url.as_str().trim_end_matches('/'))
-    );
-    let previous = turn
-        .resume
-        .as_deref()
-        .map(|session| {
-            session
-                .strip_prefix(&key)
-                .ok_or("The external OpenCode connection changed since this conversation started")
-        })
-        .transpose()?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(TIMEOUT)
@@ -289,7 +309,7 @@ pub(super) fn run(
             return Err("The external OpenCode 2 session is unavailable".into());
         }
         return v1::run(
-            turn, remote, &key, previous, rules, model, &active, &mut emit,
+            turn, remote, key, previous, rules, model, &active, &mut emit,
         );
     };
     // OpenCode 2 omits file URIs for external servers, which may run on a different filesystem.

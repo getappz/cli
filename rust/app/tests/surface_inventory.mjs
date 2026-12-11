@@ -257,17 +257,28 @@ export function inventory() {
       ].map((route) => [route, ["local browser PKCE"]]),
     ),
     rpc: {
+      "preview.open": ["preview tab sessions and events"],
+      "preview.resize": ["preview tab sessions and events"],
+      "preview.adjust": ["preview tab sessions and events"],
+      "preview.close": ["preview tab sessions and events"],
+      "preview.list": ["preview tab sessions and events"],
+      "preview.reportStatus": ["preview tab sessions and events"],
+      subscribePreviewEvents: ["preview tab sessions and events"],
       "orchestration.getThreadFamily": [
         "family from a deleted member",
         "unknown family",
         "family active provider work",
         "family inherited history stops at the forked run",
       ],
+      "server.upsertKeybinding": ["keybindings"],
+      "server.removeKeybinding": ["keybindings"],
       "orchestration.forceStopThread": [
         "force-stop rejects a superseded run",
         "force-stop settles background work after a completed run",
         "Codex force-stop preserves the sibling and queued follow-up",
       ],
+      "server.getNpmRelease": ["server-checks"],
+      "server.checkOtlpEndpoint": ["server-checks"],
     },
     mcp: {
       t3_thread_search: [

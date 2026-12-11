@@ -3,6 +3,7 @@ import type {
   AgentOptions,
   InteractionUpdate,
   RunResult,
+  SdkCredentialStore,
   SDKUserMessage,
   SendOptions,
   SteerAckOutcome,
@@ -136,6 +137,12 @@ export type CursorWorkerRequest =
       readonly textGenerateId: number;
     }
   | {
+      /** Browser sign-in; the worker reports the sign-in page as a `loginUrl` message. */
+      readonly id: number;
+      readonly type: "login";
+      readonly apiKeyName: string;
+    }
+  | {
       /** Closes every session and exits the worker. */
       readonly id: number;
       readonly type: "close";
@@ -152,6 +159,7 @@ export type CursorWorkerResponsePayload =
   | ReadonlyArray<AgentMessage>
   | CursorContextUsage
   | SerializedRunResult
+  | NonNullable<Awaited<ReturnType<SdkCredentialStore["load"]>>>
   | boolean
   | null;
 
@@ -195,6 +203,11 @@ export type CursorWorkerMessage =
       readonly providerSessionId: OrchestrationV2ProviderSession["id"];
       readonly sessionId?: number;
       readonly event: CursorAgentSdkProtocolLogEvent;
+    }
+  | {
+      readonly type: "loginUrl";
+      readonly loginId: number;
+      readonly url: string;
     }
   | {
       readonly type: "backgroundShell";

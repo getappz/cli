@@ -1136,6 +1136,13 @@ mod tests {
             let resumed = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
             assert_eq!(resumed.text, "answer", "{provider:?}");
             assert_eq!(resumed.session_id, first.session_id);
+            if provider == Provider::OpenCode {
+                // A T3-started `opencode serve`, as Node; an ACP-era session ID still resumes.
+                assert_eq!(first.session_id, "opencode-remote:local:v1:fixture-session");
+                turn.resume = Some("fixture-session".into());
+                let legacy = run_turn(&turn, || true, |_| Ok(())).unwrap();
+                assert_eq!(legacy.session_id, first.session_id);
+            }
             if provider == Provider::Pi && mode == "full-access" {
                 turn.environment.push(("T3_PARITY_CANCEL".into(), "yes".into()));
                 let result = run_turn(&turn, || !workspace.path().join("ready").exists(), |_| Ok(()));

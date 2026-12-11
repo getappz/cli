@@ -130,7 +130,8 @@ mod tests {
             .unwrap();
         let db = Connection::open(tmp.path().join("statev2.sqlite")).unwrap();
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(session_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT);
+            "CREATE TABLE IF NOT EXISTS native_provider_jobs(run_id TEXT PRIMARY KEY,thread_id TEXT,selection TEXT,state TEXT);
+             CREATE TABLE IF NOT EXISTS native_agent_mcp_sessions(session_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT);
              INSERT INTO native_agent_mcp_sessions VALUES('gone','missing-thread','run');",
         )
         .unwrap();

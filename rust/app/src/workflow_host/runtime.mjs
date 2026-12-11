@@ -101,7 +101,9 @@ async function check(files) {
   for (const file of files) {
     try {
       await importFile(state, file);
-      const mine = [...state.registered].filter((definition) => state.owner.get(definition) === file);
+      const mine = [...state.registered].filter(
+        (definition) => state.owner.get(definition) === file,
+      );
       mine.forEach(refuseForgeTrigger);
       checked[file] = { workflows: mine.map(engineTag) };
     } catch (error) {

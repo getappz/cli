@@ -416,9 +416,10 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
     let updaters = UPDATERS.lock().unwrap_or_else(|error| error.into_inner());
     let claude_catalog = LazyLock::new(crate::provider_jobs::claude_catalog);
     for provider in providers.iter_mut().filter(|p| p["enabled"] == true) {
-        let Some(id) = provider["instanceId"].as_str() else {
+        let Some(id) = provider["instanceId"].as_str().map(str::to_owned) else {
             continue;
         };
+        let id = id.as_str();
         let key = (dir.to_owned(), id.to_owned());
         if let Some(entry) = provider.as_object_mut() {
             update::apply_state(&key, entry);

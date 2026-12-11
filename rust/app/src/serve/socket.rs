@@ -669,7 +669,9 @@ async fn process(
                     | "projects.readFile"
                     | "workspace.listFolders"
                     | "server.getProviderRuntimeModeLimits"
-                    | "server.discoverSourceControl"),
+                    | "server.discoverSourceControl"
+                    | "server.upsertKeybinding"
+                    | "server.removeKeybinding"),
                 ) = input["tag"].as_str()
                 {
                     let scope = if matches!(
@@ -677,6 +679,8 @@ async fn process(
                         "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders"
                     ) {
                         "filesystem:read"
+                    } else if method.ends_with("Keybinding") {
+                        "settings:write"
                     } else {
                         READ_SCOPE
                     };
@@ -699,6 +703,8 @@ async fn process(
                                 _ => Err(Value::Null),
                             },
                             "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),
+                            "server.upsertKeybinding" => keybindings::mutate(a.dir(), true, &payload),
+                            "server.removeKeybinding" => keybindings::mutate(a.dir(), false, &payload),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }

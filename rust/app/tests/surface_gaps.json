@@ -337,8 +337,6 @@
       "workspace.addTaskFolderRepository",
       "workspace.approveLayoutCommands",
       "workspace.layoutCommands",
-      "workspace.scanFolders",
-      "workspace.taskFolder",
       "worktreeSetup.cancel"
     ]
   },
@@ -490,5 +488,16 @@
     "rustSource": "rust/app/src/serve/socket/subscriptions/vcs.rs",
     "rustDispatch": "socket.rs -> Subscriptions::start -> vcs::update",
     "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. No pull request, source control provider or branch change totals, and no background fetch."
+  },
+  {
+    "surface": "rpc",
+    "name": "workspace.scanFolders",
+    "relatedNames": ["workspace.taskFolder"],
+    "status": "implemented",
+    "nodeSource": "apps/server/src/workspace/WorkspaceFolders.ts",
+    "nodeDispatch": "WorkspaceFolders.scan and TaskFolders.find",
+    "rustSource": "rust/app/src/project_cli/folders.rs",
+    "rustDispatch": "socket.rs -> project_cli::scan_folders and project_cli::task_folder",
+    "evidence": "workspace_folders_parity.mjs pairs both calls with Node over a disposable folder tree, on Windows. Symlinks, macOS and Linux were not run."
   }
 ]

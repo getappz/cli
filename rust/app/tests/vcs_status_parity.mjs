@@ -210,13 +210,7 @@ async function settled(stream, done, label) {
 }
 
 // Fields Node adds that Rust does not report yet.
-const extra = [
-  "sourceControlProvider",
-  "branchChanges",
-  "aheadOfDefaultCount",
-  "pr",
-  "refsRevision",
-];
+const extra = ["sourceControlProvider", "branchChanges", "pr", "refsRevision"];
 
 function tidy(half) {
   if (half === null) return null;
@@ -246,8 +240,11 @@ function held(stream) {
 async function scenario(client) {
   const answers = [];
   const branch = client.stream("subscribeVcsBranch", { cwd: project });
-  const status = client.stream("subscribeVcsStatus", { cwd: project });
+  // Alone first: Node shares remote updates with this stream once another asks for them.
   const localOnly = client.stream("subscribeVcsStatus", { cwd: project, includeRemote: false });
+  await settled(localOnly, () => localOnly.values.length > 0, "local only");
+  const alone = { events: localOnly.values.map((event) => event._tag), held: held(localOnly) };
+  const status = client.stream("subscribeVcsStatus", { cwd: project });
   const outside = client.stream("subscribeVcsStatus", { cwd: plain });
   const outsideBranch = client.stream("subscribeVcsBranch", { cwd: plain });
 
@@ -257,14 +254,12 @@ async function scenario(client) {
   };
 
   await record("open", () => held(status).remote !== null);
-  await settled(localOnly, () => localOnly.values.length > 0, "local only");
   await settled(outside, () => outside.values.length > 0, "outside status");
   await settled(outsideBranch, () => outsideBranch.values.length > 0, "outside branch");
   answers.push({
     step: "variants",
     snapshot: status.values[0]._tag,
-    localOnly: localOnly.values.map((event) => event._tag),
-    localOnlyHeld: held(localOnly),
+    localOnly: alone,
     outside: held(outside),
     outsideBranch: outsideBranch.values,
   });

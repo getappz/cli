@@ -555,7 +555,7 @@ mod tests {
         ];
         for (idx, tag) in tags.iter().enumerate() {
             let id = RpcId::Text(format!("req-{idx}"));
-            let input = json!({ "tag": tag, "payload": {} });
+            let input = json!({ "tag": tag, "payload": { "cwd": "." } });
             assert!(subs.start(&id, &input), "failed to start {tag}");
         }
         let thread_id = RpcId::Text("req-thread".to_owned());
@@ -564,7 +564,7 @@ mod tests {
             "payload": { "threadId": "thread-1", "afterSequence": null }
         });
         assert!(subs.start(&thread_id, &thread_input));
-        assert_eq!(subs.active.len(), 12);
+        assert_eq!(subs.active.len() + subs.vcs.len(), 12);
     }
 
     #[tokio::test]

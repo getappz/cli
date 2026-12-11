@@ -82,7 +82,13 @@ fn read_status(cwd: &Path) -> Result<(Value, Value), Value> {
     let mut local = git_vcs::vcs_refresh_status(cwd, "")?;
     let mut remote = serde_json::Map::new();
     if let Some(status) = local.as_object_mut() {
-        for key in ["hasUpstream", "aheadCount", "behindCount", "pr"] {
+        for key in [
+            "hasUpstream",
+            "aheadCount",
+            "behindCount",
+            "aheadOfDefaultCount",
+            "pr",
+        ] {
             if let Some(value) = status.remove(key) {
                 remote.insert(key.to_owned(), value);
             }

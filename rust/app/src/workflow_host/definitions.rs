@@ -172,7 +172,7 @@ fn unfinished(dir: &Path) -> BTreeMap<String, u64> {
         )
         .and_then(|mut statement| {
             statement
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)))?
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)))?
                 .collect::<Result<BTreeMap<_, _>, _>>()
         });
     rows.unwrap_or_default()
@@ -304,6 +304,7 @@ pub(super) fn checking(dir: &Path, root: &Path, files: &[PathBuf]) {
         let culprits = if clash { &involved[1..] } else { &involved[..] };
         if culprits.is_empty() {
             between.push(problem);
+            continue;
         }
         for name in culprits {
             problems.entry(name.clone()).or_default().push(Problem {

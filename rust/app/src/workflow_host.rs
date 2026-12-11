@@ -72,7 +72,12 @@ impl Host {
             return;
         }
         let mut worker = self.worker.lock().unwrap();
-        if worker.is_none() {
+        // A host whose first set did not start has ended; a saved fix starts it again.
+        let ended = worker
+            .as_ref()
+            .is_some_and(|w| w.thread.as_ref().is_none_or(|thread| thread.is_finished()));
+        if worker.is_none() || ended {
+            *worker = None;
             match Self::spawn(dir) {
                 Ok(started) => *worker = started,
                 Err(error) => eprintln!("Workflow engine: {error}"),

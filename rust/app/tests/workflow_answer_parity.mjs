@@ -100,8 +100,18 @@ try {
   const origin = `http://127.0.0.1:${port}`;
   child = NodeChildProcess.spawn(
     command,
-    [...prefix, "serve", ...location, "--host", "127.0.0.1", "--port", String(port),
-      "--no-browser", "--dev-url", "http://127.0.0.1:1"],
+    [
+      ...prefix,
+      "serve",
+      ...location,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--no-browser",
+      "--dev-url",
+      "http://127.0.0.1:1",
+    ],
     { ...options, stdio: ["ignore", "pipe", "pipe"] },
   );
   for (const stream of [child.stdout, child.stderr]) {
@@ -117,7 +127,10 @@ try {
     }).catch(() => null);
     await response?.body?.cancel();
     if (response?.ok) break;
-    NodeAssert.ok(child.exitCode === null && Date.now() < deadline, `server did not start\n${logs}`);
+    NodeAssert.ok(
+      child.exitCode === null && Date.now() < deadline,
+      `server did not start\n${logs}`,
+    );
     await NodeTimersPromises.setTimeout(100);
   }
   if (native) {
@@ -173,7 +186,8 @@ try {
   const settled = (runId, status) => {
     let last;
     return until(
-      () => `run ${runId} ${status} (last ${JSON.stringify(last)}; so far ${JSON.stringify(result)})`,
+      () =>
+        `run ${runId} ${status} (last ${JSON.stringify(last)}; so far ${JSON.stringify(result)})`,
       async () => {
         last = await show(runId);
         return last.status === status && last;

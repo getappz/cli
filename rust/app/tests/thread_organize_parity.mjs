@@ -602,7 +602,23 @@ const shellCases = {
     listed: "waiting",
     tasks: [{ taskId: "owed-1-task", description: "Look around", kind: "subagent" }],
   },
+  // A running turn whose only work is a wait on another thread is blocked on it.
+  awaiting: waits("awaiting", true, [{ toolName: "mcp__t3-code__t3_thread_wait" }]),
+  delegating: waits("delegating", true, [
+    { toolName: "t3-code.delegate_task", input: { mode: "wait" } },
+  ]),
+  working: waits("working", false, [
+    { toolName: "mcp__t3-code__t3_thread_wait" },
+    { type: "command_execution", input: "sleep 1" },
+  ]),
 };
+
+function waits(id, blockedOnThreadWait, items) {
+  return {
+    runs: [{ status: "running", completed: null, items }],
+    expected: presents(id + "-1", "running", { blockedOnThreadWait }),
+  };
+}
 
 function seedOwedTask(db, threadId, runId, finishedAt) {
   const task = runId + "-task";
@@ -657,7 +673,8 @@ function seedHistory(state, threadId, { runs, sessionError }) {
     const id = threadId + "-" + (index + 1);
     const status = run.status ?? "failed";
     const startedAt = run.started === null || status === "queued" ? null : at(index);
-    const completedAt = status === "queued" ? null : at(run.completed ?? 10 + index);
+    const completedAt =
+      status === "queued" || run.completed === null ? null : at(run.completed ?? 10 + index);
     db.prepare(
       `INSERT INTO orchestration_v2_projection_runs
         (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
@@ -692,6 +709,42 @@ function seedHistory(state, threadId, { runs, sessionError }) {
       }),
     );
     if (run.owedTask) seedOwedTask(db, threadId, id, completedAt);
+    run.items?.forEach((item, position) => {
+      const itemId = id + "-item-" + position;
+      const type = item.type ?? "dynamic_tool";
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+          VALUES (?,?,?,?,?,?,'running',?,?)`,
+      ).run(
+        itemId,
+        threadId,
+        id,
+        id + "-node",
+        position + 1,
+        type,
+        startedAt,
+        JSON.stringify({
+          id: itemId,
+          threadId,
+          runId: id,
+          nodeId: id + "-node",
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: position + 1,
+          type,
+          status: "running",
+          title: null,
+          startedAt,
+          completedAt: null,
+          updatedAt: startedAt,
+          toolName: item.toolName,
+          input: item.input ?? {},
+        }),
+      );
+    });
     if (run.idleCompaction) {
       db.prepare(
         `INSERT INTO orchestration_v2_projection_messages
@@ -815,16 +868,22 @@ for (const [name, native] of [
         session,
       );
       NodeAssert.notEqual(listed.isError, true, JSON.stringify(listed));
-      const row = (status, latestRunId, pendingBackgroundTasks) => ({
+      const row = (status, latestRunId, pendingBackgroundTasks, blockedOnThreadWait) => ({
         status,
         latestRunId,
         pendingBackgroundTasks,
+        blockedOnThreadWait,
       });
       NodeAssert.deepEqual(
         Object.fromEntries(
           listed.structuredContent.threads.map((thread) => [
             thread.threadId,
-            row(thread.status, thread.latestRunId, thread.pendingBackgroundTasks),
+            row(
+              thread.status,
+              thread.latestRunId,
+              thread.pendingBackgroundTasks,
+              thread.blockedOnThreadWait,
+            ),
           ]),
         ),
         Object.fromEntries(
@@ -834,6 +893,7 @@ for (const [name, native] of [
               history.listed ?? history.expected.status,
               history.expected.latestRunId,
               history.tasks ?? [],
+              history.expected.blockedOnThreadWait ?? false,
             ),
           ]),
         ),

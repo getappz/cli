@@ -297,6 +297,11 @@ fn read_threads(
             let id: String = row.get("thread_id")?;
             value["visibleItemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
         }
+        let blocked = match (value["id"].as_str(), value["activeRunId"].as_str()) {
+            (Some(id), Some(run)) => latest::blocked_on_thread_wait(db, id, run)?,
+            _ => false,
+        };
+        value["blockedOnThreadWait"] = blocked.into();
         if family_of.is_some() {
             let saved: Value = serde_json::from_str(&row.get::<_, String>("payload_json")?)?;
             value["latestUserAuthoredMessageAt"] =
@@ -306,11 +311,7 @@ fn read_threads(
                 .cloned()
                 .unwrap_or_else(|| json!([]));
             value["pendingGuestMessageCount"] = json!(0);
-            for field in [
-                "latestRunBackgroundWake",
-                "latestRunStopRequested",
-                "blockedOnThreadWait",
-            ] {
+            for field in ["latestRunBackgroundWake", "latestRunStopRequested"] {
                 value[field] = json!(false);
             }
             for field in [

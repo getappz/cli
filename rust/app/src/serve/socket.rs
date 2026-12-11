@@ -273,6 +273,32 @@ fn workflow_cancel(authority: &auth::Authority, session: &str, id: &RpcId, paylo
     }
 }
 
+fn workflow_definitions(authority: &auth::Authority, session: &str, id: &RpcId, input: &Value) -> Value {
+    use crate::workflow_host::definitions;
+    let (dir, payload) = (authority.dir(), &input["payload"]);
+    if input["tag"] == "workflows.getDefinition" {
+        if !authority.has_scope(session, "filesystem:read") {
+            return scope_denied(id, "filesystem:read");
+        }
+        return exit(id, Some(definitions::read(dir)));
+    }
+    if !authority.has_scope(session, "terminal:operate") {
+        return scope_denied(id, "terminal:operate");
+    }
+    let Some(name) = payload["name"].as_str() else {
+        return exit(id, None);
+    };
+    let result = if input["tag"] == "workflows.saveDefinition" {
+        let Some(source) = payload["source"].as_str() else {
+            return exit(id, None);
+        };
+        definitions::save(dir, &authority.workflows, name, source)
+    } else {
+        definitions::remove(dir, &authority.workflows, name)
+    };
+    exit(id, Some(result))
+}
+
 fn force_stop_thread(
     authority: &auth::Authority,
     session: &str,
@@ -1317,6 +1343,23 @@ async fn process(
                     tokio::task::spawn_blocking(move || workflow_cancel(&a, &session, &request_id, &payload))
                         .await
                         .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some(
+                        "workflows.getDefinition"
+                            | "workflows.saveDefinition"
+                            | "workflows.deleteDefinition"
+                    )
+                ) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let request = input.clone();
+                    tokio::task::spawn_blocking(move || {
+                        workflow_definitions(&a, &session, &request_id, &request)
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some("workflows.get" | "workflows.about")

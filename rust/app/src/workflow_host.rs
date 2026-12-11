@@ -1,4 +1,5 @@
 mod bridge;
+pub(crate) mod definitions;
 
 use std::{
     cell::Cell,
@@ -244,7 +245,10 @@ fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc
             candidate = Some(digest);
             settled
         };
-        let outcome = run(dir, root.clone(), &files, requests, &mut changed);
+        if !restoring {
+            definitions::checking(dir, &root, &files);
+        }
+        let outcome = run(dir, root.clone(), &files, requests, &mut changed, restoring);
         drop(changed);
         let read = track_sources(None);
         match outcome {
@@ -255,6 +259,9 @@ fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc
             Ok(true) => {}
             Err(error) => {
                 eprintln!("Workflow engine: {error}");
+                if !restoring {
+                    definitions::failed(&error);
+                }
                 match good.as_ref() {
                     Some((good_root, loaded)) if !restoring => {
                         eprintln!("Workflow engine: keeping the definitions that last started");
@@ -297,17 +304,8 @@ fn run(
     files: &[PathBuf],
     requests: &mpsc::Receiver<Request>,
     changed: &mut dyn FnMut() -> bool,
+    restoring: bool,
 ) -> Result<bool, String> {
-    let runtime = Runtime::new().map_err(|error| error.to_string())?;
-    runtime.set_memory_limit(128 * 1024 * 1024);
-    runtime.set_max_stack_size(4 * 1024 * 1024);
-    let deadline = Rc::new(Cell::new(Instant::now() + BOOT_DEADLINE));
-    let interrupt_at = deadline.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= interrupt_at.get())));
-    let resolver = LocalModules(root);
-    runtime.set_loader(resolver, TypeScript(files.to_vec()));
-    let files = serde_json::to_string(files).map_err(|error| error.to_string())?;
-    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     let db = Connection::open_with_flags(
         dir.join("statev2.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -318,27 +316,54 @@ fn run(
     db.execute_batch("PRAGMA foreign_keys=ON")
         .map_err(|error| error.to_string())?;
     check_journal(&db)?;
+    let (_runtime, context, deadline, _) = start(dir, root, files, Some(db))?;
+    if !restoring {
+        definitions::started();
+    }
+    host_loop(dir, &context, &deadline, requests, changed)
+}
+
+type Started = (Runtime, Context, Rc<Cell<Instant>>, String);
+
+/// The bundle loaded for `files`. With `db` it boots the engine; without, it only checks what
+/// each file defines, and the check's report is the returned text.
+fn start(dir: &Path, root: PathBuf, files: &[PathBuf], db: Option<Connection>) -> Result<Started, String> {
+    let runtime = Runtime::new().map_err(|error| error.to_string())?;
+    runtime.set_memory_limit(128 * 1024 * 1024);
+    runtime.set_max_stack_size(4 * 1024 * 1024);
+    let deadline = Rc::new(Cell::new(Instant::now() + BOOT_DEADLINE));
+    let interrupt_at = deadline.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= interrupt_at.get())));
+    let resolver = LocalModules(root);
+    runtime.set_loader(resolver, TypeScript(files.to_vec()));
+    let files = serde_json::to_string(files).map_err(|error| error.to_string())?;
+    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     // Regenerate the vendored bundle with node rust/app/tests/build_workflow_host.mjs.
     let source = zstd::decode_all(&include_bytes!("workflow_host/runtime.js.zst")[..])
         .map_err(|error| error.to_string())?;
-    context.with(|ctx| {
-        let setup = || -> rquickjs::Result<()> {
+    let report = context.with(|ctx| {
+        let setup = || -> rquickjs::Result<String> {
             let globals = ctx.globals();
-            let db = Rc::new(db);
-            let transaction_db = db.clone();
-            globals.set(
-                "workflowHostSql",
-                Func::from(
-                    move |ctx: Ctx<'_>, sql: String, input: String, safe: bool| {
-                        sqlite(&db, &sql, &input, safe)
-                            .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
-                    },
-                ),
-            )?;
-            globals.set(
-                "workflowHostInTransaction",
-                Func::from(move || !transaction_db.is_autocommit()),
-            )?;
+            if let Some(db) = db {
+                let db = Rc::new(db);
+                let transaction_db = db.clone();
+                globals.set(
+                    "workflowHostSql",
+                    Func::from(
+                        move |ctx: Ctx<'_>, sql: String, input: String, safe: bool| {
+                            sqlite(&db, &sql, &input, safe).map_err(|error| {
+                                Exception::throw_message(&ctx, &error.to_string())
+                            })
+                        },
+                    ),
+                )?;
+                globals.set(
+                    "workflowHostInTransaction",
+                    Func::from(move || !transaction_db.is_autocommit()),
+                )?;
+            } else {
+                globals.set("workflowHostCheck", true)?;
+            }
             let agent_dir = dir.to_owned();
             globals.set(
                 "workflowHostAgent",
@@ -400,12 +425,20 @@ fn run(
                 Module::declare(ctx.clone(), "t3-workflow-runtime.mjs", source)?.eval()?;
             loaded.finish::<()>()?;
             let ready: Promise = globals.get("workflowHostReady")?;
-            finish(&ctx, &ready, deadline.get())?;
-            Ok(())
+            finish(&ctx, &ready, deadline.get())
         };
-        setup().catch(&ctx).map_err(|error| error.to_string())?;
-        Ok::<(), String>(())
+        setup().catch(&ctx).map_err(|error| error.to_string())
     })?;
+    Ok((runtime, context, deadline, report))
+}
+
+fn host_loop(
+    dir: &Path,
+    context: &Context,
+    deadline: &Cell<Instant>,
+    requests: &mpsc::Receiver<Request>,
+    changed: &mut dyn FnMut() -> bool,
+) -> Result<bool, String> {
     let mut next_settings_check = Instant::now() + SETTINGS_INTERVAL;
     let mut reload = false;
     loop {

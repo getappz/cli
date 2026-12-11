@@ -284,6 +284,211 @@ export default T3.workflow("agent-restart", {
 }
 
 #[test]
+fn workflow_engine_recovers_crashes_after_a_wait_claim_and_inside_a_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    for args in [
+        &["init"][..],
+        &["add", "workspace"],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Workspace"],
+    ] {
+        let output = Command::new("git").current_dir(&project).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({
+            "workflowsEnabled": true,
+            "providerInstances": {"codex": {"config": {"binaryPath": provider}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        definitions.join("crashes.ts"),
+        r#"
+const launch = (project: string, brief: string) => T3.agent("launch", {
+  project, brief, runtimeMode: "approval-required",
+  model: { instanceId: "codex", model: "fixture-model" },
+});
+const payload = Schema.Struct({ project: Schema.String });
+export default [
+  T3.workflow("crash-claim", { version: 1, payload, returns: Schema.String },
+    Effect.fn(function* ({ project }) {
+      return (yield* launch(project, "fixture first")).value;
+    })),
+  T3.workflow("crash-cancel", { version: 1, payload, returns: Schema.String, onEnd: () => Effect.void },
+    Effect.fn(function* ({ project }) {
+      return (yield* launch(project, "fixture design gate")).value;
+    })),
+];
+"#,
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let start = |exit_after: Option<&str>| {
+        server_with_command(home, {
+            let mut host = cli(home, &bin);
+            host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
+            if let Some(at) = exit_after {
+                host.env("T3CODE_TEST_WORKFLOW_EXIT_AFTER", at);
+            }
+            host
+        })
+    };
+    let crashed = |mut host: Server| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = host.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(86), "the server ended without the injected crash");
+                return;
+            }
+            assert!(Instant::now() < end, "the injected crash did not happen");
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let launch = |workflow: &str| {
+        let input = json!({"project": project}).to_string();
+        let out = command(
+            home,
+            &bin,
+            &["workflow", "start", workflow, "--key", workflow, "--input", &input, "--json"],
+        );
+        serde_json::from_str::<Value>(&out).unwrap()["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    // Past the 30 s after which a claim's lost wake is redone, plus a 15 s sweep.
+    let until = |what: &str, check: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(90);
+        while !check() {
+            assert!(Instant::now() < end, "{what} did not settle");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let one = |sql: &str, run: &str| -> i64 {
+        db.query_row(sql, [run], |row| row.get(0)).unwrap()
+    };
+    let status = |run: &str| -> String {
+        db.query_row("SELECT status FROM workflow_runs WHERE run_id=?1", [run], |row| row.get(0))
+            .unwrap()
+    };
+    let jobs = |run: &str| {
+        one(
+            "SELECT count(*) FROM native_provider_jobs j
+             JOIN workflow_steps s ON s.thread_id = j.thread_id WHERE s.run_id = ?1",
+            run,
+        )
+    };
+
+    // The turn's result is claimed for its wait, and the server dies before the journal hears.
+    let host = start(Some("UPDATE workflow_waits SET signalled_at"));
+    let claimed = launch("crash-claim");
+    crashed(host);
+    let job: (String, Option<String>) = db
+        .query_row(
+            "SELECT j.state, j.error FROM native_provider_jobs j
+             JOIN workflow_steps s ON s.turn_id = j.run_id WHERE s.run_id = ?1",
+            [&claimed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(job.0, "completed", "{job:?}");
+    assert_eq!(status(&claimed), "waiting");
+    assert_eq!(
+        one(
+            "SELECT count(*) FROM workflow_waits WHERE run_id=?1 AND woke_json IS NOT NULL",
+            &claimed,
+        ),
+        1,
+    );
+    let host = start(None);
+    let dump = |run: &str| -> String {
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = db.prepare(sql).unwrap();
+            statement
+                .query_map([run], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        format!(
+            "runs {:?}\nwaits {:?}\nsteps {:?}\nmessages {:?}",
+            rows("SELECT json_object('status',status,'detail',detail,'updated',updated_at) FROM workflow_runs WHERE run_id=?1"),
+            rows("SELECT json_object('name',name,'token',token,'signalled',signalled_at,'woke',woke_json) FROM workflow_waits WHERE run_id=?1"),
+            rows("SELECT json_object('name',name,'status',status,'kind',kind) FROM workflow_steps WHERE run_id=?1"),
+            rows("SELECT json_object('id',id,'tag',tag,'processed',processed,'entity',entity_id,'reply',last_reply_id) FROM cluster_messages WHERE ?1 IS NOT NULL ORDER BY id DESC LIMIT 12"),
+        )
+    };
+    let end = Instant::now() + Duration::from_secs(90);
+    while status(&claimed) != "completed" {
+        assert!(Instant::now() < end, "the claimed run did not settle\n{}", dump(&claimed));
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(jobs(&claimed), 1, "a turn was dispatched again after the crash");
+    drop(host);
+
+    // The run is recorded as cancelled, and the server dies before its turn is stopped.
+    let host = start(Some("pauses = 0, updated_at"));
+    let cancelled = launch("crash-cancel");
+    until("the gated turn", &mut || home.join("design-gate-ready").exists());
+    let _ = cli(home, &bin)
+        .args(["workflow", "cancel", &cancelled, "--json"])
+        .output()
+        .unwrap();
+    crashed(host);
+    fs::write(home.join("design-gate-open"), "").unwrap();
+    assert_eq!(status(&cancelled), "cancelled");
+    assert_eq!(
+        one(
+            "SELECT count(*) FROM workflow_steps WHERE run_id=?1 AND kind='agent' AND status='running'",
+            &cancelled,
+        ),
+        1,
+    );
+    let _host = start(None);
+    until("the cancel cleanup", &mut || {
+        one(
+            "SELECT count(*) FROM workflow_steps WHERE run_id=?1 AND status='running'",
+            &cancelled,
+        ) == 0
+            && one(
+                "SELECT count(*) FROM workflow_steps WHERE run_id=?1 AND name='onEnd' AND status='completed'",
+                &cancelled,
+            ) == 1
+    });
+    let turn: String = db
+        .query_row(
+            "SELECT turn_id FROM workflow_steps WHERE run_id=?1 AND kind='agent'",
+            [&cancelled],
+            |row| row.get(0),
+        )
+        .unwrap();
+    wait(&db, &turn, "interrupted");
+    assert_eq!(status(&cancelled), "cancelled");
+    assert_eq!(jobs(&cancelled), 1, "a turn was dispatched again after the crash");
+    assert_eq!(
+        one(
+            "SELECT attempts FROM workflow_steps WHERE run_id=?1 AND name='onEnd'",
+            &cancelled,
+        ),
+        1,
+    );
+}
+
+#[test]
 fn workflow_agents_launch_worktrees_like_project_threads() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -646,7 +851,7 @@ fn cli(home:&Path,bin:&Path)->Command{
 }
 fn cli_with_executable(home: &Path, bin: &Path, executable: &Path) -> Command {
     let mut cmd = Command::new(executable);
-    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
+    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("npm_config_registry","http://127.0.0.1:9").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }
 fn command(home:&Path,bin:&Path,args:&[&str])->String{

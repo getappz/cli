@@ -477,7 +477,13 @@ fn run(
                             finish(&ctx, &pending, deadline.get())
                         })()
                         .catch(&ctx)
-                        .map_err(|error| error.to_string())
+                        // Node answers with the error's message, without its name or stack.
+                        .map_err(|error| match &error {
+                            rquickjs::CaughtError::Exception(exception) => {
+                                exception.message().unwrap_or_else(|| error.to_string())
+                            }
+                            _ => error.to_string(),
+                        })
                     })
                     .and_then(|output| {
                         serde_json::from_str(&output).map_err(|error| error.to_string())

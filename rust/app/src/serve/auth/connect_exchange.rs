@@ -109,7 +109,7 @@ pub(in crate::serve) async fn handle(authority: Arc<Authority>, request: Request
     let Ok(proof) = proof.to_str() else {
         return reject(Some("invalid_proof"), true);
     };
-    let thumbprint = match verify_proof(proof, &Method::POST, url.as_ref()) {
+    let thumbprint = match verify_proof(proof, &Method::POST, url.as_ref(), None) {
         Ok(proof) => proof.thumbprint,
         Err(reason) => return reject(Some(reason), true),
     };
@@ -176,10 +176,13 @@ struct Proof {
     claims: Value,
 }
 
+/// `bound` is the session's key thumbprint and access token. Checks run in Node's
+/// `verifyDpopProof` order, so a proof with two faults reports the same reason.
 fn verify_proof(
     proof: &str,
     request_method: &Method,
     url: Option<&url::Url>,
+    bound: Option<(&str, &str)>,
 ) -> std::result::Result<Proof, &'static str> {
     const INVALID: &str = "invalid_proof";
     let (signing_input, signature) = proof.rsplit_once('.').ok_or(INVALID)?;
@@ -200,18 +203,30 @@ fn verify_proof(
     {
         return Err(INVALID);
     }
-    let method = payload["htm"]
-        .as_str()
-        .filter(|method| !method.is_empty())
-        .ok_or(INVALID)?;
-    if !method.eq_ignore_ascii_case(request_method.as_str())
-        || url.is_none_or(|url| payload["htu"] != url.as_str())
-    {
-        return Err("request_mismatch");
-    }
+    let required = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let method = required(&payload["htm"]).ok_or(INVALID)?;
+    let htu = required(&payload["htu"]).ok_or(INVALID)?;
     let iat = payload["iat"].as_i64().ok_or(INVALID)?;
     let x = jwk["x"].as_str().ok_or(INVALID)?;
     let y = jwk["y"].as_str().ok_or(INVALID)?;
+    let canonical = json!({"crv":"P-256","kty":"EC","x":x,"y":y}).to_string();
+    let thumbprint = B64.encode(Sha256::digest(canonical));
+    if bound.is_some_and(|(expected, _)| thumbprint != expected) {
+        return Err("key_mismatch");
+    }
+    if !method.eq_ignore_ascii_case(request_method.as_str())
+        || url.is_none_or(|url| htu != url.as_str())
+    {
+        return Err("request_mismatch");
+    }
+    if bound.is_some_and(|(_, token)| payload["ath"] != B64.encode(Sha256::digest(token))) {
+        return Err("token_mismatch");
+    }
     let coordinate = |part| -> std::result::Result<[u8; 32], &'static str> {
         B64.decode(part)
             .map_err(|_| INVALID)?
@@ -230,9 +245,8 @@ fn verify_proof(
     if (millis() / 1000).abs_diff(iat) > 300 {
         return Err("time_window");
     }
-    let canonical = json!({"crv":"P-256","kty":"EC","x":x,"y":y}).to_string();
     Ok(Proof {
-        thumbprint: B64.encode(Sha256::digest(canonical)),
+        thumbprint,
         claims: payload,
     })
 }
@@ -245,13 +259,12 @@ pub(super) fn consume_proof(
     thumbprint: &str,
     token: &str,
 ) -> std::result::Result<(), &'static str> {
-    let proof = verify_proof(proof.ok_or("invalid_proof")?, method, url)?;
-    if proof.thumbprint != thumbprint {
-        return Err("key_mismatch");
-    }
-    if proof.claims["ath"] != B64.encode(Sha256::digest(token)) {
-        return Err("token_mismatch");
-    }
+    let proof = verify_proof(
+        proof.ok_or("invalid_proof")?,
+        method,
+        url,
+        Some((thumbprint, token)),
+    )?;
     let jti = proof.claims["jti"].as_str().ok_or("invalid_proof")?;
     let replay_key = B64.encode(Sha256::digest(format!("{thumbprint}:{jti}")));
     let path = authority

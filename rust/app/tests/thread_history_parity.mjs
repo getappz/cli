@@ -1533,7 +1533,7 @@ async function runLegacy(kind) {
   }
 }
 
-async function runHydrationContention() {
+async function runHydrationContention(kind) {
   const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-history-hydration-"));
   const thread = "large-legacy-thread";
   const total = 10_000;
@@ -1573,7 +1573,7 @@ async function runHydrationContention() {
       FROM orchestration_v2_legacy_imports WHERE thread_id=?1`)
         .get(thread);
     const waitFor = async (db, server, predicate) => {
-      const deadline = Date.now() + 120_000;
+      const deadline = Date.now() + 600_000;
       for (;;) {
         const row = progress(db);
         if (predicate(row)) return row;
@@ -1584,15 +1584,21 @@ async function runHydrationContention() {
         await NodeTimersPromises.setTimeout(50);
       }
     };
+    // Rust publishes only the two previews until a transcript is complete. Node's counts
+    // follow the rows written so far, so its pending values are recorded, not compared.
+    const pending = (label, value) => {
+      if (kind === "rust") NodeAssert.equal(value, 2, label);
+      else console.log("node " + label + " while pending: " + value);
+    };
     let interrupted;
     {
-      await using server = await startServer("rust", base);
+      await using server = await startServer(kind, base);
       using db = new NodeSqlite.DatabaseSync(v2, { timeout: 5_000 });
       const staged = await waitFor(db, server, (row) => row.written > 2 || row.error);
       NodeAssert.ok(staged.written > 2 && staged.written < total, JSON.stringify(staged));
       NodeAssert.equal(staged.completed, null);
       NodeAssert.equal(staged.error, null);
-      NodeAssert.equal(staged.published, 2);
+      pending("published count", staged.published);
       const writerStarted = performance.now();
       db.exec("BEGIN IMMEDIATE; CREATE TABLE pairing_probe (id INTEGER); COMMIT");
       console.log(
@@ -1600,10 +1606,21 @@ async function runHydrationContention() {
       );
       const started = performance.now();
       const pairing = await new Promise((resolve, reject) => {
+        const env = Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => !key.startsWith("T3CODE_")),
+        );
         NodeChildProcess.execFile(
-          rust,
-          ["pair", "--base-dir", base, "--scope", "orchestration:read"],
-          { timeout: 5_000, windowsHide: true },
+          kind === "rust" ? rust : process.execPath,
+          [
+            ...(kind === "rust" ? [] : [reference]),
+            "pair",
+            "--base-dir",
+            base,
+            "--scope",
+            "orchestration:read",
+          ],
+          // The Node CLI spends seconds loading before it opens the database.
+          { env, timeout: kind === "rust" ? 5_000 : 120_000, windowsHide: true },
           (error, stdout) => (error ? reject(error) : resolve(stdout)),
         );
       });
@@ -1632,7 +1649,7 @@ async function runHydrationContention() {
         if (frame.requestId !== "shell") continue;
         NodeAssert.equal(frame._tag, "Chunk");
         const shell = frame.values.find(({ kind }) => kind === "snapshot")?.snapshot;
-        NodeAssert.equal(shell?.threads.find(({ id }) => id === thread)?.itemCount, 2);
+        pending("shell itemCount", shell?.threads.find(({ id }) => id === thread)?.itemCount);
         socket.send(JSON.stringify({ _tag: "Interrupt", requestId: "shell" }));
         break;
       }
@@ -1651,56 +1668,59 @@ async function runHydrationContention() {
         if (frame.requestId !== "family") continue;
         NodeAssert.equal(frame._tag, "Exit", JSON.stringify(frame).slice(0, 2000));
         const member = frame.exit.value.threads.find(({ id }) => id === thread);
-        NodeAssert.equal(member?.itemCount, 2);
-        NodeAssert.equal(member?.visibleItemCount, 2);
+        pending("family itemCount", member?.itemCount);
+        pending("family visibleItemCount", member?.visibleItemCount);
         break;
       }
       interrupted = await waitFor(db, server, (row) => row.error);
       NodeAssert.equal(interrupted.completed, null);
       NodeAssert.equal(interrupted.written, 9_002);
-      NodeAssert.equal(interrupted.published, 2);
-      await assertLifecycle(socket, "rust", 1);
+      pending("published count after the abort", interrupted.published);
+      await assertLifecycle(socket, kind, 1);
 
-      // Bind the real local MCP bridge to a fixture run without starting a provider.
-      db.prepare(`INSERT INTO native_provider_jobs
-        (run_id,thread_id,project_id,selection,mode,prompt,state)
-        VALUES('hydration-mcp',?,'hydration-project',?,'full-access','Fixture','running')`).run(
-        thread,
-        JSON.stringify({ instanceId: "codex", model: "gpt-test" }),
-      );
-      const mcp = (name, args) =>
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: name,
-          method: "tools/call",
-          params: { name, arguments: args },
-        });
-      const [list, read] = NodeChildProcess.execFileSync(
-        rust,
-        ["__agent-mcp", userdata, "hydration-mcp"],
-        {
-          encoding: "utf8",
-          timeout: 30_000,
-          windowsHide: true,
-          input:
-            [
-              mcp("t3_thread_list", { projectId: "hydration-project" }),
-              mcp("t3_thread_read", { threadId: thread }),
-            ].join("\n") + "\n",
-        },
-      )
-        .trim()
-        .split("\n")
-        .map(JSON.parse);
-      NodeAssert.equal(
-        list.result.structuredContent.threads.find(({ threadId }) => threadId === thread)
-          ?.itemCount,
-        2,
-      );
-      NodeAssert.equal(read.result.isError, true);
-      NodeAssert.equal(read.result.structuredContent, undefined);
-      db.exec("DELETE FROM native_provider_jobs WHERE run_id='hydration-mcp'");
-      console.log("Pending shell and MCP list published only the two previews");
+      // The stdio bridge is how only Rust agents reach these tools.
+      if (kind === "rust") {
+        // Bind the real local MCP bridge to a fixture run without starting a provider.
+        db.prepare(`INSERT INTO native_provider_jobs
+          (run_id,thread_id,project_id,selection,mode,prompt,state)
+          VALUES('hydration-mcp',?,'hydration-project',?,'full-access','Fixture','running')`).run(
+          thread,
+          JSON.stringify({ instanceId: "codex", model: "gpt-test" }),
+        );
+        const mcp = (name, args) =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: name,
+            method: "tools/call",
+            params: { name, arguments: args },
+          });
+        const [list, read] = NodeChildProcess.execFileSync(
+          rust,
+          ["__agent-mcp", userdata, "hydration-mcp"],
+          {
+            encoding: "utf8",
+            timeout: 30_000,
+            windowsHide: true,
+            input:
+              [
+                mcp("t3_thread_list", { projectId: "hydration-project" }),
+                mcp("t3_thread_read", { threadId: thread }),
+              ].join("\n") + "\n",
+          },
+        )
+          .trim()
+          .split("\n")
+          .map(JSON.parse);
+        NodeAssert.equal(
+          list.result.structuredContent.threads.find(({ threadId }) => threadId === thread)
+            ?.itemCount,
+          2,
+        );
+        NodeAssert.equal(read.result.isError, true);
+        NodeAssert.equal(read.result.structuredContent, undefined);
+        db.exec("DELETE FROM native_provider_jobs WHERE run_id='hydration-mcp'");
+        console.log("Pending shell and MCP list published only the two previews");
+      }
     }
     NodeAssert.deepEqual(NodeFS.readFileSync(legacy), source);
     {
@@ -1711,10 +1731,10 @@ async function runHydrationContention() {
       db.exec("DROP TRIGGER pause_transcript");
     }
     {
-      await using server = await startServer("rust", base);
+      await using server = await startServer(kind, base);
       using db = new NodeSqlite.DatabaseSync(v2, { readOnly: true });
       const complete = await waitFor(db, server, (row) => row.completed);
-      await assertLifecycle(await server.connect(), "rust", 1);
+      await assertLifecycle(await server.connect(), kind, 1);
       const snapshot = await server.get("", thread);
       NodeAssert.equal(snapshot.projection.messages.length, total);
       NodeAssert.equal(snapshot.projection.visibleTurnItems.length, total);
@@ -1736,14 +1756,15 @@ async function runHydrationContention() {
       );
     }
     NodeAssert.deepEqual(NodeFS.readFileSync(legacy), source);
-    console.log("Rust bounded hydration, pending shell count, pairing and restart passed");
+    console.log(kind + " bounded hydration, pending shell count, pairing and restart passed");
   } finally {
     cleanup(base);
   }
 }
 
 if (process.argv[2] === "hydration") {
-  await runHydrationContention();
+  const only = process.argv[3];
+  for (const kind of only ? [only] : ["node", "rust"]) await runHydrationContention(kind);
   process.exit(0);
 }
 

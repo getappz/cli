@@ -2,11 +2,12 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
-static DIRECT_THREAD_READ: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?i:mcp__(?:t3-code|t3_code|t3code|t3-code-direct|t3_code_direct)__|(?:t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*\u{c2}?\u{b7}\s*)|(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ]))?t3_thread_read$").unwrap()
+static T3_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?i:mcp__(?:t3-code|t3_code|t3code|t3-code-direct|t3_code_direct)__|(?:t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*\u{c2}?\u{b7}\s*)|(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ]))").unwrap()
 });
 
-fn reads_thread(name: &str) -> bool {
+/// Whether a recorded tool name, in any provider's spelling, is the T3 MCP tool `tool`.
+pub(in crate::serve) fn calls_t3_tool(name: &str, tool: &str) -> bool {
     let name = name.trim();
     let (_, last) = name.rsplit_once(char::is_whitespace).unwrap_or(("", name));
     let name = if last.eq_ignore_ascii_case("complete") || last.eq_ignore_ascii_case("completed") {
@@ -14,11 +15,20 @@ fn reads_thread(name: &str) -> bool {
     } else {
         name
     };
-    DIRECT_THREAD_READ.is_match(name)
+    name == tool
+        || T3_PREFIX
+            .find(name)
+            .is_some_and(|prefix| &name[prefix.end()..] == tool)
         || (name
             .get(..8)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("t3-code-"))
-            && name.ends_with("_t3_thread_read"))
+            && name
+                .strip_suffix(tool)
+                .is_some_and(|rest| rest.ends_with('_')))
+}
+
+fn reads_thread(name: &str) -> bool {
+    calls_t3_tool(name, "t3_thread_read")
 }
 static COMMAND_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)file not found|no files found|enoent|no such file|commandnotfoundexception|command not found|is not recognized as the name of a cmdlet|a parameter cannot be found that matches parameter name|exit(?:ed)? with exit code\s+[1-9]\d*|exit code\s*[:\s]\s*[1-9]\d*\b").unwrap()

@@ -1134,6 +1134,28 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.updateProvider"
+                    && input["payload"]["provider"].is_string()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let base = config.clone();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        const SCOPE: &str = "providers:manage";
+                        if !a.has_scope(&session, SCOPE) {
+                            return scope_denied(&request_id, SCOPE);
+                        }
+                        if let Err(error) = crate::provider_status::update::update_provider(a.dir(), &payload) {
+                            return failure(&request_id, error);
+                        }
+                        let diagnostics = a.has_scope(&session, "diagnostics:read");
+                        let mut snapshot = rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), diagnostics));
+                        exit(&request_id, Some(json!({"providers":snapshot["providers"].take()})))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some("server.manageVault" | "server.checkSecretSource")

@@ -452,6 +452,7 @@ mod tests {
             preview: None,
             skill_state_dir: None,
             antigravity: None,
+            instance: None,
             cursor: None,
         };
         let result = run(&turn, || true, |_| Ok(())).unwrap();

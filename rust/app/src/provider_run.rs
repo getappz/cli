@@ -106,6 +106,9 @@ pub(crate) struct Turn {
     pub skill_state_dir: Option<PathBuf>,
     /// What an Antigravity turn needs besides the rest: its instance and settings.
     pub antigravity: Option<AntigravityLaunch>,
+    /// The instance whose installation a provider update must not replace while this turn
+    /// starts its CLI.
+    pub instance: Option<String>,
 }
 /// The instance an Antigravity turn runs for: its state folder, id and settings, and the
 /// thread's model options (its thinking level).
@@ -908,7 +911,10 @@ fn run_turn(
     let epoch_seconds = || SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs());
     let started_at = epoch_seconds();
     let claude_request_at = SystemTime::now();
+    // As Node's Claude adapter, only starting the CLI waits for an update of its installation.
+    let starting = turn.instance.as_deref().filter(|_| turn.provider == Provider::Claude).map(crate::provider_status::update::enter);
     let mut tree = Tree::new(&mut cmd).map_err(|e| format!("Could not start provider: {e}"))?;
+    drop(starting);
     let mut stdin = tree.child.stdin.take().unwrap();
     let stdout = tree.child.stdout.take().unwrap();
     let mut stderr = tree.child.stderr.take().unwrap();

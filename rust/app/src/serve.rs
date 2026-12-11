@@ -28,7 +28,7 @@ pub(crate) mod auth;
 mod activity;
 mod connect_activity;
 mod desktop_providers;
-mod workspace_files;
+pub(crate) mod workspace_files;
 mod development;
 pub(crate) mod diagnostics;
 pub(crate) mod editors;

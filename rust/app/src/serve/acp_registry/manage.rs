@@ -9,7 +9,6 @@ use regex::Regex;
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -289,7 +288,7 @@ pub(in crate::serve) fn list_sessions(dir: &Path, payload: &Value, active: &impl
     };
     let cwd = project(dir, payload)?;
     let stored = cursor.and_then(|cursor| {
-        let mut continuations = CONTINUATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let continuations = CONTINUATIONS.lock().unwrap_or_else(|e| e.into_inner());
         // Only membership marks a continuation: agent cursors are opaque and may look like ours.
         let (_, entry) = continuations
             .iter()
@@ -670,6 +669,110 @@ mod tests {
             Operation::List.failure(Failure::TimedOut)["message"],
             "The ACP session list request timed out."
         );
+    }
+
+    /// A fake ACP agent that logs each request method and answers the management calls.
+    const FAKE_AGENT: &str = r#"
+const fs = require("fs");
+const log = process.argv[2];
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  fs.appendFileSync(log, method + "\n");
+  const results = {
+    initialize: { protocolVersion: 1, agentCapabilities: {
+      loadSession: true, sessionCapabilities: { list: {}, delete: {} }, providers: {}, auth: { logout: {} } } },
+    "session/list": { sessions: [
+      { sessionId: "s1", cwd: params && params.cwd, title: " One ", updatedAt: "2026-01-01" },
+      { sessionId: " untrimmed", cwd: "/x" } ], nextCursor: "next" },
+    "session/delete": {},
+    "providers/list": { providers: [
+      { providerId: "main", supported: ["openai"], required: true,
+        current: { apiType: "openai", baseUrl: "https://api.test" } },
+      { providerId: "extra", supported: ["anthropic"] } ] },
+    "providers/set": {}, "providers/disable": {}, logout: {},
+  };
+  const result = results[method];
+  process.stdout.write(JSON.stringify(result === undefined
+    ? { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }
+    : { jsonrpc: "2.0", id, result }) + "\n");
+});
+"#;
+
+    #[test]
+    fn management_calls_reach_the_agent_as_node_sends_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("userdata");
+        let workspace = dir.path().join("workspace");
+        fs_create(&state, &workspace);
+        let script = dir.path().join("agent.cjs");
+        let log = dir.path().join("calls.log");
+        std::fs::write(&script, FAKE_AGENT).unwrap();
+        std::fs::write(
+            state.join("settings.json"),
+            json!({"providerInstances":{"fake":{"driver":"acpRegistry","config":{
+                "source":"local","commandPath":"node",
+                "commandArgs":[script.to_str().unwrap(), log.to_str().unwrap()]}}}})
+            .to_string(),
+        )
+        .unwrap();
+        crate::migrations::startup::standalone(&state.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        rusqlite::Connection::open(state.join("statev2.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+                 VALUES('p','P',?1,'[]','2026-01-01','2026-01-01','[]')",
+                [workspace.to_str().unwrap()],
+            )
+            .unwrap();
+        let active = || true;
+        let payload = json!({"instanceId":"fake","projectId":"p"});
+
+        let listed = list_sessions(&state, &payload, &active).unwrap();
+        assert_eq!(
+            listed,
+            json!({"sessions":[{"sessionId":"s1","cwd":workspace,"additionalDirectories":[],
+                "title":"One","updatedAt":"2026-01-01","importedThreadId":null}],
+                "nextCursor":"next","canLoad":true,"canResume":false,"canDelete":true})
+        );
+        let deleted = json!({"instanceId":"fake","projectId":"p","sessionId":"s1"});
+        assert_eq!(delete_session(&state, &deleted, &active).unwrap(), json!({"deleted":true}));
+        assert_eq!(
+            list_providers(&state, &payload, &active).unwrap()["providers"][0],
+            json!({"providerId":"main","supported":["openai"],"required":true,
+                "current":{"apiType":"openai","baseUrl":"https://api.test/"}})
+        );
+
+        let required = json!({"instanceId":"fake","projectId":"p","providerId":"main"});
+        let refused = configure_provider(&state, &required, true, || unreachable!(), &active);
+        assert_eq!(refused.unwrap_err()["message"], "Provider main is required and cannot be disabled.");
+        let set = json!({"instanceId":"fake","projectId":"p","providerId":"extra",
+            "apiType":"anthropic","baseUrl":"https://x.test"});
+        let stopped = std::cell::Cell::new(0);
+        let stop = || {
+            stopped.set(stopped.get() + 1);
+            true
+        };
+        assert_eq!(configure_provider(&state, &set, false, stop, &active).unwrap(), json!({"configured":true}));
+        assert_eq!(
+            configure_provider(&state, &set, false, || false, &active).unwrap_err()["message"],
+            "Could not stop live sessions before updating the ACP provider."
+        );
+        assert_eq!(logout(&state, &payload, stop, &active).unwrap(), json!({"loggedOut":true}));
+        assert_eq!(stopped.get(), 2);
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().filter(|method| *method != "initialize").collect();
+        assert_eq!(
+            calls,
+            ["session/list", "session/delete", "providers/list", "providers/list",
+                "providers/list", "providers/set", "providers/list", "logout"]
+        );
+    }
+
+    fn fs_create(state: &Path, workspace: &Path) {
+        std::fs::create_dir_all(state).unwrap();
+        std::fs::create_dir_all(workspace).unwrap();
     }
 
     #[test]

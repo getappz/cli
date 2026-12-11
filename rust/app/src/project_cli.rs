@@ -350,6 +350,15 @@ pub(crate) fn shell_projects(db: &Connection) -> Result<Vec<Value>> {
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
+/// A project that has not been deleted.
+pub(crate) fn read(db: &Connection, id: &str) -> Result<Option<Value>> {
+    Ok(if exists(db, id)? {
+        Some(snapshot(db, id)?)
+    } else {
+        None
+    })
+}
+
 fn snapshot(db: &Connection, id: &str) -> Result<Value> {
     let sql = format!("{PROJECT_SNAPSHOT} WHERE project_id=?");
     Ok(serde_json::from_str(

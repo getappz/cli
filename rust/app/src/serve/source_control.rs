@@ -191,7 +191,7 @@ fn clone_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
     }
     let (code, _, stderr) = super::git_vcs::git_cmd(
         dest_path.parent().filter(|p| p.is_dir()).unwrap_or_else(|| Path::new(".")),
-        &["clone", &remote_url, dest],
+        &["clone", "--", &remote_url, dest],
     )
     .map_err(|e| repo_error(provider, "cloneRepository", &e))?;
     if code != 0 {

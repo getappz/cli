@@ -1,5 +1,5 @@
-//! `keybindings` and `issues` for `server.getConfig`: a port of the Node server's
-//! `loadConfigStateFromDisk` (apps/server/src/keybindings.ts) with the compile and merge helpers
+//! `keybindings` and `issues` for `server.getConfig`, and the keybinding edits: a port of the Node
+//! server's apps/server/src/keybindings.ts with the compile and merge helpers
 //! from packages/shared/src/keybindings.ts. The default rules come from `data/config-defaults.json`,
 //! which `scripts/gen_config_defaults.mjs` generates from the Node sources.
 //!
@@ -81,9 +81,158 @@ fn fail(field: &str, problems: &[&str]) -> String {
     format!("SchemaError: {}", lines.join("\n"))
 }
 
-/// `KeybindingRule` decode (first failing field in schema order wins), then
-/// `ResolvedKeybindingFromConfig`.
+/// `server.upsertKeybinding` and `server.removeKeybinding`: a port of the Node server's
+/// `upsertKeybindingRule` and `removeKeybindingRule`. `Err(Value::Null)` is a payload Node
+/// would not decode.
+pub(super) fn mutate(dir: &Path, upsert: bool, payload: &Value) -> Result<Value, Value> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let rule = decode_rule(payload).map_err(|_| Value::Null)?;
+    let replace = match payload.get("replace").filter(|_| upsert) {
+        Some(target) => Some(decode_rule(target).map_err(|_| Value::Null)?),
+        None => None,
+    };
+    let _writing = WRITING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = dir.join("keybindings.json");
+    let error = |detail: &str| json!({"_tag": "KeybindingsConfigParseError", "configPath": path, "detail": detail});
+    let mut entries = writable_entries(&path).map_err(error)?;
+    let next = if upsert {
+        upserted(entries, rule, replace).ok_or_else(|| {
+            error("Not enough room to save this shortcut and its inherited shortcuts.")
+        })?
+    } else {
+        let target = identity(&rule);
+        entries.retain(|(entry, decoded)| !*decoded || identity(entry) != target);
+        entries.into_iter().map(|(entry, _)| entry).collect()
+    };
+    write_entries(&path, next).map_err(|_| error("failed to write keybindings config"))?;
+    let (keybindings, issues) = load(dir);
+    Ok(json!({"keybindings": keybindings, "issues": issues}))
+}
+
+/// The file's entries, each marked as a rule this build decodes. The rest, such as a typo or a
+/// command from a newer build, are written back unchanged.
+fn writable_entries(path: &Path) -> Result<Vec<(Value, bool)>, &'static str> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("failed to read keybindings config"),
+    };
+    let Some(Value::Array(entries)) = parse_lenient_json(&String::from_utf8_lossy(&bytes)) else {
+        return Err("expected JSON array");
+    };
+    Ok(entries
+        .into_iter()
+        .map(|entry| match decode_rule(&entry) {
+            Ok(rule) if compiled(&rule).is_some() => (rule, true),
+            _ => (entry, false),
+        })
+        .collect())
+}
+
+/// The new file contents, or `None` when the inherited shortcuts do not fit.
+fn upserted(
+    entries: Vec<(Value, bool)>,
+    rule: Value,
+    replace: Option<Value>,
+) -> Option<Vec<Value>> {
+    let id = identity(&rule);
+    let replaced = replace.as_ref().map(identity);
+    let command = &rule["command"];
+    let default_rules = DEFAULTS["defaultKeybindings"]
+        .as_array()
+        .expect("default keybindings");
+    // A saved rule overrides every inherited default for its command, so the first one for a
+    // command also saves the defaults that stay visible.
+    let inherits = replace.as_ref().is_none_or(|target| {
+        target["command"] == *command && default_rules.iter().any(|d| Some(identity(d)) == replaced)
+    }) && !entries
+        .iter()
+        .any(|(entry, decoded)| *decoded && entry["command"] == *command)
+        && compiled(&rule).is_some();
+    let mut next = Vec::new();
+    if inherits {
+        let custom = entries
+            .iter()
+            .filter(|(_, decoded)| *decoded)
+            .filter_map(|(entry, _)| compiled(entry))
+            .collect();
+        let visible = merge(custom);
+        next.extend(
+            default_rules
+                .iter()
+                .filter(|d| {
+                    d["command"] == *command
+                        && Some(identity(d)) != replaced
+                        && identity(d) != id
+                        && compiled(d).is_some_and(|d| visible.contains(&d))
+                })
+                .cloned(),
+        );
+    }
+    let retained: Vec<Value> = entries
+        .into_iter()
+        .filter(|(entry, decoded)| {
+            !*decoded || {
+                let existing = Some(identity(entry));
+                existing != replaced && existing.as_ref() != Some(&id)
+            }
+        })
+        .map(|(entry, _)| entry)
+        .collect();
+    let slots = MAX_RULES - 1;
+    if !next.is_empty() && retained.len() + next.len() > slots {
+        return None;
+    }
+    let skip = retained.len().saturating_sub(slots);
+    next.extend(retained.into_iter().skip(skip));
+    next.push(rule);
+    Some(next)
+}
+
+/// Settings sends targets in its own spelling ("cmd+k" for "meta+k", "a&&b" for "a && b"), so
+/// rules compare by their parsed forms.
+fn identity(rule: &Value) -> Value {
+    let key = rule["key"].as_str().unwrap_or_default();
+    let when = rule["when"]
+        .as_str()
+        .map(|when| parse_when(when).unwrap_or_else(|| when.into()));
+    json!([
+        rule["command"],
+        parse_shortcut(key).unwrap_or_else(|| key.into()),
+        when
+    ])
+}
+
+fn write_entries(path: &Path, entries: Vec<Value>) -> std::io::Result<()> {
+    // A symlinked file is written through, not replaced.
+    let target = if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        fs::canonicalize(path)?
+    } else {
+        path.to_owned()
+    };
+    let mut bytes = serde_json::to_vec_pretty(&entries)?;
+    bytes.push(b'\n');
+    crate::theme_cli::atomic(&target, &bytes)
+}
+
+fn compiled(rule: &Value) -> Option<Value> {
+    compile_rule(
+        rule["key"].as_str()?,
+        rule["command"].as_str()?,
+        rule["when"].as_str(),
+    )
+}
+
+/// `KeybindingRule` decode, then `ResolvedKeybindingFromConfig`.
 fn resolve_entry(entry: &Value) -> Result<Value, String> {
+    compiled(&decode_rule(entry)?).ok_or_else(|| "SchemaError: Invalid keybinding rule".into())
+}
+
+/// `KeybindingRule` decode (first failing field in schema order wins): trimmed strings, and no
+/// other fields.
+fn decode_rule(entry: &Value) -> Result<Value, String> {
     let rule = entry.as_object().ok_or("SchemaError: Expected object")?;
     let get = |name: &str| rule.get(name).ok_or_else(|| fail(name, &["Missing key"]));
     let text = |name: &str, value: &Value, expected: &str, max: usize| {
@@ -125,8 +274,11 @@ fn resolve_entry(entry: &Value) -> Result<Value, String> {
         .get("when")
         .map(|v| text("when", v, "Expected string | undefined", 256))
         .transpose()?;
-    compile_rule(&key, command, when.as_deref())
-        .ok_or_else(|| "SchemaError: Invalid keybinding rule".into())
+    let mut decoded = json!({"key": key, "command": command});
+    if let Some(when) = when {
+        decoded["when"] = when.into();
+    }
+    Ok(decoded)
 }
 
 fn is_command(command: &str) -> bool {

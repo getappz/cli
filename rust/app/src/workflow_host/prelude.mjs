@@ -44,6 +44,63 @@ globalThis.crypto = {
   },
 };
 
+// QuickJS has no Intl. Effect's DateTime reads a zone through `formatToParts` in the en-US order
+// below; the local zone is all this serves, from what Date's local getters already know.
+const localZone = globalThis.workflowHostTimeZone ?? "UTC";
+delete globalThis.workflowHostTimeZone;
+globalThis.Intl ??= {
+  DateTimeFormat: class DateTimeFormat {
+    constructor(_locale, options = {}) {
+      const zone = options.timeZone ?? localZone;
+      this.utc = options.timeZone !== undefined && zone.toUpperCase() === "UTC";
+      if (!this.utc && zone !== localZone) {
+        throw new RangeError(`Invalid time zone specified: ${zone}`);
+      }
+      this.zone = zone;
+    }
+    resolvedOptions() {
+      return { locale: "en-US", calendar: "gregory", numberingSystem: "latn", timeZone: this.zone };
+    }
+    formatToParts(value = Date.now()) {
+      const date = new Date(typeof value === "number" ? value : Number(value));
+      const utc = this.utc;
+      const year = utc ? date.getUTCFullYear() : date.getFullYear();
+      const offset = utc ? 0 : -date.getTimezoneOffset();
+      const pad = (number, width = 2) => String(number).padStart(width, "0");
+      const zoneName =
+        offset === 0
+          ? "GMT"
+          : `GMT${offset < 0 ? "-" : "+"}${pad(Math.trunc(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+      const part = (type, value) => ({ type, value: String(value) });
+      const literal = (value) => part("literal", value);
+      return [
+        part("month", utc ? date.getUTCMonth() + 1 : date.getMonth() + 1),
+        literal("/"),
+        part("day", utc ? date.getUTCDate() : date.getDate()),
+        literal("/"),
+        part("year", year > 0 ? year : 1 - year),
+        literal(" "),
+        part("era", year > 0 ? "AD" : "BC"),
+        literal(", "),
+        part("hour", pad(utc ? date.getUTCHours() : date.getHours())),
+        literal(":"),
+        part("minute", pad(utc ? date.getUTCMinutes() : date.getMinutes())),
+        literal(":"),
+        part("second", pad(utc ? date.getUTCSeconds() : date.getSeconds())),
+        literal("."),
+        part("fractionalSecond", pad(utc ? date.getUTCMilliseconds() : date.getMilliseconds(), 3)),
+        literal(" "),
+        part("timeZoneName", zoneName),
+      ];
+    }
+    format(value) {
+      return this.formatToParts(value)
+        .map((part) => part.value)
+        .join("");
+    }
+  },
+};
+
 const timers = new Map();
 let nextId = 0;
 globalThis.setTimeout = (callback, delay, ...args) => {

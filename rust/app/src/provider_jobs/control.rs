@@ -377,10 +377,12 @@ fn dispatch_command(
             Some(false)
         }
         Command::Cancel { run_id, .. } => {
+            if queue_steer::in_flight(&tx, run_id)? {
+                return Err("The queued message is being sent as steering.".into());
+            }
             let changed = tx.execute(
                 "UPDATE native_provider_jobs SET state='cancelled'
                  WHERE run_id=?1 AND thread_id=?2 AND state='queued'
-                   AND NOT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=?1)
                    AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
                      WHERE run_id=?1 AND thread_id=?2 AND status='queued')",
                 params![run_id, thread_id],
@@ -392,6 +394,7 @@ fn dispatch_command(
                 "DELETE FROM native_provider_rebase_waits WHERE run_id=?1",
                 [run_id],
             )?;
+            tx.execute("DELETE FROM native_queued_steers WHERE queued_run_id=?1", [run_id])?;
             projection::status(&tx, run_id, "cancelled", &at)?;
             None
         }
@@ -407,7 +410,9 @@ fn dispatch_command(
     if let Some(hold) = hold {
         set_queue_held(&tx, thread_id, hold, &at)?;
     }
-    if let Command::Start { run_id, .. } = command {
+    if let Command::Start { run_id, .. } = command
+        && !worker::is_load_gated()
+    {
         projection::status(&tx, run_id, "preparing", &at)?;
     }
     commit(tx, thread_id, &key, input)
@@ -576,18 +581,14 @@ pub(super) fn commit(tx: Transaction, thread_id: &str, key: &str, input: &Value)
     Ok(result)
 }
 
-fn reorder(
+pub(super) fn reorder(
     tx: &Transaction,
     thread_id: &str,
     run_id: &str,
     before_run_id: Option<&str>,
     at: &str,
 ) -> Result<()> {
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM native_queued_steers WHERE queued_run_id=?1)",
-        [run_id],
-        |row| row.get::<_, bool>(0),
-    )? {
+    if queue_steer::in_flight(tx, run_id)? {
         return Err("The queued message is being sent as steering.".into());
     }
     let mut runs = tx

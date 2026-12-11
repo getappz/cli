@@ -13,9 +13,12 @@ use std::{
     collections::BTreeSet,
     panic::AssertUnwindSafe,
     path::Path,
-    sync::Mutex,
-    time::{Duration, SystemTime},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
+
+static SCHEDULED_LOAD_GATE: LazyLock<Mutex<crate::auto_router::LoadGate>> =
+    LazyLock::new(|| Mutex::new(crate::auto_router::LoadGate::new(Duration::from_secs(45))));
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -156,6 +159,8 @@ pub(super) struct Context<'a> {
     pub(super) dispatch: &'a dyn Fn(&Task, &Fire) -> Result<String>,
     /// How long to wait before the first retry of the write that records an accepted dispatch.
     pub(super) retry_delay: Duration,
+    /// Whether host load lets due tasks start now; tests inject this so they don't read host load.
+    pub(super) admit: &'a dyn Fn() -> bool,
 }
 
 /// Tries `attempt` up to `RECORD_ATTEMPTS` times, waiting longer each time.
@@ -291,6 +296,7 @@ pub(super) fn run_now(dir: &Path, id: &str) -> Result<Option<String>> {
         now: &now,
         dispatch: &|task, fire| dispatch(dir, task, fire),
         retry_delay: Duration::from_millis(500),
+        admit: &scheduled_load_gate_allows,
     };
     run_task(&mut db, &context, &task, Trigger::Manual).map_err(
         |error| -> Box<dyn std::error::Error + Send + Sync> {
@@ -338,9 +344,43 @@ fn list_due(db: &Connection, now: DateTime<Utc>) -> Result<Vec<(Task, DateTime<U
     Ok(due)
 }
 
+fn scheduled_load_gate_allows() -> bool {
+    let scheduled_active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let provider_active = crate::provider_jobs::active_turn_count();
+    let resources = crate::auto_router::SystemResources::sample(scheduled_active + provider_active);
+    let mut gate = SCHEDULED_LOAD_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let was_gated = gate.is_gated();
+    let allowed = gate.can_dispatch(&resources, Instant::now());
+    if !allowed && gate.is_gated() && !was_gated {
+        let span = crate::observability::Span::start(
+            "scheduled_tasks.load_gate",
+            crate::observability::Kind::Internal,
+            json!({
+                "gate.blocked": true,
+                "resources.pressure": resources.pressure,
+                "resources.activeJobs": resources.active_jobs,
+                "resources.recommendedMaxWorkers": resources.recommended_max_workers(),
+                "resources.freeRamMb": resources.free_ram_mb,
+                "resources.cpuUsagePct": resources.cpu_usage_pct,
+            }),
+            None,
+        );
+        span.finish(crate::observability::Exit::Success);
+    }
+    allowed
+}
+
 fn run_due_tasks(db: &mut Connection, context: &Context) -> Result<()> {
+    if !(context.admit)() {
+        return Ok(());
+    }
     let now = (context.now)();
     for (task, due_at) in list_due(db, now)? {
+        if !(context.admit)() {
+            break;
+        }
         // A missed slot does not skip a later one the server is back in time for.
         let slot = if task.schedule.is_missed(due_at, now) {
             task.schedule.current_slot(now, context.zone)
@@ -472,6 +512,7 @@ pub(super) fn with_context<T>(
         now: &now,
         dispatch: &|task, fire| dispatch(dir, task, fire),
         retry_delay: Duration::from_millis(500),
+        admit: &scheduled_load_gate_allows,
     };
     run(&mut db, &context)
 }
@@ -1064,6 +1105,7 @@ mod tests {
         let context = Context {
             zone: UTC,
             retry_delay: Duration::ZERO,
+            admit: &|| true,
             now: &|| clock,
             dispatch: &|task, fire| {
                 calls.borrow_mut().push((
@@ -1201,6 +1243,7 @@ mod tests {
         let context = Context {
             zone: UTC,
             retry_delay: Duration::ZERO,
+            admit: &|| true,
             now: &|| clock,
             dispatch: &|_, _| {
                 *fired.borrow_mut() += 1;
@@ -1387,6 +1430,7 @@ mod tests {
         let context = Context {
             zone: UTC,
             retry_delay: Duration::ZERO,
+            admit: &|| true,
             now: &|| clock,
             dispatch: &|_, fire| {
                 calls.borrow_mut().push(fire.message_id.clone());
@@ -1454,6 +1498,7 @@ mod tests {
         let context = Context {
             zone: UTC,
             retry_delay: Duration::ZERO,
+            admit: &|| true,
             now: &|| clock,
             dispatch: &|_, _| panic!("a deleted task must not run"),
         };
@@ -1499,6 +1544,7 @@ mod tests {
         let context = Context {
             zone: UTC,
             retry_delay: Duration::ZERO,
+            admit: &|| true,
             now: &|| clock,
             dispatch: &|_, _| unreachable!(),
         };
@@ -1760,6 +1806,7 @@ mod tests {
         let context = Context {
             zone: UTC,
             retry_delay: Duration::ZERO,
+            admit: &|| true,
             now: &|| clock,
             dispatch: &|_, _| panic!("provider exploded"),
         };

@@ -80,23 +80,23 @@ pub(super) fn run(
     active: impl FnMut() -> bool,
     mut emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    if let Some(remote) = turn
-        .local_acp
-        .as_ref()
-        .and_then(|options| options.remote.as_ref())
-        && turn.provider == super::Provider::OpenCode
-    {
-        return super::opencode_remote::run(turn, remote, active, emit);
-    }
-    if turn.provider == super::Provider::OpenCode
-        && turn
-            .resume
-            .as_deref()
-            .is_some_and(|session| session.starts_with(super::opencode_remote::SESSION_PREFIX))
-    {
-        return Err(
-            "The external OpenCode connection changed since this conversation started".into(),
-        );
+    if turn.provider == super::Provider::OpenCode {
+        // As in Node, OpenCode always runs over its server API: an external server when one is
+        // configured, otherwise a server T3 starts for the turn.
+        let options = turn
+            .local_acp
+            .as_ref()
+            .ok_or("Missing local ACP configuration")?;
+        return match &options.remote {
+            Some(remote) => super::opencode_remote::run(turn, remote, active, emit),
+            None => super::opencode_remote::managed::run(
+                turn,
+                options.server_password.as_deref(),
+                &options.options,
+                active,
+                emit,
+            ),
+        };
     }
     if turn.runtime_mode != "approval-required" {
         return Err("Local ACP supports only supervised turns".into());
@@ -118,14 +118,7 @@ pub(super) fn run(
         registry::command(base, config, turn, &active)?
     } else {
         let mut command = Command::new(super::binary(&turn.executable)?);
-        match turn.provider {
-            super::Provider::OpenCode => {
-                command.arg("acp");
-            }
-            _ => {
-                command.args(&options.args);
-            }
-        }
+        command.args(&options.args);
         command
     };
     if !active() {
@@ -133,11 +126,6 @@ pub(super) fn run(
     }
     command.current_dir(&turn.cwd);
     turn.apply_environment(&mut command);
-    if turn.provider == super::Provider::OpenCode
-        && let Some(password) = &options.server_password
-    {
-        command.env("OPENCODE_SERVER_PASSWORD", password);
-    }
     let mut connection =
         Connection::start(&mut command).map_err(|_| "Could not start local ACP command")?;
     let setup = Instant::now() + Duration::from_secs(60);

@@ -38,6 +38,7 @@ import { useAtomValueWhileVisible } from "../home/home-route-visibility";
 import {
   limitsAutoRefreshSetAtom,
   limitsRefreshFailuresAtom,
+  limitsSyncingAtom,
   refreshEnvironmentLimits,
 } from "./usageLimitsRefresh";
 import { usageProviderKind, useProviderColors } from "./usageProviders";
@@ -351,6 +352,7 @@ export function useRefreshLimits(
   useAtomMount(
     active && tabActive && connectedKey !== "" ? limitsAutoRefreshSetAtom(connectedKey) : IDLE_ATOM,
   );
+  const syncing = useAtomValue(limitsSyncingAtom(connectedKey));
   const failedIds = new Set(
     useAtomValue(limitsRefreshFailuresAtom(environmentIdsKey(selected.map(([id]) => id)))),
   );
@@ -375,6 +377,7 @@ export function useRefreshLimits(
   return {
     now,
     refreshing,
+    syncing,
     failedLabels,
     refresh: refreshManually,
   };

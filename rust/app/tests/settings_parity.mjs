@@ -14,6 +14,7 @@ const binary = args[0] === "--native" ? NodePath.resolve(args.splice(0, 2)[1]) :
 const [scenario] = args;
 NodeAssert.ok(
   [
+    "server-checks",
     "defaults",
     "config-settings",
     "clone-layout",
@@ -34,6 +35,7 @@ NodeAssert.ok(
     "model-preferences",
     "text-generators",
     "offered-source-control-providers",
+    "keybindings",
   ].includes(scenario),
 );
 const repo = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
@@ -44,6 +46,40 @@ let server;
 let socket;
 let modelServer;
 let modelOrigin;
+// An `npm` ahead of the real one on PATH, so no lookup leaves the machine.
+async function installFakeNpm(env) {
+  const bin = NodePath.join(base, "bin");
+  await NodeFSP.mkdir(bin);
+  const script = NodePath.join(bin, "npm.cjs");
+  await NodeFSP.writeFile(
+    script,
+    `const fs = require("node:fs");
+const spec = process.argv[5];
+fs.appendFileSync(${JSON.stringify(NodePath.join(base, "npm.log"))}, process.argv.slice(2).join(" ") + "\\n");
+const reply = {
+  "t3@latest": [0, { version: "9.9.9", t3code: { databaseMigration: 42 } }],
+  "t3@nightly": [0, "9.9.9-nightly.1"],
+  "t3@1.0.0": [0, [{ version: "1.0.0" }]],
+  "t3@2.0.0": [1, { error: { code: "E404" } }],
+  "t3@3.0.0": [1, { error: { code: "E500" } }],
+  "t3@4.0.0": [0, { version: "4.0.1" }],
+}[spec] ?? [0, "not a version"];
+process.stdout.write(JSON.stringify(reply[1]));
+process.exitCode = reply[0];
+`,
+  );
+  await NodeFSP.writeFile(
+    NodePath.join(bin, "npm.cmd"),
+    `@"${process.execPath}" "%~dp0npm.cjs" %*\r\n`,
+  );
+  await NodeFSP.writeFile(
+    NodePath.join(bin, "npm"),
+    `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/npm.cjs" "$@"\n`,
+    { mode: 0o755 },
+  );
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  env[key] = `${bin}${NodePath.delimiter}${env[key] ?? ""}`;
+}
 try {
   const portReservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(portReservation, "listening");
@@ -60,6 +96,7 @@ try {
   };
   delete env.VITE_DEV_SERVER_URL;
   await NodeFSP.mkdir(NodePath.join(base, "userdata"));
+  if (scenario === "server-checks") await installFakeNpm(env);
   if (scenario === "corrupt-file") await NodeFSP.writeFile(settingsPath, "[]\n");
   const flags = [
     "serve",
@@ -416,6 +453,67 @@ try {
     NodeAssert.equal(custom.automaticGitFetchInterval, 12_000);
     NodeAssert.equal(reset.backgroundActivity.profile, "balanced");
     result = { preset, custom, reset, read: await read(keys) };
+  } else if (scenario === "server-checks") {
+    const outcome = async (tag, payload) => {
+      const exit = await rpc(tag, payload);
+      return {
+        tag: exit._tag,
+        cause: exit.cause?.[0]?._tag,
+        error: exit.cause?.[0]?.error,
+        value: exit.value,
+      };
+    };
+    const releases = {};
+    for (const spec of [
+      "latest",
+      "latest",
+      "nightly",
+      "1.0.0",
+      "2.0.0",
+      "3.0.0",
+      "4.0.0",
+      "5.0.0",
+      "next",
+    ]) {
+      releases[spec] = await outcome("server.getNpmRelease", { spec });
+    }
+    const requests = [];
+    modelServer = NodeHttp.createServer((incoming, response) => {
+      let body = "";
+      incoming.on("data", (chunk) => (body += chunk));
+      incoming.on("end", () => {
+        requests.push([incoming.method, incoming.url, incoming.headers["content-type"], body]);
+        if (incoming.url === "/slow") return;
+        const status = { "/reject": 401, "/redirect": 302 }[incoming.url] ?? 200;
+        response.writeHead(status, status === 302 ? { location: "/ok" } : {});
+        response.end();
+      });
+    }).listen(0, "127.0.0.1");
+    await NodeEvents.once(modelServer, "listening");
+    modelOrigin = `http://127.0.0.1:${modelServer.address().port}`;
+    const check = async (signal, url) => {
+      const result = await outcome("server.checkOtlpEndpoint", { signal, url });
+      if (result.value?.latencyMs !== undefined) {
+        result.value.latencyMs = typeof result.value.latencyMs;
+      }
+      return result;
+    };
+    const closed = NodeNet.createServer().listen(0, "127.0.0.1");
+    await NodeEvents.once(closed, "listening");
+    const closedOrigin = `http://127.0.0.1:${closed.address().port}`;
+    await new Promise((done) => closed.close(done));
+    result = {
+      releases,
+      npm: await NodeFSP.readFile(NodePath.join(base, "npm.log"), "utf8"),
+      traces: await check("traces", `  ${modelOrigin}/ok `),
+      metrics: await check("metrics", `${modelOrigin}/reject`),
+      logs: await check("logs", `${modelOrigin}/redirect`),
+      slow: await check("traces", `${modelOrigin}/slow`),
+      closed: await check("traces", closedOrigin),
+      scheme: await check("traces", "ftp://127.0.0.1/"),
+      signal: await check("events", `${modelOrigin}/ok`),
+      requests,
+    };
   } else if (scenario === "labs" || scenario === "settings-panels") {
     const patch =
       scenario === "labs"
@@ -458,6 +556,105 @@ try {
       NodeAssert.equal(storage.storageCleanup.logsAfterDays, 30);
       NodeAssert.equal(storage.storageCleanup.browserArtifactsAfterDays, 15);
     }
+  } else if (scenario === "keybindings") {
+    const file = NodePath.join(base, "userdata", "keybindings.json");
+    const edit = async (method, payload) => {
+      const exit = await rpc(`server.${method}Keybinding`, payload);
+      const error = exit.cause?.[0]?.error;
+      return {
+        tag: exit._tag,
+        cause: exit.cause?.[0]?._tag,
+        error: error && [error._tag, error.configPath, error.detail],
+        value: exit.value && {
+          custom: exit.value.keybindings.filter((rule) =>
+            /^(script\.|chat\.new$|workspace\.focus|terminal\.next$)/.test(rule.command),
+          ),
+          total: exit.value.keybindings.length,
+          issues: exit.value.issues.map(({ kind, index }) => ({ kind, index })),
+        },
+        file: await NodeFSP.readFile(file, "utf8").catch(() => null),
+      };
+    };
+    // Node saves every default into the file at startup and Rust does not, so both start empty.
+    await NodeFSP.writeFile(file, "[]\n");
+    const steps = {};
+    steps.create = await edit("upsert", { key: "  mod+shift+9 ", command: "script.build.run" });
+    steps.inherit = await edit("upsert", { key: "mod+shift+8", command: "workspace.focusNext" });
+    steps.replaceDefault = await edit("upsert", {
+      key: "mod+shift+7",
+      command: "workspace.focusPrevious",
+      replace: { key: "Shift+F6", command: "workspace.focusPrevious" },
+    });
+    steps.invalidPayload = await edit("upsert", { key: "mod+k", command: "no.such.command" });
+    await NodeFSP.writeFile(
+      file,
+      `// hand edited
+[
+  {"key":"cmd+shift+u","command":"script.test.run","when":"a&&b","extra":1},
+  {"key":"mod+u","command":"future.command"},
+  {"key":"a+b","command":"chat.new"},
+  "junk",
+]
+`,
+    );
+    steps.replaceCustom = await edit("upsert", {
+      key: "mod+shift+u",
+      command: "script.test.run",
+      when: "a && b",
+      replace: { key: "meta+shift+u", command: "script.test.run", when: "a && b" },
+    });
+    steps.removeOther = await edit("remove", { key: "mod+shift+u", command: "script.test.run" });
+    steps.remove = await edit("remove", {
+      key: "shift+mod+u",
+      command: "script.test.run",
+      when: "(a&&b)",
+    });
+    await NodeFSP.writeFile(file, "{}\n");
+    steps.notArray = await edit("upsert", { key: "mod+k", command: "script.build.run" });
+    await NodeFSP.rm(file);
+    steps.removeMissing = await edit("remove", { key: "mod+k", command: "script.build.run" });
+
+    // A keybinding edit reaches config subscribers as its own event.
+    const id = String(++request);
+    const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(30_000) });
+    socket.send(
+      JSON.stringify({
+        _tag: "Request",
+        id,
+        tag: "subscribeServerConfig",
+        headers: [],
+        payload: {},
+      }),
+    );
+    let edited = false;
+    subscription: for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame.requestId !== id) continue;
+      NodeAssert.equal(frame._tag, "Chunk", JSON.stringify(frame));
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      if (!edited && frame.values.some(({ type }) => type === "snapshot")) {
+        edited = true;
+        socket.send(
+          JSON.stringify({
+            _tag: "Request",
+            id: String(++request),
+            tag: "server.upsertKeybinding",
+            headers: [],
+            payload: { key: "mod+shift+6", command: "script.lint.run" },
+          }),
+        );
+        continue;
+      }
+      for (const value of frame.values) {
+        if (!edited || value.type !== "keybindingsUpdated") continue;
+        steps.event = value.payload.keybindings.filter(({ command }) =>
+          command.startsWith("script."),
+        );
+        break subscription;
+      }
+    }
+    result = steps;
   }
   let output = JSON.stringify(result).replaceAll(JSON.stringify(base).slice(1, -1), "<BASE>");
   if (modelOrigin) output = output.replaceAll(modelOrigin, "<MODEL_ORIGIN>");

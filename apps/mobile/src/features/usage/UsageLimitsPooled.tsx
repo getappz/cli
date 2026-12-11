@@ -23,6 +23,7 @@ import { Fragment, type ReactNode, use, useId, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useNowMinuteMs } from "../../lib/clock";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { relativeTime } from "../../lib/time";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { Defs, Path, Pattern, Rect, Svg } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -442,16 +443,46 @@ function PoolWindowCard({
   );
 }
 
+function latestLimitsUpdatedAt(
+  presentations: Parameters<typeof collectLimitAccounts>[0],
+): string | null {
+  let latest: string | null = null;
+  let latestMs = -Infinity;
+  for (const presentation of presentations.values()) {
+    const config = presentation.serverConfig;
+    if (!config) continue;
+    for (const provider of config.providers) {
+      const checkedAt = provider.usageLimits?.checkedAt;
+      if (!checkedAt) continue;
+      const ms = Date.parse(checkedAt);
+      if (Number.isFinite(ms) && ms > latestMs) {
+        latestMs = ms;
+        latest = checkedAt;
+      }
+    }
+    for (const source of config.usageLimitSources ?? []) {
+      const ms = Date.parse(source.checkedAt);
+      if (Number.isFinite(ms) && ms > latestMs) {
+        latestMs = ms;
+        latest = source.checkedAt;
+      }
+    }
+  }
+  return latest;
+}
+
 export function UsageLimitsSection({
   now,
   failedLabels,
   selectedEnvironmentIds,
   wide = false,
+  syncing = false,
 }: {
   readonly now: number;
   readonly failedLabels: readonly string[];
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly wide?: boolean;
+  readonly syncing?: boolean;
 }) {
   const presentations = useAtomValueWhileVisible(
     environmentPresentations.presentationsWithProvidersAtom,
@@ -466,10 +497,17 @@ export function UsageLimitsSection({
   const m = useMessages();
   const notices = collectLimitNotices(selected, m);
   const externalLinks = collectExternalUsageLinks(selected, m);
+  const updatedAt = latestLimitsUpdatedAt(selected);
   const colors = useProviderColors();
   const gt = useGT();
   return (
     <View className="gap-6">
+      {updatedAt ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt`Updated ${{ time: relativeTime(updatedAt, now, m) }}`}
+          {syncing ? ` · ${gt`Updating…`}` : ""}
+        </Text>
+      ) : null}
       {pools.length === 0 &&
       notices.length === 0 &&
       failedLabels.length === 0 &&
@@ -478,7 +516,9 @@ export function UsageLimitsSection({
         <Text className="py-12 text-center text-base text-foreground-muted">
           {selected.size === 0
             ? gt`Select an environment to see limits.`
-            : gt`No provider on the selected environments reports subscription limits.`}
+            : syncing
+              ? gt`Syncing subscription limits…`
+              : gt`No provider on the selected environments reports subscription limits.`}
         </Text>
       ) : null}
       {quotaSources.map((source) => (

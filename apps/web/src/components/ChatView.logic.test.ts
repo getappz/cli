@@ -1403,11 +1403,12 @@ describe("snapshotComposerSend", () => {
 });
 
 describe("deriveTimelineWorking", () => {
-  it.each(["preparing", "starting", "queued"] as const)(
+  it.each(["preparing", "starting"] as const)(
     "restores activity from a persisted %s session without a local send",
     (status) => {
       const state = {
         phase: derivePhase({ ...readySession, status }),
+        runtimeStatus: status,
         isSendBusy: false,
         isCompacting: false,
         runlessWorkStartedAt: null,
@@ -1418,10 +1419,23 @@ describe("deriveTimelineWorking", () => {
         deriveTimelineWorking({
           ...state,
           phase: derivePhase({ ...readySession, status: "failed" }),
+          runtimeStatus: "failed",
         }),
       ).toBe(false);
     },
   );
+
+  it("does not show working or thinking for a queued session without a local send", () => {
+    expect(
+      deriveTimelineWorking({
+        phase: derivePhase({ ...readySession, status: "queued" }),
+        runtimeStatus: "queued",
+        isSendBusy: false,
+        isCompacting: false,
+        runlessWorkStartedAt: null,
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("planComposerTurn", () => {

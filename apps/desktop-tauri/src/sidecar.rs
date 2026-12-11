@@ -15,7 +15,7 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const BOOTSTRAP_WINDOW_MS: u128 = 12 * 60 * 60 * 1000;
-const READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+const READINESS_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ServerRuntime {

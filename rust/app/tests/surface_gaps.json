@@ -297,8 +297,6 @@
       "projectClone.retry",
       "projectClone.start",
       "projects.createFromThread",
-      "projects.createNew",
-      "projects.ensureScratch",
       "provider.auth.respond",
       "provider.mcpSignIn.complete",
       "provider.mcpSignIn.start",
@@ -505,6 +503,17 @@
     "nodeDispatch": "ProjectService and SourceControlRepositoryService",
     "rustSource": "rust/app/src/mcp_server/project.rs",
     "rustDispatch": "project::call",
-    "evidence": "project_tools_parity.mjs pairs outside-client calls with Node, on Windows. Creating a project from only a title is refused, linked callers are still refused, and a clone stops after 60 s."
+    "evidence": "project_tools_parity.mjs pairs outside-client calls with Node, on Windows. Linked callers are still refused, and a clone stops after 60 s."
+  },
+  {
+    "surface": "rpc",
+    "name": "projects.ensureScratch",
+    "relatedNames": ["projects.createNew"],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/project/ManagedProjectFolders.ts",
+    "nodeDispatch": "ensureScratchProject and createNamedProject",
+    "rustSource": "rust/app/src/serve/managed_projects.rs",
+    "rustDispatch": "socket.rs -> managed_projects::handle",
+    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. A thread in the scratch project runs in the scratch folder itself: the per-thread folder is made at thread launch, which Rust does not do yet."
   }
 ]

@@ -46,6 +46,7 @@ mod otlp_check;
 pub(crate) mod preview;
 mod preview_sessions;
 mod pull_requests;
+pub(crate) mod managed_projects;
 mod source_control;
 pub(crate) use source_control::handle as handle_source_control;
 mod rpc_config;

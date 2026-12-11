@@ -24,7 +24,7 @@ mod worktree;
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
     ("t3_project_read", "Read one project: workspace and saved scripts."),
-    ("t3_project_create", "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. Clone first with `t3_project_clone` if needed."),
+    ("t3_project_create", "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README, icon, first commit (`commitError` on failure; project still exists). Clone first with `t3_project_clone` if needed."),
     ("t3_project_update", "Update one project's settings. Omitted fields are unchanged."),
     ("t3_project_delete", "Delete one project. Nonempty needs `force: true`. Folder on disk stays."),
     ("t3_project_clone", "Clone a repository (`destinationPath` new or empty). Register after with `t3_project_create`, with the same `environmentId`."),
@@ -77,7 +77,7 @@ fn tool_schema(name: &str) -> Value {
             });
             if name == "t3_project_create" {
                 props["createWorkspaceRootIfMissing"] = json!({"type":"boolean"});
-                required.extend(["title", "workspaceRoot"]);
+                required.push("title");
             } else {
                 props["projectId"] = string.clone();
                 props["autoPull"] = json!({"type":"boolean"});

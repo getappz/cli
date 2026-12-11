@@ -1,7 +1,10 @@
 //! `t3_project_read`, `create`, `update`, `delete` and `clone`. Listing is in the
-//! parent module; making a project from only a title is not here.
+//! parent module.
 
-use crate::serve::auth::{Authority, McpPrincipal};
+use crate::serve::{
+    auth::{Authority, McpPrincipal},
+    managed_projects,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -92,15 +95,6 @@ fn refused(error: String) -> String {
     }
 }
 
-/// Whether `root` is the built-in folder for threads with no project.
-fn is_scratch(dir: &Path, root: &str) -> bool {
-    let Some(scratch) = dir.parent().map(|home| home.join("scratch")) else {
-        return false;
-    };
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    real(Path::new(root)) == real(&scratch)
-}
-
 pub(super) fn call(
     authority: &Authority,
     principal: &McpPrincipal,
@@ -147,14 +141,32 @@ pub(super) fn call(
                 )
             });
     }
+    if tool == "t3_project_create" && args.get("workspaceRoot").is_none() {
+        let given = |key: &str| args[key].as_array().is_some_and(|list| !list.is_empty());
+        if given("scripts")
+            || given("trackedFolders")
+            || args.get("createWorkspaceRootIfMissing").is_some()
+            || !args["defaultModelSelection"].is_null()
+        {
+            return Err(invalid(
+                "A project started from its title takes only a title; set scripts or defaultModelSelection afterwards with t3_project_update.",
+            ));
+        }
+        let created =
+            managed_projects::create_named(dir, text("title")?.trim(), args.get("scripts"))
+                .map_err(|message| refusal("orchestration_error", message))?;
+        let mut project = with_saved_settings(
+            dir,
+            existing(created["projectId"].as_str().unwrap_or_default())?,
+        );
+        if let Some(error) = created.get("commitError") {
+            project["commitError"] = error.clone();
+        }
+        return Ok(project);
+    }
     let command = format!("mcp:{}", uuid::Uuid::new_v4());
     let (kind, id, keys) = match tool {
         "t3_project_create" => {
-            if args.get("workspaceRoot").is_none() {
-                return Err(invalid(
-                    "This server cannot make a project from a title yet; pass workspaceRoot.",
-                ));
-            }
             if !args["defaultModelSelection"].is_null() {
                 return Err(invalid(
                     "Creating a project does not set its default model; set defaultModelSelection afterwards with t3_project_update.",
@@ -166,7 +178,10 @@ pub(super) fn call(
         _ => {
             let id = text("projectId")?;
             let project = existing(id)?;
-            if is_scratch(dir, project["workspaceRoot"].as_str().unwrap_or_default()) {
+            let root = Path::new(project["workspaceRoot"].as_str().unwrap_or_default());
+            if managed_projects::scratch_root(dir)
+                .is_some_and(|scratch| managed_projects::same_folder(root, &scratch))
+            {
                 return Err(invalid(
                     "\"No project\" is the built-in scratch project and cannot be deleted through MCP. The user can remove it in Settings.",
                 ));

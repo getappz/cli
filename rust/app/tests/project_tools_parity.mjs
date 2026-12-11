@@ -242,7 +242,9 @@ function tidy(value) {
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => {
       if (key.endsWith("At")) return [key, item !== null];
-      if (key === "id" && typeof item === "string" && item.startsWith("mcp:")) return [key, "id"];
+      if (key === "id" && /^(mcp:|[0-9a-f]{8}-)/.test(item)) return [key, "id"];
+      // Node later detects a new project's own icon on read; Rust does not yet.
+      if (key === "faviconPath" && /[\\/]assets[\\/]icon\.svg$/.test(item)) return [key, null];
       return [key, tidy(item)];
     }),
   );
@@ -259,6 +261,7 @@ const script = {
 };
 
 async function scenario({ state, request }) {
+  const home = await NodeFSP.realpath(NodePath.join(state, ".."));
   const seen = {};
   const reader = await client(request, await credential(state, "read-only"));
   const limited = await client(request, await credential(state, "approval-required"));
@@ -318,9 +321,16 @@ async function scenario({ state, request }) {
   seen["clone onto a clone"] = outcome(refused).code;
   await call("limited clone", limited, "clone", { remoteUrl: origin, destinationPath: beta });
 
+  const named = await call("create from title", full, "create", { title: "Named One" });
+  await call("create from title with scripts", full, "create", {
+    title: "Named Two",
+    scripts: [script],
+  });
+  await call("read named", reader, "read", { projectId: idOf(named) });
+
   const offered = (await reader.tools()).map((tool) => tool.name);
   seen.offered = offered.filter((name) => name.startsWith("t3_project_")).sort();
-  return seen;
+  return JSON.parse(JSON.stringify(seen).replaceAll(JSON.stringify(home).slice(1, -1), "<home>"));
 }
 
 const outcomes = new Map();

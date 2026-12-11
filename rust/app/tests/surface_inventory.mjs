@@ -263,6 +263,8 @@ export function inventory() {
         "family active provider work",
         "family inherited history stops at the forked run",
       ],
+      "server.upsertKeybinding": ["keybindings"],
+      "server.removeKeybinding": ["keybindings"],
       "orchestration.forceStopThread": [
         "force-stop rejects a superseded run",
         "force-stop settles background work after a completed run",

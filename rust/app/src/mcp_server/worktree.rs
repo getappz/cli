@@ -111,12 +111,8 @@ pub(super) fn call(
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
     let own = principal.thread_id.as_deref();
     if tool == "t3_worktree_status" {
-        let id = own.ok_or_else(|| {
-            refusal(
-                "thread_credential_required",
-                "This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.",
-            )
-        })?;
+        // The server does not offer this tool outside a thread.
+        let id = own.ok_or_else(|| failed("This tool needs a T3 thread."))?;
         let thread = thread(&db, id)?
             .ok_or_else(|| refusal("thread_not_found", format!("Thread '{id}' was not found.")))?;
         let project = thread["projectId"].as_str().unwrap_or_default();

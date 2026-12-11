@@ -255,7 +255,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
-            if !TOOLS.iter().any(|(name, _)| *name == tool) {
+            // Node does not register a thread's own status for a client outside a thread.
+            if !TOOLS.iter().any(|(name, _)| *name == tool)
+                || (tool == "t3_worktree_status" && principal.thread_id.is_none())
+            {
                 return rpc_error(
                     id,
                     -32602,

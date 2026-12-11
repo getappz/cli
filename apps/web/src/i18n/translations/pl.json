@@ -8517,6 +8517,7 @@
   "81637e5d81ca080e": "Łączenie",
   "290697130e4e1406": "Ponowne łączenie",
   "63017a5a1c6eb4e8": "Offline",
+  "5fd3e9d8430ef53c": "Queued",
   "6268469827bc3657": "Plan gotowy",
   "1afc6188772d29dd": "Nie udało się uśpić wątku",
   "feb74aaaa671c005": "Ten czas uśpienia już minął. Wybierz inny czas.",
@@ -22533,6 +22534,7 @@
   "9440a93941cd8f94": "Konfigurowanie",
   "9d97a7f9e1151ede": "Cel",
   "a64bf8a49e0b84ca": "Pracuje",
+  "30f41c93c9685968": "Queued",
   "9842880493c5d4b3": "Czeka",
   "4e36ecfa529e06a6": "Zatwierdzenie",
   "853f8ef3cf7eddc8": "Wejście",
@@ -23180,6 +23182,7 @@
   "8916271b7399914a": ["Resetuje się ", ["resetsAt"], " · ", ["resetsIn"]],
   "655e5ff47f47156c": ["Resetuje się ", ["resetsAt"]],
   "c517732cc9303a51": "Używanie…",
+  "2f2ea701220e5166": ["Updated ", ["time"]],
   "59e6cdf357f52c19": "Linia pokazuje, gdzie byłoby zużycie w równym tempie.",
   "82f94ffdb2c10992": "Wykorzystać kredyt resetu?",
   "2ddc8e12899a5f25": "Wykorzystaj kredyt",
@@ -23218,6 +23221,7 @@
       "v": "v"
     }
   ],
+  "5e2de979de086460": "Syncing subscription limits…",
   "8bd6f07136317c8f": "Żaden dostawca w wybranych środowiskach nie raportuje limitów subskrypcji.",
   "87f5d0c61b335f38": "Zobacz użycie w ChatGPT na swoim połączonym koncie.",
   "d57eef71f53204b9": "Koszt",

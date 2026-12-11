@@ -14,6 +14,7 @@ const binary = args[0] === "--native" ? NodePath.resolve(args.splice(0, 2)[1]) :
 const [scenario] = args;
 NodeAssert.ok(
   [
+    "server-checks",
     "defaults",
     "config-settings",
     "clone-layout",
@@ -46,6 +47,40 @@ let server;
 let socket;
 let modelServer;
 let modelOrigin;
+// An `npm` ahead of the real one on PATH, so no lookup leaves the machine.
+async function installFakeNpm(env) {
+  const bin = NodePath.join(base, "bin");
+  await NodeFSP.mkdir(bin);
+  const script = NodePath.join(bin, "npm.cjs");
+  await NodeFSP.writeFile(
+    script,
+    `const fs = require("node:fs");
+const spec = process.argv[5];
+fs.appendFileSync(${JSON.stringify(NodePath.join(base, "npm.log"))}, process.argv.slice(2).join(" ") + "\\n");
+const reply = {
+  "t3@latest": [0, { version: "9.9.9", t3code: { databaseMigration: 42 } }],
+  "t3@nightly": [0, "9.9.9-nightly.1"],
+  "t3@1.0.0": [0, [{ version: "1.0.0" }]],
+  "t3@2.0.0": [1, { error: { code: "E404" } }],
+  "t3@3.0.0": [1, { error: { code: "E500" } }],
+  "t3@4.0.0": [0, { version: "4.0.1" }],
+}[spec] ?? [0, "not a version"];
+process.stdout.write(JSON.stringify(reply[1]));
+process.exitCode = reply[0];
+`,
+  );
+  await NodeFSP.writeFile(
+    NodePath.join(bin, "npm.cmd"),
+    `@"${process.execPath}" "%~dp0npm.cjs" %*\r\n`,
+  );
+  await NodeFSP.writeFile(
+    NodePath.join(bin, "npm"),
+    `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/npm.cjs" "$@"\n`,
+    { mode: 0o755 },
+  );
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  env[key] = `${bin}${NodePath.delimiter}${env[key] ?? ""}`;
+}
 try {
   const portReservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(portReservation, "listening");
@@ -62,6 +97,7 @@ try {
   };
   delete env.VITE_DEV_SERVER_URL;
   await NodeFSP.mkdir(NodePath.join(base, "userdata"));
+  if (scenario === "server-checks") await installFakeNpm(env);
   if (scenario === "corrupt-file") await NodeFSP.writeFile(settingsPath, "[]\n");
   const flags = [
     "serve",
@@ -449,6 +485,67 @@ try {
     NodeAssert.equal(custom.automaticGitFetchInterval, 12_000);
     NodeAssert.equal(reset.backgroundActivity.profile, "balanced");
     result = { preset, custom, reset, read: await read(keys) };
+  } else if (scenario === "server-checks") {
+    const outcome = async (tag, payload) => {
+      const exit = await rpc(tag, payload);
+      return {
+        tag: exit._tag,
+        cause: exit.cause?.[0]?._tag,
+        error: exit.cause?.[0]?.error,
+        value: exit.value,
+      };
+    };
+    const releases = {};
+    for (const spec of [
+      "latest",
+      "latest",
+      "nightly",
+      "1.0.0",
+      "2.0.0",
+      "3.0.0",
+      "4.0.0",
+      "5.0.0",
+      "next",
+    ]) {
+      releases[spec] = await outcome("server.getNpmRelease", { spec });
+    }
+    const requests = [];
+    modelServer = NodeHttp.createServer((incoming, response) => {
+      let body = "";
+      incoming.on("data", (chunk) => (body += chunk));
+      incoming.on("end", () => {
+        requests.push([incoming.method, incoming.url, incoming.headers["content-type"], body]);
+        if (incoming.url === "/slow") return;
+        const status = { "/reject": 401, "/redirect": 302 }[incoming.url] ?? 200;
+        response.writeHead(status, status === 302 ? { location: "/ok" } : {});
+        response.end();
+      });
+    }).listen(0, "127.0.0.1");
+    await NodeEvents.once(modelServer, "listening");
+    modelOrigin = `http://127.0.0.1:${modelServer.address().port}`;
+    const check = async (signal, url) => {
+      const result = await outcome("server.checkOtlpEndpoint", { signal, url });
+      if (result.value?.latencyMs !== undefined) {
+        result.value.latencyMs = typeof result.value.latencyMs;
+      }
+      return result;
+    };
+    const closed = NodeNet.createServer().listen(0, "127.0.0.1");
+    await NodeEvents.once(closed, "listening");
+    const closedOrigin = `http://127.0.0.1:${closed.address().port}`;
+    await new Promise((done) => closed.close(done));
+    result = {
+      releases,
+      npm: await NodeFSP.readFile(NodePath.join(base, "npm.log"), "utf8"),
+      traces: await check("traces", `  ${modelOrigin}/ok `),
+      metrics: await check("metrics", `${modelOrigin}/reject`),
+      logs: await check("logs", `${modelOrigin}/redirect`),
+      slow: await check("traces", `${modelOrigin}/slow`),
+      closed: await check("traces", closedOrigin),
+      scheme: await check("traces", "ftp://127.0.0.1/"),
+      signal: await check("events", `${modelOrigin}/ok`),
+      requests,
+    };
   } else if (scenario === "labs" || scenario === "settings-panels") {
     const patch =
       scenario === "labs"

@@ -82,7 +82,7 @@ import {
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog";
-import { UsageLimitsSection } from "./UsageLimits";
+import { UsageLimitsSection, UsageUpdatedStatus } from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
@@ -225,6 +225,7 @@ export function UsagePage() {
   const metric = preferences.metric;
   const showingLimits = metric === "limits";
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [limitsSyncing, setLimitsSyncing] = useState(false);
   const [limitsNow, setLimitsNow] = useState(() => Date.now());
   const refreshingRef = useRef(false);
   const modalActionsRef = useRef<DialogPrimitive.Root.Actions | null>(null);
@@ -285,9 +286,10 @@ export function UsagePage() {
     if (nextMetric === "limits") setLimitsNow(Date.now());
     updatePreferences({ metric: nextMetric });
   };
-  const refreshLimits = (automatic = false) =>
+  const refreshLimits = (automatic = false) => {
+    queueMicrotask(() => setLimitsSyncing(true));
     // Settled so the timestamp still advances when a refresh throws.
-    settlePromise(() =>
+    return settlePromise(() =>
       Promise.all(
         Array.from(
           appAtomRegistry.get(environmentPresentations.presentationsAtom),
@@ -308,9 +310,11 @@ export function UsagePage() {
         ),
       ),
     ).then((result) => {
+      setLimitsSyncing(false);
       setLimitsNow(Date.now());
       if (!AsyncResult.isSuccess(result)) throw Cause.squash(result.cause);
     });
+  };
   const onUsageKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (
       event.defaultPrevented ||
@@ -395,6 +399,16 @@ export function UsagePage() {
     }, USAGE_BACKGROUND_REFRESH_MS);
     return () => globalThis.clearInterval(interval);
   }, [showingLimits, connectedLimitsEnvironments]);
+
+  const usageUpdatedAt = (shown?.environments ?? selectedEnvironments).reduce<string | null>(
+    (latest, environment) => {
+      const readAt = environment.summary?.readAt;
+      if (!readAt) return latest;
+      if (latest === null) return readAt;
+      return Date.parse(readAt) > Date.parse(latest) ? readAt : latest;
+    },
+    null,
+  );
 
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
   const hours =
@@ -584,6 +598,8 @@ export function UsagePage() {
                 selectedEnvironmentIds={selectedEnvironmentIds}
                 hiddenProviders={hiddenProviders}
                 now={limitsNow}
+                syncing={limitsSyncing}
+                hour12={hour12}
               />
             ) : shown === null ? (
               <UsageSkeleton />
@@ -598,20 +614,29 @@ export function UsagePage() {
                 ))}
               </div>
             ) : (
-              <UsageOverview
-                merged={merged}
-                shownWindow={shownWindow}
-                hour12={hour12}
-                days={days}
-                hours={hours}
-                showingKept={showingKept}
-                metric={metric === "tokens" ? "tokens" : "cost"}
-                selectedEnvironments={selectedEnvironments}
-                hiddenProviders={hiddenProviders}
-                refreshingUsage={refreshingUsage}
-                showChatGptSharing={showChatGptSharing}
-                onSelectModel={selectUsageModel}
-              />
+              <>
+                <UsageUpdatedStatus
+                  updatedAt={usageUpdatedAt}
+                  now={limitsNow}
+                  syncing={isRefreshing || showingKept}
+                  hour12={hour12}
+                  timeZone={shownWindow.timeZone}
+                />
+                <UsageOverview
+                  merged={merged}
+                  shownWindow={shownWindow}
+                  hour12={hour12}
+                  days={days}
+                  hours={hours}
+                  showingKept={showingKept}
+                  metric={metric === "tokens" ? "tokens" : "cost"}
+                  selectedEnvironments={selectedEnvironments}
+                  hiddenProviders={hiddenProviders}
+                  refreshingUsage={refreshingUsage}
+                  showChatGptSharing={showChatGptSharing}
+                  onSelectModel={selectUsageModel}
+                />
+              </>
             )}
           </WorkspacePageContainer>
         </ScrollArea>

@@ -877,6 +877,23 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.getWorkflowScript" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return read_denied(&request_id);
+                        }
+                        match super::workflow_script::read(&payload) {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "assets.persistChatAttachments" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1113,6 +1130,12 @@ async fn process(
                         "server.searchAcpRegistry"
                             | "server.prepareAcpRegistryAgent"
                             | "server.uninstallAcpRegistryManagedBinary"
+                            | "server.listAcpRegistrySessions"
+                            | "server.deleteAcpRegistrySession"
+                            | "server.listAcpRegistryProviders"
+                            | "server.setAcpRegistryProvider"
+                            | "server.disableAcpRegistryProvider"
+                            | "server.logoutAcpRegistry"
                     )
                 ) && input["payload"].is_object()
                 {
@@ -1121,14 +1144,37 @@ async fn process(
                     let request_id = id.to_owned();
                     let tag = input["tag"].as_str().unwrap_or_default().to_owned();
                     let payload = input["payload"].clone();
+                    let codex = codex.clone();
                     tokio::task::spawn_blocking(move || {
-                        let scope = if tag == "server.searchAcpRegistry" { READ_SCOPE } else { "providers:manage" };
+                        let scope = match tag.as_str() {
+                            "server.searchAcpRegistry"
+                            | "server.listAcpRegistrySessions"
+                            | "server.listAcpRegistryProviders" => READ_SCOPE,
+                            "server.deleteAcpRegistrySession" => OPERATE_SCOPE,
+                            _ => "providers:manage",
+                        };
                         let permitted = || a.has_scope(&session, scope);
                         if !permitted() {
                             return scope_denied(&request_id, scope);
                         }
                         let runner = |kind: &str| crate::provider_run::acp_registry::runner_available(kind, &[]);
+                        // Node's `providerSessionManager.closeInstance` before a credential change.
+                        let stop_sessions = || {
+                            payload["instanceId"].as_str().is_some_and(|instance| {
+                                crate::provider_jobs::stop_instance_sessions(a.dir(), instance, &codex).is_ok()
+                            })
+                        };
                         let reply = match tag.as_str() {
+                            "server.listAcpRegistrySessions" => acp_registry::list_sessions(a.dir(), &payload, &permitted),
+                            "server.deleteAcpRegistrySession" => acp_registry::delete_session(a.dir(), &payload, &permitted),
+                            "server.listAcpRegistryProviders" => acp_registry::list_providers(a.dir(), &payload, &permitted),
+                            "server.setAcpRegistryProvider" => {
+                                acp_registry::configure_provider(a.dir(), &payload, false, stop_sessions, &permitted)
+                            }
+                            "server.disableAcpRegistryProvider" => {
+                                acp_registry::configure_provider(a.dir(), &payload, true, stop_sessions, &permitted)
+                            }
+                            "server.logoutAcpRegistry" => acp_registry::logout(a.dir(), &payload, stop_sessions, &permitted),
                             "server.searchAcpRegistry" => {
                                 acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
                             }

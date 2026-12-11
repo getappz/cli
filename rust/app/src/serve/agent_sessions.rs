@@ -1436,7 +1436,7 @@ fn parse_git_remote_repository(value: &str) -> Option<(String, String)> {
     let scheme = regex::Regex::new(r"(?i)^(?:ssh|https?|git)://").unwrap();
     if scheme.is_match(&normalized) {
         let url = url::Url::parse(&value.trim().to_lowercase()).ok()?;
-        let path = crate::mcp_server::canonical_repository_path(url.path().trim_end_matches('/'));
+        let path = crate::forge_urls::canonical_repository_path(url.path().trim_end_matches('/'));
         let segments: Vec<_> = path
             .split('/')
             .filter(|segment| !segment.is_empty())
@@ -1463,7 +1463,7 @@ fn parse_git_remote_repository(value: &str) -> Option<(String, String)> {
     let captures = scp.captures(&normalized)?;
     let host = captures[1].to_owned();
     let slashes = regex::Regex::new("/+").unwrap();
-    let path = strip_git_suffix(&crate::mcp_server::canonical_repository_path(
+    let path = strip_git_suffix(&crate::forge_urls::canonical_repository_path(
         &slashes.replace_all(&captures[2], "/"),
     ))
     .trim_end_matches('/')

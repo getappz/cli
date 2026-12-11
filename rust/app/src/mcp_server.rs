@@ -1,4 +1,5 @@
 use crate::{
+    forge_urls::canonical_repository_path,
     serve::{
         attachments,
         auth::{Authority, McpPrincipal},
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 pub(crate) mod access;
 pub(crate) mod link_origin;
+mod pull_requests;
 mod queue;
 mod search;
 mod threads;
@@ -44,6 +46,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_theme_set", "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only."),
 ];
 fn tool_schema(name: &str) -> Value {
+    if pull_requests::serves(name) {return pull_requests::schema(name)}
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
     let string = json!({"type":"string"});
@@ -254,14 +257,14 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().filter(|(name,_)|
+            json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).filter(|(name,_)|
                 (*name != "t3_submit_output" || principal.thread_id.is_some())
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
-            if !TOOLS.iter().any(|(name, _)| *name == tool) {
+            if !TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool) {
                 return rpc_error(
                     id,
                     -32602,
@@ -270,11 +273,13 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             }
             let args = params["arguments"].clone();
             // This tool's refusals carry their own code.
-            let coded = matches!(
-                tool.as_str(),
-                "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read" | "t3_theme_set"
-                    | "t3_thread_launch" | "t3_thread_send"
-            );
+            let plain = pull_requests::serves(&tool);
+            let coded = plain
+                || matches!(
+                    tool.as_str(),
+                    "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read" | "t3_theme_set"
+                        | "t3_thread_launch" | "t3_thread_send"
+                );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -316,6 +321,12 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if pull_requests::serves(&tool) {
+                    if tool != "list_thread_pull_requests" && !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    return pull_requests::call(&dir, &principal, &tool, &args);
                 }
                 if tool == "t3_theme_read" {
                     return crate::theme_cli::mcp::read(&dir, &args)
@@ -396,7 +407,12 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     if error["code"] == "invalid_params" {
                         return rpc_error(id, -32602, error["message"].as_str().unwrap_or_default());
                     }
-                    json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]})
+                    // Node's pull request tools answer with the message alone.
+                    let text = match error["message"].as_str() {
+                        Some(message) if plain => message.to_owned(),
+                        _ => error.to_string(),
+                    };
+                    json!({"isError":true,"content":[{"type":"text","text":text}]})
                 }
                 Err(_) => return rpc_error(id, -32603, "Internal error"),
             }
@@ -974,24 +990,6 @@ fn pull_request_key(pull_request: &Value, subject: &str) -> Result<String, &'sta
         _ => (host, repository),
     };
     Ok(json!([host, repository, number]).to_string())
-}
-
-pub(crate) fn canonical_repository_path(repository: &str) -> String {
-    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-    const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.')
-        .remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
-    repository.split('/').map(|segment| {
-        let bytes = segment.as_bytes();
-        if bytes.iter().enumerate().any(|(i, &byte)| byte == b'%' &&
-            !bytes.get(i + 1..i + 3).is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit)))
-        {
-            return segment.to_lowercase();
-        }
-        match percent_decode_str(segment).decode_utf8() {
-            Ok(path) => utf8_percent_encode(&path.to_lowercase(), ESCAPED).to_string().to_ascii_lowercase(),
-            Err(_) => segment.to_lowercase(),
-        }
-    }).collect::<Vec<_>>().join("/")
 }
 
 fn listed_line(text: &str, kept: usize) -> String {

@@ -15,6 +15,16 @@ const trace = (event) =>
   NodeFS.appendFileSync(process.env.T3_CODEX_TURN_TRACE, JSON.stringify(event) + "\n");
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const sessions = new Map();
+// Runs once the fixture creates the named gate file.
+const released = (name, run) => {
+  const file = `${process.env.T3_CODEX_TURN_GATE}.${name}`;
+  if (NodeFS.existsSync(file)) return run();
+  const watcher = NodeFS.watch(NodePath.dirname(file), () => {
+    if (!NodeFS.existsSync(file)) return;
+    watcher.close();
+    run();
+  });
+};
 for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   const reply = (result) => write({ id, result });
@@ -46,8 +56,20 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       const session = sessions.get(params.threadId);
       session.turn = turn;
       trace({ method, prompt, turnId: turn.id, mcp: session.mcp });
-      reply({ turn });
-      notify("turn/started", { turn });
+      const marker = (kind) => prompt?.match(new RegExp(`\\[${kind}:(\\w+)\\]`))?.[1];
+      session.holdInterrupt = marker("interrupt");
+      const begin = () => {
+        reply({ turn });
+        notify("turn/started", { turn });
+        const finish = marker("finish");
+        if (finish)
+          released(finish, () =>
+            notify("turn/completed", { turn: { ...turn, status: "completed" } }),
+          );
+      };
+      const start = marker("start");
+      if (start) released(start, begin);
+      else begin();
       if (prompt?.endsWith("queue fixture caller")) {
         const gate = process.env.T3_CODEX_TURN_GATE;
         const watcher = NodeFS.watch(NodePath.dirname(gate), () => {
@@ -72,12 +94,16 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       }
       break;
     }
-    case "turn/interrupt":
+    case "turn/interrupt": {
+      const { turn, holdInterrupt } = sessions.get(params.threadId);
+      const interrupted = () =>
+        notify("turn/completed", { turn: { ...turn, status: "interrupted" } });
+      trace({ method, ...params });
       reply({});
-      notify("turn/completed", {
-        turn: { ...sessions.get(params.threadId).turn, status: "interrupted" },
-      });
+      if (holdInterrupt) released(holdInterrupt, interrupted);
+      else interrupted();
       break;
+    }
     case "thread/unsubscribe":
       reply({ status: "unsubscribed" });
       notify("thread/closed", {});

@@ -76,6 +76,22 @@ impl RunningConnector<'_> {
             .is_some_and(|facts| facts.registered)
     }
 
+    /// The service cloudflared routes the public hostname to, from the ingress the edge pushed,
+    /// as Node's `inspectConnector` reads it; `None` while unknown.
+    pub(super) async fn ingress_origin(&self) -> Option<String> {
+        let address = self.0.facts.lock().unwrap().as_ref()?.metrics?;
+        let config = tokio::task::spawn_blocking(move || metrics(address, "config"))
+            .await
+            .ok()??;
+        config["config"]["ingress"]
+            .as_array()?
+            .iter()
+            .find(|rule| rule["hostname"].as_str().is_some_and(|name| !name.is_empty()))?
+            ["service"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     pub(super) async fn wait_until_unready(&self, threshold: &mut u32) {
         const MAX_THRESHOLD: u32 = 60;
         let mut failures = 0;

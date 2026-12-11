@@ -298,6 +298,9 @@ fn run(
                 "workflowHostLog",
                 Func::from(|line: String| eprintln!("Workflow engine: {line}")),
             )?;
+            if let Ok(zone) = iana_time_zone::get_timezone() {
+                globals.set("workflowHostTimeZone", zone)?;
+            }
             install_commonjs(&ctx)?;
             ctx.eval::<(), _>(include_str!("workflow_host/prelude.mjs"))?;
             globals.set("workflowHostFiles", files)?;

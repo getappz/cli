@@ -10937,9 +10937,11 @@
   "6be60e9733a1cef6": "Usuń z ulubionych",
   "3cd02de4e4cc8443": "Dodaj do ulubionych",
   "5c07d8f2e865bc06": "Niedostępne",
+  "ddd10e3e33047b1e": "Limit reached",
   "d0caab10e0d663f5": ["Model ", ["label"]],
   "fb5da2e7b41533ea": ["Skonfiguruj ", ["provider"]],
   "b89a621d9a9fe022": "Otwórz konfigurację dostawcy",
+  "647f1ab2acbd7db7": ["Usage limit reached (resets ", ["_gt_1"], ")"],
   "d410bd202b803e05": "Ulubione",
   "d7ed4bbe19b84933": ["Model: ", ["name"]],
   "2ca3de6595dfc9f1": [

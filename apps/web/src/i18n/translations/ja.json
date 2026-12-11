@@ -9454,9 +9454,11 @@
   "6be60e9733a1cef6": "お気に入りから削除",
   "3cd02de4e4cc8443": "お気に入りに追加",
   "5c07d8f2e865bc06": "利用不可",
+  "ddd10e3e33047b1e": "Limit reached",
   "d0caab10e0d663f5": ["モデル ", ["label"]],
   "fb5da2e7b41533ea": [["provider"], " をセットアップ"],
   "b89a621d9a9fe022": "プロバイダーのセットアップを開く",
+  "647f1ab2acbd7db7": ["Usage limit reached (resets ", ["_gt_1"], ")"],
   "d410bd202b803e05": "お気に入り",
   "d7ed4bbe19b84933": ["モデル: ", ["name"]],
   "2ca3de6595dfc9f1": [

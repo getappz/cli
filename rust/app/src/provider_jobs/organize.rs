@@ -1,9 +1,10 @@
-//! Pin, snooze, archive and mark-unread, as Node's decider applies them, and the
-//! `t3_thread_organize` MCP tool over them. Settle and unsettle are in `settlement`.
+//! The commands that only change thread fields (pin, snooze, archive, rename, modes, order and
+//! tags), as Node's decider applies them, and the `t3_thread_organize` MCP tool over some of
+//! them. Settle and unsettle are in `settlement`.
 use super::*;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 
-pub(super) const COMMANDS: [&str; 7] = [
+pub(super) const COMMANDS: [&str; 14] = [
     "thread.pin",
     "thread.unpin",
     "thread.snooze",
@@ -11,6 +12,13 @@ pub(super) const COMMANDS: [&str; 7] = [
     "thread.archive",
     "thread.unarchive",
     "thread.mark-unread",
+    "thread.pin.reorder",
+    "thread.active.reorder",
+    "thread.auto-settle.set",
+    "thread.tag.set",
+    "thread.runtime-mode.set",
+    "thread.interaction-mode.set",
+    "thread.metadata.update",
 ];
 
 /// How long a settle requested mid-turn waits for the turn, as Node does.
@@ -40,7 +48,10 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         .as_deref()
         .is_some_and(|key| key.is_empty() || key != key.trim())
     {
-        return Err("Invalid pin order key".into());
+        return Err("Invalid order key".into());
+    }
+    if command.kind == "thread.metadata.update" {
+        check_metadata(input)?;
     }
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -61,7 +72,10 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         "thread.unarchive" if !archived => {
             return Err(format!("Thread {thread_id} is not archived.").into());
         }
-        "thread.pin" | "thread.unpin" | "thread.snooze" | "thread.unsnooze" if archived => {
+        "thread.pin" | "thread.unpin" | "thread.snooze" | "thread.unsnooze"
+        | "thread.pin.reorder" | "thread.active.reorder" | "thread.auto-settle.set"
+            if archived =>
+        {
             return Err(format!("Thread {thread_id} is archived.").into());
         }
         _ => {}
@@ -146,6 +160,77 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             next["pinnedAt"] = Value::Null;
             next["pinOrderKey"] = Value::Null;
             "thread.unpinned"
+        }
+        "thread.pin.reorder" => {
+            // Refused after an unpin, so a late request cannot restore a cleared pin.
+            if next["pinnedAt"].is_null() {
+                return Err(
+                    format!("Thread {thread_id} is not pinned and cannot be reordered.").into(),
+                );
+            }
+            let order = command.order_key.as_deref().ok_or("Missing order key")?;
+            if next["pinOrderKey"] != order {
+                next["pinOrderKey"] = order.into();
+                next["updatedAt"] = at.clone().into();
+            }
+            "thread.pin-reordered"
+        }
+        "thread.active.reorder" => {
+            if !next["pinnedAt"].is_null() || next["settledOverride"] == "settled" {
+                return Err(
+                    format!("Thread {thread_id} is not active and cannot be reordered.").into(),
+                );
+            }
+            next["activeOrderKey"] = command.order_key.as_deref().ok_or("Missing order key")?.into();
+            "thread.active-reordered"
+        }
+        "thread.auto-settle.set" => {
+            let enabled = input["enabled"].as_bool().ok_or("Missing auto-settle value")?;
+            if enabled != next["autoSettleDisabledAt"].is_null() {
+                next["autoSettleDisabledAt"] = (!enabled).then(|| at.clone()).into();
+                next["updatedAt"] = at.clone().into();
+            }
+            "thread.auto-settle-set"
+        }
+        "thread.tag.set" => {
+            let tag = input["tag"]
+                .as_str()
+                .map(str::trim)
+                .filter(|tag| {
+                    (1..=64).contains(&tag.encode_utf16().count())
+                        && !tag.chars().any(char::is_control)
+                })
+                .ok_or("Invalid thread tag")?;
+            let tagged = input["tagged"].as_bool().ok_or("Missing tag state")?;
+            let mut tags = next["tags"].as_array().cloned().unwrap_or_default();
+            if !tagged {
+                tags.retain(|existing| existing != tag);
+            } else if !tags.iter().any(|existing| existing == tag) {
+                tags.push(tag.into());
+            }
+            next["tags"] = tags.into();
+            "thread.tags-updated"
+        }
+        "thread.runtime-mode.set" => {
+            let mode = input["runtimeMode"].as_str().ok_or("Missing runtime mode")?;
+            rank(mode)?;
+            next["runtimeMode"] = mode.into();
+            next["updatedAt"] = at.clone().into();
+            "thread.runtime-mode-updated"
+        }
+        "thread.interaction-mode.set" => {
+            let mode = input["interactionMode"]
+                .as_str()
+                .filter(|mode| matches!(*mode, "default" | "plan"))
+                .ok_or("Unsupported interaction mode")?;
+            next["interactionMode"] = mode.into();
+            next["updatedAt"] = at.clone().into();
+            "thread.interaction-mode-updated"
+        }
+        "thread.metadata.update" => {
+            update_metadata(&tx, thread_id, &mut next, input)?;
+            next["updatedAt"] = at.clone().into();
+            "thread.metadata-updated"
         }
         _ => {
             let completed: Option<String> = tx
@@ -251,14 +336,96 @@ fn save_thread(
     projection::event(tx, thread_id, None, event, thread, at)?;
     tx.execute(
         "UPDATE orchestration_v2_projection_threads
-         SET payload_json=?2,updated_at=coalesce(?3,updated_at),archived_at=?4 WHERE thread_id=?1",
+         SET payload_json=?2,updated_at=coalesce(?3,updated_at),archived_at=?4,
+             title=coalesce(?5,title),runtime_mode=coalesce(?6,runtime_mode),
+             interaction_mode=coalesce(?7,interaction_mode)
+         WHERE thread_id=?1",
         params![
             thread_id,
             thread.to_string(),
             thread["updatedAt"].as_str(),
-            thread["archivedAt"].as_str()
+            thread["archivedAt"].as_str(),
+            thread["title"].as_str(),
+            thread["runtimeMode"].as_str(),
+            thread["interactionMode"].as_str()
         ],
     )?;
+    Ok(())
+}
+
+/// Refuses the parts of `thread.metadata.update` that need work this server does not do yet, so
+/// none is silently dropped.
+fn check_metadata(input: &Value) -> Result<()> {
+    if ["continuation", "limitRecovery", "linkedPullRequest"]
+        .iter()
+        .any(|field| input.get(field).is_some())
+        || input["regenerateTitle"] == true
+    {
+        return Err("This thread update is not supported by the native server yet.".into());
+    }
+    let named = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+    if input.get("title").is_some_and(|title| !named(title))
+        || ["branch", "worktreePath"].iter().any(|field| {
+            input
+                .get(field)
+                .is_some_and(|value| !value.is_null() && !named(value))
+        })
+    {
+        return Err("Invalid thread title, branch or worktree".into());
+    }
+    Ok(())
+}
+
+/// The rename and workspace parts of `thread.metadata.update`, with Node's preconditions.
+fn update_metadata(tx: &Transaction, thread_id: &str, next: &mut Value, input: &Value) -> Result<()> {
+    for (expected, field, name) in [
+        ("expectedWorktreePath", "worktreePath", "worktree"),
+        ("expectedBranch", "branch", "branch"),
+    ] {
+        if input.get(expected).is_some_and(|value| *value != next[field]) {
+            return Err(format!(
+                "Thread {thread_id} {name} changed before the metadata update could be applied."
+            )
+            .into());
+        }
+    }
+    let exists = |sql: &str| tx.query_row(sql, [thread_id], |row| row.get::<_, bool>(0));
+    if input["expectedEmpty"] == true
+        && exists(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id=?1)
+                 OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1)",
+        )?
+    {
+        return Err(format!("Thread {thread_id} is no longer empty.").into());
+    }
+    // A compare-and-set move ends its own caller's turn on purpose; any other waits for it.
+    if input
+        .get("worktreePath")
+        .is_some_and(|path| path.as_str().map(str::trim) != next["worktreePath"].as_str())
+        && input.get("expectedWorktreePath").is_none()
+        && exists(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 AND status IN ('starting','running'))",
+        )?
+    {
+        return Err(format!(
+            "Thread {thread_id} has an active turn. Stop the current turn to switch worktrees."
+        )
+        .into());
+    }
+    if let Some(title) = input["title"].as_str() {
+        next["title"] = title.trim().into();
+        next["titleRenamed"] = true.into();
+        next["titleRegeneration"] = Value::Null;
+    }
+    if input["regenerateTitle"] == false {
+        next["titleRegeneration"] = Value::Null;
+    }
+    for field in ["branch", "worktreePath"] {
+        if let Some(value) = input.get(field) {
+            next[field] = value.as_str().map(str::trim).into();
+        }
+    }
     Ok(())
 }
 

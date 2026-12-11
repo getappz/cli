@@ -10,6 +10,57 @@ pub(super) fn owns(dir: &Path, input: &Value) -> Result<bool> {
     )?)
 }
 
+/// `thread.user-input.dismiss`: drops a question whose turn is gone, so it only takes a reply
+/// sent as a message.
+pub(super) fn dismiss(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Dismiss {
+        command_id: String,
+        thread_id: String,
+        request_id: String,
+    }
+
+    let command = Dismiss::deserialize(input)?;
+    if [&command.command_id, &command.thread_id, &command.request_id]
+        .iter()
+        .any(|id| !valid_browser_id(id))
+    {
+        return Err("Invalid runtime request identifier".into());
+    }
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !authorized() {
+        return Err("Missing orchestration permission".into());
+    }
+    let key = browser_request_key(false, &command.command_id)?;
+    if let Some(receipt) = request_receipt(&tx, &key, input)? {
+        return Ok(receipt);
+    }
+    let thread_id = command.thread_id.as_str();
+    let (rid, raw): (String, String) = tx
+        .query_row(
+            "SELECT n.run_id,q.payload_json FROM orchestration_v2_projection_runtime_requests q
+             JOIN orchestration_v2_projection_nodes n USING(node_id)
+             JOIN orchestration_v2_projection_threads t ON t.thread_id=q.thread_id
+             WHERE q.runtime_request_id=?1 AND q.thread_id=?2 AND q.status='pending'
+               AND t.deleted_at IS NULL",
+            params![command.request_id, thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or("This question has already been answered.")?;
+    let mut request: Value = serde_json::from_str(&raw)?;
+    if request["kind"] != "user_input" || request["responseCapability"]["type"] != "message" {
+        return Err("This question needs an answer. Answer it or stop the turn.".into());
+    }
+    request["decision"] = "cancel".into();
+    finish(&tx, thread_id, &rid, &mut request, "resolved", true, &now())?;
+    let result = control::commit(tx, thread_id, &key, input)?;
+    publish_projection(thread_id);
+    Ok(result)
+}
+
 pub(super) fn respond(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]

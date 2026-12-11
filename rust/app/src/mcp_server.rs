@@ -38,6 +38,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
+    ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
 ];
 fn tool_schema(name: &str) -> Value {
     if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
@@ -132,6 +133,9 @@ fn tool_schema(name: &str) -> Value {
             }
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
+        }
+        "t3_theme_read" => {
+            props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
         }
         "t3_submit_output" => {
             props["json"] = string.clone();
@@ -249,7 +253,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             }
             let args = params["arguments"].clone();
             // This tool's refusals carry their own code.
-            let coded = matches!(tool.as_str(), "t3_thread_send_attachments" | "t3_thread_organize");
+            let coded = matches!(
+                tool.as_str(),
+                "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read"
+            );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -290,6 +297,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     let server = authority.clone();
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_theme_read" {
+                    return crate::theme_cli::mcp::read(&dir, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_workflow" {
@@ -483,12 +494,13 @@ fn workflow_call(dir: &Path, user: &McpPrincipal, args: &Value, host: Option<&Ho
                 Some(json!({"action": action, "address": address, "signalId": signal_id,
                     "value": args.get("value").ok_or("This action needs `value`.")?}))
             }
+            "hooks" => Some(json!({"action": action})),
             _ => None,
         };
         if let Some(call) = call
             && let Some(result) = host.call(dir, call.clone())?
         {
-            if action == "signal" {
+            if matches!(action, "signal" | "hooks") {
                 return Ok(result);
             }
             let id = result["runId"].as_str().or_else(|| call["runId"].as_str())
@@ -677,9 +689,11 @@ fn open_workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> 
     let db = Connection::open_with_flags(dir.join("statev2.sqlite"), flags)
         .map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.set_prepared_statement_cache_capacity(200);
     db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )
     .map_err(|e| e.to_string())?;
     Ok(db)

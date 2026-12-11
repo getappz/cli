@@ -284,6 +284,174 @@ export default T3.workflow("agent-restart", {
 }
 
 #[test]
+fn workflow_agents_launch_worktrees_like_project_threads() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let tracked = home.join("tracked");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &tracked, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    for repository in [&project, &tracked] {
+        fs::write(repository.join("workspace"), "Workflow").unwrap();
+        git(repository, &["init", "-b", "main"]);
+        git(repository, &["add", "workspace"]);
+        git(repository, &["commit", "-m", "Workspace"]);
+    }
+    let local = git(&project, &["rev-parse", "HEAD"]);
+    // The remote moves on while the project's own main stays behind it.
+    let remote = home.join("remote.git");
+    git(home, &["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
+    git(&project, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&project, &["push", "origin", "main"]);
+    let upstream_clone = home.join("upstream");
+    git(home, &["clone", remote.to_str().unwrap(), upstream_clone.to_str().unwrap()]);
+    fs::write(upstream_clone.join("upstream"), "Upstream").unwrap();
+    git(&upstream_clone, &["add", "upstream"]);
+    git(&upstream_clone, &["commit", "-m", "Upstream"]);
+    git(&upstream_clone, &["push", "origin", "main"]);
+    let upstream = git(&upstream_clone, &["rev-parse", "HEAD"]);
+    assert_ne!(upstream, local);
+
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({
+            "workflowsEnabled": true,
+            "providerInstances": {"codex": {"config": {"binaryPath": provider}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute(
+        "UPDATE projection_projects SET tracked_folders_json=?1",
+        [json!([{"name": "tracked", "path": tracked}]).to_string()],
+    )
+    .unwrap();
+    fs::write(
+        definitions.join("launch.ts"),
+        r#"
+export default T3.workflow("launch-options", {
+  version: 1,
+  payload: Schema.Struct({ project: Schema.String, workspace: Schema.Json, interactionMode: Schema.Literals(["default", "plan"]) }),
+  returns: Schema.String,
+}, Effect.fn(function* ({ project, workspace, interactionMode }) {
+  const first = yield* T3.agent("launch", {
+    project, brief: "fixture first", runtimeMode: "approval-required", interactionMode, workspace,
+    model: { instanceId: "codex", model: "fixture-model" },
+  });
+  return first.value;
+}));
+"#,
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let _host = server_with_command(home, {
+        let mut host = cli(home, &bin);
+        host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
+        host
+    });
+    let launch = |key: &str, workspace: Value, mode: &str| {
+        let input = json!({"project": project, "workspace": workspace, "interactionMode": mode}).to_string();
+        let out = command(
+            home,
+            &bin,
+            &["workflow", "start", "launch-options", "--key", key, "--input", &input, "--json"],
+        );
+        serde_json::from_str::<Value>(&out).unwrap()["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    let settle = |run: &str| -> String {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, detail): (String, Option<String>) = db
+                .query_row(
+                    "SELECT status, detail FROM workflow_runs WHERE run_id=?1",
+                    [run],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            if matches!(status.as_str(), "completed" | "paused" | "failed") {
+                return format!("{status}: {}", detail.unwrap_or_default());
+            }
+            assert!(Instant::now() < end, "run {run} is still {status}");
+            thread::sleep(Duration::from_millis(60));
+        }
+    };
+    let thread_of = |run: &str| -> (String, String, String) {
+        db.query_row(
+            "SELECT json_extract(t.payload_json, '$.worktreePath'), json_extract(t.payload_json, '$.branch'),
+                    t.interaction_mode
+             FROM workflow_steps s JOIN orchestration_v2_projection_threads t USING(thread_id)
+             WHERE s.run_id=?1 AND s.name='launch'",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+
+    // From origin: the fetched base, not the project's stale main.
+    let origin = launch(
+        "origin",
+        json!({"type": "worktree", "baseRef": "main", "startFromOrigin": true}),
+        "plan",
+    );
+    assert_eq!(settle(&origin), "completed: ");
+    let (worktree, branch, mode) = thread_of(&origin);
+    let worktree = Path::new(&worktree);
+    assert_eq!(git(worktree, &["rev-parse", "HEAD"]), upstream);
+    assert_eq!(git(worktree, &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert_eq!(fs::read_to_string(worktree.join("upstream")).unwrap(), "Upstream");
+    assert_eq!(git(&project, &["rev-parse", "main"]), local);
+    assert_eq!(mode, "plan");
+
+    // A tracked repository named by the launch gets a worktree of its own.
+    let before = git(&tracked, &["worktree", "list", "--porcelain"]).matches("worktree ").count();
+    let repositories = launch(
+        "repositories",
+        json!({"type": "worktree", "baseRef": "main", "repositories": [{"path": tracked}]}),
+        "default",
+    );
+    assert_eq!(settle(&repositories), "completed: ");
+    let after = git(&tracked, &["worktree", "list", "--porcelain"]).matches("worktree ").count();
+    assert_eq!(after, before + 1);
+    assert_eq!(thread_of(&repositories).2, "default");
+
+    // What neither launch prepares yet is refused before any turn.
+    fs::write(project.join(".gitmodules"), "").unwrap();
+    let submodules = launch("submodules", json!({"type": "worktree", "baseRef": "main"}), "default");
+    assert!(settle(&submodules).contains("submodules require server workspace preparation"));
+    fs::remove_file(project.join(".gitmodules")).unwrap();
+    let missing = launch(
+        "missing-origin-base",
+        json!({"type": "worktree", "baseRef": "no-such-branch", "startFromOrigin": true}),
+        "default",
+    );
+    assert!(settle(&missing).starts_with("paused: "));
+    let turns: i64 = db
+        .query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(turns, 2);
+}
+
+#[test]
 fn workflow_structured_output_uses_native_jobs_and_recovers_a_waiter() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -443,7 +611,7 @@ fn cli(home:&Path,bin:&Path)->Command{
 }
 fn cli_with_executable(home: &Path, bin: &Path, executable: &Path) -> Command {
     let mut cmd = Command::new(executable);
-    cmd.env("T3CODE_HOME",home).env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
+    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }
 fn command(home:&Path,bin:&Path,args:&[&str])->String{

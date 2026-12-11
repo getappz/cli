@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::Read,
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -18,10 +18,29 @@ fn now_iso() -> String {
 }
 
 pub(crate) fn git_cmd(cwd: &Path, args: &[&str]) -> std::result::Result<(i32, String, String), String> {
+    git_cmd_input(cwd, args, None)
+}
+
+pub(super) fn git_cmd_input(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> std::result::Result<(i32, String, String), String> {
+    // A file, so that a large input cannot deadlock against the output pipes.
+    let input = match input {
+        None => Stdio::null(),
+        Some(bytes) => tempfile::tempfile()
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(file.into())
+            })
+            .map_err(|e| format!("Failed to prepare git input: {e}"))?,
+    };
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");

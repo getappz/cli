@@ -304,10 +304,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
+                // Only a thread's agent can render, read-only runs included.
                 if tool == "html_render" {
-                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
-                        return Err(READ_ONLY_ATTACHMENT.into());
-                    }
                     return html_render::call(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }

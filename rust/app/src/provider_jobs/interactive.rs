@@ -439,21 +439,20 @@ fn finish(
         &serde_json::from_str(&node)?,
         at,
     )?;
-    let item: String = tx.query_row(
-        "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,
-           payload_json=json_set(payload_json,'$.status',?2,'$.completedAt',?3,'$.updatedAt',?3)
-         WHERE node_id=?1 RETURNING payload_json",
-        params![node_id, state, at],
-        |row| row.get(0),
-    )?;
-    projection::event(
-        tx,
-        tid,
-        Some(rid),
-        "turn-item.updated",
-        &serde_json::from_str(&item)?,
-        at,
-    )?;
+    // As in Node, a request whose turn item is gone still settles.
+    let item: Option<String> = tx
+        .query_row(
+            "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,
+               payload_json=json_set(payload_json,'$.status',?2,'$.completedAt',?3,'$.updatedAt',?3)
+             WHERE node_id=?1 RETURNING payload_json",
+            params![node_id, state, at],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(item) = item {
+        let item = serde_json::from_str(&item)?;
+        projection::event(tx, tid, Some(rid), "turn-item.updated", &item, at)?;
+    }
     Ok(())
 }
 

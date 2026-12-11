@@ -43,6 +43,11 @@ pub(crate) struct SystemResources {
 impl SystemResources {
     pub(crate) fn sample(active_jobs: usize) -> Self {
         let host = crate::serve::diagnostics::process::sample_host_metrics(Path::new("."));
+        // Integration tests share a loaded CI runner; this keeps the gates off host CPU and
+        // RAM there while the job-count limits still apply.
+        if std::env::var_os("T3CODE_IGNORE_HOST_LOAD").is_some() {
+            return Self::from_metrics(0, 0, host.cpu_count as usize, active_jobs);
+        }
         let mb = 1024 * 1024;
         Self::from_metrics_with_cpu(
             host.available_memory_bytes / mb,
@@ -110,21 +115,41 @@ impl SystemResources {
 }
 
 /// Hysteresis gate for `provider_jobs::worker`: blocks new-thread claims while the host
-/// is overloaded and waits until load stays healthy for `recovery_hold` before draining.
+/// is overloaded, paces consecutive dispatches so OS metrics can reflect newly spawned
+/// processes, and waits until load stays healthy for `recovery_hold` before draining.
 #[derive(Debug)]
 pub(crate) struct LoadGate {
     recovery_hold: Duration,
+    dispatch_cooldown: Duration,
     gated: bool,
     normal_since: Option<Instant>,
+    last_dispatch_at: Option<Instant>,
 }
 
 impl LoadGate {
     pub(crate) fn new(recovery_hold: Duration) -> Self {
+        Self::with_dispatch_cooldown(recovery_hold, Duration::ZERO)
+    }
+
+    pub(crate) fn with_dispatch_cooldown(
+        recovery_hold: Duration,
+        dispatch_cooldown: Duration,
+    ) -> Self {
         Self {
             recovery_hold,
+            dispatch_cooldown,
             gated: false,
             normal_since: None,
+            last_dispatch_at: None,
         }
+    }
+
+    pub(crate) fn is_gated(&self) -> bool {
+        self.gated
+    }
+
+    pub(crate) fn record_dispatch(&mut self, now: Instant) {
+        self.last_dispatch_at = Some(now);
     }
 
     pub(crate) fn can_dispatch(&mut self, resources: &SystemResources, now: Instant) -> bool {
@@ -139,6 +164,13 @@ impl LoadGate {
         if overloaded {
             self.gated = true;
             self.normal_since = None;
+            return false;
+        }
+        if !self.dispatch_cooldown.is_zero()
+            && self
+                .last_dispatch_at
+                .is_some_and(|at| now.saturating_duration_since(at) < self.dispatch_cooldown)
+        {
             return false;
         }
         if !self.gated {
@@ -644,5 +676,24 @@ mod tests {
 
         let cpu_warm = SystemResources::from_metrics_with_cpu(16_384, 32_768, 8, Some(78.0), 0);
         assert_eq!(cpu_warm.pressure, SystemPressure::Elevated);
+    }
+
+    #[test]
+    fn load_gate_dispatch_cooldown_paces_burst_spawns() {
+        let mut gate =
+            LoadGate::with_dispatch_cooldown(Duration::from_secs(45), Duration::from_secs(3));
+        let t0 = Instant::now();
+        let idle = SystemResources::from_metrics(16_384, 32_768, 8, 0);
+        let one_active = SystemResources::from_metrics(16_384, 32_768, 8, 1);
+
+        assert!(gate.can_dispatch(&idle, t0));
+        gate.record_dispatch(t0);
+
+        // Immediate next loop iteration (15ms later) must wait for dispatch cooldown.
+        assert!(!gate.can_dispatch(&one_active, t0 + Duration::from_millis(15)));
+        assert!(!gate.is_gated());
+
+        // Once cooldown elapses and load is still healthy, next job can dispatch.
+        assert!(gate.can_dispatch(&one_active, t0 + Duration::from_secs(3)));
     }
 }

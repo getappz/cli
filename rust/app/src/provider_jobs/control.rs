@@ -410,7 +410,9 @@ fn dispatch_command(
     if let Some(hold) = hold {
         set_queue_held(&tx, thread_id, hold, &at)?;
     }
-    if let Command::Start { run_id, .. } = command {
+    if let Command::Start { run_id, .. } = command
+        && !worker::is_load_gated()
+    {
         projection::status(&tx, run_id, "preparing", &at)?;
     }
     commit(tx, thread_id, &key, input)

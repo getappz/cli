@@ -2144,6 +2144,7 @@ mod tests {
                     now: &now,
                     dispatch: &dispatch,
                     retry_delay: StdDuration::ZERO,
+                    admit: &|| true,
                 };
                 run_delivery(
                     &mut self.db,
@@ -2172,6 +2173,7 @@ mod tests {
                 now: &now,
                 dispatch: &dispatch,
                 retry_delay: StdDuration::ZERO,
+                admit: &|| true,
             };
             dispatch_pending(&mut self.db, &context).unwrap();
         }

@@ -940,6 +940,7 @@ export type SidebarThreadStatus =
   | "input"
   | "request"
   | "preparing"
+  | "queued"
   | "working"
   | "waiting"
   | "failed"
@@ -961,7 +962,12 @@ export function shouldRecedeSidebarThread(input: {
   ) {
     return false;
   }
-  if (input.status === "preparing" || input.status === "working" || input.status === "waiting") {
+  if (
+    input.status === "preparing" ||
+    input.status === "queued" ||
+    input.status === "working" ||
+    input.status === "waiting"
+  ) {
     return true;
   }
   if (input.status === "ready" || input.status === "approval") {
@@ -1003,9 +1009,12 @@ export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): Si
   if (thread.runtime?.status === "preparing") {
     return "preparing";
   }
+  if (thread.runtime?.status === "queued") {
+    return "queued";
+  }
   if (
     thread.runtime !== null &&
-    ["queued", "starting", "running", "waiting"].includes(thread.runtime.status)
+    ["starting", "running", "waiting"].includes(thread.runtime.status)
   ) {
     return "working";
   }
@@ -1073,7 +1082,8 @@ export function resolveSidebarFolderDot(
     (thread) => resolveSidebarRowStatus(thread) === "ready" && hasUnseenCompletion(thread),
   );
   if (hasUnread) return "unread";
-  if (statuses.has("working") || statuses.has("preparing")) return "working";
+  if (statuses.has("working") || statuses.has("preparing") || statuses.has("queued"))
+    return "working";
   return null;
 }
 
@@ -1316,11 +1326,16 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (
-    thread.runtime?.status === "preparing" ||
-    thread.runtime?.status === "starting" ||
-    thread.runtime?.status === "queued"
-  ) {
+  if (thread.runtime?.status === "queued") {
+    return {
+      label: msg("Queued"),
+      colorClass: "text-sidebar-muted-foreground",
+      dotClass: "bg-sidebar-muted-foreground",
+      pulse: false,
+    };
+  }
+
+  if (thread.runtime?.status === "preparing" || thread.runtime?.status === "starting") {
     return {
       label: msg("Connecting"),
       colorClass: "text-sky-600 dark:text-sky-300/80",

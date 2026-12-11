@@ -63,6 +63,13 @@ impl Timers {
     }
 
     pub(super) fn dispatch_due(&mut self, dir: &Path) {
+        if super::worker::is_load_gated()
+            || crate::auto_router::SystemResources::sample(super::worker::active_turn_count())
+                .pressure
+                != crate::auto_router::SystemPressure::Normal
+        {
+            return;
+        }
         self.dispatch_at(dir, SystemTime::now());
     }
 

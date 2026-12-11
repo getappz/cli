@@ -30,7 +30,7 @@ mod connect_activity;
 mod desktop_providers;
 mod workspace_files;
 mod development;
-mod diagnostics;
+pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
 pub(crate) mod git_vcs;

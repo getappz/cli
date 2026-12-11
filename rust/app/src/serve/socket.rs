@@ -948,17 +948,22 @@ async fn process(
                 } else if input["tag"] == "server.refreshProviders"
                     && input["payload"]["modelCatalogOnly"] != true
                 {
-                    // Only the status probe is refreshed: cwd, refreshModels and reloadSecrets
-                    // concern workspace snapshots and model catalogs Rust does not probe.
+                    // Only the status probe is refreshed: cwd and refreshModels concern workspace
+                    // snapshots and model catalogs Rust does not probe. reloadSecrets reads the
+                    // probed instances' secrets again, as Node's reloadSecretsAndRefresh.
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let base = config.clone();
                     let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
                     let usage_commands = input["payload"]["usageLimitsCommand"] == true;
+                    let reload_secrets = input["payload"]["reloadSecrets"] == true;
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, READ_SCOPE) {
                             return read_denied(&request_id);
+                        }
+                        if reload_secrets {
+                            super::provider_secret_reference::reload(a.dir(), instance.as_deref());
                         }
                         std::thread::scope(|scope| {
                             if instance.is_none() {
@@ -1028,6 +1033,38 @@ async fn process(
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(error) => failure(&request_id, error),
                         }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("server.manageVault" | "server.checkSecretSource")
+                ) && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        // As Node's client scopes: reading the vault status needs no scope, a
+                        // vault change needs providers:manage, and checking a source both.
+                        let scopes: &[&str] = match tag.as_str() {
+                            "server.manageVault" if payload["action"] == "status" => &[],
+                            "server.manageVault" => &["providers:manage"],
+                            _ => &["settings:write", "providers:manage"],
+                        };
+                        if let Some(scope) = scopes.iter().find(|scope| !a.has_scope(&session, scope)) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let result = if tag == "server.manageVault" {
+                            super::provider_secret_reference::manage_vault_and_refresh(a.dir(), &payload).ok()
+                        } else {
+                            payload["source"]["provider"].is_string().then(|| {
+                                super::provider_secret_reference::check_source(a.dir(), &payload["source"])
+                            })
+                        };
+                        exit(&request_id, result)
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))

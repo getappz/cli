@@ -91,14 +91,7 @@ fn start(dir: &Path, thread_id: &str, worktree: &str, sequence: i64) -> Result<O
     if !worktree.is_absolute() {
         return Ok(None);
     }
-    let mut saved = match fs::read_to_string(dir.join("settings.json")) {
-        Ok(text) => crate::theme_cli::parse_settings(&text)
-            .filter(Value::is_object)
-            .ok_or("Invalid settings.json")?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error.into()),
-    };
-    crate::project_scripts::apply_policy(&mut saved)?;
+    let saved = saved_settings(dir)?;
     let scripts: Value = serde_json::from_str(scripts)?;
     let Some(command) = crate::project_scripts::settle_command(&saved, project, &scripts) else {
         return Ok(None);
@@ -151,8 +144,20 @@ fn start(dir: &Path, thread_id: &str, worktree: &str, sequence: i64) -> Result<O
         .into())
 }
 
+pub(crate) fn saved_settings(dir: &Path) -> Result<Value> {
+    let mut saved = match fs::read_to_string(dir.join("settings.json")) {
+        Ok(text) => crate::theme_cli::parse_settings(&text)
+            .filter(Value::is_object)
+            .ok_or("Invalid settings.json")?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    crate::project_scripts::apply_policy(&mut saved)?;
+    Ok(saved)
+}
+
 #[cfg(windows)]
-fn shells(script: &str) -> impl Iterator<Item = Command> {
+pub(crate) fn shells(script: &str) -> impl Iterator<Item = Command> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let encoded = STANDARD.encode(
         script
@@ -186,7 +191,7 @@ fn shells(script: &str) -> impl Iterator<Item = Command> {
 }
 
 #[cfg(not(windows))]
-fn shells(script: &str) -> impl Iterator<Item = Command> {
+pub(crate) fn shells(script: &str) -> impl Iterator<Item = Command> {
     env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
         .into_iter()

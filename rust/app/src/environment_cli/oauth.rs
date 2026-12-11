@@ -185,17 +185,23 @@ fn process(
             {
                 return Err("Invalid authorization.".into());
             }
-            let pairing = field(decision, "code")?
-                .trim()
-                .replace([' ', '-'], "")
-                .to_uppercase();
-            if pairing.len() != 12
-                || !pairing
-                    .bytes()
-                    .all(|b| b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b))
-            {
-                return Err("Invalid pairing code.".into());
+            // Node answers a refused code with its reason, so the linking side can show it.
+            let refused = |message: &str| {
+                Ok((
+                    StatusCode::BAD_REQUEST,
+                    Some(json!({"_tag":"AuthMcpApprovalError","message":message})),
+                ))
+            };
+            let typed = field(decision, "code")?.trim();
+            if approval_code(typed) {
+                return refused("Linking needs a plain pairing code, not an app approval code.");
             }
+            let compact = typed.replace(|c: char| c.is_whitespace() || c == '-', "");
+            let pairing = if pairing_code(&compact) {
+                compact.to_uppercase()
+            } else {
+                typed.to_owned()
+            };
             let mut pending = CODES.lock().map_err(|_| "Peer sign-in unavailable.")?;
             let now = Instant::now();
             pending.retain(|_, v| v.expires > now);
@@ -211,7 +217,11 @@ fn process(
                 &format!("mcp-approval:peer-link:{level}"),
                 &grants,
             )? {
-                return Err("Peer code refused.".into());
+                return refused(if lacks_scope(&tx, &pairing, &grants)? {
+                    "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes."
+                } else {
+                    "That pairing code is unknown, expired, or already used."
+                });
             }
             tx.commit()?;
             pending.insert(
@@ -308,6 +318,40 @@ fn consume_pairing(
              WHERE needed.value NOT IN (SELECT value FROM json_each(auth_pairing_links.scopes)))",
         params![credential, subject, serde_json::to_string(grants)?],
     )? == 1)
+}
+
+fn pairing_code(code: &str) -> bool {
+    code.len() == 12
+        && code
+            .bytes()
+            .all(|b| b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b.to_ascii_uppercase()))
+}
+/// An app approval code such as `AUTO-Q8RZ3NWD5KTC`, which approves one app's sign-in.
+fn approval_code(code: &str) -> bool {
+    code.split_once('-').is_some_and(|(prefix, token)| {
+        ["READ", "SUPERVISED", "EDITS", "AUTO", "FULL"]
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(prefix))
+            && pairing_code(token)
+    })
+}
+/// Node's refusal order once a code cannot be spent: a live code (not revoked, used, expired or
+/// bound to a key) whose scopes miss the requested access is "insufficient scope"; anything else
+/// is "unknown, expired, or already used".
+fn lacks_scope(
+    tx: &rusqlite::Transaction<'_>,
+    credential: &str,
+    grants: &[&str],
+) -> super::Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auth_pairing_links
+         WHERE credential=?1 AND revoked_at IS NULL AND consumed_at IS NULL
+           AND julianday(expires_at)>julianday('now') AND proof_key_thumbprint IS NULL
+           AND EXISTS(SELECT 1 FROM json_each(?2) needed
+             WHERE needed.value NOT IN (SELECT value FROM json_each(auth_pairing_links.scopes))))",
+        params![credential, serde_json::to_string(grants)?],
+        |r| r.get(0),
+    )?)
 }
 
 fn revocations(db: &Connection) -> rusqlite::Result<i64> {

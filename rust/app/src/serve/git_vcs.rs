@@ -168,6 +168,53 @@ fn default_branch(cwd: &Path) -> Option<String> {
     None
 }
 
+/// Commits on `branch` since the base it was most likely cut from: the one T3 or
+/// `gh` recorded for it, else the default branch.
+fn ahead_of_base(cwd: &Path, branch: &str) -> u64 {
+    let output = |args: &[&str]| {
+        git_cmd(cwd, args)
+            .ok()
+            .filter(|(code, _, _)| *code == 0)
+            .map(|(_, out, _)| out.trim().to_owned())
+    };
+    let config = |key: &str| {
+        output(&["config", "--get", &format!("branch.{branch}.{key}")]).unwrap_or_default()
+    };
+    let exists = |name: &str| output(&["show-ref", "--verify", "--quiet", name]).is_some();
+    let recorded = config("t3-merge-base-ref");
+    let base = Some(recorded)
+        .filter(|name| name.starts_with("refs/") && exists(name))
+        .or_else(|| {
+            [
+                config("gh-merge-base"),
+                default_branch(cwd).unwrap_or_default(),
+                "main".to_owned(),
+                "master".to_owned(),
+            ]
+            .iter()
+            .map(|name| name.strip_prefix("origin/").unwrap_or(name))
+            .filter(|name| !name.is_empty() && *name != branch)
+            .find_map(|name| {
+                [
+                    format!("refs/remotes/origin/{name}"),
+                    format!("refs/heads/{name}"),
+                ]
+                .into_iter()
+                .find(|name| exists(name))
+            })
+        });
+    base.and_then(|base| {
+        output(&[
+            "rev-list",
+            "--count",
+            "--end-of-options",
+            &format!("{base}..HEAD"),
+        ])
+    })
+    .and_then(|count| count.parse().ok())
+    .unwrap_or(0)
+}
+
 fn has_primary_remote(cwd: &Path) -> bool {
     git_cmd(cwd, &["remote"])
         .is_ok_and(|(c, out, _)| c == 0 && out.lines().any(|l| !l.trim().is_empty()))
@@ -241,8 +288,17 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
     Ok(Value::Null)
 }
 
-fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, Value> {
-    let Ok((0, status_out, _)) = git_cmd(cwd, &["status", "--porcelain=v2", "--branch"]) else {
+pub(super) fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, Value> {
+    // No optional locks: rewriting the index would look like a change to a status stream.
+    let Ok((0, status_out, _)) = git_cmd(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ],
+    ) else {
         return Ok(json!({
             "isRepo": false,
             "hasPrimaryRemote": false,
@@ -296,13 +352,26 @@ fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, 
     let default_ref = default_branch(cwd);
     let is_default = branch.is_some() && branch == default_ref;
     let has_remote = has_primary_remote(cwd);
+    let mut ahead_of_default = 0;
+    if let Some(branch) = &branch {
+        if !has_upstream {
+            ahead = ahead_of_base(cwd, branch);
+        }
+        if !is_default {
+            ahead_of_default = if has_upstream {
+                ahead_of_base(cwd, branch)
+            } else {
+                ahead
+            };
+        }
+    }
 
     if has_tracked_changes {
         let has_head = git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|(c, _, _)| c == 0);
         let diff_args: &[&str] = if has_head {
-            &["diff", "--numstat", "HEAD"]
+            &["--no-optional-locks", "diff", "--numstat", "HEAD"]
         } else {
-            &["diff", "--numstat", "--cached"]
+            &["--no-optional-locks", "diff", "--numstat", "--cached"]
         };
         if let Ok((0, out, _)) = git_cmd(cwd, diff_args) {
             for line in out.lines() {
@@ -346,6 +415,7 @@ fn vcs_refresh_status(cwd: &Path, _cwd_str: &str) -> std::result::Result<Value, 
         "hasUpstream": has_upstream,
         "aheadCount": ahead,
         "behindCount": behind,
+        "aheadOfDefaultCount": ahead_of_default,
         "pr": null
     }))
 }

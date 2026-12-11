@@ -210,7 +210,11 @@ async function client(request, token) {
   };
 }
 
-async function dispatch({ origin, request, cookie }, payload) {
+async function dispatch(
+  { origin, request, cookie },
+  payload,
+  tag = "orchestration.dispatchCommand",
+) {
   const ticketResponse = await request("/api/auth/websocket-ticket/rpc", {
     method: "POST",
     headers: { cookie },
@@ -230,7 +234,7 @@ async function dispatch({ origin, request, cookie }, payload) {
       JSON.stringify({
         _tag: "Request",
         id: "1",
-        tag: "orchestration.dispatchCommand",
+        tag,
         headers: [],
         payload,
       }),
@@ -504,6 +508,336 @@ for (const [name, native] of [
           );
         }
       }
+    }),
+  );
+}
+
+// Stored run histories no organizing command creates: which run a listed thread presents,
+// and the error shown with it.
+const at = (seconds) => new Date(Date.parse(seededAt) + seconds * 1000).toISOString();
+const resetAt = "2030-01-01T00:00:00.000Z";
+const failure = (kind, extra = {}) => ({
+  class: kind,
+  message: "Provider failed",
+  code: "E1",
+  retryable: false,
+  ...extra,
+});
+const presents = (run, status, error = {}) => ({
+  latestRunId: run,
+  status,
+  lastError: null,
+  lastErrorClass: null,
+  lastErrorCode: null,
+  usageLimitResetAt: null,
+  ...error,
+});
+const failed = (run) =>
+  presents(run, "failed", {
+    lastError: "Provider failed",
+    lastErrorClass: "provider_error",
+    lastErrorCode: "E1",
+  });
+const shellCases = {
+  broke: { runs: [{ failure: failure("provider_error") }], expected: failed("broke-1") },
+  held: {
+    runs: [{ failure: failure("provider_error") }, { status: "queued", queueHeld: true }],
+    expected: failed("held-1"),
+  },
+  queued: {
+    runs: [{ failure: failure("provider_error") }, { status: "queued" }],
+    expected: presents("queued-2", "queued"),
+  },
+  limited: {
+    runs: [{ failure: failure("usage_limit", { resetAt }) }, { status: "queued" }],
+    expected: presents("limited-1", "failed", {
+      lastError: "Provider failed",
+      lastErrorClass: "usage_limit",
+      lastErrorCode: "E1",
+      usageLimitResetAt: resetAt,
+    }),
+  },
+  steered: {
+    runs: [
+      { status: "completed", completed: 30 },
+      { status: "cancelled", started: null, completed: 20 },
+    ],
+    expected: presents("steered-1", "completed"),
+  },
+  withdrawn: {
+    runs: [
+      { status: "completed", completed: 10 },
+      { status: "cancelled", started: null, completed: 20 },
+    ],
+    expected: presents("withdrawn-2", "cancelled"),
+  },
+  session: {
+    runs: [{ failure: failure("usage_limit", { resetAt }) }],
+    sessionError: "Session died",
+    expected: presents("session-1", "failed", { lastError: "Session died" }),
+  },
+  quiet: {
+    runs: [{ status: "completed", completed: 10 }],
+    sessionError: "Session lost",
+    expected: presents("quiet-1", "completed", { lastError: "Session lost" }),
+  },
+  compacted: {
+    runs: [
+      { status: "completed", completed: 10 },
+      { status: "completed", completed: 20, idleCompaction: true },
+    ],
+    expected: presents("compacted-1", "completed"),
+  },
+  uncompacted: {
+    runs: [
+      { status: "completed", completed: 10 },
+      { idleCompaction: true, failure: failure("provider_error") },
+    ],
+    expected: failed("uncompacted-2"),
+  },
+  // A delegated task that finished, with its result still to be delivered.
+  owed: {
+    runs: [{ status: "completed", completed: 10, owedTask: true }],
+    expected: presents("owed-1", "completed"),
+    listed: "waiting",
+    tasks: [{ taskId: "owed-1-task", description: "Look around", kind: "subagent" }],
+  },
+};
+
+function seedOwedTask(db, threadId, runId, finishedAt) {
+  const task = runId + "-task";
+  const node = runId + "-subagent";
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id,thread_id,run_id,parent_node_id,provider,driver,provider_instance_id,origin,status,
+       completed_at,updated_at,completion_delivery_state,payload_json)
+      VALUES (?,?,?,?,'codex','codex','codex','app_owned','completed',?,?,'pending','{}')`,
+  ).run(node, threadId, runId, runId + "-node", finishedAt, finishedAt);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+      VALUES (?,?,?,?,2,'subagent','completed',?,?)`,
+  ).run(
+    task,
+    threadId,
+    runId,
+    node,
+    finishedAt,
+    JSON.stringify({
+      id: task,
+      threadId,
+      runId,
+      nodeId: node,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      type: "subagent",
+      status: "completed",
+      title: null,
+      startedAt: finishedAt,
+      completedAt: finishedAt,
+      updatedAt: finishedAt,
+      subagentId: node,
+      origin: "app_owned",
+      driver: "codex",
+      providerInstanceId: "codex",
+      childThreadId: null,
+      prompt: "Look around",
+      result: "Done",
+    }),
+  );
+}
+
+function seedHistory(state, threadId, { runs, sessionError }) {
+  seedThread(state, threadId);
+  using db = open(state);
+  runs.forEach((run, index) => {
+    const id = threadId + "-" + (index + 1);
+    const status = run.status ?? "failed";
+    const startedAt = run.started === null || status === "queued" ? null : at(index);
+    const completedAt = status === "queued" ? null : at(run.completed ?? 10 + index);
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+        VALUES (?,?,?,'codex','codex',?,?,?,?)`,
+    ).run(
+      id,
+      threadId,
+      index + 1,
+      status,
+      at(index),
+      completedAt,
+      JSON.stringify({
+        id,
+        threadId,
+        ordinal: index + 1,
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        providerThreadId: null,
+        userMessageId: id + "-message",
+        rootNodeId: id + "-node",
+        activeAttemptId: null,
+        status,
+        queueHeld: run.queueHeld ?? false,
+        requestedAt: at(index),
+        startedAt,
+        completedAt,
+        checkpointId: null,
+        contextHandoffId: null,
+        ...(run.owedTask
+          ? { delegatedCompletion: { disposition: "open", delivery: { messageId: id + "-wake" } } }
+          : {}),
+      }),
+    );
+    if (run.owedTask) seedOwedTask(db, threadId, id, completedAt);
+    if (run.idleCompaction) {
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_messages
+          (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+          VALUES (?,?,?,NULL,'user',0,?,?,?)`,
+      ).run(
+        id + "-message",
+        threadId,
+        id,
+        at(index),
+        at(index),
+        JSON.stringify({
+          id: id + "-message",
+          threadId,
+          runId: id,
+          nodeId: null,
+          role: "user",
+          text: "/compact",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "server",
+          createdAt: at(index),
+          updatedAt: at(index),
+        }),
+      );
+    }
+    if (run.failure) {
+      db.prepare(
+        `INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+          VALUES (?,?,?,?,1,'error','failed',?,?)`,
+      ).run(
+        id + "-error",
+        threadId,
+        id,
+        id + "-node",
+        completedAt,
+        JSON.stringify({
+          id: id + "-error",
+          threadId,
+          runId: id,
+          nodeId: id + "-node",
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "error",
+          status: "failed",
+          title: null,
+          startedAt: completedAt,
+          completedAt,
+          updatedAt: completedAt,
+          failure: run.failure,
+        }),
+      );
+    }
+  });
+  if (sessionError === undefined) return;
+  const session = threadId + "-session";
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_provider_sessions
+      (provider_session_id,thread_id,provider,provider_instance_id,status,updated_at,payload_json)
+      VALUES (?,?,'codex','codex','stopped',?,?)`,
+  ).run(session, threadId, seededAt, JSON.stringify({ lastError: sessionError }));
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_provider_session_bindings
+      (provider_session_id,thread_id) VALUES (?,?)`,
+  ).run(session, threadId);
+}
+
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread shell", () =>
+    withServer(native, async (context) => {
+      const { state, request, cookie } = context;
+      for (const [threadId, history] of Object.entries(shellCases)) {
+        seedHistory(state, threadId, history);
+      }
+      const response = await request("/api/orchestration/shell", {
+        headers: { cookie, "x-t3-orchestration-protocol": "2" },
+      });
+      NodeAssert.equal(response.status, 200);
+      const shells = new Map((await response.json()).threads.map((thread) => [thread.id, thread]));
+      const expected = Object.fromEntries(
+        Object.entries(shellCases).map(([id, history]) => [id, history.expected]),
+      );
+      const seen = Object.fromEntries(
+        Object.entries(expected).map(([id, fields]) => [
+          id,
+          Object.fromEntries(Object.keys(fields).map((key) => [key, shells.get(id)?.[key]])),
+        ]),
+      );
+      NodeAssert.deepEqual(seen, expected);
+      for (const [threadId, history] of Object.entries(shellCases)) {
+        const exit = await dispatch(context, { threadId }, "orchestration.getThreadFamily");
+        NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+        const [thread] = exit.value.threads;
+        NodeAssert.deepEqual(
+          Object.fromEntries(Object.keys(history.expected).map((key) => [key, thread[key]])),
+          history.expected,
+          threadId,
+        );
+        NodeAssert.deepEqual(thread.pendingBackgroundTasks, history.tasks ?? [], threadId);
+      }
+      const token = await credential(state, "read-only");
+      const session = await mcp(request, token, "initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "shell parity", version: "1" },
+      });
+      const listed = await mcp(
+        request,
+        token,
+        "tools/call",
+        { name: "t3_thread_list", arguments: { projectId: "organize-project", limit: 50 } },
+        session,
+      );
+      NodeAssert.notEqual(listed.isError, true, JSON.stringify(listed));
+      const row = (status, latestRunId, pendingBackgroundTasks) => ({
+        status,
+        latestRunId,
+        pendingBackgroundTasks,
+      });
+      NodeAssert.deepEqual(
+        Object.fromEntries(
+          listed.structuredContent.threads.map((thread) => [
+            thread.threadId,
+            row(thread.status, thread.latestRunId, thread.pendingBackgroundTasks),
+          ]),
+        ),
+        Object.fromEntries(
+          Object.entries(shellCases).map(([id, history]) => [
+            id,
+            row(
+              history.listed ?? history.expected.status,
+              history.expected.latestRunId,
+              history.tasks ?? [],
+            ),
+          ]),
+        ),
+      );
     }),
   );
 }

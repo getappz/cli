@@ -2,17 +2,27 @@ use super::{Connection, Result, Value, json};
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
 
-pub(super) fn populate(db: &Connection, saved: &Value, thread: &mut Value) -> Result<()> {
-    let id = thread["id"].as_str().ok_or("Missing thread ID")?;
-    let providers = db
-        .prepare_cached(
-            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+fn provider_threads(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    db.prepare_cached(
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads
          WHERE thread_id=?1
          ORDER BY julianday(json_extract(payload_json,'$.createdAt')),provider_thread_id",
-        )?
-        .query_map([id], |row| row.get::<_, String>(0))?
-        .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
-        .collect::<Result<Vec<_>>>()?;
+    )?
+    .query_map([id], |row| row.get::<_, String>(0))?
+    .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+    .collect()
+}
+
+/// A thread's pending background work. `thread` needs `id`, `status`, `activeRunId`,
+/// `activeProviderThreadId` and `pullRequests`.
+pub(crate) fn pending_work(db: &Connection, thread: &Value) -> Result<Vec<Value>> {
+    let id = thread["id"].as_str().ok_or("Missing thread ID")?;
+    pending_tasks(db, thread, &provider_threads(db, id)?)
+}
+
+pub(super) fn populate(db: &Connection, saved: &Value, thread: &mut Value) -> Result<()> {
+    let id = thread["id"].as_str().ok_or("Missing thread ID")?;
+    let providers = provider_threads(db, id)?;
     let mut seen = HashSet::new();
     let history = providers
         .iter()
@@ -163,8 +173,11 @@ fn pending_tasks(db: &Connection, thread: &Value, providers: &[Value]) -> Result
                 add(task);
             }
         }
+        // Live items, then finished app-owned delegates whose result is still to be delivered,
+        // which have no owning provider instance.
         let mut query = db.prepare_cached(
-            "SELECT i.turn_item_id,i.type,i.payload_json,p.provider_instance_id
+            "SELECT turn_item_id,type,payload_json,provider_instance_id FROM (
+             SELECT i.turn_item_id,i.type,i.payload_json,p.provider_instance_id,0 AS owed,i.ordinal
              FROM orchestration_v2_projection_turn_items i
              LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
              LEFT JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=i.provider_thread_id
@@ -172,7 +185,21 @@ fn pending_tasks(db: &Connection, thread: &Value, providers: &[Value]) -> Result
                AND i.status IN ('pending','running','waiting')
                AND (i.run_id IS NULL OR r.status<>'rolled_back')
                AND NOT (i.type='dynamic_tool' AND json_type(i.payload_json,'$.input.persistent') IS 'true')
-             ORDER BY i.ordinal",
+             UNION ALL
+             SELECT i.turn_item_id,i.type,i.payload_json,NULL,1,i.ordinal
+             FROM orchestration_v2_projection_subagents task
+             JOIN orchestration_v2_projection_runs r ON r.run_id=task.run_id
+             JOIN orchestration_v2_projection_turn_items i
+               ON i.node_id=task.subagent_id AND i.thread_id=task.thread_id AND i.type='subagent'
+             WHERE task.thread_id=?1
+               AND task.status IN ('completed','interrupted','failed','cancelled')
+               AND r.status<>'rolled_back'
+               AND task.completion_delivery_state IN ('claimed','pending')
+               AND task.origin='app_owned'
+               AND i.status IN ('completed','interrupted','failed','cancelled')
+               AND json_extract(r.payload_json,'$.delegatedCompletion.disposition')='open'
+               AND json_extract(r.payload_json,'$.delegatedCompletion.delivery.messageId') IS NOT NULL
+             ) ORDER BY owed,ordinal",
         )?;
         let mut rows = query.query([thread["id"].as_str()])?;
         while let Some(row) = rows.next()? {

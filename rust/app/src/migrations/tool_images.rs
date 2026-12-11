@@ -75,7 +75,7 @@ fn strip_item(item: &mut Value) -> bool {
         .is_some_and(|output| strip(output, None, 0, Layout::Output, &mut previews))
 }
 
-fn viewed_image(path: &str) -> bool {
+pub(crate) fn viewed_image(path: &str) -> bool {
     let path =
         path.trim_matches(|ch: char| ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{85}'));
     if path.encode_utf16().count() > 4096 || path.contains(['\r', '\n']) {
@@ -113,6 +113,20 @@ fn viewed_image(path: &str) -> bool {
                 | "webp"
         )
     })
+}
+
+/// Node's `stripUnservedToolOutputImageBytes` for a new tool result.
+pub(crate) fn strip_output_images(output: &mut Value) {
+    strip(output, None, 0, Layout::Output, &mut { MAX_PREVIEW_IMAGES });
+}
+
+/// Whether Node's `toolOutputImages` finds a renderable image.
+pub(crate) fn has_output_image(output: &Value) -> bool {
+    let blocks = output.as_array().or_else(|| output["content"].as_array());
+    blocks.map_or_else(
+        || served_image(output).is_some(),
+        |blocks| blocks.iter().any(|block| served_image(block).is_some()),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

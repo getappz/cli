@@ -10,6 +10,7 @@ mod compact;
 mod replay;
 pub(super) use compact::{BodyDeduper, Encoding};
 mod wire;
+pub(crate) use wire::{compact, truncate};
 use wire::items as wire_items;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

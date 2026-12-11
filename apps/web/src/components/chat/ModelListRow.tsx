@@ -31,6 +31,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
   showInstanceBadge: boolean;
   showNewBadge?: boolean;
   unavailable?: boolean;
+  limitReached?: boolean;
   jumpLabel?: string | null;
   disabledReason?: string | null;
   onToggleFavorite: (instanceId: ProviderInstanceId, slug: string) => void;
@@ -98,6 +99,10 @@ export const ModelListRow = memo(function ModelListRow(props: {
         {props.unavailable ? (
           <Badge variant="outline" size="sm">
             <T context="badge on a model that cannot be selected">Unavailable</T>
+          </Badge>
+        ) : props.limitReached ? (
+          <Badge variant="warning" size="sm">
+            <T context="badge on a model whose provider usage limit is reached">Limit reached</T>
           </Badge>
         ) : null}
       </div>

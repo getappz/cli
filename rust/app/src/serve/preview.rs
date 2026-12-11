@@ -378,6 +378,11 @@ impl Preview {
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| "Headless Preview is full.")?;
+                if crate::auto_router::SystemResources::sample(0).pressure
+                    == crate::auto_router::SystemPressure::Critical
+                {
+                    return Err("System memory or CPU load is critical; Headless Preview is temporarily paused.".into());
+                }
                 let (cdp, value) = tokio::time::timeout(Duration::from_secs(20), async {
                     let mut cdp = Cdp::Obscura(
                         obscura_client::Client::start(executable, |mut command| {

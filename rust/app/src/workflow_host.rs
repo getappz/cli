@@ -328,12 +328,20 @@ fn run(
             let transaction_db = db.clone();
             #[cfg(debug_assertions)]
             let armed = Cell::new(false);
+            // The interrupt deadline bounds the engine's own JavaScript. Time spent blocked in a
+            // host call (a busy database, a Git fetch for an agent's worktree) is given back.
+            let blocked = |deadline: &Rc<Cell<Instant>>, started: Instant| {
+                deadline.set(deadline.get() + started.elapsed());
+            };
+            let sql_deadline = deadline.clone();
             globals.set(
                 "workflowHostSql",
                 Func::from(
                     move |ctx: Ctx<'_>, sql: String, input: String, safe: bool| {
+                        let started = Instant::now();
                         let result = sqlite(&db, &sql, &input, safe)
                             .map_err(|error| Exception::throw_message(&ctx, &error.to_string()));
+                        blocked(&sql_deadline, started);
                         #[cfg(debug_assertions)]
                         exit_after(&db, &sql, &armed);
                         result
@@ -345,13 +353,16 @@ fn run(
                 Func::from(move || !transaction_db.is_autocommit()),
             )?;
             let agent_dir = dir.to_owned();
+            let agent_deadline = deadline.clone();
             globals.set(
                 "workflowHostAgent",
                 Func::from(move |ctx: Ctx<'_>, action: String, input: String| {
+                    let started = Instant::now();
                     let result = (|| {
                         let input = serde_json::from_str(&input)?;
                         crate::provider_jobs::workflow::call(&agent_dir, &action, &input)
                     })();
+                    blocked(&agent_deadline, started);
                     result
                         .map(|value| value.to_string())
                         .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))

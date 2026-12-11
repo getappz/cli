@@ -319,7 +319,7 @@ fn continuation_key(provider: Provider, instance: &str, item: &Value) -> Option<
 }
 
 /// `canonicalize` returns `\\?\C:\…` on Windows, where Node's `realPath` returns `C:\…`.
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));

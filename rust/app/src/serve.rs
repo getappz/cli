@@ -52,6 +52,7 @@ mod socket;
 mod terminal;
 mod thread_detail;
 pub(crate) mod usage;
+mod workflow_script;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OPERATE_SCOPE: &str = "orchestration:operate";

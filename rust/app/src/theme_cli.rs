@@ -11,6 +11,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tempfile::NamedTempFile;
+pub(crate) mod mcp;
 
 const BUILTINS: &[&str] = &["t3-chat", "grove", "ocean", "ember", "iris"];
 const MAX_FILE: u64 = 616_384;

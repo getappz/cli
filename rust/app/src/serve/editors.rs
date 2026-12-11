@@ -822,6 +822,24 @@ static CACHE: Cache = Cache::new();
 /// file-manager reveal capability when there is a file manager to reveal in. A scan the first
 /// caller outwaits (Node's 5 s config discovery timeout) reports no editors, and the next call
 /// has them.
+/// `resolveCommandPath` against this server's PATH.
+pub(super) fn command_path(command: &str) -> Option<String> {
+    let env: Env = ["PATH", "Path", "path", "PATHEXT"]
+        .iter()
+        .filter_map(|key| {
+            let value = std::env::var_os(key)?;
+            Some((key.to_string(), value.to_string_lossy().into_owned()))
+        })
+        .collect();
+    Host {
+        platform: PLATFORM,
+        env: &env,
+        root: None,
+        probes: &Spawn,
+    }
+    .which(command)
+}
+
 pub(super) fn config() -> Value {
     CACHE.get(Duration::from_secs(60), Duration::from_secs(5), scan)
 }

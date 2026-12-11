@@ -13,6 +13,10 @@ const limitsRefreshFailedAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make(false).pipe(Atom.withLabel(`mobile:limits-refresh-failed:${environmentId}`)),
 );
 
+const limitsRefreshInFlightAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(false).pipe(Atom.withLabel(`mobile:limits-refresh-in-flight:${environmentId}`)),
+);
+
 export async function refreshEnvironmentLimits(
   registry: AtomRegistry.AtomRegistry,
   environmentId: EnvironmentId,
@@ -20,19 +24,24 @@ export async function refreshEnvironmentLimits(
 ): Promise<void> {
   // One refresh runs per environment at a time, so results land in the order
   // they were started and the newest outcome always wins.
-  const result = await refreshUsageLimits(
-    environmentId,
-    () =>
-      runAtomCommand(
-        registry,
-        serverEnvironment.refreshProviders,
-        { environmentId, input: { limitsOnly: true } },
-        { reportFailure: false },
-      ),
-    options.automatic,
-  );
-  if (result === undefined) return;
-  registry.set(limitsRefreshFailedAtom(environmentId), result._tag === "Failure");
+  registry.set(limitsRefreshInFlightAtom(environmentId), true);
+  try {
+    const result = await refreshUsageLimits(
+      environmentId,
+      () =>
+        runAtomCommand(
+          registry,
+          serverEnvironment.refreshProviders,
+          { environmentId, input: { limitsOnly: true } },
+          { reportFailure: false },
+        ),
+      options.automatic,
+    );
+    if (result === undefined) return;
+    registry.set(limitsRefreshFailedAtom(environmentId), result._tag === "Failure");
+  } finally {
+    registry.set(limitsRefreshInFlightAtom(environmentId), false);
+  }
 }
 
 // Mounting starts an automatic refresh, which refreshUsageLimits throttles to
@@ -60,6 +69,14 @@ export const limitsRefreshFailuresAtom = Atom.family((environmentIds: string) =>
   Atom.make((get) =>
     splitEnvironmentIds(environmentIds).filter((environmentId) =>
       get(limitsRefreshFailedAtom(environmentId)),
+    ),
+  ),
+);
+
+export const limitsSyncingAtom = Atom.family((environmentIds: string) =>
+  Atom.make((get) =>
+    splitEnvironmentIds(environmentIds).some((environmentId) =>
+      get(limitsRefreshInFlightAtom(environmentId)),
     ),
   ),
 );

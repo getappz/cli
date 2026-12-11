@@ -131,7 +131,7 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" | "preview:operate" => OPERATE_SCOPE,
         "terminal:read" => "terminal:operate",
         _ => scope,
     };
@@ -714,6 +714,61 @@ async fn process(
                             Err(error) => failure(&request_id, error),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag @ ("filesystem.browse"
+                | "projects.listEntries"
+                | "projects.listIgnoredFiles"
+                | "projects.searchContents"
+                | "projects.searchEntries"
+                | "projects.writeFile")) = input["tag"].as_str()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if tag == "projects.writeFile" {
+                            "filesystem:write"
+                        } else {
+                            "filesystem:read"
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match workspace_entries::handle(&a, &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint")
+                ) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let npm = input["tag"] == "server.getNpmRelease";
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if npm { READ_SCOPE } else { "settings:write" };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        let result = if npm {
+                            npm_release::get(&payload)
+                        } else {
+                            otlp_check::check(&payload)
+                        };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some("server.updateServer" | "server.updateServerWithProgress")
@@ -965,17 +1020,22 @@ async fn process(
                 } else if input["tag"] == "server.refreshProviders"
                     && input["payload"]["modelCatalogOnly"] != true
                 {
-                    // Only the status probe is refreshed: cwd, refreshModels and reloadSecrets
-                    // concern workspace snapshots and model catalogs Rust does not probe.
+                    // Only the status probe is refreshed: cwd and refreshModels concern workspace
+                    // snapshots and model catalogs Rust does not probe. reloadSecrets reads the
+                    // probed instances' secrets again, as Node's reloadSecretsAndRefresh.
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let base = config.clone();
                     let instance = input["payload"]["instanceId"].as_str().map(str::to_owned);
                     let usage_commands = input["payload"]["usageLimitsCommand"] == true;
+                    let reload_secrets = input["payload"]["reloadSecrets"] == true;
                     tokio::task::spawn_blocking(move || {
                         if !a.has_scope(&session, READ_SCOPE) {
                             return read_denied(&request_id);
+                        }
+                        if reload_secrets {
+                            super::provider_secret_reference::reload(a.dir(), instance.as_deref());
                         }
                         std::thread::scope(|scope| {
                             if instance.is_none() {
@@ -1045,6 +1105,38 @@ async fn process(
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(error) => failure(&request_id, error),
                         }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("server.manageVault" | "server.checkSecretSource")
+                ) && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        // As Node's client scopes: reading the vault status needs no scope, a
+                        // vault change needs providers:manage, and checking a source both.
+                        let scopes: &[&str] = match tag.as_str() {
+                            "server.manageVault" if payload["action"] == "status" => &[],
+                            "server.manageVault" => &["providers:manage"],
+                            _ => &["settings:write", "providers:manage"],
+                        };
+                        if let Some(scope) = scopes.iter().find(|scope| !a.has_scope(&session, scope)) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let result = if tag == "server.manageVault" {
+                            super::provider_secret_reference::manage_vault_and_refresh(a.dir(), &payload).ok()
+                        } else {
+                            payload["source"]["provider"].is_string().then(|| {
+                                super::provider_secret_reference::check_source(a.dir(), &payload["source"])
+                            })
+                        };
+                        exit(&request_id, result)
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
@@ -1289,7 +1381,7 @@ async fn process(
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(message) => failure(
                                 &request_id,
-                                json!({"_tag":"ProjectMutationError","message":message}),
+                                json!({"_tag":"ProjectMutationError","commandId":payload["commandId"],"message":message}),
                             ),
                         }
                     })
@@ -1404,7 +1496,27 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if streams.start_desktop(id, &input) {
+                } else if let Some((tag, scope)) = input["tag"]
+                    .as_str()
+                    .and_then(|tag| Some((tag.to_owned(), preview_sessions::scope(tag)?)))
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match a.previews.call(&tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if streams.start_desktop(id, &input, &authority) {
                     rpc.finish(Exit::Success);
                     continue;
                 } else {

@@ -20,7 +20,8 @@ NodeAssert.ok(
   binary,
   "Usage: node rust/app/tests/thread_organize_parity.mjs <Rust binary> [node|rust]",
 );
-const root = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
+const rootUrl = new URL("../../../", import.meta.url);
+const root = NodeURL.fileURLToPath(rootUrl);
 const source = NodePath.join(root, "apps/server/src/bin.ts");
 const tool = "t3_thread_organize";
 const read = "orchestration:read";
@@ -322,14 +323,120 @@ function seedRun(state, threadId, status, runId = threadId + "-run") {
   );
 }
 
+/** The provider session behind a running turn, which is what Node will not move a thread under. */
+async function seedSession(state, threadId) {
+  const { CodexProviderCapabilitiesV2 } = await import(
+    new URL("apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts", rootUrl)
+  );
+  const id = threadId + "-session";
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_provider_sessions
+      (provider_session_id,thread_id,provider,status,updated_at,payload_json)
+      VALUES (?,?,'codex','running',?,?)`,
+  ).run(
+    id,
+    threadId,
+    seededAt,
+    JSON.stringify({
+      id,
+      driver: "codex",
+      providerInstanceId: "codex",
+      status: "running",
+      cwd: NodePath.dirname(state),
+      model: "gpt-5.4",
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: seededAt,
+      updatedAt: seededAt,
+      lastError: null,
+    }),
+  );
+  db.prepare("INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES (?,?)").run(
+    id,
+    threadId,
+  );
+}
+
+/** A question left pending by a turn that has ended, as `thread.user-input.dismiss` finds it. */
+function seedQuestion(state, threadId, responseCapability) {
+  const runId = threadId + "-run";
+  const nodeId = threadId + "-node";
+  const requestId = threadId + "-request";
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_nodes
+      (node_id,thread_id,run_id,root_node_id,kind,status,runtime_request_id,started_at,payload_json)
+      VALUES (?,?,?,?,'user_input_request','waiting',?,?,?)`,
+  ).run(
+    nodeId,
+    threadId,
+    runId,
+    nodeId,
+    requestId,
+    seededAt,
+    JSON.stringify({
+      id: nodeId,
+      threadId,
+      runId,
+      parentNodeId: null,
+      rootNodeId: nodeId,
+      kind: "user_input_request",
+      status: "waiting",
+      countsForRun: false,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: requestId,
+      checkpointScopeId: null,
+      startedAt: seededAt,
+      completedAt: null,
+    }),
+  );
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_runtime_requests
+      (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+      VALUES (?,?,?,'user_input','pending',?,?)`,
+  ).run(
+    requestId,
+    threadId,
+    nodeId,
+    seededAt,
+    JSON.stringify({
+      id: requestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input",
+      status: "pending",
+      responseCapability,
+      createdAt: seededAt,
+      resolvedAt: null,
+    }),
+  );
+}
+
+function requestState(state, threadId) {
+  using db = open(state);
+  const stored = db
+    .prepare(
+      "SELECT status, payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?",
+    )
+    .get(threadId);
+  return [stored.status, JSON.parse(stored.payload_json).decision ?? null];
+}
+
 function row(state, threadId) {
   using db = open(state);
   const stored = db
     .prepare(
-      "SELECT payload_json, archived_at FROM orchestration_v2_projection_threads WHERE thread_id=?",
+      "SELECT payload_json, archived_at, title, runtime_mode, interaction_mode FROM orchestration_v2_projection_threads WHERE thread_id=?",
     )
     .get(threadId);
-  return { ...JSON.parse(stored.payload_json), archivedColumn: stored.archived_at };
+  return {
+    ...JSON.parse(stored.payload_json),
+    archivedColumn: stored.archived_at,
+    columns: [stored.title, stored.runtime_mode, stored.interaction_mode],
+  };
 }
 
 /** What a command decided, without the clock readings that differ between servers. */
@@ -347,6 +454,16 @@ function shape(state, threadId) {
     archived: set(thread.archivedAt),
     archivedColumn: set(thread.archivedColumn),
     lastVisitedAt: thread.lastVisitedAt ?? null,
+    activeOrderKey: thread.activeOrderKey ?? null,
+    autoSettleDisabled: set(thread.autoSettleDisabledAt),
+    tags: thread.tags ?? [],
+    runtimeMode: thread.runtimeMode,
+    interactionMode: thread.interactionMode,
+    title: thread.title,
+    titleRenamed: thread.titleRenamed === true,
+    branch: thread.branch ?? null,
+    worktreePath: thread.worktreePath ?? null,
+    columns: thread.columns,
     touched: thread.updatedAt !== seededAt,
   };
 }
@@ -472,6 +589,75 @@ for (const [name, native] of [
         seen[label] = { result: exit._tag, thread: shape(state, "main") };
         NodeAssert.equal(exit._tag, "Success", label + " " + JSON.stringify(exit));
       }
+
+      // Field commands that only a browser or mobile client sends.
+      for (const id of ["fields", "titled", "busy"]) seedThread(state, id);
+      seedRun(state, "busy", "running");
+      await seedSession(state, "busy");
+      for (const [id, capability] of [
+        ["asked", { type: "message" }],
+        ["live", { type: "live", providerSessionId: "session" }],
+      ]) {
+        seedThread(state, id);
+        seedRun(state, id, "completed");
+        seedQuestion(state, id, capability);
+      }
+      const send = async (label, threadId, command) => {
+        const exit = await dispatch(context, { commandId: "field:" + label, threadId, ...command });
+        seen[label] = {
+          result:
+            exit._tag === "Success"
+              ? exit._tag
+              : exit.cause.map((cause) => cause.error?.message ?? cause._tag),
+          thread: shape(state, threadId),
+        };
+      };
+      for (const [label, type, extra] of [
+        ["reorder unpinned", "thread.pin.reorder", { orderKey: "m" }],
+        ["pin fields", "thread.pin", { orderKey: "g" }],
+        ["reorder pin", "thread.pin.reorder", { orderKey: "m" }],
+        ["reorder pinned as active", "thread.active.reorder", { orderKey: "m" }],
+        ["unpin fields", "thread.unpin"],
+        ["reorder active", "thread.active.reorder", { orderKey: "p" }],
+        ["settle fields", "thread.settle"],
+        ["reorder settled", "thread.active.reorder", { orderKey: "q" }],
+        ["auto settle off", "thread.auto-settle.set", { enabled: false }],
+        ["auto settle still off", "thread.auto-settle.set", { enabled: false }],
+        ["auto settle on", "thread.auto-settle.set", { enabled: true }],
+        ["tag", "thread.tag.set", { tag: " later ", tagged: true }],
+        ["tag again", "thread.tag.set", { tag: "later", tagged: true }],
+        ["untag", "thread.tag.set", { tag: "later", tagged: false }],
+        ["runtime mode", "thread.runtime-mode.set", { runtimeMode: "approval-required" }],
+        ["interaction mode", "thread.interaction-mode.set", { interactionMode: "plan" }],
+        ["archive fields", "thread.archive"],
+        ["auto settle archived", "thread.auto-settle.set", { enabled: false }],
+        ["reorder archived", "thread.pin.reorder", { orderKey: "z" }],
+        ["tag archived", "thread.tag.set", { tag: "old", tagged: true }],
+      ]) {
+        await send(label, "fields", { type, ...extra });
+      }
+      for (const [label, threadId, change] of [
+        ["rename", "titled", { title: "  Renamed  " }],
+        ["move", "titled", { branch: "feature/x", worktreePath: "/tmp/x" }],
+        ["stale branch", "titled", { expectedBranch: "main", branch: "other" }],
+        ["matching branch", "titled", { expectedBranch: "feature/x", branch: null }],
+        ["stale worktree", "titled", { expectedWorktreePath: null, worktreePath: null }],
+        ["empty thread", "titled", { expectedEmpty: true, title: "Still empty" }],
+        ["not empty", "main", { expectedEmpty: true, title: "Used" }],
+        ["move while running", "busy", { worktreePath: "/tmp/busy" }],
+        ["rename while running", "busy", { title: "Working" }],
+      ]) {
+        await send(label, threadId, { type: "thread.metadata.update", ...change });
+      }
+      for (const [label, threadId, requestId] of [
+        ["dismiss unknown", "asked", "nope"],
+        ["dismiss live", "live", "live-request"],
+        ["dismiss", "asked", "asked-request"],
+        ["dismiss again", "asked", "asked-request"],
+      ]) {
+        await send(label, threadId, { type: "thread.user-input.dismiss", requestId });
+      }
+      seen["dismissed request"] = requestState(state, "asked");
 
       if (native) {
         // Node binds a thread credential only to a live provider session, so this is Rust only.
@@ -951,6 +1137,57 @@ for (const [name, native] of [
             ),
           ]),
         ),
+      );
+
+      // Lookups for threads the shell may have left out.
+      for (const [threadId, worktreePath] of [
+        ["lookup-drive", "C:\\Fixture\\Tree"],
+        ["lookup-drive-slash", "c:/fixture/tree/"],
+        ["lookup-posix", "/fixture/Tree"],
+        ["lookup-archived", "/fixture/Tree"],
+        ["lookup-deleted", "/fixture/Tree"],
+      ]) {
+        seedThread(state, threadId, {
+          worktreePath,
+          ...(threadId === "lookup-archived" ? { archivedAt: seededAt } : {}),
+        });
+      }
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET deleted_at=? WHERE thread_id=?",
+        ).run(seededAt, "lookup-deleted");
+      }
+      const lookup = async (method, payload) => {
+        const exit = await dispatch(context, payload, "orchestration." + method);
+        NodeAssert.equal(exit._tag, "Success", method + " " + JSON.stringify(exit));
+        return exit.value;
+      };
+      const threadIds = ["lookup-posix", "lookup-archived", "lookup-deleted", "lookup-missing"];
+      NodeAssert.deepEqual(await lookup("getThreadTitles", { threadIds }), {
+        "lookup-posix": "lookup-posix",
+        "lookup-archived": "lookup-archived",
+      });
+      NodeAssert.deepEqual(await lookup("getThreadTitles", { threadIds: [] }), {});
+      NodeAssert.deepEqual(await lookup("getThreadLinkMetadata", { threadIds }), {
+        "lookup-posix": { title: "lookup-posix", projectId: "organize-project" },
+        "lookup-archived": { title: "lookup-archived", projectId: "organize-project" },
+      });
+      for (const [worktreePath, expected] of [
+        ["C:/FIXTURE/Tree", ["lookup-drive", "lookup-drive-slash"]],
+        ["/fixture/Tree/", ["lookup-posix"]],
+        ["/fixture/tree", []],
+        ["/fixture/elsewhere", []],
+      ]) {
+        NodeAssert.deepEqual(
+          await lookup("getWorktreeThreadIds", { worktreePath }),
+          { threadIds: expected },
+          worktreePath,
+        );
+      }
+      NodeAssert.equal(
+        (await dispatch(context, {}, "server.getConfig")).value.threadLinkMetadata,
+        true,
       );
     }),
   );

@@ -1,7 +1,7 @@
 //! Schemas and dispatch for the pull request tools.
 use crate::{
     provider_jobs::pull_request_links,
-    serve::{auth::McpPrincipal, pull_request_ci},
+    serve::{auth::McpPrincipal, pull_request_ci, pull_request_list},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -35,11 +35,18 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
         "ci_rerun",
         "Re-run a PR's failing checks, or one named check.",
     ),
+    (
+        "pull_request_list",
+        "List PRs in this thread's repository, recently updated first.",
+    ),
 ];
 
 /// Whether the tool changes nothing, so read access is enough.
 pub(super) fn reads(name: &str) -> bool {
-    matches!(name, "list_thread_pull_requests" | "ci_logs")
+    matches!(
+        name,
+        "list_thread_pull_requests" | "ci_logs" | "pull_request_list"
+    )
 }
 
 pub(super) fn serves(name: &str) -> bool {
@@ -52,6 +59,14 @@ pub(super) fn schema(name: &str) -> Value {
         json!({"type":"array","items":{"type":"string","enum":["open","closed","merged"]}});
     let mut props = json!({"environmentId":{"type":"string"},"threadId":{"type":"string","description":"Thread. Default: this thread."}});
     let mut required: Vec<&str> = Vec::new();
+    if name == "pull_request_list" {
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "state":{"type":"string","enum":["all","open","closed","merged"],"description":"Default: open."},
+            "involvement":{"type":"string","enum":["all","reviewing","authored"]},
+            "query":{"type":"string","minLength":1,"maxLength":200},
+            "limit":{"type":"integer","minimum":1,"maximum":100},
+            "cursor":text},"required":required});
+    }
     if name.starts_with("ci_") {
         let mut props = json!({"environmentId":{"type":"string"},
             "number":{"type":"integer","exclusiveMinimum":0,"description":"Default: the branch's PR."},
@@ -108,8 +123,17 @@ fn valid(name: &str, args: &Value) -> bool {
                 states.iter().all(state) && (name != "unlink_pull_requests" || !states.is_empty())
             }),
             "tailLines" => value.as_u64().is_some_and(|n| (1..=2000).contains(&n)),
-            "cursor" => value.is_string(),
-            "threadId" | "url" | "repository" | "host" | "check" => filled(value),
+            "cursor" if name != "pull_request_list" => value.is_string(),
+            "state" => matches!(value.as_str(), Some("all" | "open" | "closed" | "merged")),
+            "involvement" => matches!(value.as_str(), Some("all" | "reviewing" | "authored")),
+            "query" => {
+                filled(value)
+                    && value
+                        .as_str()
+                        .is_some_and(|q| q.trim().chars().count() <= 200)
+            }
+            "limit" => value.as_u64().is_some_and(|n| (1..=100).contains(&n)),
+            "threadId" | "url" | "repository" | "host" | "check" | "cursor" => filled(value),
             _ => true,
         })
 }
@@ -139,6 +163,12 @@ pub(super) fn call(
             "invalid_params",
             format!("Invalid arguments for {tool}"),
         )));
+    }
+    if tool == "pull_request_list" {
+        let failed = |message| refusal(("invalid_request", message));
+        let (host, repository) =
+            pull_request_links::thread_repository(dir, principal).map_err(failed)?;
+        return pull_request_list::call(dir, &args, &host, &repository).map_err(failed);
     }
     if tool.starts_with("ci_") {
         let failed = |message| refusal(("invalid_request", message));

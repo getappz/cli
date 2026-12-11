@@ -535,12 +535,11 @@ pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
     Ok(json!({ "threads": threads }))
 }
 
-/// The pull request a tool call names, defaulting to the one for the caller's branch.
-pub(crate) fn locate(
+/// The caller's thread, and its project's remote unless the project is gone.
+fn caller_thread(
     dir: &Path,
-    args: &Value,
     principal: &McpPrincipal,
-) -> std::result::Result<pull_request_ci::Target, String> {
+) -> std::result::Result<(Value, Option<Option<forge_urls::Remote>>), String> {
     let failed = "Could not read this thread's project.";
     let Some(thread_id) = principal.thread_id.as_deref() else {
         return Err("Pass threadId: this MCP client is not running inside a T3 thread.".into());
@@ -566,13 +565,47 @@ pub(crate) fn locate(
         )
         .optional()
         .map_err(|_| failed)?;
-    if live.is_none() {
-        let repository = args["repository"].as_str().unwrap_or_default();
-        return Err(format!(
-            "No project in this environment is a checkout of {repository}, so its pull requests cannot be read here. Add one with t3_project_create."
-        ));
+    let remote = match live {
+        Some(()) => Some(project_remote(&db, project).map_err(|_| failed)?),
+        None => None,
+    };
+    Ok((thread, remote))
+}
+
+fn no_project(repository: &str) -> String {
+    format!(
+        "No project in this environment is a checkout of {repository}, so its pull requests cannot be read here. Add one with t3_project_create."
+    )
+}
+
+/// The host and `owner/name` of the repository the caller's thread works in.
+pub(crate) fn thread_repository(
+    dir: &Path,
+    principal: &McpPrincipal,
+) -> std::result::Result<(String, String), String> {
+    let (_, remote) = caller_thread(dir, principal)?;
+    let remote = remote.ok_or_else(|| no_project(""))?;
+    let remote = remote.ok_or("This thread's project has no recognised remote.")?;
+    let host = remote.change_request_host();
+    if forge_urls::forge_for_host(&host, remote.forge) != Some(forge_urls::Forge::GitHub) {
+        return Err("This server lists pull requests only on GitHub.".into());
     }
-    let remote = project_remote(&db, project).map_err(|_| failed)?;
+    let repository =
+        repository_of(&remote.url).ok_or("This thread's project has no recognised remote.")?;
+    Ok((host, repository))
+}
+
+/// The pull request a tool call names, defaulting to the one for the caller's branch.
+pub(crate) fn locate(
+    dir: &Path,
+    args: &Value,
+    principal: &McpPrincipal,
+) -> std::result::Result<pull_request_ci::Target, String> {
+    let (thread, remote) = caller_thread(dir, principal)?;
+    let Some(remote) = remote else {
+        let repository = args["repository"].as_str().unwrap_or_default();
+        return Err(no_project(repository));
+    };
 
     // Status sync sets branchPullRequest later, so a PR this thread just opened counts too,
     // unless it is another branch's.

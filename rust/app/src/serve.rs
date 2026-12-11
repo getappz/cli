@@ -41,6 +41,7 @@ pub(crate) use keybindings::parse_lenient_json;
 mod models;
 pub(crate) mod preview;
 pub(crate) mod pull_request_ci;
+pub(crate) mod pull_request_list;
 mod pull_requests;
 mod source_control;
 mod rpc_config;

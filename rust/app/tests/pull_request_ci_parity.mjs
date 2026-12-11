@@ -1,4 +1,4 @@
-// `ci_logs` and `ci_rerun`, refused before any forge call (the server can find a local `gh` login).
+// Forge tools, refused before any forge call (the server can find a local `gh` login).
 // A Node MCP client cannot be bound to a thread, so those cases are Rust only.
 //   node rust/app/tests/pull_request_ci_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -10,7 +10,7 @@ import { outcome, paired, seedProject, seedThread } from "./mcp_parity.mjs";
 const noBranchPullRequest =
   "This thread's branch has no known PR. Pass number, or open one with pull_request_create.";
 
-paired("pull request CI tools", async ({ native, home, state, client }, seen) => {
+paired("pull request forge tools", async ({ native, home, state, client }, seen) => {
   const checkout = async (name, remote) => {
     const cwd = NodePath.join(home, name);
     await NodeFSP.mkdir(cwd);
@@ -28,7 +28,7 @@ paired("pull request CI tools", async ({ native, home, state, client }, seen) =>
   const full = await client("full-access");
   const readOnly = await client("read-only");
   const listed = await full.tools();
-  for (const name of ["ci_logs", "ci_rerun"]) {
+  for (const name of ["ci_logs", "ci_rerun", "pull_request_list"]) {
     const tool = listed.find((entry) => entry.name === name);
     seen["listed " + name] = tool
       ? {
@@ -48,6 +48,12 @@ paired("pull request CI tools", async ({ native, home, state, client }, seen) =>
   await step("zero lines", "ci_logs", { tailLines: 0 });
   await step("too many lines", "ci_logs", { tailLines: 2001 });
   await step("zero number", "ci_logs", { number: 0 });
+  await step("list without a thread", "pull_request_list", {});
+  await step("list read only without a thread", "pull_request_list", {}, readOnly);
+  await step("list bad state", "pull_request_list", { state: "draft" });
+  await step("list bad involvement", "pull_request_list", { involvement: "mine" });
+  await step("list zero limit", "pull_request_list", { limit: 0 });
+  await step("list long query", "pull_request_list", { query: "a".repeat(201) });
 
   if (!native) return;
 
@@ -85,4 +91,9 @@ paired("pull request CI tools", async ({ native, home, state, client }, seen) =>
     "No project in this environment is a checkout of acme/app, so its pull requests cannot be read here. Add one with t3_project_create.",
   );
   NodeAssert.equal(await from("gitlab"), "This server reads CI checks only on GitHub.");
+  const gitlab = await client("full-access", "gitlab");
+  NodeAssert.equal(
+    outcome(await gitlab.call("pull_request_list", {})).text,
+    "This server lists pull requests only on GitHub.",
+  );
 });

@@ -6,6 +6,8 @@ use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod desktop;
+mod vcs;
+pub(super) use vcs::changed as repository_changed;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -49,6 +51,7 @@ pub(super) struct Subscriptions {
     threads: thread_detail::Feed,
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
+    vcs: BTreeMap<RpcId, vcs::Watch>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
 }
@@ -61,13 +64,14 @@ impl Subscriptions {
             threads: thread_detail::Feed::default(),
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
+            vcs: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
             http_sources,
         }
     }
 
     pub(super) fn contains(&self, id: &RpcId) -> bool {
-        self.active.contains_key(id) || self.desktop.contains_key(id)
+        self.active.contains_key(id) || self.desktop.contains_key(id) || self.vcs.contains_key(id)
     }
 
     pub(super) fn start_terminal(&mut self, id: &RpcId, stream: crate::serve::terminal::Output, scope: &'static str) {
@@ -94,6 +98,16 @@ impl Subscriptions {
     pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
         if !input["payload"].is_object() {
             return false;
+        }
+        if matches!(
+            input["tag"].as_str(),
+            Some("subscribeVcsStatus" | "subscribeVcsBranch")
+        ) {
+            let Some(watch) = vcs::Watch::new(input) else {
+                return false;
+            };
+            self.vcs.insert(id.clone(), watch);
+            return true;
         }
         let changes = match input["payload"].get("changes") {
             None => false,
@@ -131,7 +145,7 @@ impl Subscriptions {
                     after_sequence,
                 }
             }
-            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeVcsStatus" | "subscribeWorktreeSetup") => Kind::Idle,
+            Some("pullRequests.subscribeRefreshes" | "pullRequests.subscribeLinkedThreadRefreshes" | "subscribeWorktreeSetup") => Kind::Idle,
             _ => Kind::Runs { changes },
         };
         let thread_encoding = thread_detail::Encoding {
@@ -167,6 +181,9 @@ impl Subscriptions {
         if let Some(stream) = self.desktop.get_mut(id) {
             stream.ack();
         }
+        if let Some(watch) = self.vcs.get_mut(id) {
+            watch.ack();
+        }
     }
 
     pub(super) fn has_threads(&self) -> bool {
@@ -183,6 +200,7 @@ impl Subscriptions {
 
     pub(super) fn needs_refresh(&self) -> bool {
         self.active.values().any(|stream| stream.dirty && !stream.waiting_for_ack)
+            || self.vcs.values().any(vcs::Watch::is_new)
     }
 
     pub(super) async fn lifecycle_changed(&mut self) -> bool {
@@ -196,7 +214,10 @@ impl Subscriptions {
     }
 
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
-        if self.active.remove(id).is_none() && self.desktop.remove(id).is_none() {
+        if self.active.remove(id).is_none()
+            && self.desktop.remove(id).is_none()
+            && self.vcs.remove(id).is_none()
+        {
             return None;
         }
         Some(
@@ -213,6 +234,9 @@ impl Subscriptions {
         dirty_only: bool,
     ) -> bool {
         if !dirty_only && !desktop::update(&mut self.desktop, authority, sid, socket).await {
+            return false;
+        }
+        if !vcs::update(&mut self.vcs, authority, sid, socket).await {
             return false;
         }
         if self.active.is_empty() {
@@ -531,7 +555,7 @@ mod tests {
         ];
         for (idx, tag) in tags.iter().enumerate() {
             let id = RpcId::Text(format!("req-{idx}"));
-            let input = json!({ "tag": tag, "payload": {} });
+            let input = json!({ "tag": tag, "payload": { "cwd": "." } });
             assert!(subs.start(&id, &input), "failed to start {tag}");
         }
         let thread_id = RpcId::Text("req-thread".to_owned());
@@ -540,7 +564,7 @@ mod tests {
             "payload": { "threadId": "thread-1", "afterSequence": null }
         });
         assert!(subs.start(&thread_id, &thread_input));
-        assert_eq!(subs.active.len(), 12);
+        assert_eq!(subs.active.len() + subs.vcs.len(), 12);
     }
 
     #[tokio::test]

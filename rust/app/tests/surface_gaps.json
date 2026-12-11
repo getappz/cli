@@ -282,14 +282,11 @@
       "orchestration.subscribeCommandOutput",
       "orchestration.subscribePromptSuggestion",
       "peerLinks.answerRequest",
-      "peerLinks.link",
-      "peerLinks.list",
       "peerLinks.pairClient",
       "peerLinks.pairLink",
       "peerLinks.subscribeThread",
       "peerLinks.threadHistoryPage",
       "peerLinks.threadItem",
-      "peerLinks.unlink",
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
@@ -324,7 +321,6 @@
       "server.updateProvider",
       "shell.openInEditor",
       "subscribeHtmlPreviewTheme",
-      "subscribeVcsBranch",
       "threadHandoff.adopt",
       "threadHandoff.cancel",
       "threadHandoff.options",
@@ -446,9 +442,7 @@
       "subscribeDeviceState",
       "subscribeProjectClones",
       "subscribeTerminalMetadata",
-      "subscribeVcsStatus",
-      "subscribeWorktreeSetup",
-      "vcs.refreshBranch"
+      "subscribeWorktreeSetup"
     ]
   },
   {
@@ -515,5 +509,16 @@
     "rustSource": "rust/app/src/serve/managed_projects.rs",
     "rustDispatch": "socket.rs -> managed_projects::handle",
     "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. A thread in the scratch project runs in the scratch folder itself: the per-thread folder is made at thread launch, which Rust does not do yet."
+  },
+  {
+    "surface": "rpc",
+    "name": "subscribeVcsStatus",
+    "relatedNames": ["subscribeVcsBranch", "vcs.refreshBranch"],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
+    "nodeDispatch": "streamStatus, streamBranchStatus and refreshBranchStatus",
+    "rustSource": "rust/app/src/serve/socket/subscriptions/vcs.rs",
+    "rustDispatch": "socket.rs -> Subscriptions::start -> vcs::update",
+    "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. No pull request, source control provider or branch change totals, and no background fetch."
   }
 ]

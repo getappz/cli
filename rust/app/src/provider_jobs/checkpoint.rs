@@ -498,6 +498,73 @@ fn rewind_conversation(
 mod tests {
     use super::*;
 
+    /// Rewind applies the managed policy as dispatch does (Node resolves the thread's runtime policy).
+    #[test]
+    fn rollback_rewind_follows_the_managed_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(dir, None).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            json!({"providerInstances":{"codex":{"driver":"codex","enabled":true}}}).to_string(),
+        )
+        .unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "thread", "project", "Thread", &selection, "codex", "full-access",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        for run in ["first", "second"] {
+            projection::create_run(
+                &tx, "thread", run, &format!("{run}-message"), &selection, "codex", "completed",
+                false, None, &at,
+            )
+            .unwrap();
+        }
+        tx.execute("INSERT INTO orchestration_v2_projection_checkpoint_scopes
+            (scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
+            VALUES('scope','thread','node:first','root_run',0,1,?1,'{}')", [&at]).unwrap();
+        tx.execute("INSERT INTO orchestration_v2_projection_checkpoints
+            (checkpoint_id,thread_id,scope_id,run_id,node_id,ordinal_within_scope,app_run_ordinal,status,captured_at,payload_json)
+            SELECT 'checkpoint','thread','scope','first','node:first',ordinal,ordinal,'ready',?1,
+                   json_object('ref','refs/t3/orchestration-v2/checkpoints/rust/test','cwd',?2)
+            FROM orchestration_v2_projection_runs WHERE run_id='first'", params![at, dir.to_str()]).unwrap();
+        tx.execute("UPDATE orchestration_v2_projection_checkpoint_scopes SET payload_json=json_object('cwd',?1)", [dir.to_str()]).unwrap();
+        tx.execute("INSERT INTO native_provider_threads VALUES('thread','session')", []).unwrap();
+        tx.execute("INSERT INTO native_provider_owner VALUES('thread','codex')", []).unwrap();
+        tx.execute("INSERT INTO native_provider_boundaries VALUES('first','session','cursor')", []).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let rollback_under = |policy: Value, command: &str| {
+            crate::policy_cli::with_test_policy(Some(policy), || {
+                rollback(dir, &json!({"threadId":"thread","scopeId":"scope","checkpointId":"checkpoint",
+                    "commandId":command,"restoreFiles":false}), || true)
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            rollback_under(json!({"organization":"Corp","limits":{"maxRuntimeMode":"approval-required"}}), "mode"),
+            "Corp limits threads to Supervised. Switch this thread's mode to continue."
+        );
+        assert_eq!(
+            rollback_under(json!({"organization":"Corp","limits":{"providers":{"allowedDrivers":["claudeAgent"]}}}), "driver"),
+            "Corp's policy does not allow the codex provider."
+        );
+        let status: String = open(dir).unwrap()
+            .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id='second'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status, "completed");
+    }
+
     #[test]
     fn restores_a_checkpoint_and_preserves_staging_and_ignored_files() {
         let home = tempfile::tempdir().unwrap();

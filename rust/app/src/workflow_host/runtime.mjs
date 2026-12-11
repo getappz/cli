@@ -83,8 +83,14 @@ async function boot(files) {
   for (const definition of definitions) {
     const tag = engineTag(definition);
     if (tags.has(tag)) throw new Error(tag + " is defined twice");
-    if (definition.triggers.length > 0) {
-      throw new Error(tag + " declares triggers that require the T3 server trigger service");
+    // Schedules and hooks run in the engine. Issues and pull requests need a forge it lacks here.
+    const opened = definition.triggers.find(
+      (trigger) => trigger.kind === "issues" || trigger.kind === "pullRequests",
+    );
+    if (opened !== undefined) {
+      throw new Error(
+        tag + " declares a " + opened.kind + " trigger, which needs the T3 server's forge",
+      );
     }
     tags.add(tag);
   }
@@ -128,6 +134,23 @@ async function boot(files) {
           case "resume":
             yield* workflows.resume(request.runId);
             return {};
+          case "hooks":
+            return { hooks: yield* workflows.hooks };
+          case "deliver":
+            return yield* workflows
+              .deliver({ hookId: request.hookId, token: request.token, request: request.request })
+              .pipe(
+                Effect.map((started) =>
+                  Option.isSome(started) ? { runId: started.value.runId } : { notFound: true },
+                ),
+                Effect.catch((error) =>
+                  error._tag === "WorkflowInputError"
+                    ? Effect.succeed({ invalid: error.problem })
+                    : error._tag === "WorkflowHookBusyError"
+                      ? Effect.succeed({ busy: true })
+                      : Effect.fail(error),
+                ),
+              );
           case "signal": {
             const delivery = yield* workflows.signal(request.address, request.value, {
               id: request.signalId,

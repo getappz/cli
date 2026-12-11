@@ -189,6 +189,7 @@ pub(crate) fn prepare(
                 let (completed, completion_events) = std::sync::mpsc::channel();
                 let mut compactions = idle_compaction::Timers::default();
                 let mut turns: Vec<thread::JoinHandle<()>> = Vec::new();
+                let mut load_gate = crate::auto_router::LoadGate::new(Duration::from_secs(45));
                 let mut check_rebases_at = Instant::now();
                 let mut seen_epoch;
                 while !stop.load(Ordering::Acquire) {
@@ -206,6 +207,11 @@ pub(crate) fn prepare(
                         compactions.insert(timer);
                     }
                     turns.retain(|turn| !turn.is_finished());
+                    let resources = crate::auto_router::SystemResources::sample(turns.len());
+                    if !load_gate.can_dispatch(&resources, Instant::now()) {
+                        wait_for_work(&stop, &mut seen_epoch, check_rebases_at);
+                        continue;
+                    }
                     match take(&dir) {
                         Ok(Some((rid, tid, generate_title))) => {
                             let (dir, stop, preview) = (dir.clone(), stop.clone(), preview.clone());
@@ -244,6 +250,48 @@ pub(crate) fn prepare(
     );
     Ok(workers)
 }
+fn is_rate_limit_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("usage limit")
+        || lower.contains("insufficient_quota")
+        || lower.contains("quota")
+}
+
+fn try_failover_same_turn(dir: &Path, rid: &str, reason: &str) -> Option<String> {
+    let db = open(dir).ok()?;
+    let (raw_selection, project_id): (String, String) = db
+        .query_row(
+            "SELECT selection, project_id FROM native_provider_jobs WHERE run_id=?1",
+            [rid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    let selection: Value = serde_json::from_str(&raw_selection).ok()?;
+    let failed_instance = selection["instanceId"].as_str()?;
+    let policy = ExecutionPolicy::read(dir).ok()?;
+    let overrides = &policy.settings["projectSettingsOverrides"][&project_id];
+    let plan = crate::auto_router::plan_for_settings(
+        dir,
+        &policy.settings,
+        Some(overrides),
+        "",
+        false,
+        Some(failed_instance),
+        &std::collections::HashMap::new(),
+    );
+    let next = crate::auto_router::failover_next(&plan, failed_instance, reason, None)?;
+    db.execute(
+        "UPDATE native_provider_jobs SET selection=?2 WHERE run_id=?1",
+        params![rid, next.selection.to_string()],
+    )
+    .ok()?;
+    Some(next.instance_id)
+}
+
 fn run_turn(
     dir: &Path,
     rid: &str,
@@ -253,7 +301,23 @@ fn run_turn(
     codex: &provider_run::CodexPool,
     completed: &std::sync::mpsc::Sender<idle_compaction::Timer>,
 ) {
-    let result = execute(dir, rid, tid, stop, preview, codex);
+    const MAX_FAILOVERS: usize = 2;
+    let mut result = execute(dir, rid, tid, stop, preview, codex);
+    for _ in 0..MAX_FAILOVERS {
+        let Err(ref err) = result else { break };
+        if stop.load(Ordering::Acquire) || err.downcast_ref::<RebaseWait>().is_some() {
+            break;
+        }
+        let msg = err.to_string();
+        if !is_rate_limit_error(&msg) {
+            break;
+        }
+        let Some(next_instance) = try_failover_same_turn(dir, rid, &msg) else {
+            break;
+        };
+        eprintln!("Mid-turn rate limit on {rid}; failing over same turn to {next_instance}");
+        result = execute(dir, rid, tid, stop, preview, codex);
+    }
     let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
     let status = if stop.load(Ordering::Acquire) {
         "interrupted"
@@ -829,10 +893,11 @@ fn execute(
                  ORDER BY s.rowid LIMIT 1",
                 [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
-            let Some((id, prompt, raw)) = row else {
-                return Ok(queue_steer::next(&db, rid)?
-                    .map(|(id, text)| (id, vec![json!({"type":"text","text":text,"text_elements":[]})])));
+            let row = match row {
+                Some(row) => Some(row),
+                None => queue_steer::next(&db, rid)?,
             };
+            let Some((id, prompt, raw)) = row else { return Ok(None) };
             let message: Value = serde_json::from_str(&raw)?;
             let attachments = message["attachments"].as_array().map_or(&[][..], Vec::as_slice);
             let (prompt, images) = provider_inputs(dir, tid, prompt, attachments, None)?;
@@ -1079,7 +1144,6 @@ fn end(
     if changed != 1 {
         return Ok(());
     }
-    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let open_messages = tx.prepare(
         "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
          FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",
@@ -1125,8 +1189,10 @@ fn end(
         tx.execute("UPDATE native_provider_jobs SET state='queued',error=NULL,prompt=?2,selection=?3 WHERE run_id=?1",
             params![rid, prompt, selection])?;
         tx.execute("DELETE FROM native_provider_fresh_sessions WHERE run_id=?1", [rid])?;
+        // Messages parked on this run wait for the replacement turn.
         return projection::status(tx, rid, "preparing", &at);
     }
+    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let cache_usage = execution.filter(|_| status == "completed").and_then(|execution| {
         let result = &execution.result;
         let tokens = result.context_tokens?;

@@ -37,6 +37,7 @@ pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
 mod provider_turn;
 mod queue_steer;
+pub(crate) use queue_steer::{reorders_only, unpark};
 pub(crate) mod send_attachments;
 pub(crate) mod settlement;
 mod setup_script;
@@ -395,7 +396,7 @@ pub(crate) fn dispatch_browser_command(
     if input["type"] == "checkpoint.rollback" {
         return checkpoint::rollback(dir, input, authorized);
     }
-    if input["type"] == "thread.model-selection.set" {
+    if matches!(input["type"].as_str(), Some("thread.model-selection.set" | "provider.switch")) {
         return select_model(dir, input, authorized);
     }
     if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
@@ -1103,17 +1104,36 @@ fn quota_fallback(
     dir: &Path, policy: &ExecutionPolicy, overrides: &Value, preferred: &Value,
     provider: Provider, refresh_limits: bool,
 ) -> Result<Option<(Value, Provider)>> {
+    let settings = &policy.settings;
+    let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
+
     if provider != Provider::Codex {
+        let exhausted = usage::instance_usage_percent(dir, instance, &settings["providerInstances"][instance])
+            .is_some_and(|(used, _)| used >= 98.0)
+            || crate::auto_router::cooldowns().active_reason(instance).is_some();
+        if !exhausted {
+            return Ok(None);
+        }
+        let plan = crate::auto_router::plan_for_settings(
+            dir,
+            settings,
+            Some(overrides),
+            "",
+            false,
+            Some(instance),
+            &std::collections::HashMap::new(),
+        );
+        if let Some(candidate) = plan.candidates.into_iter().find(|c| c.instance_id != instance) {
+            return Ok(Some((candidate.selection, candidate.provider)));
+        }
         return Ok(None);
     }
-    let settings = &policy.settings;
     let exhausted = |instance: &str| {
         if refresh_limits {
             usage::refresh_codex_limits(dir, Some(instance), || true);
         }
         usage::exhausted_codex_window(dir, instance, &settings["providerInstances"][instance])
     };
-    let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
     let Some(window) = exhausted(instance) else {
         return Ok(None);
     };
@@ -1124,6 +1144,18 @@ fn quota_fallback(
     let error = describe(instance, &window);
     let fallback = overrides.get("fallbackModelSelection").unwrap_or(&settings["fallbackModelSelection"]);
     let Some(fallback_id) = fallback["instanceId"].as_str() else {
+        let plan = crate::auto_router::plan_for_settings(
+            dir,
+            settings,
+            Some(overrides),
+            "",
+            false,
+            Some(instance),
+            &std::collections::HashMap::new(),
+        );
+        if let Some(candidate) = plan.candidates.into_iter().find(|c| c.instance_id != instance) {
+            return Ok(Some((candidate.selection, candidate.provider)));
+        }
         return Err(error.into());
     };
     if overrides["providerInstances"][fallback_id]["enabled"] == false {
@@ -1204,6 +1236,13 @@ fn submit_tx(
                 tx, dir, &project, root, strategy,
                 browser.is_some_and(|b| b.scheduled.is_some()), authorized,
             )?);
+            // A fetched base can bring submodules the project checkout doesn't have.
+            if workflow
+                && let Some(checkout) = checkout.as_ref()
+                && checkout.location().0.join(".gitmodules").try_exists()?
+            {
+                return Err("Workflow worktrees with submodules require server workspace preparation".into());
+            }
         }
         // Node waits on the script only for a worktree its launch prepared or reused.
         let observed = existing.is_some() || workspace.as_deref().is_some_and(|launch| launch.checkout.is_some());

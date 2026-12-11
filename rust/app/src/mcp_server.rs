@@ -483,12 +483,13 @@ fn workflow_call(dir: &Path, user: &McpPrincipal, args: &Value, host: Option<&Ho
                 Some(json!({"action": action, "address": address, "signalId": signal_id,
                     "value": args.get("value").ok_or("This action needs `value`.")?}))
             }
+            "hooks" => Some(json!({"action": action})),
             _ => None,
         };
         if let Some(call) = call
             && let Some(result) = host.call(dir, call.clone())?
         {
-            if action == "signal" {
+            if matches!(action, "signal" | "hooks") {
                 return Ok(result);
             }
             let id = result["runId"].as_str().or_else(|| call["runId"].as_str())

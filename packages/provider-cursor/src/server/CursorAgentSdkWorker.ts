@@ -24,6 +24,7 @@ import {
   serializeWorkerError,
 } from "./CursorAgentSdkWorkerProtocol.ts";
 import * as CursorSdk from "./CursorSdk.ts";
+import { loginFailureDetail } from "./auth.ts";
 import { runCursorTextGenerationInProcess } from "./textGeneration.ts";
 
 const CLOSE_GRACE = Duration.seconds(3);
@@ -503,6 +504,40 @@ const runCursorSdkWorkerWithStdio = Effect.fn("CursorAgentSdkWorker.run")(functi
           ok: true,
           result: serializeRunResult(exit.value),
         });
+        return;
+      }
+
+      case "login": {
+        // Credentials stay in memory, so killing the worker cancels without a late write.
+        const outcome = yield* Effect.promise(async (signal) => {
+          try {
+            const { Cursor, InMemoryCredentialStore } = cursorSdk.load();
+            const store = new InMemoryCredentialStore();
+            await Cursor.auth.login({
+              openBrowser: false,
+              store,
+              signal,
+              apiKeyName: req.apiKeyName,
+              onLoginUrl: (url) => writeMessage({ type: "loginUrl", loginId: req.id, url }),
+            });
+            const credentials = await store.load();
+            if (!credentials) throw new Error("Cursor login did not return credentials");
+            return { credentials };
+          } catch (cause) {
+            // Only the fixed detail crosses the boundary; the SDK error can carry credentials.
+            return { detail: loginFailureDetail(cause) };
+          }
+        });
+        writeMessage(
+          "credentials" in outcome
+            ? { type: "response", id: req.id, ok: true, result: outcome.credentials }
+            : {
+                type: "response",
+                id: req.id,
+                ok: false,
+                error: toRunnerFailure("login", new Error(outcome.detail)),
+              },
+        );
         return;
       }
 

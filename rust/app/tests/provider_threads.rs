@@ -2629,8 +2629,12 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
         assert_eq!(legacy["_tag"], "Success");
         assert!(!legacy["value"]["visibleTurnItems"].as_array().unwrap().iter()
             .any(|item| item["item"]["runId"] == discarded_run));
+        let active_pt_id = legacy["value"]["thread"]["activeProviderThreadId"].as_str().expect("activeProviderThreadId should be set after turn");
+        assert!(legacy["value"]["providerThreads"].as_array().unwrap().iter().any(|pt| {
+            pt["id"] == active_pt_id && pt["appThreadId"] == "browser-thread" && pt["providerInstanceId"] == "codex"
+        }), "activeProviderThreadId should match projection.providerThreads for handoff support");
 
-        let switch = json!({"type":"thread.model-selection.set","commandId":"switch-to-claude",
+        let switch = json!({"type":"provider.switch","commandId":"switch-to-claude",
             "threadId":"browser-thread","modelSelection":{"instanceId":"claudeAgent","model":"fixture-model","options":[]}});
         let selected = rpc("switch", "orchestration.dispatchCommand", &switch);
         assert_eq!(selected["_tag"], "Success", "{selected}");

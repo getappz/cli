@@ -19,6 +19,8 @@ const recoveryRetry = process.argv.includes("--runtime-recovery-retry");
 const recoveryOnly = recoveryRetry || process.argv.includes("--runtime-recovery");
 const upgradeOnly = process.argv.includes("--managed-upgrade");
 const reachabilityOnly = process.argv.includes("--reachability-only");
+// Startup registration of a stored tunnel while the relay is briefly unavailable.
+const registrationRetry = process.argv.includes("--startup-registration-retry");
 const exerciseManaged =
   supervisorOnly ||
   recoveryOnly ||
@@ -173,6 +175,9 @@ const tunnelConfig = {
 const replacementTunnel = { ...tunnelConfig, connectorToken: "fixture-replacement-token" };
 let onRuntimeRecovery;
 let failRecoveries = 0;
+let failRegistrations = 0;
+// How the relay fails those registrations: "unavailable" (503), "unreachable" or "revoked" (401).
+let registrationFailure = "unavailable";
 let recoveryAttempts = [];
 let onProvision;
 let managed = false;
@@ -295,6 +300,22 @@ const relay = NodeHttps.createServer(
           NodeAssert.default.equal(payload.tunnelId, tunnelConfig.tunnelId);
         }
         requests.push(registering ? "register" : "recover");
+        if (registering && failRegistrations > 0) {
+          failRegistrations -= 1;
+          if (registrationFailure === "unreachable") {
+            request.socket.destroy();
+            return;
+          }
+          if (registrationFailure === "revoked") {
+            provisioned = { ...provisioned, origin: payload.origin };
+            response.writeHead(401, { "content-type": "application/json", "retry-after": "1" });
+            response.end(JSON.stringify({ _tag: "RelayUnauthorizedError" }));
+            return;
+          }
+          response.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
+          response.end("{}");
+          return;
+        }
         if (!registering && failRecoveries > 0) {
           failRecoveries -= 1;
           recoveryAttempts.push(Date.now());
@@ -508,8 +529,14 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
         readFileIfReady(NodePath.join(secrets, "cloud-linked-user-id.bin")) === user &&
         readFileIfReady(NodePath.join(secrets, "cloud-mint-ed25519-public-key.bin"))?.trim() ===
           relayPublicKey.trim() &&
-        (!managed || name.endsWith("-spawn") || readFileIfReady(marker)) &&
-        (!recover || recovered)
+        (!managed ||
+          name.endsWith("-spawn") ||
+          registrationFailure === "revoked" ||
+          readFileIfReady(marker)) &&
+        (!recover ||
+          recovered ||
+          (registrationFailure === "revoked" &&
+            readFileIfReady(NodePath.join(secrets, "cloud-link-revoked.bin")) !== undefined))
       )
         break;
       if (output.includes("Appz Studio listening at") && name.startsWith("rust"))
@@ -790,11 +817,14 @@ async function run(program, prefix, name, useManaged = false, recover = false, a
       await exited;
       NodeAssert.default.equal(child.exitCode, 0, output);
       if (failure) throw failure;
-      NodeAssert.default.equal(requests.at(-1), "release");
-      NodeAssert.default.equal(
-        readFileIfReady(NodePath.join(secrets, "cloud-endpoint-runtime-config.bin")),
-        undefined,
-      );
+      // A revoked link has no tunnel to release.
+      if (registrationFailure !== "revoked") {
+        NodeAssert.default.equal(requests.at(-1), "release");
+        NodeAssert.default.equal(
+          readFileIfReady(NodePath.join(secrets, "cloud-endpoint-runtime-config.bin")),
+          undefined,
+        );
+      }
     }
     return {
       requests: [...requests],
@@ -1037,14 +1067,93 @@ async function checkActivity(home, secrets, environmentId, port) {
       6,
       "completion was published with background work pending",
     );
+    // Node infers background work from live turn items too, not only provider task lists.
+    db.exec("BEGIN");
     db.exec(
       "UPDATE orchestration_v2_projection_provider_threads SET payload_json='{}' WHERE provider_thread_id='activity-provider'",
     );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+       VALUES ('private-tool','activity-thread','activity-run','fixture-node',1,'dynamic_tool','running',?,'{}')`,
+    ).run(done);
+    db.exec("COMMIT");
+    await NodeTimersPromises.setTimeout(7_000);
+    NodeAssert.default.equal(
+      activities.length,
+      6,
+      "completion was published with a background turn item running",
+    );
+    db.exec("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='activity-thread'");
     NodeAssert.default.equal((await next(7)).phase, "completed");
+
+    const addRun = db.prepare(
+      `INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+       VALUES (?,'activity-thread',?,'codex','running',?,?)`,
+    );
+    const completeRun = db.prepare(
+      "UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=? WHERE run_id=?",
+    );
+    const setSettled = db.prepare(
+      `UPDATE orchestration_v2_projection_threads SET updated_at=?,
+         payload_json=CASE WHEN ? THEN json_set(payload_json,'$.settledOverride','settled')
+                           ELSE json_remove(payload_json,'$.settledOverride') END
+       WHERE thread_id='activity-thread'`,
+    );
+    // A completion that settles during its confirmation window still alerts, then clears.
+    addRun.run("activity-run-2", 2, new Date().toISOString(), "{}");
+    NodeAssert.default.equal((await next(8)).phase, "running");
+    completeRun.run(new Date().toISOString(), "activity-run-2");
+    await NodeTimersPromises.setTimeout(1_500);
+    NodeAssert.default.equal(activities.length, 8, "completion was not held for confirmation");
+    setSettled.run(new Date().toISOString(), 1);
+    NodeAssert.default.equal((await next(9)).phase, "completed");
+    NodeAssert.default.equal(await next(10), null);
+
+    // A monitor's progress wake run holds completion until the monitor ends. Unsettling and
+    // starting the wake run land together, so the settled completion is not alerted again.
+    db.exec("BEGIN");
+    setSettled.run(new Date().toISOString(), 0);
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_messages
+        (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+       VALUES ('wake-message','activity-thread',NULL,NULL,'user',0,?,?,?)`,
+    ).run(
+      done,
+      done,
+      JSON.stringify({ notification: { source: { kind: "monitor" }, outcome: "updated" } }),
+    );
+    addRun.run(
+      "activity-run-3",
+      3,
+      new Date().toISOString(),
+      JSON.stringify({ userMessageId: "wake-message" }),
+    );
+    db.exec("COMMIT");
+    NodeAssert.default.equal((await next(11)).phase, "running");
+    db.exec("BEGIN");
+    db.exec(
+      `UPDATE orchestration_v2_projection_provider_threads
+       SET payload_json='{"pendingBackgroundTasks":[{"taskId":"private-monitor","kind":"monitor"}]}'
+       WHERE provider_thread_id='activity-provider'`,
+    );
+    completeRun.run(new Date().toISOString(), "activity-run-3");
+    db.exec("COMMIT");
+    await NodeTimersPromises.setTimeout(7_000);
+    NodeAssert.default.equal(
+      activities.length,
+      11,
+      "a monitor wake completion was published while the monitor ran",
+    );
+    db.exec(
+      "UPDATE orchestration_v2_projection_provider_threads SET payload_json='{}' WHERE provider_thread_id='activity-provider'",
+    );
+    NodeAssert.default.equal((await next(12)).phase, "completed");
     db.prepare(
       "UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='activity-thread'",
     ).run(done);
-    NodeAssert.default.equal(await next(8), null);
+    NodeAssert.default.equal(await next(13), null);
     console.log(
       "Rust signed activity",
       activities.map((state) => state?.phase ?? null),
@@ -1465,6 +1574,7 @@ try {
     metrics.listen(0, "127.0.0.1");
     await NodeEvents.once(metrics, "listening");
     const expectedManaged = await run(process.execPath, [node], "node-managed", true);
+    const nodeLink = provisioned;
     console.log("Node reachability", expectedManaged.reachability);
     const result = await run(native, [], "rust-managed", true);
     NodeAssert.default.deepEqual(result.reachability, expectedManaged.reachability);
@@ -1482,6 +1592,43 @@ try {
       const recovered = await run(native, [], "rust-managed", true, true);
       NodeAssert.default.deepEqual(recovered.requests, ["register", "recover", "release"]);
       console.log("Rust managed recovery", recovered);
+      if (registrationRetry) {
+        // Both servers retry registration on the relay schedule while the relay is unavailable or
+        // unreachable, then recover the stored tunnel. A 401 revokes the link without retrying.
+        const links = { node: nodeLink, rust: storedLink };
+        const expected = {
+          unavailable: ["register", "register", "register", "recover"],
+          unreachable: ["register", "register", "register", "recover"],
+          revoked: ["register"],
+        };
+        try {
+          for (const failureMode of ["unavailable", "unreachable", "revoked"]) {
+            registrationFailure = failureMode;
+            const sequences = {};
+            for (const [label, program, prefix] of [
+              ["node", process.execPath, [node]],
+              ["rust", native, []],
+            ]) {
+              storedLink = links[label];
+              failRegistrations = 2;
+              const started = Date.now();
+              const result = await run(program, prefix, `${label}-managed`, true, true);
+              links[label] = storedLink;
+              sequences[label] = result.requests.filter((request) => request !== "release");
+              console.log(
+                `${label} startup registration ${failureMode}`,
+                sequences[label],
+                Date.now() - started,
+              );
+            }
+            NodeAssert.default.deepEqual(sequences.rust, expected[failureMode]);
+            NodeAssert.default.deepEqual(sequences.rust, sequences.node);
+          }
+        } finally {
+          registrationFailure = "unavailable";
+          failRegistrations = 0;
+        }
+      }
     }
   }
 } finally {

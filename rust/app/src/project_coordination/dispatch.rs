@@ -153,6 +153,11 @@ pub(super) fn overview(
         }
         review::snapshot(main, thread)?.show(info)?;
     }
+    let resources = crate::auto_router::SystemResources::sample(
+        state.tasks.iter().filter(|t| matches!(t.status, TaskStatus::Running)).count(),
+    );
+    value["recommendedMaxWorkers"] = json!(resources.recommended_max_workers());
+    value["systemPressure"] = json!(resources.pressure);
     Ok(value)
 }
 
@@ -324,6 +329,12 @@ fn new_intent(
             })
         }
         Target::Worker(task_id) => {
+            let resources = crate::auto_router::SystemResources::sample(
+                state.tasks.iter().filter(|t| matches!(t.status, TaskStatus::Running)).count(),
+            );
+            if resources.pressure == crate::auto_router::SystemPressure::Critical {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
             let task = state
                 .tasks
                 .iter()

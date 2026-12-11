@@ -710,9 +710,11 @@ fn open_workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> 
     let db = Connection::open_with_flags(dir.join("statev2.sqlite"), flags)
         .map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.set_prepared_statement_cache_capacity(200);
     db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )
     .map_err(|e| e.to_string())?;
     Ok(db)

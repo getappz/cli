@@ -6,7 +6,9 @@ use std::{
     io,
     process::{Child, Command},
 };
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::*;
@@ -37,6 +39,20 @@ fn job(memory_limit: Option<usize>) -> io::Result<OwnedHandle> {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
+    }
+}
+
+/// Killing a process while it creates a child can strand that child suspended, holding every
+/// inheritable handle. Keeping our own pipes out lets whoever launched us still see them close.
+pub(crate) fn keep_std_handles_private() {
+    let handles = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        // This fails only for a missing handle, which a child could not hold open anyway.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
 }
 

@@ -9,28 +9,48 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.set_prepared_statement_cache_capacity(200);
     db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )?;
     Ok(db)
 }
 
+fn with_cached_reader<T>(dir: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    thread_local! {
+        static CACHED: RefCell<Option<(PathBuf, Connection)>> = const { RefCell::new(None) };
+    }
+    CACHED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_open = slot.as_ref().is_none_or(|(p, _)| p != dir);
+        if needs_open {
+            *slot = Some((dir.to_path_buf(), open(dir)?));
+        }
+        f(&slot.as_ref().unwrap().1)
+    })
+}
+
 pub(super) fn snapshot(dir: &Path, archived: bool) -> Result<Value> {
-    let db = open(dir)?;
-    let tx = db.unchecked_transaction()?;
-    let snapshot = read_snapshot(&tx, archived, false)?;
-    tx.commit()?;
-    Ok(snapshot)
+    with_cached_reader(dir, |db| {
+        let tx = db.unchecked_transaction()?;
+        let snapshot = read_snapshot(&tx, archived, false)?;
+        tx.commit()?;
+        Ok(snapshot)
+    })
 }
 
 pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
-    let db = open(dir)?;
-    let tx = db.unchecked_transaction()?;
-    let sequence = snapshot_sequence(&tx)?;
-    let threads = read_threads(&tx, false, Some(thread_id), false)?;
-    tx.commit()?;
-    Ok(json!({"snapshotSequence": sequence, "threads": threads}))
+    with_cached_reader(dir, |db| {
+        let tx = db.unchecked_transaction()?;
+        let sequence = snapshot_sequence(&tx)?;
+        let threads = read_threads(&tx, false, Some(thread_id), false)?;
+        tx.commit()?;
+        Ok(json!({"snapshotSequence": sequence, "threads": threads}))
+    })
 }
 
 #[derive(Default)]
@@ -100,6 +120,24 @@ fn read_threads(
     for_activity: bool,
 ) -> Result<Vec<Value>> {
     let visibility = crate::thread_history::LOCAL_VISIBILITY;
+    let has_legacy: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NULL)",
+        )?
+        .query_row([], |row| row.get(0))?;
+    let published_message = if has_legacy {
+        crate::legacy_history::published_message()
+    } else {
+        "1".to_owned()
+    };
+    let item_pub_filter = if has_legacy {
+        format!(
+            "(i.turn_item_id NOT GLOB 'migration:v1:turn-item:*' OR {})",
+            crate::legacy_history::published_event("i.thread_id", "i.turn_item_id")
+        )
+    } else {
+        "1".to_owned()
+    };
     let mut query = db.prepare_cached(&format!(
         "SELECT t.*, latest.run_id AS latest_run, latest.status AS run_status,
                 latest.requested_at AS run_requested_at, latest.completed_at AS run_completed_at,
@@ -114,10 +152,20 @@ fn read_threads(
                 (SELECT max(m.updated_at) FROM orchestration_v2_projection_messages m
                  WHERE m.thread_id=t.thread_id AND m.role='user' AND {published_message}
                    AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user')='user') AS latest_authored_at,
-                (SELECT count(*) FROM orchestration_v2_projection_turn_items i
-                 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
-                 WHERE i.thread_id=t.thread_id AND r.status IS NOT 'rolled_back' AND {visibility}
-                   AND (i.turn_item_id NOT GLOB 'migration:v1:turn-item:*' OR {published_item})) AS item_count,
+                ((SELECT count(*) FROM orchestration_v2_projection_turn_items i
+                  WHERE i.thread_id=t.thread_id AND {item_pub_filter})
+                 - CASE WHEN EXISTS (
+                     SELECT 1 FROM orchestration_v2_projection_runs hr
+                     WHERE hr.thread_id=t.thread_id AND hr.status IN ('queued', 'cancelled', 'rolled_back')
+                   ) OR EXISTS (
+                     SELECT 1 FROM orchestration_v2_projection_turn_items hi
+                     WHERE hi.thread_id=t.thread_id AND hi.type='run_interrupt_result'
+                   ) THEN (
+                     SELECT count(*) FROM orchestration_v2_projection_turn_items i
+                     LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
+                     WHERE i.thread_id=t.thread_id AND {item_pub_filter}
+                       AND (r.status IS 'rolled_back' OR NOT ({visibility}))
+                   ) ELSE 0 END) AS item_count,
                 EXISTS(SELECT 1 FROM orchestration_v2_projection_plans p
                   WHERE p.thread_id=t.thread_id AND p.kind='proposed_plan' AND p.status='active') AS proposed_plan,
                 (SELECT json_object('id', q.runtime_request_id, 'kind', q.kind,
@@ -224,8 +272,8 @@ fn read_threads(
                  FROM orchestration_v2_projection_threads member WHERE member.thread_id=?2))
          ORDER BY CASE WHEN ?2 IS NOT NULL THEN t.updated_at END ASC,
                   t.updated_at DESC, t.thread_id ASC",
-        published_message = crate::legacy_history::published_message(),
-        published_item = crate::legacy_history::published_event("i.thread_id", "i.turn_item_id"),
+        published_message = published_message,
+        item_pub_filter = item_pub_filter,
     ))?;
     let mut rows = query.query(rusqlite::params![archived, family_of, for_activity])?;
     let mut threads = Vec::new();

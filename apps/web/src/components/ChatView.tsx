@@ -1724,6 +1724,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const isWorking = deriveTimelineWorking({
     phase,
+    runtimeStatus: activeRuntime?.status ?? null,
     isSendBusy,
     isCompacting,
     runlessWorkStartedAt,

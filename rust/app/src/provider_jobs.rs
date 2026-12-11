@@ -19,7 +19,7 @@ use std::{
 };
 mod catalog;
 mod control;
-mod interactive;
+pub(crate) mod interactive;
 mod checkpoint;
 mod citations;
 mod context;
@@ -43,6 +43,7 @@ pub(crate) mod settlement;
 mod title;
 mod visit;
 mod worker;
+pub(crate) use worker::active_turn_count;
 pub(crate) mod workflow;
 use managed::ExecutionPolicy;
 
@@ -78,7 +79,8 @@ fn open(dir: &Path) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -65536;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )?;
     Ok(db)
 }
@@ -1278,7 +1280,11 @@ fn submit_tx(
     let mut out = json!({"threadId":tid,"link":link,"runId":null,"status":null});
     if let Some(text) = prompt.as_deref() {
         tx.execute("INSERT OR IGNORE INTO native_provider_threads(thread_id) VALUES (?1)", [&tid])?;
-        let status = if active { "queued" } else { "preparing" };
+        let status = if active || worker::is_load_gated() {
+            "queued"
+        } else {
+            "preparing"
+        };
         let rid = id();
         let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);
         claimed.publish()?;

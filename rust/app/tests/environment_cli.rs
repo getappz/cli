@@ -267,3 +267,57 @@ fn linking_that_is_off_on_either_machine_explains_headless_setup() {
         r#"Linked environments is off on this machine. Turn it on in Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in the T3 home (~/.t3 by default). Both linked machines need it on."#
     );
 }
+
+#[test]
+fn a_refused_pairing_code_reports_node_s_reason() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir().unwrap();
+    let b = Host::start(tmp.path(), "target");
+    let redirect = "http://127.0.0.1/t3code-peer-link";
+    let post = |endpoint: &str, body: Value| {
+        ureq::post(&format!("{}{endpoint}", b.url))
+            .set("Content-Type", "application/json")
+            .send_bytes(&serde_json::to_vec(&body).unwrap())
+    };
+    let registration: Value = serde_json::from_reader(
+        post("/oauth/mcp/register", json!({"client_name":"Appz Studio · test","redirect_uris":[redirect],"software_id":"t3code-peer-link"}))
+            .unwrap()
+            .into_reader(),
+    )
+    .unwrap();
+    let cid = registration["client_id"].as_str().unwrap();
+    let challenge = B64.encode(Sha256::digest("a".repeat(43).as_bytes()));
+    // Node answers 400 with its AuthMcpApprovalError, which the linking side shows.
+    let decide = |code: &str, access: &str| -> (u16, Value) {
+        let reply = post("/oauth/mcp/decision", json!({
+            "authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":challenge,"code_challenge_method":"S256","state":"state","resource":format!("{}/mcp", b.url)},
+            "decision":{"_tag":"pairing-code","access":access,"code":code}
+        }));
+        let reply = match reply {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("{e}"),
+        };
+        (reply.status(), serde_json::from_reader(reply.into_reader()).unwrap())
+    };
+    let refused = |message: &str| {
+        (400, json!({"_tag":"AuthMcpApprovalError","message":message}))
+    };
+    let code = b.credential(Some("orchestration:read"));
+    assert_eq!(
+        decide(&code, "full-access"),
+        refused("That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes.")
+    );
+    // The refused code was not spent, so a level it grants still approves, typed in groups.
+    let grouped = format!("{}-{} {}", &code[..4], &code[4..8], &code[8..]).to_lowercase();
+    let approved = decide(&grouped, "read-only");
+    assert_eq!(approved.0, 200, "{}", approved.1);
+    let used = refused("That pairing code is unknown, expired, or already used.");
+    assert_eq!(decide(&code, "read-only"), used);
+    assert_eq!(decide("not-a-code", "read-only"), used);
+    assert_eq!(
+        decide("auto-23456789ABCD", "auto"),
+        refused("Linking needs a plain pairing code, not an app approval code.")
+    );
+}

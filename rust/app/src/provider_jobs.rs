@@ -19,7 +19,7 @@ use std::{
 };
 mod catalog;
 mod control;
-mod interactive;
+pub(crate) mod interactive;
 mod checkpoint;
 mod citations;
 mod context;
@@ -80,7 +80,8 @@ fn open(dir: &Path) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -65536;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )?;
     Ok(db)
 }

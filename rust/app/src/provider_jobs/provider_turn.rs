@@ -186,6 +186,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         Some("in_progress") | None => "running",
         Some("completed") => "completed",
         Some("waiting") if item["type"] == "approval_request" => "waiting",
+        Some(status @ ("interrupted" | "cancelled")) if item["type"] == "tool" => status,
         Some(_) => "failed",
     };
     let mut entries: Vec<(String, &str, &str, Value)> = Vec::new();
@@ -216,6 +217,10 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
                 entries.push((id, "file_change", "tool_call",
                     json!({"fileName":path,"changes":[{"operation":operation,"path":path}]})));
             }
+        }
+        Some("tool") => {
+            entries.push((native_id.into(), item["item_type"].as_str().unwrap_or("dynamic_tool"), "tool_call",
+                item["fields"].clone()));
         }
         Some("mcp_tool_call") => {
             let (server, tool) = (item["server"].as_str().unwrap_or("").trim(), item["tool"].as_str().unwrap_or("").trim());
@@ -270,7 +275,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         projection::event(tx, &tid, Some(rid), "node.updated", &node_payload, at)?;
         let mut payload = json!({"id":item_id,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":native.thread,
             "providerTurnId":native.turn,"nativeItemRef":item_ref,"parentItemId":null,"ordinal":ordinal,"status":status,
-            "title":null,"startedAt":started,"completedAt":ended,"updatedAt":at,"type":kind});
+            "title":item["title"],"startedAt":started,"completedAt":ended,"updatedAt":at,"type":kind});
         for (key, value) in fields.as_object().into_iter().flatten() {
             payload[key] = value.clone();
         }
@@ -304,6 +309,9 @@ pub(super) fn end(
         .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     for (kind, id, raw) in open {
         let mut payload: Value = serde_json::from_str(&raw)?;
+        // Node fails a Claude tool call that has no result when its turn completes.
+        let unanswered = status == "completed" && id.contains(":provider:claudeAgent:");
+        let status = if unanswered { "failed" } else { status };
         payload["status"] = status.into();
         payload["completedAt"] = at.into();
         if payload.get("streaming").is_some() {

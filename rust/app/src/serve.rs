@@ -1383,6 +1383,7 @@ async fn run(config: Config) -> Result<()> {
         () = gc::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
+        () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}

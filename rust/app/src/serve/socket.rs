@@ -671,7 +671,8 @@ async fn process(
                     | "server.getProviderRuntimeModeLimits"
                     | "server.discoverSourceControl"
                     | "server.upsertKeybinding"
-                    | "server.removeKeybinding"),
+                    | "server.removeKeybinding"
+                    | "server.runStorageCleanup"),
                 ) = input["tag"].as_str()
                 {
                     let scope = if matches!(
@@ -679,7 +680,7 @@ async fn process(
                         "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders"
                     ) {
                         "filesystem:read"
-                    } else if method.ends_with("Keybinding") {
+                    } else if method.ends_with("Keybinding") || method == "server.runStorageCleanup" {
                         "settings:write"
                     } else {
                         READ_SCOPE
@@ -705,6 +706,7 @@ async fn process(
                             "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),
                             "server.upsertKeybinding" => keybindings::mutate(a.dir(), true, &payload),
                             "server.removeKeybinding" => keybindings::mutate(a.dir(), false, &payload),
+                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual")),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }

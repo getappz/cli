@@ -27,6 +27,7 @@ NodeAssert.ok(
     "access-denied",
     "script-denied",
     "reset-file",
+    "storage-cleanup",
     "labs",
     "settings-panels",
     "background-activity",
@@ -293,6 +294,61 @@ try {
     await update({ ghqCloneLayout: true });
     await update({ ghqCloneLayout: false });
     result = JSON.parse(await NodeFSP.readFile(settingsPath, "utf8"));
+  } else if (scenario === "storage-cleanup") {
+    // The report stream's value once it satisfies `done`.
+    const reportWhen = async (done) => {
+      const id = String(++request);
+      const tag = "server.getStorageCleanupReport";
+      const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(30_000) });
+      socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload: {} }));
+      for await (const [event] of messages) {
+        const frame = JSON.parse(event.data);
+        if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+        if (frame.requestId !== id) continue;
+        NodeAssert.equal(frame._tag, "Chunk", event.data);
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+        const value = frame.values.find(done);
+        if (value === undefined) continue;
+        socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+        return value;
+      }
+      throw new Error(`${tag} sent no value`);
+    };
+    const timeless = ({ startedAt, finishedAt, ...report }) => {
+      NodeAssert.ok(Date.parse(startedAt) <= Date.parse(finishedAt));
+      return report;
+    };
+    const rules = { browserArtifactsAfterDays: 7, logsAfterDays: 7 };
+    await update({ storageCleanup: rules }, []);
+    // Changing a rule sweeps by itself; waiting for it keeps the manual run alone with the files.
+    const swept = await reportWhen((report) => report?.entries.length === 2);
+    const state = NodePath.join(base, "userdata");
+    const expired = new Date(Date.now() - 30 * 86_400_000);
+    const files = [
+      ["browser-artifacts/old.webm", expired],
+      ["browser-artifacts/new.webm", new Date()],
+      ["browser-artifacts/nested/old.webm", expired],
+      ["logs/fixture.log", expired],
+      ["logs/fixture.log.1", expired],
+      ["logs/fixture.ndjson.2", new Date()],
+      ["logs/provider/events.fixture.log.3", expired],
+    ];
+    for (const [name, modified] of files) {
+      const file = NodePath.join(state, name);
+      await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+      await NodeFSP.writeFile(file, "1234");
+      await NodeFSP.utimes(file, modified, modified);
+    }
+    const run = await rpc("server.runStorageCleanup", {});
+    NodeAssert.equal(run._tag, "Success", JSON.stringify(run));
+    const latest = await reportWhen((report) => report?.trigger === "manual");
+    NodeAssert.deepEqual(latest, run.value);
+    const remaining = [];
+    for (const [name] of files) {
+      const stat = await NodeFSP.stat(NodePath.join(state, name)).catch(() => null);
+      if (stat) remaining.push(name);
+    }
+    result = { automatic: timeless(swept), manual: timeless(run.value), remaining };
   } else if (scenario === "project-preferences") {
     const keys = [
       "enableAgentBrowserAccess",

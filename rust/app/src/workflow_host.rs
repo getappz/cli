@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bridge::{LocalModules, TypeScript, finish, install_commonjs, sqlite};
+use bridge::{LocalModules, Sources, TypeScript, finish, install_commonjs, sqlite, track_sources};
 use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Module, Promise, Runtime, function::Func,
 };
@@ -58,14 +58,7 @@ impl Host {
         let thread = std::thread::Builder::new()
             .name("workflow-host".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                if let Err(error) = run(&dir, root, &files, &receiver) {
-                    eprintln!("Workflow engine: {error}");
-                    while let Ok(request) = receiver.try_recv() {
-                        let _ = request.reply.send(Err(error.clone()));
-                    }
-                }
-            })
+            .spawn(move || serve(&dir, root, files, &receiver))
             .map_err(|error| error.to_string())?;
         Ok(Some(Worker {
             sender: Some(sender),
@@ -188,12 +181,123 @@ pub(super) fn definition_files(path: &Path) -> std::io::Result<(PathBuf, Vec<Pat
     Ok((root, files))
 }
 
+/// What a definition set was loaded from: its files and every source the engine read.
+struct Loaded {
+    files: Vec<PathBuf>,
+    sources: Sources,
+}
+
+impl Loaded {
+    /// The folder's definitions and the sources this set read, as they are on disk now.
+    fn digest(&self, files: &[PathBuf], read: impl Fn(&Path) -> Option<String>) -> Vec<u8> {
+        let mut digest = Sha256::new();
+        for file in files {
+            digest.update(file.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+        }
+        for path in self.sources.keys() {
+            digest.update(path.as_os_str().as_encoded_bytes());
+            match read(path) {
+                Some(source) => digest.update([&[1], Sha256::digest(source).as_slice()].concat()),
+                None => digest.update([0]),
+            }
+        }
+        digest.finalize().to_vec()
+    }
+
+    fn own_digest(&self) -> Vec<u8> {
+        self.digest(&self.files, |path| self.sources.get(path).cloned())
+    }
+}
+
+/// Runs the engine, and starts it again when a definition file or a file it imports changes,
+/// as Node's `WorkflowRuntime` does. A set that does not start leaves the last one that did
+/// running from the sources it was loaded from, until the files change again.
+fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc::Receiver<Request>) {
+    let mut good: Option<(PathBuf, Loaded)> = None;
+    let mut pinned: Option<Sources> = None;
+    // The files a set that did not start was read from, which the restored set is watched by.
+    let mut failed: Option<Loaded> = None;
+    loop {
+        let restoring = pinned.is_some();
+        track_sources(pinned.take());
+        let mut candidate: Option<Vec<u8>> = None;
+        let mut watched = failed.take();
+        let mut base: Option<Vec<u8>> = None;
+        let mut changed = || {
+            // Measured from what the engine read while it started, as found on disk then.
+            let watched = watched.get_or_insert_with(|| Loaded {
+                files: files.clone(),
+                sources: bridge::sources_read(),
+            });
+            let base = base.get_or_insert_with(|| watched.own_digest());
+            let Ok((_, now)) = definitions(dir) else {
+                return false;
+            };
+            let digest = watched.digest(&now, |path| bridge::read_disk(path));
+            if digest == *base {
+                candidate = None;
+                return false;
+            }
+            // Editors write in steps: take a change once it holds across two checks.
+            let settled = candidate.as_ref() == Some(&digest);
+            candidate = Some(digest);
+            settled
+        };
+        let outcome = run(dir, root.clone(), &files, requests, &mut changed);
+        drop(changed);
+        let read = track_sources(None);
+        match outcome {
+            Ok(false) => return,
+            Ok(true) if !restoring => {
+                good = Some((root.clone(), Loaded { files: files.clone(), sources: read }));
+            }
+            Ok(true) => {}
+            Err(error) => {
+                eprintln!("Workflow engine: {error}");
+                match good.as_ref() {
+                    Some((good_root, loaded)) if !restoring => {
+                        eprintln!("Workflow engine: keeping the definitions that last started");
+                        let mut sources = read;
+                        for path in loaded.sources.keys() {
+                            if !sources.contains_key(path)
+                                && let Some(source) = bridge::read_disk(path)
+                            {
+                                sources.insert(path.clone(), source);
+                            }
+                        }
+                        failed = Some(Loaded { files: files.clone(), sources });
+                        root = good_root.clone();
+                        files = loaded.files.clone();
+                        pinned = Some(loaded.sources.clone());
+                        continue;
+                    }
+                    _ => {
+                        while let Ok(request) = requests.try_recv() {
+                            let _ = request.reply.send(Err(error.clone()));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        match definitions(dir) {
+            Ok((next_root, next_files)) => {
+                root = next_root;
+                files = next_files;
+            }
+            Err(error) => eprintln!("Workflow engine: {error}"),
+        }
+    }
+}
+
 fn run(
     dir: &Path,
     root: PathBuf,
     files: &[PathBuf],
     requests: &mpsc::Receiver<Request>,
-) -> Result<(), String> {
+    changed: &mut dyn FnMut() -> bool,
+) -> Result<bool, String> {
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(128 * 1024 * 1024);
     runtime.set_max_stack_size(4 * 1024 * 1024);
@@ -308,10 +412,15 @@ fn run(
         Ok::<(), String>(())
     })?;
     let mut next_settings_check = Instant::now() + SETTINGS_INTERVAL;
+    let mut reload = false;
     loop {
         let now = Instant::now();
         if now >= next_settings_check {
             if !crate::mcp_server::workflows_enabled(dir) {
+                break;
+            }
+            if changed() {
+                reload = true;
                 break;
             }
             next_settings_check = now + SETTINGS_INTERVAL;
@@ -377,7 +486,7 @@ fn run(
         })()
         .catch(&ctx);
     });
-    Ok(())
+    Ok(reload)
 }
 
 /// Debug builds only, for crash tests: once a statement containing

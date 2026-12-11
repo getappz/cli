@@ -38,20 +38,21 @@ impl Entry {
 }
 
 // Older native jobs wrote 'turn_start' for their queued prompt.
+// Check `r.status` before `i.payload_json` so completed/running turns short-circuit without reading JSON blobs.
 pub(crate) const LOCAL_VISIBILITY: &str = "
     NOT (i.type='user_message'
-       AND CASE WHEN json_valid(i.payload_json) THEN
-           json_extract(i.payload_json,'$.inputIntent') IS 'queued_turn'
-           OR (json_extract(i.payload_json,'$.inputIntent') IS 'turn_start'
-               AND i.turn_item_id IS 'item:' || json_extract(r.payload_json,'$.userMessageId')
-               AND i.node_id IS 'node:' || r.run_id)
-           ELSE 0 END
        AND (r.status IS 'queued' OR
             (r.status IS 'cancelled' AND json_extract(r.payload_json,'$.startedAt') IS NULL) OR
             (r.status IS 'rolled_back' AND ?2 IS NOT NULL
              AND json_extract(r.payload_json,'$.startedAt') IS NULL
              AND EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
-                         WHERE a.run_id=i.run_id AND a.status='cancelled'))))
+                         WHERE a.run_id=i.run_id AND a.status='cancelled')))
+       AND CASE WHEN json_valid(i.payload_json) THEN
+           json_extract(i.payload_json,'$.inputIntent') IS 'queued_turn'
+           OR (json_extract(i.payload_json,'$.inputIntent') IS 'turn_start'
+               AND i.turn_item_id IS 'item:' || json_extract(r.payload_json,'$.userMessageId')
+               AND i.node_id IS 'node:' || r.run_id)
+           ELSE 0 END)
     AND NOT (i.type='run_interrupt_result'
        AND EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
                    WHERE a.run_id=i.run_id AND a.root_node_id=i.node_id AND a.status='superseded')

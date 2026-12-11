@@ -6,6 +6,7 @@ import {
   ServerProvider,
   ServerProviderResetCredits,
   ServerProviderUsageWindow,
+  type UsageLimitSourceSnapshot,
   UsageProviderKind,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -19,16 +20,22 @@ import {
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
-import { msg, T, useGT, useMessages } from "gt-react";
-import { Fragment, useLayoutEffect, useState } from "react";
+import { msg, T, useGT, useLocale, useMessages } from "gt-react";
+import { Fragment, useEffect, useLayoutEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { observeResize } from "../../lib/observeResize";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
+import {
+  readUsageLimitsCache,
+  writeCachedUsageLimits,
+  type CachedUsageLimitsEntry,
+} from "../../state/usageCache";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatElapsedDurationLabel, formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatDateTimeShort } from "@t3tools/shared/usageFormat";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -374,48 +381,219 @@ export function ResetCredits({
   );
 }
 
+function maxIsoTimestamp(timestamps: ReadonlyArray<string | undefined>): string | null {
+  let latest: string | null = null;
+  let latestMs = -Infinity;
+  for (const timestamp of timestamps) {
+    if (!timestamp) continue;
+    const ms = Date.parse(timestamp);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latest = timestamp;
+    }
+  }
+  return latest;
+}
+
+function hasLiveLimits(
+  config: {
+    readonly providers: readonly ServerProvider[];
+    readonly usageLimitSources?: readonly UsageLimitSourceSnapshot[];
+  } | null,
+): boolean {
+  if (config === null) return false;
+  return (
+    config.providers.some((provider) => provider.usageLimits !== undefined) ||
+    (config.usageLimitSources?.length ?? 0) > 0
+  );
+}
+
+function latestLimitsTimestamp(
+  config: {
+    readonly providers: readonly ServerProvider[];
+    readonly usageLimitSources?: readonly UsageLimitSourceSnapshot[];
+  } | null,
+): string | null {
+  if (config === null) return null;
+  return maxIsoTimestamp([
+    ...config.providers.map((provider) => provider.usageLimits?.checkedAt),
+    ...(config.usageLimitSources ?? []).map((source) => source.checkedAt),
+  ]);
+}
+
+function mergeCachedProviders(
+  liveProviders: readonly ServerProvider[],
+  cachedProviders: readonly ServerProvider[],
+): readonly ServerProvider[] {
+  if (liveProviders.length === 0) return cachedProviders;
+  const cachedById = new Map(cachedProviders.map((provider) => [provider.instanceId, provider]));
+  return liveProviders.map((provider) => {
+    if (provider.usageLimits !== undefined) return provider;
+    const cached = cachedById.get(provider.instanceId);
+    return cached?.usageLimits !== undefined
+      ? { ...provider, usageLimits: cached.usageLimits }
+      : provider;
+  });
+}
+
+function resolveLocalTimeZone(): string {
+  return new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+export function UsageUpdatedStatus({
+  updatedAt,
+  now,
+  syncing,
+  hour12,
+  timeZone,
+}: {
+  readonly updatedAt: string | null;
+  readonly now: number;
+  readonly syncing: boolean;
+  readonly hour12: boolean;
+  readonly timeZone?: string;
+}) {
+  const gt = useGT();
+  const locale = useLocale();
+  const m = useMessages();
+  if (!updatedAt) return null;
+  const updatedMs = Date.parse(updatedAt);
+  const resolvedTimeZone = timeZone ?? resolveLocalTimeZone();
+  const exactLabel = Number.isFinite(updatedMs)
+    ? formatDateTimeShort(updatedMs, resolvedTimeZone, hour12, locale)
+    : undefined;
+  const relative = formatElapsedDurationLabel(updatedAt, now, m);
+  if (!relative) return null;
+  return (
+    <p className="mb-4 flex items-center gap-2 text-xs text-muted-foreground">
+      {exactLabel ? (
+        <SharedTooltipTrigger render={<span />} label={exactLabel}>
+          {gt`Updated ${{ time: relative }}`}
+        </SharedTooltipTrigger>
+      ) : (
+        <span>{gt`Updated ${{ time: relative }}`}</span>
+      )}
+      {syncing ? <span>· {gt`Updating…`}</span> : null}
+    </p>
+  );
+}
+
 /** Advance now only on explicit refresh to avoid page repaints from ticking. */
 export function UsageLimitsSection({
   selectedEnvironmentIds,
   hiddenProviders,
   now,
+  syncing = false,
+  hour12 = false,
 }: {
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
   readonly now: number;
+  readonly syncing?: boolean;
+  readonly hour12?: boolean;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
-  if (selectedEnvironmentIds === null && hiddenProviders.size === 0) {
-    return <UsageLimitsPooled presentations={presentations} now={now} />;
-  }
+  const [cachedByEnvironment] =
+    useState<Record<string, CachedUsageLimitsEntry>>(readUsageLimitsCache);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists live provider limits to localStorage outside render
+  useEffect(() => {
+    const entries: Array<{
+      readonly environmentId: EnvironmentId;
+      readonly entry: CachedUsageLimitsEntry;
+    }> = [];
+    for (const [id, presentation] of presentations) {
+      const config = presentation.serverConfig;
+      if (!hasLiveLimits(config) || config === null) continue;
+      entries.push({
+        environmentId: id,
+        entry: {
+          updatedAt: latestLimitsTimestamp(config) ?? new Date().toISOString(),
+          providers: config.providers.map((provider) => ({
+            ...provider,
+            models: [],
+            slashCommands: [],
+            skills: [],
+          })),
+          ...(config.usageLimitSources !== undefined
+            ? { usageLimitSources: config.usageLimitSources }
+            : {}),
+        },
+      });
+    }
+    if (entries.length > 0) {
+      writeCachedUsageLimits(entries);
+    }
+  }, [presentations]);
+
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
     [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
   );
   const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
-  const selected = new Map(
+  const updatedTimestamps: Array<string | undefined> = [];
+
+  const resolved = new Map(
     [...presentations].flatMap(([id, presentation]) => {
       if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
-      const config = presentation.serverConfig;
-      if (hiddenDrivers.size === 0 || config === null) return [[id, presentation] as const];
-      return [
-        [
-          id,
-          {
-            ...presentation,
-            serverConfig: {
-              ...config,
-              providers: config.providers.filter((provider) => isVisible(provider.driver)),
-              usageLimitSources: config.usageLimitSources?.flatMap((source) => {
+      const liveConfig = presentation.serverConfig;
+      const cached = !hasLiveLimits(liveConfig) ? cachedByEnvironment[id] : undefined;
+      const baseConfig =
+        cached !== undefined
+          ? liveConfig !== null
+            ? {
+                ...liveConfig,
+                providers: mergeCachedProviders(liveConfig.providers, cached.providers),
+                usageLimitSources:
+                  (liveConfig.usageLimitSources?.length ?? 0) > 0
+                    ? liveConfig.usageLimitSources
+                    : cached.usageLimitSources,
+              }
+            : ({
+                providers: cached.providers,
+                usageLimitSources: cached.usageLimitSources,
+              } as Parameters<typeof UsageLimitsPooled>[0]["presentations"] extends Map<
+                EnvironmentId,
+                infer P
+              >
+                ? NonNullable<P["serverConfig"]>
+                : never)
+          : liveConfig;
+
+      const config =
+        hiddenDrivers.size === 0 || baseConfig === null
+          ? baseConfig
+          : {
+              ...baseConfig,
+              providers: baseConfig.providers.filter((provider) => isVisible(provider.driver)),
+              usageLimitSources: baseConfig.usageLimitSources?.flatMap((source) => {
                 const accounts = source.accounts.filter((account) => isVisible(account.driver));
                 return accounts.length === 0 && source.accounts.length > 0
                   ? []
                   : [{ ...source, accounts }];
               }),
-            },
+            };
+
+      const timestamp = latestLimitsTimestamp(config) ?? cached?.updatedAt;
+      if (timestamp) updatedTimestamps.push(timestamp);
+
+      return [
+        [
+          id,
+          {
+            ...presentation,
+            serverConfig: config,
           },
         ] as const,
       ];
     }),
   );
-  return <UsageLimitsPooled presentations={selected} now={now} />;
+
+  const updatedAt = maxIsoTimestamp(updatedTimestamps);
+
+  return (
+    <>
+      <UsageUpdatedStatus updatedAt={updatedAt} now={now} syncing={syncing} hour12={hour12} />
+      <UsageLimitsPooled presentations={resolved} now={now} syncing={syncing} />
+    </>
+  );
 }

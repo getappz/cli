@@ -25,7 +25,7 @@ use tower_http::services::ServeFile;
 use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
-mod acp_registry;
+pub(crate) mod acp_registry;
 mod activity;
 mod connect_activity;
 mod desktop_providers;
@@ -59,6 +59,7 @@ mod terminal;
 mod thread_detail;
 pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
 pub(crate) mod usage;
+mod workflow_script;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OPERATE_SCOPE: &str = "orchestration:operate";

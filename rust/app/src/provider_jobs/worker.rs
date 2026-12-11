@@ -143,6 +143,8 @@ pub(crate) fn prepare(
         }
     }
     tx.execute_batch(queue_steer::SCHEMA).map_err(|e| e.to_string())?;
+    tx.execute_batch(super::setup_script::SCHEMA).map_err(|e| e.to_string())?;
+    super::setup_script::recover(&tx).map_err(|e| e.to_string())?;
     let active = tx
         .prepare("SELECT run_id FROM native_provider_jobs WHERE state='running'")
         .and_then(|mut q| {
@@ -548,6 +550,7 @@ fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
         WHERE j.state='queued' AND coalesce(json_extract(r.payload_json,'$.queueHeld'),0)=0
         AND NOT EXISTS(SELECT 1 FROM native_provider_rebase_waits w JOIN native_provider_jobs waiting USING(run_id)
                        WHERE waiting.thread_id=j.thread_id AND waiting.state='queued')
+        AND NOT EXISTS(SELECT 1 FROM native_provider_setup_waits s WHERE s.thread_id=j.thread_id)
         AND NOT EXISTS(SELECT 1 FROM native_provider_jobs k WHERE k.thread_id=j.thread_id AND k.state='running')
         ORDER BY j.rowid LIMIT 1";
     if db.query_row(NEXT_THREAD, [], |_| Ok(())).optional()?.is_none() {
@@ -605,6 +608,26 @@ struct Replacement {
 fn force_stopped(db: &Connection, run_id: &str) -> rusqlite::Result<bool> {
     db.query_row("SELECT error IS ?2 FROM native_provider_jobs WHERE run_id=?1",
         params![run_id, control::FORCE_STOP_REASON], |row| row.get(0))
+}
+
+/// What starting an ACP Registry instance's agent needs, resolved as a turn resolves it: the
+/// policy-adjusted instance, its environment, and its registry or local command.
+pub(crate) fn acp_launch(
+    dir: &Path,
+    instance: &str,
+) -> Result<(PathBuf, Vec<(String, String)>, provider_run::LocalAcpOptions)> {
+    use crate::serve::provider_configuration;
+    let _settings = provider_configuration::lock_settings();
+    let policy = ExecutionPolicy::read(dir)?;
+    let (provider, executable, item) = policy.driver(instance)?;
+    if provider != Provider::LocalAcp {
+        return Err("The provider instance is not an ACP Registry agent".into());
+    }
+    let environment = provider_configuration::environment(dir, instance, &item)?;
+    let executable = provider_run::binary_on_instance_path(provider, executable, &environment)?;
+    let options = provider_run::LocalAcpOptions::new(&item["config"], &json!({}))?
+        .with_registry(dir, &item["config"]);
+    Ok((executable, environment, options))
 }
 
 fn execute(
@@ -1376,7 +1399,7 @@ fn end(
     Ok(())
 }
 
-fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Result<()> {
+pub(super) fn notice(tx: &Transaction, rid: &str, error: &str, at: &str) -> Result<()> {
     let tid: String = tx.query_row(
         "SELECT thread_id FROM native_provider_jobs WHERE run_id=?1",
         [rid],

@@ -1,5 +1,6 @@
 //! The ACP Registry catalog RPCs, as Node's `AcpRegistryCatalog`: `server.searchAcpRegistry`,
-//! `server.prepareAcpRegistryAgent` and `server.uninstallAcpRegistryManagedBinary`.
+//! `server.prepareAcpRegistryAgent` and `server.uninstallAcpRegistryManagedBinary`; agent
+//! management is in [`manage`].
 use crate::provider_run::acp_registry as registry;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -11,6 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+
+mod manage;
+pub(crate) use manage::{AUTHENTICATION, opaque, text as bounded_text};
+pub(super) use manage::{configure_provider, delete_session, list_providers, list_sessions, logout};
 
 const SEARCH_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_SEARCH_LIMIT: usize = 20;

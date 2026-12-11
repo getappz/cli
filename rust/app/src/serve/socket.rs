@@ -745,20 +745,24 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint")
+                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint" | "server.prepareTriage")
                 ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
                     let payload = input["payload"].clone();
-                    let npm = input["tag"] == "server.getNpmRelease";
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
                     tokio::task::spawn_blocking(move || {
-                        let scope = if npm { READ_SCOPE } else { "settings:write" };
+                        let scope = match tag.as_str() {
+                            "server.getNpmRelease" => READ_SCOPE,
+                            "server.prepareTriage" => "orchestration:operate",
+                            _ => "settings:write",
+                        };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
-                        let result = if npm {
-                            npm_release::get(&payload)
-                        } else {
-                            otlp_check::check(&payload)
+                        let result = match tag.as_str() {
+                            "server.getNpmRelease" => npm_release::get(&payload),
+                            "server.prepareTriage" => super::triage::prepare(a.dir(), &payload),
+                            _ => otlp_check::check(&payload),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         match result {

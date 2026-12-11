@@ -671,7 +671,8 @@ async fn process(
                     | "server.getProviderRuntimeModeLimits"
                     | "server.discoverSourceControl"
                     | "server.upsertKeybinding"
-                    | "server.removeKeybinding"),
+                    | "server.removeKeybinding"
+                    | "agentSessions.scan"),
                 ) = input["tag"].as_str()
                 {
                     let scope = if matches!(
@@ -705,6 +706,16 @@ async fn process(
                             "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),
                             "server.upsertKeybinding" => keybindings::mutate(a.dir(), true, &payload),
                             "server.removeKeybinding" => keybindings::mutate(a.dir(), false, &payload),
+                            "agentSessions.scan" => agent_sessions::scan(
+                                a.dir(),
+                                &agent_sessions::Host::current(a.dir()),
+                                a.read_state(|db| {
+                                    db.prepare("SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL")?
+                                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                                        .collect()
+                                })
+                                .map_err(|error| error.to_string()),
+                            ),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }

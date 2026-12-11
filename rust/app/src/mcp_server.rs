@@ -976,7 +976,7 @@ fn pull_request_key(pull_request: &Value, subject: &str) -> Result<String, &'sta
     Ok(json!([host, repository, number]).to_string())
 }
 
-fn canonical_repository_path(repository: &str) -> String {
+pub(crate) fn canonical_repository_path(repository: &str) -> String {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
     const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.')
         .remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');

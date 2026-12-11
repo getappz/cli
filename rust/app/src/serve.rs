@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 mod acp_registry;
+mod agent_sessions;
 mod activity;
 mod connect_activity;
 mod desktop_providers;

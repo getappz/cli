@@ -575,7 +575,9 @@ fn vcs_list_refs(cwd: &Path, payload: &Value, cache: &RefCache) -> Result<Value,
             let mut item = json!({
                 "name": name, "isRemote": false, "current": head == "*",
                 "isDefault": default_branch == Some(name),
-                "worktreePath": (!worktree.is_empty()).then_some(worktree),
+                // Git prints forward slashes on Windows; Node returns native paths.
+                "worktreePath": (!worktree.is_empty())
+                    .then(|| Path::new(worktree).components().collect::<PathBuf>()),
             });
             if !upstream.is_empty() {
                 item["upstreamRef"] = json!(upstream);

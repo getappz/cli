@@ -10,8 +10,8 @@ mod compact;
 mod replay;
 pub(super) use compact::{BodyDeduper, Encoding};
 mod wire;
-pub(crate) use wire::{compact, truncate};
 use wire::items as wire_items;
+pub(crate) use wire::{compact, truncate};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -119,48 +119,60 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
     if cursor.seq > sequence {
         return Err(invalid);
     }
-    let mut entries = history::visible(&tx, id).map_err(|_| internal)?;
-    let end = entries
-        .iter()
-        .position(|row| row.source == cursor.st && row.id == cursor.si)
-        .map(|index| index + usize::from(cursor.inclusive))
-        .or_else(|| {
-            if cursor.st == id
-                && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
-            {
-                return Some(
-                    entries
-                        .iter()
-                        .position(|row| {
-                            row.visibility == "local"
-                                && (row.ordinal, row.id.as_str()) >= (ordinal, cursor.si.as_str())
-                        })
-                        .unwrap_or(entries.len()),
-                );
-            }
-            entries
-                .iter()
-                .any(|entry| entry.source == cursor.st)
-                .then(|| {
-                    if cursor.inclusive {
-                        entries
-                            .iter()
-                            .position(|entry| {
-                                entry.source == cursor.st
-                                    && u64::try_from(entry.ordinal)
-                                        .is_ok_and(|ordinal| ordinal > cursor.p as u64)
-                            })
-                            .unwrap_or(entries.len())
-                    } else {
-                        cursor.p.min(entries.len())
-                    }
-                })
-        })
-        .ok_or(invalid)?;
     let mut target = query.get("throughEntryId").map(|value| value.as_ref());
     let detached = query.get("detach").is_some_and(|value| value == "1");
     let deferred = detached || query.get("deferWork").is_some_and(|value| value == "1");
     let work = query.get("view").is_some_and(|view| view == "work");
+    let window = if target.is_none() && !deferred && !work {
+        windowed(&tx, id, &cursor).map_err(|_| internal)?
+    } else {
+        None
+    };
+    let (mut entries, end, earlier_turns, window_start) = if let Some(window) = window {
+        let end = window.entries.len();
+        (window.entries, end, window.earlier_turns, window.more)
+    } else {
+        let entries = history::visible(&tx, id).map_err(|_| internal)?;
+        let end = entries
+            .iter()
+            .position(|row| row.source == cursor.st && row.id == cursor.si)
+            .map(|index| index + usize::from(cursor.inclusive))
+            .or_else(|| {
+                if cursor.st == id
+                    && let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok())
+                {
+                    return Some(
+                        entries
+                            .iter()
+                            .position(|row| {
+                                row.visibility == "local"
+                                    && (row.ordinal, row.id.as_str())
+                                        >= (ordinal, cursor.si.as_str())
+                            })
+                            .unwrap_or(entries.len()),
+                    );
+                }
+                entries
+                    .iter()
+                    .any(|entry| entry.source == cursor.st)
+                    .then(|| {
+                        if cursor.inclusive {
+                            entries
+                                .iter()
+                                .position(|entry| {
+                                    entry.source == cursor.st
+                                        && u64::try_from(entry.ordinal)
+                                            .is_ok_and(|ordinal| ordinal > cursor.p as u64)
+                                })
+                                .unwrap_or(entries.len())
+                        } else {
+                            cursor.p.min(entries.len())
+                        }
+                    })
+            })
+            .ok_or(invalid)?;
+        (entries, end, false, false)
+    };
     let boundaries = if detached && !work {
         if let Some(target) = target {
             detached_boundaries(&tx, id, &cursor, &entries, target).map_err(|_| internal)?
@@ -196,7 +208,7 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
             .position(|entry| entry.ordinal >= boundary)
             .unwrap_or(entries.len());
         let (items, cursor) =
-            page(&tx, &entries[..end], sequence, None, None, true).map_err(|_| internal)?;
+            page(&tx, &entries[..end], sequence, None, None, true, false).map_err(|_| internal)?;
         if items.iter().any(|row| {
             (!conversation || conversation_item(&row["item"]))
                 && target
@@ -210,14 +222,23 @@ fn history_page(dir: &Path, id: &str, query: &str) -> std::result::Result<Value,
     let (items, cursor, end) = if let Some(selection) = selected {
         selection
     } else {
-        let (items, cursor) =
-            page(&tx, &entries, sequence, None, target, false).map_err(|_| internal)?;
+        let (items, cursor) = page(&tx, &entries, sequence, None, target, false, earlier_turns)
+            .map_err(|_| internal)?;
         (items, cursor, entries.len())
     };
     let mut page_items = if work {
         Vec::new()
     } else {
-        required_interrupts(&tx, &entries[..end], &items).map_err(|_| internal)?
+        let before = entries
+            .first()
+            .filter(|_| window_start)
+            .map(|first| history::Bound {
+                ordinal: first.ordinal,
+                id: &first.id,
+                inclusive: false,
+            });
+        required_interrupts(&tx, id, &entries[..end], &items, before.as_ref())
+            .map_err(|_| internal)?
     };
     page_items.extend(items);
     let items: Vec<_> = page_items
@@ -365,10 +386,65 @@ fn fold_history(
         .collect())
 }
 
+/// Rows read straight from the database around a history cursor, instead of the whole index.
+struct Window {
+    entries: Vec<history::Entry>,
+    /// Whether rows before the window start a turn, which a window without one cannot show.
+    earlier_turns: bool,
+    /// Whether more rows exist before `entries[0]`.
+    more: bool,
+}
+
+// Every page is capped at 500 rows, so one more row tells whether anything precedes it.
+const WINDOW: usize = 501;
+
+/// Reads a plain history page's rows for a thread with no inherited history; anything else
+/// (forks, jumps, folding, unresolvable cursors) goes through the whole index.
+fn windowed(db: &Connection, id: &str, cursor: &Cursor) -> Result<Option<Window>> {
+    if cursor.st != id || !history::is_standalone(db, id)? {
+        return Ok(None);
+    }
+    let bound = if let Some(ordinal) = history::find(db, id, &cursor.si)? {
+        history::Bound {
+            ordinal,
+            id: &cursor.si,
+            inclusive: cursor.inclusive,
+        }
+    } else if let Some(ordinal) = cursor.o.and_then(|value| i64::try_from(value).ok()) {
+        history::Bound {
+            ordinal,
+            id: &cursor.si,
+            inclusive: false,
+        }
+    } else {
+        return Ok(None);
+    };
+    let entries = history::tail(db, id, &bound, WINDOW)?;
+    let more = entries.len() == WINDOW;
+    let earlier_turns = more
+        && !entries.iter().any(|entry| entry.starts_turn)
+        && history::has_turn_before(
+            db,
+            id,
+            &history::Bound {
+                ordinal: entries[0].ordinal,
+                id: &entries[0].id,
+                inclusive: false,
+            },
+        )?;
+    Ok(Some(Window {
+        entries,
+        earlier_turns,
+        more,
+    }))
+}
+
 fn required_interrupts(
     db: &Connection,
+    thread: &str,
     entries: &[history::Entry],
     items: &[Value],
+    earlier: Option<&history::Bound<'_>>,
 ) -> Result<Vec<Value>> {
     let mut pending: BTreeSet<_> = items
         .iter()
@@ -391,8 +467,20 @@ fn required_interrupts(
             pending.remove(&(source, run));
         }
     }
-    entries
+    let before = match earlier {
+        Some(bound) if !pending.is_empty() => {
+            let runs: Vec<_> = pending
+                .iter()
+                .filter(|(source, _)| *source == thread)
+                .map(|(_, run)| *run)
+                .collect();
+            history::interrupt_requests(db, thread, &runs, bound)?
+        }
+        _ => Vec::new(),
+    };
+    before
         .iter()
+        .chain(entries)
         .filter(|entry| {
             entry.kind == "run_interrupt_request"
                 && entry
@@ -416,8 +504,9 @@ fn page(
     snapshot_budget: Option<usize>,
     target: Option<&str>,
     detached: bool,
+    earlier_turns: bool,
 ) -> Result<(Vec<Value>, Option<String>)> {
-    let turn_aware = entries.iter().any(|entry| entry.starts_turn);
+    let turn_aware = earlier_turns || entries.iter().any(|entry| entry.starts_turn);
     let target_index = target.and_then(|target| {
         entries
             .iter()
@@ -821,6 +910,7 @@ fn read(db: &Connection, id: &str, bounded: bool, deferred: bool) -> Result<Opti
             u64::try_from(sequence)?,
             Some(budget),
             None,
+            false,
             false,
         )?;
         let mut items: Vec<_> = window

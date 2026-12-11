@@ -378,7 +378,10 @@ impl Preview {
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| "Headless Preview is full.")?;
-                if crate::auto_router::SystemResources::sample(0).pressure
+                if crate::auto_router::SystemResources::sample(
+                    crate::provider_jobs::active_turn_count(),
+                )
+                .pressure
                     == crate::auto_router::SystemPressure::Critical
                 {
                     return Err("System memory or CPU load is critical; Headless Preview is temporarily paused.".into());

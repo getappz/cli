@@ -302,6 +302,12 @@ describe("resolveSidebarThreadStatus", () => {
     expect(
       resolveSidebarThreadStatus({
         ...idle,
+        runtime: { ...runtime, status: "queued" as const },
+      }),
+    ).toBe("queued");
+    expect(
+      resolveSidebarThreadStatus({
+        ...idle,
         runtime: { ...runtime, status: "failed" as const, lastError: "boom" },
       }),
     ).toBe("failed");
@@ -482,6 +488,17 @@ describe("resolveThreadStatusPill", () => {
       updatedAt: "2026-03-09T10:00:00.000Z",
     },
   };
+
+  it("reports queued runtime status as Queued without pulsing", () => {
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          runtime: { ...baseThread.runtime, status: "queued" as const, activeRunId: null },
+        },
+      }),
+    ).toMatchObject({ label: "Queued", pulse: false });
+  });
 
   it.each([
     ["connecting", "connecting", "Connecting"],

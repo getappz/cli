@@ -3,10 +3,10 @@ import {
   type EnvironmentId,
   type ProviderConsumeResetCreditOutcome,
   ProviderConsumeResetCreditInput,
+  type ServerConfig,
   ServerProvider,
   ServerProviderResetCredits,
   ServerProviderUsageWindow,
-  type UsageLimitSourceSnapshot,
   UsageProviderKind,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -395,12 +395,9 @@ function maxIsoTimestamp(timestamps: ReadonlyArray<string | undefined>): string 
   return latest;
 }
 
-function hasLiveLimits(
-  config: {
-    readonly providers: readonly ServerProvider[];
-    readonly usageLimitSources?: readonly UsageLimitSourceSnapshot[];
-  } | null,
-): boolean {
+type LimitsConfig = Pick<ServerConfig, "providers" | "usageLimitSources">;
+
+function hasLiveLimits(config: LimitsConfig | null): boolean {
   if (config === null) return false;
   return (
     config.providers.some((provider) => provider.usageLimits !== undefined) ||
@@ -408,12 +405,7 @@ function hasLiveLimits(
   );
 }
 
-function latestLimitsTimestamp(
-  config: {
-    readonly providers: readonly ServerProvider[];
-    readonly usageLimitSources?: readonly UsageLimitSourceSnapshot[];
-  } | null,
-): string | null {
+function latestLimitsTimestamp(config: LimitsConfig | null): string | null {
   if (config === null) return null;
   return maxIsoTimestamp([
     ...config.providers.map((provider) => provider.usageLimits?.checkedAt),
@@ -460,7 +452,7 @@ export function UsageUpdatedStatus({
   const updatedMs = Date.parse(updatedAt);
   const resolvedTimeZone = timeZone ?? resolveLocalTimeZone();
   const exactLabel = Number.isFinite(updatedMs)
-    ? formatDateTimeShort(updatedMs, resolvedTimeZone, hour12, locale)
+    ? formatDateTimeShort(updatedAt, resolvedTimeZone, hour12, locale)
     : undefined;
   const relative = formatElapsedDurationLabel(updatedAt, now, m);
   if (!relative) return null;
@@ -548,15 +540,10 @@ export function UsageLimitsSection({
                     ? liveConfig.usageLimitSources
                     : cached.usageLimitSources,
               }
-            : ({
+            : {
                 providers: cached.providers,
                 usageLimitSources: cached.usageLimitSources,
-              } as Parameters<typeof UsageLimitsPooled>[0]["presentations"] extends Map<
-                EnvironmentId,
-                infer P
-              >
-                ? NonNullable<P["serverConfig"]>
-                : never)
+              }
           : liveConfig;
 
       const config =

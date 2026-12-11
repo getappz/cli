@@ -30,7 +30,7 @@ mod connect_activity;
 mod desktop_providers;
 mod workspace_files;
 mod development;
-mod diagnostics;
+pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
 pub(crate) mod git_vcs;
@@ -488,7 +488,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         // Senders call hook URLs from anywhere: the token in the path, and a signature if the task
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
-            return scheduled_tasks::hook(authority.dir(), request).await;
+            return scheduled_tasks::hook(authority, request).await;
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
@@ -1203,6 +1203,7 @@ async fn run(config: Config) -> Result<()> {
     let (id, head, legacy_thread_count) =
         tokio::task::spawn_blocking(move || {
             crate::migrations::replace_stale(&data);
+            crate::codex_managed::signin::remove_stale_handoffs(&data);
             let mut count = 0;
             let (id, head) = bootstrap_before_reconcile(&data, |_| Ok(()), |db| {
                 count = crate::legacy_history::pending_thread_count(db).map_err(|e| e.to_string())?;

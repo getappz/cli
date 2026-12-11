@@ -14,7 +14,7 @@ mod antigravity;
 mod cache;
 mod consent;
 mod cursor;
-pub(crate) use cursor::stored_key as stored_cursor_key;
+pub(crate) use cursor::{credential_slot as cursor_credential_slot, stored_key as stored_cursor_key};
 mod dedupe;
 mod grok;
 mod limits;
@@ -30,7 +30,7 @@ pub(super) use consent::{client_providers, is_consent_request, save_consent};
 pub(super) use limits::{
     claude_usage, consume_reset_credit, refresh_limits, windows as codex_windows,
 };
-pub(crate) use limits::{exhausted_codex_window, refresh_codex_limits};
+pub(crate) use limits::{exhausted_codex_window, instance_usage_percent, refresh_codex_limits};
 
 const PROVIDERS: [(&str, &str); 7] = [
     ("claudeAgent", "claude"),

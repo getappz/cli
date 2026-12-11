@@ -1093,6 +1093,44 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
+                    Some(
+                        "server.searchAcpRegistry"
+                            | "server.prepareAcpRegistryAgent"
+                            | "server.uninstallAcpRegistryManagedBinary"
+                    )
+                ) && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if tag == "server.searchAcpRegistry" { READ_SCOPE } else { "providers:manage" };
+                        let permitted = || a.has_scope(&session, scope);
+                        if !permitted() {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let runner = |kind: &str| crate::provider_run::acp_registry::runner_available(kind, &[]);
+                        let reply = match tag.as_str() {
+                            "server.searchAcpRegistry" => {
+                                acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
+                            }
+                            "server.prepareAcpRegistryAgent" => acp_registry::prepare(
+                                a.dir(), &payload, &acp_registry::fetch_live, &runner, &permitted,
+                            ),
+                            _ => acp_registry::uninstall(a.dir(), &payload),
+                        };
+                        match reply {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
                     Some("server.manageVault" | "server.checkSecretSource")
                 ) && input["payload"].is_object()
                 {

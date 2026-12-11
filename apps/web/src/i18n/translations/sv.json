@@ -21472,7 +21472,7 @@
   "8916271b7399914a": ["Återställs ", ["resetsAt"], " · ", ["resetsIn"]],
   "655e5ff47f47156c": ["Återställs ", ["resetsAt"]],
   "c517732cc9303a51": "Använder…",
-  "2f2ea701220e5166": ["Updated ", ["time"]],
+  "2f2ea701220e5166": ["Uppdaterat: ", ["time"]],
   "59e6cdf357f52c19": "Linjen visar var jämn förbrukning skulle ligga.",
   "82f94ffdb2c10992": "Använda en återställningskredit?",
   "2ddc8e12899a5f25": "Använd kredit",
@@ -21511,7 +21511,7 @@
       "v": "v"
     }
   ],
-  "5e2de979de086460": "Syncing subscription limits…",
+  "5e2de979de086460": "Synkar prenumerationsgränser…",
   "8bd6f07136317c8f": "Ingen leverantör i de valda miljöerna rapporterar abonnemangsgränser.",
   "87f5d0c61b335f38": "Visa användning i ChatGPT med ditt anslutna konto.",
   "d57eef71f53204b9": "Kostnad",

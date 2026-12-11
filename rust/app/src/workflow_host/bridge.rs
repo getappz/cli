@@ -290,8 +290,39 @@ fn target(root: &Path, value: &Value, star: &str, conditions: &[&str]) -> Option
     }
 }
 
+/// The sources one engine loaded, by path. A reload compares them with the files on disk, and
+/// a definition set that cannot start is replaced by the last one that did, read from here.
+pub(super) type Sources = std::collections::BTreeMap<PathBuf, String>;
+
+thread_local! {
+    static PINNED: std::cell::RefCell<Option<Sources>> = const { std::cell::RefCell::new(None) };
+    static READ: std::cell::RefCell<Sources> = const { std::cell::RefCell::new(Sources::new()) };
+}
+
+/// Loads the next engine from disk, or from `pinned` where it holds the file; returns what the
+/// previous engine read.
+pub(super) fn track_sources(pinned: Option<Sources>) -> Sources {
+    PINNED.with(|cell| *cell.borrow_mut() = pinned);
+    READ.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// What the engine has read so far.
+pub(super) fn sources_read() -> Sources {
+    READ.with(|cell| cell.borrow().clone())
+}
+
+/// A source as `read_source` would take it from disk, or nothing for a file that is gone.
+pub(super) fn read_disk(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()
+}
+
 fn read_source(path: &Path) -> Result<String, String> {
-    let source = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let pinned = PINNED.with(|cell| cell.borrow().as_ref().and_then(|sources| sources.get(path).cloned()));
+    let source = match pinned {
+        Some(source) => source,
+        None => fs::read_to_string(path).map_err(|error| error.to_string())?,
+    };
+    READ.with(|cell| cell.borrow_mut().insert(path.to_owned(), source.clone()));
     let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
     // Node ignores a leading hashbang line, which no wrapper can hold.
     Ok(match source.strip_prefix("#!") {

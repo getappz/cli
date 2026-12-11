@@ -405,7 +405,7 @@ impl Turn {
                     "command": exe,
                     "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
                 }));
-                mcp_servers.insert("t3".into(), json!({
+                mcp_servers.insert("t3-code".into(), json!({
                     "command": exe,
                     "args": ["__agent-mcp", &dir.to_string_lossy(), run],
                 }));

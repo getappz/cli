@@ -105,10 +105,11 @@ pub(super) fn npm_prefix_from_path(real: &str, package: &str) -> Option<String> 
         return None;
     }
     // mise tool layouts resemble npm globals; only globals under its Node install belong to npm.
-    if let Some(tool) = before.rfind("/mise/installs/").map(|at| &before[at + 15..]) {
-        if tool.split('/').count() == 2 && !tool.starts_with("node/") {
-            return None;
-        }
+    if let Some(tool) = before.rfind("/mise/installs/").map(|at| &before[at + 15..])
+        && tool.split('/').count() == 2
+        && !tool.starts_with("node/")
+    {
+        return None;
     }
     Some(if index == 0 { "/".into() } else { slashed[..index].to_owned() })
 }
@@ -294,7 +295,7 @@ fn claude_channel(environment: &[(String, String)]) -> &'static str {
                 _ => None,
             }
         })
-        .last()
+        .next_back()
         .unwrap_or("latest")
 }
 
@@ -730,10 +731,11 @@ fn run(request: &Request, updater: &Updater, sharing: &[String], set: &(dyn Fn(V
         }).as_ref(), "");
         advisory["status"] == "current"
     };
-    if let Some(fields) = probed(&request.dir, &request.instance) {
-        if fields["status"] != "error" && current(&fields, lookup().as_deref()) {
-            return state("succeeded", Some(&started_at), Some(&now()), "Already up to date.", None);
-        }
+    if let Some(fields) = probed(&request.dir, &request.instance)
+        && fields["status"] != "error"
+        && current(&fields, lookup().as_deref())
+    {
+        return state("succeeded", Some(&started_at), Some(&now()), "Already up to date.", None);
     }
 
     running("Waiting for running provider work to finish.");

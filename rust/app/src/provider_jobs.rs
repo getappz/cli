@@ -215,6 +215,12 @@ pub(crate) fn submit(
         let mut claimed = ClaimedAttachments::default();
         let mut workspace = None;
         let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), &|| true)?;
+        if tool == "t3_thread_launch"
+            && let Some(thread) = result["threadId"].as_str()
+            && let Some(origin) = crate::mcp_server::link_origin::caller(&tx, principal)?
+        {
+            stamp_link_origin(&tx, thread, &origin)?;
+        }
         tx.commit()?;
         if let Some(workspace) = workspace { workspace.keep(); }
         worker::notify();claimed.keep();
@@ -223,6 +229,22 @@ pub(crate) fn submit(
         }
         Ok(result)
     };op().map_err(|e|e.to_string())
+}
+/// A thread a link starts carries that link, from its creation on, so its fence holds after a replay.
+fn stamp_link_origin(tx: &Transaction, thread: &str, origin: &Value) -> Result<()> {
+    let origin = origin.to_string();
+    tx.execute(
+        "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.linkOrigin',json(?2))
+         WHERE thread_id=?1 AND json_extract(payload_json,'$.linkOrigin') IS NULL",
+        params![thread, origin],
+    )?;
+    tx.execute(
+        "UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.linkOrigin',json(?2))
+         WHERE aggregate_kind='thread' AND stream_id=?1 AND event_type='thread.created'
+           AND json_extract(payload_json,'$.linkOrigin') IS NULL",
+        params![thread, origin],
+    )?;
+    Ok(())
 }
 struct BrowserIds<'a> {
     thread: Option<&'a str>,

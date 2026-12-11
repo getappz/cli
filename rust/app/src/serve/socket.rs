@@ -735,7 +735,11 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
-                        match workspace_entries::handle(&a, &tag, &payload) {
+                        let result = workspace_entries::handle(&a, &tag, &payload);
+                        if tag == "projects.writeFile" {
+                            subscriptions::repository_changed();
+                        }
+                        match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
                             Err(error) => failure(&request_id, error),
@@ -801,6 +805,7 @@ async fn process(
                             | "pullRequests.subscribeRefreshes"
                             | "pullRequests.subscribeLinkedThreadRefreshes"
                             | "subscribeVcsStatus"
+                            | "subscribeVcsBranch"
                             | "subscribeWorktreeSetup"
                     )
                 ) {
@@ -1110,6 +1115,44 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
+                    Some(
+                        "server.searchAcpRegistry"
+                            | "server.prepareAcpRegistryAgent"
+                            | "server.uninstallAcpRegistryManagedBinary"
+                    )
+                ) && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if tag == "server.searchAcpRegistry" { READ_SCOPE } else { "providers:manage" };
+                        let permitted = || a.has_scope(&session, scope);
+                        if !permitted() {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let runner = |kind: &str| crate::provider_run::acp_registry::runner_available(kind, &[]);
+                        let reply = match tag.as_str() {
+                            "server.searchAcpRegistry" => {
+                                acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
+                            }
+                            "server.prepareAcpRegistryAgent" => acp_registry::prepare(
+                                a.dir(), &payload, &acp_registry::fetch_live, &runner, &permitted,
+                            ),
+                            _ => acp_registry::uninstall(a.dir(), &payload),
+                        };
+                        match reply {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
                     Some("server.manageVault" | "server.checkSecretSource")
                 ) && input["payload"].is_object()
                 {
@@ -1368,6 +1411,36 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if let Some(tag) = input["tag"]
+                    .as_str()
+                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink"))
+                    .filter(|_| input["payload"].is_object())
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Listing shows who may reach this environment's agents; changing it
+                        // hands that access out, as a pairing link does.
+                        let scope = if tag == "peerLinks.list" { "access:read" } else { "access:write" };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let reply = match tag.as_str() {
+                            "peerLinks.list" => crate::environment_cli::rpc::list(a.dir()),
+                            "peerLinks.link" => crate::environment_cli::rpc::link(a.dir(), &payload),
+                            _ => crate::environment_cli::rpc::unlink(a.dir(), &payload),
+                        };
+                        match reply {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "projects.mutate" && input["payload"].is_object() {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1418,6 +1491,9 @@ async fn process(
                         let result = super::git_vcs::handle(&tag, &payload, &a.git_refs);
                         if needs_operate {
                             a.git_refs.invalidate();
+                        }
+                        if needs_operate || tag.starts_with("vcs.refresh") {
+                            subscriptions::repository_changed();
                         }
                         match result {
                             Ok(value) => exit(&request_id, Some(value)),

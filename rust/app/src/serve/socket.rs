@@ -716,6 +716,32 @@ async fn process(
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
+                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint")
+                ) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let npm = input["tag"] == "server.getNpmRelease";
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if npm { READ_SCOPE } else { "settings:write" };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        let result = if npm {
+                            npm_release::get(&payload)
+                        } else {
+                            otlp_check::check(&payload)
+                        };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
                     Some("server.updateServer" | "server.updateServerWithProgress")
                 ) {
                     match update::Update::start(&authority, &sid, id, &input, updating.is_some())

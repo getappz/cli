@@ -735,7 +735,11 @@ pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (project, settings) = apply(&tx, request)?;
         tx.commit()?;
-        crate::serve::save_project_settings(dir, str_field(request, "projectId")?, settings)?;
+        let id = str_field(request, "projectId")?;
+        crate::serve::save_project_settings(dir, id, settings)?;
+        if request["type"] == "project.delete" {
+            crate::serve::project_clones::discard(dir, id);
+        }
         Ok(project)
     };
     run().map_err(|e| e.to_string())

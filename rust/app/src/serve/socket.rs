@@ -170,6 +170,13 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
     else {
         return exit(id, None);
     };
+    if let Some(message) = super::project_clones::refusal(authority.dir(), project_id) {
+        return failure(
+            id,
+            json!({"_tag":"OrchestrationV2ThreadLaunchError","commandId":command_id,
+                "projectId":project_id,"message":message}),
+        );
+    }
     let launched = crate::provider_jobs::launch_browser(authority.dir(), payload, || {
         authority.has_scope(session, OPERATE_SCOPE) && authority.has_scope(session, READ_SCOPE)
     });
@@ -1442,6 +1449,26 @@ async fn process(
                             Some(Ok(value)) => exit(&request_id, Some(value)),
                             Some(Err(error)) => failure(&request_id, error),
                             None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag @ ("projectClone.start"
+                | "projectClone.cancel"
+                | "projectClone.retry")) = input["tag"].as_str()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match super::project_clones::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
                         }
                     })
                     .await

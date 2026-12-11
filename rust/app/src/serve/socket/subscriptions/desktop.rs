@@ -48,7 +48,7 @@ impl Kind {
             Self::ProviderInstall(instance) => Some(
                 super::super::provider_install::watch(authority, instance)?,
             ),
-            Self::Clones => Some(json!([])),
+            Self::Clones => Some(json!(crate::serve::project_clones::list(authority.dir()))),
             Self::Device => Some(json!({
                 "hostStatus":"disabled", "hostStatuses":{}, "hosts":[], "devices":[],
                 "sessions":[], "onboardingCompleted":false, "agentAccessEnabled":false,
@@ -269,6 +269,7 @@ pub(super) async fn update(
                     || matches!(
                         stream.kind,
                         Kind::Auth
+                            | Kind::Clones
                             | Kind::Discovery(_)
                             | Kind::Terminal
                             | Kind::ProviderAuth(_)

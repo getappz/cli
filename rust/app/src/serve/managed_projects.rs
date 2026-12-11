@@ -28,7 +28,7 @@ pub(crate) fn same_folder(left: &Path, right: &Path) -> bool {
     real(left) == real(right)
 }
 
-fn project_at(dir: &Path, root: &Path) -> Result<Option<String>, String> {
+pub(super) fn project_at(dir: &Path, root: &Path) -> Result<Option<String>, String> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| error.to_string())?;

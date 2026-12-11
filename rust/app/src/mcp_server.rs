@@ -40,6 +40,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
+    ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
 ];
 fn tool_schema(name: &str) -> Value {
     if pull_requests::serves(name) {return pull_requests::schema(name)}
@@ -135,6 +136,9 @@ fn tool_schema(name: &str) -> Value {
             }
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
+        }
+        "t3_theme_read" => {
+            props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
         }
         "t3_submit_output" => {
             props["json"] = string.clone();
@@ -253,7 +257,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             let args = params["arguments"].clone();
             // This tool's refusals carry their own code.
             let plain = pull_requests::serves(&tool);
-            let coded = plain || matches!(tool.as_str(), "t3_thread_send_attachments" | "t3_thread_organize");
+            let coded = plain
+                || matches!(
+                    tool.as_str(),
+                    "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read"
+                );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -301,6 +309,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);
+                }
+                if tool == "t3_theme_read" {
+                    return crate::theme_cli::mcp::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_workflow" {
                     return workflow_call(&dir, &principal, &args, Some(&authority.workflows));
@@ -693,9 +705,11 @@ fn open_workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> 
     let db = Connection::open_with_flags(dir.join("statev2.sqlite"), flags)
         .map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.set_prepared_statement_cache_capacity(200);
     db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )
     .map_err(|e| e.to_string())?;
     Ok(db)

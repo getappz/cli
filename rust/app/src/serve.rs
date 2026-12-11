@@ -47,6 +47,7 @@ pub(crate) use rpc_config::idle_compaction_mode;
 pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
+mod storage_cleanup;
 mod shell;
 mod socket;
 mod terminal;

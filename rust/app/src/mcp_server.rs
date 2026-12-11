@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 pub(crate) mod access;
 mod environment;
+mod mcp_servers;
 mod queue;
 mod search;
 mod threads;
@@ -43,6 +44,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
     ("t3_environment_read", "Read this server's identity and preferences."),
     ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
+    ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
+    ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
     ("t3_theme_set", "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only."),
 ];
 fn tool_schema(name: &str) -> Value {
@@ -158,6 +161,27 @@ fn tool_schema(name: &str) -> Value {
                 "customInstructions":{"type":"string"},
                 "followChangeRequestTemplates":{"type":"boolean"}
             }});
+        }
+        "t3_mcp_servers_read" | "t3_mcp_server_update" => {
+            props["environmentId"] = string.clone();
+            props["projectId"] = string.clone();
+            if name == "t3_mcp_server_update" {
+                let value = json!({"anyOf":[{"type":"string"},
+                    {"type":"object","properties":{"secretRef":{"type":"string"},"prefix":{"type":"string"}},"required":["secretRef"]},
+                    {"type":"object","properties":{"stored":{"type":"boolean","enum":[true]}},"required":["stored"]}]});
+                let record = json!({"type":"object","additionalProperties":value});
+                props["name"] = json!({"type":"string","maxLength":48,"pattern":"^[a-z][a-z0-9_-]*$"});
+                props["server"] = json!({"anyOf":[{"type":"object","properties":{
+                    "enabled":{"type":"boolean"},
+                    "command":{"type":"string"},
+                    "args":{"type":"array","items":{"type":"string"}},
+                    "env":record,
+                    "url":{"type":"string"},
+                    "headers":record,
+                    "oauth":{"type":"object","properties":{"clientId":{"type":"string"},"clientSecret":value},"required":["clientId"]}
+                }},{"type":"null"}]});
+                required.extend(["name", "server"]);
+            }
         }
         "t3_theme_set" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$"});
@@ -298,6 +322,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     | "t3_theme_set"
                     | "t3_environment_read"
                     | "t3_environment_preferences_update"
+                    | "t3_mcp_servers_read"
+                    | "t3_mcp_server_update"
             );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -351,6 +377,15 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 if tool == "t3_environment_preferences_update" {
                     let check = || access::writes_environment(&dir, &principal);
                     return environment::update_preferences(&dir, &args, check)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_mcp_servers_read" {
+                    return mcp_servers::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_mcp_server_update" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return mcp_servers::update(&dir, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_set" {
@@ -1368,7 +1403,7 @@ mod workflow_tests {
         let authority = Arc::new(
             Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
         );
-        let response = handle(authority, operator(), request).await;
+        let response = handle(authority, operator(), json!({}), request).await;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");

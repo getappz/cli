@@ -9,7 +9,10 @@ use std::path::Path;
 /// characters.
 fn preferences(settings: &Value) -> Value {
     let mut out = Map::new();
-    if let Some(mode) = settings.get("defaultThreadEnvMode").filter(|v| !v.is_null()) {
+    if let Some(mode) = settings
+        .get("defaultThreadEnvMode")
+        .filter(|v| !v.is_null())
+    {
         out.insert("defaultThreadEnvMode".into(), mode.clone());
     }
     for key in ["newWorktreesStartFromOrigin", "enableProviderUpdateChecks"] {
@@ -122,14 +125,14 @@ mod tests {
         assert_eq!(
             out,
             json!({"environmentId":"env","label":"Box","serverVersion":"1.2.3",
-                "platform":{"os":"linux","arch":"x64"},
-                "preferences":{
-                    "newWorktreesStartFromOrigin":true,
-                    "enableProviderUpdateChecks":true,
-                    "backgroundActivity":{"profile":"balanced"},
-                    "sourceControlWritingStyle":{"mode":"repo_conventions","customInstructions":"",
-                        "followChangeRequestTemplates":true,"truncated":false},
-                }})
+            "platform":{"os":"linux","arch":"x64"},
+            "preferences":{
+                "newWorktreesStartFromOrigin":true,
+                "enableProviderUpdateChecks":true,
+                "backgroundActivity":{"profile":"balanced"},
+                "sourceControlWritingStyle":{"mode":"repo_conventions","customInstructions":"",
+                    "followChangeRequestTemplates":true,"truncated":false},
+            }})
         );
 
         let long = "é".repeat(4001);
@@ -143,7 +146,10 @@ mod tests {
         .unwrap();
         assert_eq!(updated["defaultThreadEnvMode"], "worktree");
         assert_eq!(updated["enableProviderUpdateChecks"], false);
-        assert_eq!(updated["backgroundActivity"], json!({"profile":"performance"}));
+        assert_eq!(
+            updated["backgroundActivity"],
+            json!({"profile":"performance"})
+        );
         let style = &updated["sourceControlWritingStyle"];
         assert_eq!(style["mode"], "custom");
         assert_eq!(style["customInstructions"], "é".repeat(4000));
@@ -161,7 +167,10 @@ mod tests {
         )
         .unwrap();
         assert!(cleared.get("defaultThreadEnvMode").is_none());
-        assert_eq!(cleared["sourceControlWritingStyle"]["customInstructions"], "");
+        assert_eq!(
+            cleared["sourceControlWritingStyle"]["customInstructions"],
+            ""
+        );
         assert_eq!(cleared["sourceControlWritingStyle"]["mode"], "custom");
 
         for args in [

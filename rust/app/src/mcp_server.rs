@@ -18,6 +18,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 mod queue;
 mod search;
 mod threads;
+mod worktree;
 
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
@@ -26,6 +27,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_search", "Search active threads by metadata and message text."),
     ("t3_queue", "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn."),
     ("t3_thread_wait", "Wait for a thread or a specific run."),
+    ("t3_worktree_status", "Report this thread's worktree: attached or not, path, branch, project root, and the `startFromOrigin` default. Check before `t3_worktree_handoff`."),
+    ("t3_worktree_list", "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
@@ -46,6 +49,17 @@ fn tool_schema(name: &str) -> Value {
     let mut props = json!({});
     let mut required = vec![];
     match name {
+        "t3_worktree_status" => {}
+        "t3_worktree_list" => {
+            props = json!({
+                "threadId": string,
+                "query": {"type":"string","minLength":1,"maxLength":4096},
+                "cursor": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":1,"maximum":200},
+                "refKind": {"type":"string","enum":["all","local","remote"]},
+                "includeMatchingRemoteRefs": {"type":"boolean"},
+            });
+        }
         "t3_attachment_prepare_upload" => {
             let upload = |kind, mime, max| json!({
                 "type":"object",
@@ -234,7 +248,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         "ping" => json!({}),
         "tools/list" => {
             json!({"tools":TOOLS.iter().filter(|(name,_)|
-                (*name != "t3_submit_output" || principal.thread_id.is_some())
+                (!matches!(*name, "t3_submit_output" | "t3_worktree_status")
+                    || principal.thread_id.is_some())
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
@@ -249,7 +264,13 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             }
             let args = params["arguments"].clone();
             // This tool's refusals carry their own code.
-            let coded = matches!(tool.as_str(), "t3_thread_send_attachments" | "t3_thread_organize");
+            let coded = matches!(
+                tool.as_str(),
+                "t3_thread_send_attachments"
+                    | "t3_thread_organize"
+                    | "t3_worktree_status"
+                    | "t3_worktree_list"
+            );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -291,6 +312,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if matches!(tool.as_str(), "t3_worktree_status" | "t3_worktree_list") {
+                    return worktree::call(&authority, &principal, &tool, &args);
                 }
                 if tool == "t3_workflow" {
                     return workflow_call(&dir, &principal, &args, Some(&authority.workflows));

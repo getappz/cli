@@ -188,6 +188,7 @@ fn run_with(
         })
         .collect::<Vec<_>>();
     if setup
+        && !executed.is_empty()
         && db
             .prepare("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'")?
             .exists([])?

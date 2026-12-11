@@ -39,11 +39,13 @@ mod lifecycle;
 mod limit_sources;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
+mod npm_release;
+mod otlp_check;
 pub(crate) mod preview;
 mod pull_requests;
 mod source_control;
 mod rpc_config;
-pub(crate) use rpc_config::idle_compaction_mode;
+pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
@@ -1468,6 +1470,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
+    #[cfg(windows)]
+    crate::provider_run::windows::keep_std_handles_private();
     let result = config(args, root).and_then(|config| {
         let runtime = tokio::runtime::Runtime::new()?;
         let result = runtime.block_on(run_with_owner(config));

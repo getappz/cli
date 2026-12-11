@@ -44,7 +44,8 @@ fn db(path: &Path) -> Result<Connection> {
     db.set_prepared_statement_cache_capacity(100);
     let _ = db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     );
     Ok(db)
 }
@@ -868,9 +869,12 @@ impl Authority {
         if !grants.iter().any(|s| s == "orchestration:operate") {
             return Err(StatusCode::FORBIDDEN);
         }
-        let project =
+        let (project, settings) =
             crate::project_cli::apply(&tx, payload).map_err(|_| StatusCode::BAD_REQUEST)?;
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let id = payload["projectId"].as_str().unwrap_or_default();
+        super::save_project_settings(self.dir(), id, settings)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(project)
     }
     pub fn authorize_read(&self, token: &str) -> std::result::Result<(), StatusCode> {

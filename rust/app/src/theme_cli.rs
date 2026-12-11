@@ -249,22 +249,24 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 fn select(path: &Path, id: Option<&str>) -> Result<()> {
-    for _ in 0..5 {
-        let (before, mut v) = read_settings(path)?;
-        let o = v.as_object_mut().unwrap();
+    update_settings(path, |o| {
         if let Some(id) = id {
             o.insert("defaultTheme".into(), json!(id));
-            o.insert(
-                "defaultThemeSetAt".into(),
-                json!(
-                    DateTime::<Utc>::from(SystemTime::now())
-                        .to_rfc3339_opts(SecondsFormat::Millis, true)
-                ),
-            );
+            o.insert("defaultThemeSetAt".into(), json!(now()));
         } else {
             o.remove("defaultTheme");
             o.remove("defaultThemeSetAt");
         }
+    })
+}
+fn now() -> String {
+    DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+/// Rewrites the settings file with `change` applied, retrying when it changes underneath.
+fn update_settings(path: &Path, change: impl Fn(&mut serde_json::Map<String, Value>)) -> Result<()> {
+    for _ in 0..5 {
+        let (before, mut v) = read_settings(path)?;
+        change(v.as_object_mut().unwrap());
         let mut bytes = serde_json::to_vec_pretty(&v).unwrap();
         bytes.push(b'\n');
         if read_settings(path)?.0 != before {

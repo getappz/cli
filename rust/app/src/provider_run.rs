@@ -15,6 +15,7 @@ use std::{
 pub(crate) mod acp;
 pub(crate) mod antigravity;
 pub(crate) mod claude_input;
+mod claude_tools;
 mod codex_fork;
 mod codex_turn;
 pub(crate) mod muse_title;
@@ -121,8 +122,8 @@ pub(crate) enum Event {
     Started(String),
     AssistantText(String),
     AssistantOutput { id: String, text: String, streaming: bool },
-    /// A Codex work item (command, reasoning, file change, tool call, search or plan) as it
-    /// starts, updates or completes.
+    /// A Codex work item (command, reasoning, file change, tool call, search or plan) or a
+    /// Claude tool call as it starts, updates or completes.
     Item(Value),
     SteerFinished { id: String, error: Option<String> },
     Request { id: String, kind: &'static str, params: Value },
@@ -408,7 +409,7 @@ impl Turn {
                     "command": exe,
                     "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
                 }));
-                mcp_servers.insert("t3".into(), json!({
+                mcp_servers.insert("t3-code".into(), json!({
                     "command": exe,
                     "args": ["__agent-mcp", &dir.to_string_lossy(), run],
                 }));
@@ -673,6 +674,7 @@ struct Transcript {
     context_tokens: Option<u64>,
     claude_request_at: SystemTime,
     prompt_cache_expires_at: Option<SystemTime>,
+    claude_calls: claude_tools::Calls,
 }
 impl Transcript {
     fn record(
@@ -745,6 +747,11 @@ impl Transcript {
             self.cursor = row["uuid"].as_str()
                 .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                 .map(str::to_owned);
+        }
+        if claude_root && matches!(kind, "assistant" | "user") {
+            for item in self.claude_calls.record(&row) {
+                emit(&Event::Item(item))?;
+            }
         }
         if provider == Provider::Codex
             && matches!(kind, "item.started" | "item.updated" | "item.completed")
@@ -966,6 +973,7 @@ fn run_turn(
         context_tokens: None,
         claude_request_at,
         prompt_cache_expires_at: None,
+        claude_calls: Default::default(),
     };
     let end = Instant::now() + Duration::from_secs(60 * 60);
     let mut closed = false;
@@ -1194,6 +1202,7 @@ mod tests {
             context_tokens: None,
             claude_request_at: SystemTime::now(),
             prompt_cache_expires_at: None,
+            claude_calls: Default::default(),
         };
         for (uuid, parent_tool) in [
             ("757295f0-9a23-4d4a-85f1-f12587f5ae0e", None),
@@ -1223,6 +1232,7 @@ mod tests {
             context_tokens: None,
             claude_request_at: requested,
             prompt_cache_expires_at: None,
+            claude_calls: Default::default(),
         };
         for (parent, hour, five_minutes, expected) in [
             (None, 0, 240_000, Some(300)),

@@ -4,6 +4,7 @@
 //! in `STATUSES`, the catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto
 //! their pending entries (Node's `makePendingCodexProvider` and `makePendingClaudeProvider`), and
 //! `generation` tells config subscribers to look again.
+mod acp_registry;
 mod antigravity;
 mod claude;
 mod codex;
@@ -65,6 +66,8 @@ enum Probed {
     Kiro(KiroStatus),
     Fx(FxStatus),
     Antigravity(AntigravityStatus),
+    /// The entry's fields, or nothing when the agent could not be launched.
+    AcpRegistry(Option<Value>),
     ConfigurationError(String),
 }
 
@@ -245,10 +248,14 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
                 matches!(
                     i.provider,
                     Provider::Codex | Provider::Claude | Provider::Kiro | Provider::Fx | Provider::Antigravity
+                        | Provider::LocalAcp
                 )
             })
             .map(|instance| {
-                let environment = if instance.provider == Provider::Antigravity {
+                let environment = if instance.provider == Provider::LocalAcp {
+                    // `acp_launch` resolves the agent's own environment.
+                    Ok(Vec::new())
+                } else if instance.provider == Provider::Antigravity {
                     provider_configuration::path_environment(dir, &instance.id, &instance.settings)
                         .map(|path| path.into_iter().collect())
                 } else {
@@ -294,6 +301,10 @@ fn probe_instance(
         return Ok(Probed::Codex(codex::probe_managed(
             dir, &instance.id, &instance.settings, environment.to_vec(),
         )));
+    }
+    if instance.provider == Provider::LocalAcp {
+        let config = &instance.settings["config"];
+        return Ok(Probed::AcpRegistry(acp_registry::probe(dir, &instance.id, config)));
     }
     if instance.provider == Provider::Antigravity {
         let config = provider_configuration::antigravity_config(
@@ -407,6 +418,12 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 };
                 apply(entry, status.fields(true, checked_at));
                 entry.insert("models".into(), models.into());
+            }
+            (Some("acpRegistry"), Probed::AcpRegistry(Some(fields))) => {
+                if let Some(entry) = provider.as_object_mut() {
+                    apply(entry, fields.clone());
+                    entry.insert("checkedAt".into(), checked_at.clone().into());
+                }
             }
             (_, Probed::ConfigurationError(message)) => {
                 if let Some(entry) = provider.as_object_mut() {

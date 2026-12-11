@@ -72,8 +72,13 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         "thread.unarchive" if !archived => {
             return Err(format!("Thread {thread_id} is not archived.").into());
         }
-        "thread.pin" | "thread.unpin" | "thread.snooze" | "thread.unsnooze"
-        | "thread.pin.reorder" | "thread.active.reorder" | "thread.auto-settle.set"
+        "thread.pin"
+        | "thread.unpin"
+        | "thread.snooze"
+        | "thread.unsnooze"
+        | "thread.pin.reorder"
+        | "thread.active.reorder"
+        | "thread.auto-settle.set"
             if archived =>
         {
             return Err(format!("Thread {thread_id} is archived.").into());
@@ -181,11 +186,17 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
                     format!("Thread {thread_id} is not active and cannot be reordered.").into(),
                 );
             }
-            next["activeOrderKey"] = command.order_key.as_deref().ok_or("Missing order key")?.into();
+            next["activeOrderKey"] = command
+                .order_key
+                .as_deref()
+                .ok_or("Missing order key")?
+                .into();
             "thread.active-reordered"
         }
         "thread.auto-settle.set" => {
-            let enabled = input["enabled"].as_bool().ok_or("Missing auto-settle value")?;
+            let enabled = input["enabled"]
+                .as_bool()
+                .ok_or("Missing auto-settle value")?;
             if enabled != next["autoSettleDisabledAt"].is_null() {
                 next["autoSettleDisabledAt"] = (!enabled).then(|| at.clone()).into();
                 next["updatedAt"] = at.clone().into();
@@ -212,7 +223,9 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
             "thread.tags-updated"
         }
         "thread.runtime-mode.set" => {
-            let mode = input["runtimeMode"].as_str().ok_or("Missing runtime mode")?;
+            let mode = input["runtimeMode"]
+                .as_str()
+                .ok_or("Missing runtime mode")?;
             rank(mode)?;
             next["runtimeMode"] = mode.into();
             next["updatedAt"] = at.clone().into();
@@ -377,12 +390,20 @@ fn check_metadata(input: &Value) -> Result<()> {
 }
 
 /// The rename and workspace parts of `thread.metadata.update`, with Node's preconditions.
-fn update_metadata(tx: &Transaction, thread_id: &str, next: &mut Value, input: &Value) -> Result<()> {
+fn update_metadata(
+    tx: &Transaction,
+    thread_id: &str,
+    next: &mut Value,
+    input: &Value,
+) -> Result<()> {
     for (expected, field, name) in [
         ("expectedWorktreePath", "worktreePath", "worktree"),
         ("expectedBranch", "branch", "branch"),
     ] {
-        if input.get(expected).is_some_and(|value| *value != next[field]) {
+        if input
+            .get(expected)
+            .is_some_and(|value| *value != next[field])
+        {
             return Err(format!(
                 "Thread {thread_id} {name} changed before the metadata update could be applied."
             )

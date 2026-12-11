@@ -44,7 +44,8 @@ fn db(path: &Path) -> Result<Connection> {
     db.set_prepared_statement_cache_capacity(100);
     let _ = db.execute_batch(
         "PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     );
     Ok(db)
 }
@@ -336,6 +337,7 @@ pub(crate) struct Authority {
     pub(super) activity: super::activity::Activity,
     pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
     pub(super) codex_signin: Arc<crate::codex_managed::signin::SignIn>,
+    pub(super) grok_signin: Arc<crate::provider_run::cursor::signin::SignIn>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
@@ -410,6 +412,7 @@ impl Authority {
             activity: Default::default(),
             codex_install: Default::default(),
             codex_signin: Default::default(),
+            grok_signin: Default::default(),
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),
@@ -866,9 +869,12 @@ impl Authority {
         if !grants.iter().any(|s| s == "orchestration:operate") {
             return Err(StatusCode::FORBIDDEN);
         }
-        let project =
+        let (project, settings) =
             crate::project_cli::apply(&tx, payload).map_err(|_| StatusCode::BAD_REQUEST)?;
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let id = payload["projectId"].as_str().unwrap_or_default();
+        super::save_project_settings(self.dir(), id, settings)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Ok(project)
     }
     pub fn authorize_read(&self, token: &str) -> std::result::Result<(), StatusCode> {

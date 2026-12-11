@@ -4,13 +4,13 @@ use std::collections::HashSet;
 
 fn provider_threads(db: &Connection, id: &str) -> Result<Vec<Value>> {
     db.prepare_cached(
-            "SELECT payload_json FROM orchestration_v2_projection_provider_threads
+        "SELECT payload_json FROM orchestration_v2_projection_provider_threads
          WHERE thread_id=?1
          ORDER BY julianday(json_extract(payload_json,'$.createdAt')),provider_thread_id",
-        )?
-        .query_map([id], |row| row.get::<_, String>(0))?
-        .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
-        .collect()
+    )?
+    .query_map([id], |row| row.get::<_, String>(0))?
+    .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+    .collect()
 }
 
 /// A thread's pending background work. `thread` needs `id`, `status`, `activeRunId`,

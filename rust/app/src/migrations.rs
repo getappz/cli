@@ -16,6 +16,7 @@ pub(crate) use search::message_search_condition;
 pub(crate) use search::rebuild as rebuild_message_search;
 mod settlements;
 mod tool_images;
+pub(crate) use tool_images::{has_output_image, strip_output_images, viewed_image};
 pub(crate) mod startup;
 mod v2;
 

@@ -241,7 +241,7 @@ fn read_threads(
                          ORDER BY 4) item)))
                 END AS pending_background_tasks,
                 -- Mirrors Node's isBackgroundWakeShellRun for the latest run.
-                ?3 AND EXISTS (
+                EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_messages wake
                   WHERE wake.message_id = json_extract(latest.payload_json, '$.userMessageId')
                     AND json_extract(wake.payload_json, '$.notification.source.kind')
@@ -254,7 +254,7 @@ fn read_threads(
                   WHERE steer.run_id = latest.run_id
                     AND json_extract(steer.payload_json, '$.createdBy') = 'user'
                 ) AS latest_background_wake,
-                ?3 AND EXISTS (
+                EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_turn_items stop_request
                   WHERE stop_request.thread_id = t.thread_id AND stop_request.run_id = latest.run_id
                     AND stop_request.type = 'run_interrupt_request' AND stop_request.status <> 'cancelled'
@@ -284,9 +284,9 @@ fn read_threads(
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;
+        value["latestRunBackgroundWake"] = json!(row.get::<_, bool>("latest_background_wake")?);
+        value["latestRunStopRequested"] = json!(row.get::<_, bool>("latest_stop_requested")?);
         if for_activity {
-            value["latestRunBackgroundWake"] = json!(row.get::<_, bool>("latest_background_wake")?);
-            value["latestRunStopRequested"] = json!(row.get::<_, bool>("latest_stop_requested")?);
             if let Some(tasks) = row.get::<_, Option<String>>("pending_background_tasks")? {
                 let tasks: Value = serde_json::from_str(&tasks)?;
                 value["pendingBackgroundTasks"] =
@@ -297,6 +297,11 @@ fn read_threads(
             let id: String = row.get("thread_id")?;
             value["visibleItemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
         }
+        let blocked = match (value["id"].as_str(), value["activeRunId"].as_str()) {
+            (Some(id), Some(run)) => latest::blocked_on_thread_wait(db, id, run)?,
+            _ => false,
+        };
+        value["blockedOnThreadWait"] = blocked.into();
         if family_of.is_some() {
             let saved: Value = serde_json::from_str(&row.get::<_, String>("payload_json")?)?;
             value["latestUserAuthoredMessageAt"] =
@@ -306,13 +311,6 @@ fn read_threads(
                 .cloned()
                 .unwrap_or_else(|| json!([]));
             value["pendingGuestMessageCount"] = json!(0);
-            for field in [
-                "latestRunBackgroundWake",
-                "latestRunStopRequested",
-                "blockedOnThreadWait",
-            ] {
-                value[field] = json!(false);
-            }
             for field in [
                 "autoSettleDisabledAt",
                 "lastTitleRegeneration",
@@ -513,7 +511,8 @@ mod tests {
         assert_eq!(thread["latestRunStopRequested"], true);
         let plain = Feed::default().read(dir.path()).unwrap();
         assert!(plain["threads"][0].get("pendingBackgroundTasks").is_none());
-        assert!(plain["threads"][0].get("latestRunBackgroundWake").is_none());
+        assert_eq!(plain["threads"][0]["latestRunBackgroundWake"], true);
+        assert_eq!(plain["threads"][0]["latestRunStopRequested"], true);
     }
 
     #[test]

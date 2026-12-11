@@ -1468,6 +1468,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 pub fn start(args: &[OsString], root: bool) -> ExitCode {
+    #[cfg(windows)]
+    crate::provider_run::windows::keep_std_handles_private();
     let result = config(args, root).and_then(|config| {
         let runtime = tokio::runtime::Runtime::new()?;
         let result = runtime.block_on(run_with_owner(config));

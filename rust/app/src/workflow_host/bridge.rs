@@ -86,10 +86,10 @@ impl Loader for TypeScript {
                 format!("export default JSON.parse({});", json!(source))
             }
             Kind::CommonJs => {
-                let code = code(name, path, &source, Kind::CommonJs)?;
+                let code = code(ctx, name, path, &source, Kind::CommonJs)?;
                 commonjs_module(name, &code, self.0.iter().any(|file| file == path))
             }
-            Kind::Esm => code(name, path, &source, Kind::Esm)?,
+            Kind::Esm => code(ctx, name, path, &source, Kind::Esm)?,
         };
         Module::declare(ctx.clone(), name, source)
     }
@@ -375,13 +375,19 @@ fn detect(source: &str, typescript: bool) -> Kind {
     }
 }
 
-fn code(name: &str, path: &Path, source: &str, kind: Kind) -> rquickjs::Result<String> {
+fn code(
+    ctx: &Ctx<'_>,
+    name: &str,
+    path: &Path,
+    source: &str,
+    kind: Kind,
+) -> rquickjs::Result<String> {
     let extension = path.extension().and_then(|extension| extension.to_str());
     if !matches!(extension, Some("ts" | "mts" | "cts")) {
         return Ok(source.to_owned());
     }
     let source_type = SourceType::ts().with_script(kind == Kind::CommonJs);
-    transpile(name, path, source, source_type)
+    transpile(ctx, name, path, source, source_type)
 }
 
 /// An ES module over a CommonJS file. Its named exports come from a scan of the source, as
@@ -460,7 +466,7 @@ fn compile<'js>(ctx: Ctx<'js>, file: String) -> rquickjs::Result<rquickjs::Value
             "require() of the ES module {file} is not supported by the embedded workflow host. Use import instead."
         ))),
         Kind::CommonJs => {
-            let code = code(&file, path, &source, Kind::CommonJs)?;
+            let code = code(&ctx, &file, path, &source, Kind::CommonJs)?;
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
             options.filename = Some(file.clone());
@@ -473,6 +479,7 @@ fn compile<'js>(ctx: Ctx<'js>, file: String) -> rquickjs::Result<rquickjs::Value
 }
 
 fn transpile(
+    ctx: &Ctx<'_>,
     name: &str,
     path: &Path,
     source: &str,
@@ -480,24 +487,39 @@ fn transpile(
 ) -> rquickjs::Result<String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    check_diagnostics(name, parsed.errors)?;
+    check_diagnostics(ctx, name, source, parsed.errors)?;
     let mut program = parsed.program;
     let semantic = SemanticBuilder::new().build(&program);
-    check_diagnostics(name, semantic.errors)?;
+    check_diagnostics(ctx, name, source, semantic.errors)?;
     let transformed = Transformer::new(&allocator, path, &TransformOptions::default())
         .build_with_scoping(semantic.semantic.into_scoping(), &mut program);
-    check_diagnostics(name, transformed.errors)?;
+    check_diagnostics(ctx, name, source, transformed.errors)?;
     Ok(Codegen::new().build(&program).code)
 }
 
 fn check_diagnostics(
+    ctx: &Ctx<'_>,
     name: &str,
+    source: &str,
     diagnostics: Vec<oxc::diagnostics::OxcDiagnostic>,
 ) -> rquickjs::Result<()> {
-    match diagnostics.first() {
-        Some(error) => Err(Error::new_loading_message(name, error.to_string())),
-        None => Ok(()),
-    }
+    let Some(error) = diagnostics.first() else {
+        return Ok(());
+    };
+    // Node throws the parser's message alone, with the file and line in the stack.
+    let offset = error
+        .labels
+        .iter()
+        .flatten()
+        .next()
+        .map_or(0, |label| label.offset());
+    let line = source.get(..offset).unwrap_or(source).matches('\n').count() + 1;
+    let exception = Exception::from_message(ctx.clone(), &error.message)?;
+    exception.as_object().set(
+        "stack",
+        format!("SyntaxError: {}\n    at {name}:{line}", error.message),
+    )?;
+    Err(ctx.throw(exception.into_value()))
 }
 
 pub(super) fn sqlite(

@@ -25,10 +25,13 @@ if (args[0] === "--compare") {
           windowsHide: true,
         }),
       );
-    // Known differences: Rust reports its own syntax error text without a line, and the OS text
-    // for a missing file on delete.
-    const { broken: _rustBroken, removedAgain: _rustGone, ...rust } = run("--native", args[1]);
-    const { broken: _nodeBroken, removedAgain: _nodeGone, ...node } = run();
+    // Known difference: a syntax error's wording comes from oxc in Rust and swc in Node.
+    const unworded = (result) => {
+      for (const problem of result.broken.problems) delete problem.message;
+      return result;
+    };
+    const rust = unworded(run("--native", args[1]));
+    const node = unworded(run());
     NodeAssert.default.deepEqual(rust, node, scenario);
     console.log(`${scenario}: matched`);
   }

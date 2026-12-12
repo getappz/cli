@@ -1152,6 +1152,25 @@ impl std::fmt::Display for StateDirOwned {
 
 impl std::error::Error for StateDirOwned {}
 
+fn persist_over(mut file: tempfile::NamedTempFile, path: &std::path::Path) -> std::io::Result<()> {
+    for attempt in 0.. {
+        match file.persist(path) {
+            Ok(_) => break,
+            // Windows denies a replace while a client polling the file has it open.
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.error.raw_os_error(), Some(5 | 32))
+                    && attempt < 8 =>
+            {
+                file = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+    Ok(())
+}
+
 struct Published(PathBuf);
 impl Drop for Published {
     fn drop(&mut self) {
@@ -1389,7 +1408,7 @@ async fn run(config: Config) -> Result<()> {
     };
     shared.set(ready).map_err(|_| "Server ready twice")?;
     // Clients take the runtime file as the sign that requests are served.
-    tmp.persist(&state)?;
+    persist_over(tmp, &state)?;
     let _published = Published(state);
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
@@ -1568,6 +1587,26 @@ async fn run_with_owner(config: Config) -> Result<()> {
         biased;
         _ = owner_closed => Ok(()),
         result = run(config) => result,
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    #[test]
+    fn replaces_a_runtime_file_that_a_client_is_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server-runtime.json");
+        std::fs::write(&path, "stale").unwrap();
+        let mut next = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        std::io::Write::write_all(&mut next, b"next").unwrap();
+        let reader = std::fs::File::open(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(reader);
+        });
+        super::persist_over(next, &path).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "next");
     }
 }
 

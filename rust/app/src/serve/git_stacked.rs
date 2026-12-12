@@ -1,12 +1,12 @@
-//! `git.runStackedAction`. So far `commit`, `push` and `commit_push`, committing everything or the
-//! chosen files with the client's message or a generated one, on a new feature branch if asked; any
-//! other request fails before it changes the repository.
+//! `git.runStackedAction`: commits everything or the chosen files with the client's message or a
+//! generated one, on a new feature branch if asked, then pushes and opens a GitHub pull request.
+//! Any other request fails before it changes the repository.
 
 use super::git_message::{self, Staged};
 use super::git_vcs::{
     default_branch, git_cmd, git_cmd_env, git_cmd_input, git_error, git_run, vcs_refresh_status,
 };
-use super::{git_branch_name, git_pr, git_push};
+use super::{git_branch_name, git_create_pr, git_pr, git_push};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -60,6 +60,19 @@ fn message_of(error: &Value) -> String {
             "Git command failed in {} ({}): {}{reason}",
             text("operation"),
             text("cwd"),
+            text("detail")
+        )
+    } else if error["_tag"] == "TextGenerationError" {
+        format!(
+            "Text generation failed in {}: {}",
+            text("operation"),
+            text("detail")
+        )
+    } else if error["_tag"] == "SourceControlProviderError" {
+        format!(
+            "Source control provider {} failed in {}: {}",
+            text("provider"),
+            text("operation"),
             text("detail")
         )
     } else {
@@ -116,13 +129,11 @@ fn stacked(
         .map(|message| message.replace("\r\n", "\n").trim().to_owned())
         .unwrap_or_default();
     let action = payload["action"].as_str().unwrap_or("");
-    let wants_commit = matches!(action, "commit" | "commit_push");
-    let wants_push = matches!(action, "push" | "commit_push");
-    if !(wants_commit || wants_push) {
-        return Err(refused(
-            cwd,
-            "This server can only commit and push. Pull requests are not ported yet.",
-        ));
+    let wants_commit = matches!(action, "commit" | "commit_push" | "commit_push_pr");
+    let wants_pr = matches!(action, "create_pr" | "commit_push_pr");
+    let mut wants_push = matches!(action, "push" | "commit_push" | "commit_push_pr");
+    if !(wants_commit || wants_push || wants_pr) {
+        return Err(refused(cwd, "Unknown git action."));
     }
     let selection = match &payload["filePaths"] {
         Value::Null => None,
@@ -142,6 +153,16 @@ fn stacked(
     if inside.0 != 0 {
         return Err(failed("GitVcsDriver.statusDetails", cwd, &inside));
     }
+    if wants_pr {
+        if !git_create_pr::supported(dir) {
+            return Err(refused(
+                cwd,
+                "This server can only open pull requests on GitHub.",
+            ));
+        }
+        wants_push = wants_push
+            || git_create_pr::needs_push(dir, head(dir, "GitVcsDriver.statusDetails")?);
+    }
     let feature = payload["featureBranch"] == true;
     if feature && !wants_commit {
         return Err(refused(
@@ -153,6 +174,7 @@ fn stacked(
         feature.then_some("branch"),
         wants_commit.then_some("commit"),
         wants_push.then_some("push"),
+        wants_pr.then_some("pr"),
     ]
     .into_iter()
     .flatten()
@@ -160,6 +182,12 @@ fn stacked(
     emit(json!({"kind":"action_started","phases":phases}));
     if wants_push && !feature && head(dir, "GitVcsDriver.statusDetails")?.is_none() {
         return Err(refused(cwd, "Cannot push from detached HEAD."));
+    }
+    if wants_pr && !feature && head(dir, "GitVcsDriver.statusDetails")?.is_none() {
+        return Err(refused(
+            cwd,
+            "Cannot create a pull request from detached HEAD.",
+        ));
     }
     require_branch(dir, cwd, payload["expectedBranch"].as_str())?;
     // A feature branch moves the checkout on purpose; otherwise later steps keep the same branch.
@@ -190,6 +218,15 @@ fn stacked(
             created,
         )?;
         branch = json!({"status":"created","name":name});
+    }
+    let current = head(dir, "GitVcsDriver.statusDetails")?;
+    // A stale or missing origin/HEAD hides the default branch, so check before anything is
+    // committed or pushed to it.
+    if wants_pr
+        && !feature
+        && let Some(current) = current.as_deref()
+    {
+        git_create_pr::require_head_is_not_base(writer.state, dir, cwd, current)?;
     }
     let mut committed = skipped.clone();
     let mut sync_failed = false;
@@ -229,14 +266,23 @@ fn stacked(
     if wants_push {
         emit(json!({"kind":"phase_started","phase":"push","label":"Pushing..."}));
         *phase = "push".into();
-        push = git_push::push_current_branch(dir, expected)?;
+        // The request is opened for the pushed branch, so push it by name.
+        let pushed = expected.or(current.as_deref().filter(|_| wants_pr));
+        push = git_push::push_current_branch(dir, pushed)?;
     }
-    let mut toast = toast(dir, action, &committed, &push);
+    let mut pr = skipped.clone();
+    if wants_pr {
+        emit(json!({"kind":"phase_started","phase":"pr","label":"Preparing PR..."}));
+        *phase = "pr".into();
+        let Writer { state, project } = *writer;
+        pr = git_create_pr::open(state, project, dir, cwd, current.as_deref(), &push, emit)?;
+    }
+    let mut toast = toast(dir, action, &committed, &push, &pr);
     if sync_failed {
         toast["description"] = INDEX_SYNC_FAILED.into();
     }
     emit(json!({"kind":"action_finished","result":{
-        "action":action,"branch":branch,"commit":committed,"push":push,"pr":skipped,
+        "action":action,"branch":branch,"commit":committed,"push":push,"pr":pr,
         "toast":toast,
     }}));
     Ok(())
@@ -251,11 +297,14 @@ fn formatted(message: &git_message::Message) -> String {
 }
 
 /// Node's completion toast: what happened, and the next step to offer.
-fn toast(dir: &Path, action: &str, commit: &Value, push: &Value) -> Value {
+fn toast(dir: &Path, action: &str, commit: &Value, push: &Value, pr: &Value) -> Value {
     let sha = commit["commitSha"]
         .as_str()
         .map(|sha| &sha[..sha.len().min(SHORT_SHA_LENGTH)]);
     let pushed = push["status"] == "pushed";
+    if pr["status"] == "created" || pr["status"] == "opened_existing" {
+        return pr_toast(pr);
+    }
     let title = if pushed {
         let branch = push["upstreamBranch"].as_str().or(push["branch"].as_str());
         let sha = sha.map_or_else(String::new, |sha| format!(" {sha}"));
@@ -279,6 +328,25 @@ fn toast(dir: &Path, action: &str, commit: &Value, push: &Value) -> Value {
     } else {
         json!({"kind":"none"})
     };
+    toast
+}
+
+fn pr_toast(pr: &Value) -> Value {
+    let number = pr["number"]
+        .as_u64()
+        .map_or_else(String::new, |number| format!(" #{number}"));
+    let verb = if pr["status"] == "created" {
+        "Created"
+    } else {
+        "Opened"
+    };
+    let mut toast = json!({"title":format!("{verb} PR{number}"),"cta":{"kind":"none"}});
+    if let Some(title) = pr["title"].as_str() {
+        toast["description"] = truncated(title).into();
+    }
+    if let Some(url) = pr["url"].as_str() {
+        toast["cta"] = json!({"kind":"open_pr","label":"View PR","url":url});
+    }
     toast
 }
 

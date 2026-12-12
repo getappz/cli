@@ -553,7 +553,8 @@ fn from_rest(entry: &Value) -> Value {
     })
 }
 
-fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
+/// The checkout's remotes and the GitHub repository its pull requests go to.
+fn checkout(cwd: &Path) -> Option<Checkout<'_>> {
     let remotes: Vec<(String, String)> = output(cwd, &["remote", "-v"])
         .unwrap_or_default()
         .lines()
@@ -564,13 +565,87 @@ fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
         })
         .collect();
     let resolved = output(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"]);
-    let Some(target) = base_repository(&remotes, resolved.as_deref().unwrap_or("")) else {
-        return Ok(Found::default());
-    };
-    let checkout = Checkout {
+    let target = base_repository(&remotes, resolved.as_deref().unwrap_or(""))?;
+    Some(Checkout {
         cwd,
         remotes,
         target,
+    })
+}
+
+/// The head a new pull request would come from, and the repository it would be opened in.
+pub(super) struct Target {
+    pub(super) host: String,
+    pub(super) owner: String,
+    pub(super) name: String,
+    /// The head repository's owner, as the remote spells it.
+    head_owner: Option<String>,
+    head: Head,
+}
+
+/// `None` unless the checkout's pull requests go to GitHub.
+pub(super) fn target(
+    cwd: &Path,
+    branch: &str,
+    upstream: Option<&str>,
+    remote: Option<&str>,
+) -> Option<Target> {
+    let checkout = checkout(cwd)?;
+    let head = checkout.head(branch, upstream, remote);
+    let head_owner = head
+        .remote
+        .as_deref()
+        .and_then(|name| remote_url(cwd, name))
+        .and_then(|url| split_remote(&url))
+        .and_then(|(_, path, _)| path.split_once('/').map(|(owner, _)| owner.to_owned()));
+    let Repository { host, owner, name } = checkout.target;
+    Some(Target {
+        host,
+        owner,
+        name,
+        head_owner,
+        head,
+    })
+}
+
+impl Target {
+    pub(super) fn head_branch(&self) -> &str {
+        &self.head.branch
+    }
+
+    pub(super) fn remote(&self) -> Option<&str> {
+        self.head.remote.as_deref()
+    }
+
+    pub(super) fn cross(&self) -> bool {
+        self.head.cross
+    }
+
+    /// What GitHub's `head` takes: `owner:branch` from a fork, else the branch.
+    pub(super) fn selector(&self) -> String {
+        match self.head_owner.as_deref().filter(|_| self.head.cross) {
+            Some(owner) => format!("{owner}:{}", self.head.branch),
+            None => self.head.branch.clone(),
+        }
+    }
+
+    /// The open pull request from this head, in the status's `pr` shape.
+    pub(super) fn open(&self, token: &str) -> Result<Option<Value>, Value> {
+        let variables = json!({
+            "owner":self.owner,"name":self.name,"head":self.head.branch,"states":["OPEN"],
+        });
+        let data = github_graphql(&self.host, token, QUERY, variables)?;
+        let nodes = data["repository"]["pullRequests"]["nodes"].as_array();
+        let found = nodes.map(|nodes| nodes.iter().filter_map(candidate).collect());
+        Ok(latest(found.unwrap_or_default(), &self.head)
+            .filter(|found| found.state == "open")
+            .map(|found| found.pr))
+    }
+}
+
+fn find(cwd: &Path, lookup: &Lookup) -> Result<Found, String> {
+    let Some(checkout) = checkout(cwd) else {
+        return Ok(Found::default());
     };
     let Some(head) = checkout.lookup_head(lookup) else {
         return Ok(Found::default());

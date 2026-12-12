@@ -2,6 +2,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -18,6 +19,7 @@ const scenarios = [
   "git-stacked-branch",
   "git-stacked-files",
   "git-stacked-generate",
+  "git-stacked-pr",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -28,7 +30,8 @@ if (args[0] === "--compare") {
       JSON.parse(
         NodeChildProcess.execFileSync(process.execPath, [script, ...extra, scenario], {
           encoding: "utf8",
-          timeout: 110_000,
+          // Every step spawns Git, and the pull request scenario stacks several per request.
+          timeout: scenario === "git-stacked-pr" ? 300_000 : 110_000,
           windowsHide: true,
         }),
       );
@@ -43,6 +46,82 @@ const [scenario] = args;
 if (!scenarios.includes(scenario)) {
   console.error(`Unknown scenario: ${scenario}`);
   process.exit(2);
+}
+
+/** Answers the GitHub API calls both servers make while opening a pull request. */
+async function fakeForge() {
+  const repository = { full_name: "acme/widgets", name: "widgets", owner: { login: "acme" } };
+  const pulls = [];
+  const posted = [];
+  const node = (pull) => ({
+    number: pull.number,
+    title: pull.title,
+    url: `https://github.com/acme/widgets/pull/${pull.number}`,
+    baseRefName: pull.base,
+    headRefName: pull.head,
+    headRefOid: "0".repeat(40),
+    state: "OPEN",
+    isDraft: false,
+    mergedAt: null,
+    closedAt: null,
+    updatedAt: "2026-01-01T00:00:00Z",
+    isCrossRepository: false,
+    headRepository: { name: "widgets", nameWithOwner: "acme/widgets" },
+    headRepositoryOwner: { login: "acme" },
+  });
+  const server = NodeHttp.createServer((request, response) => {
+    let text = "";
+    request.setEncoding("utf8").on("data", (data) => (text += data));
+    request.on("end", () => {
+      const reply = (body, status = 200) => {
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify(body));
+      };
+      const { pathname } = new URL(request.url, "http://127.0.0.1");
+      if (pathname === "/graphql") {
+        const { query, variables } = JSON.parse(text);
+        const matching = (head) => ({
+          pullRequests: { nodes: pulls.filter((pull) => pull.head === head).map(node) },
+        });
+        const aliased = [
+          ...query.matchAll(/(\w+)\s*:\s*repository\b[\s\S]*?headRefName:\s*\$(\w+)/g),
+        ];
+        return reply({
+          data: aliased.length
+            ? Object.fromEntries(aliased.map(([, key, head]) => [key, matching(variables[head])]))
+            : { repository: matching(variables.head) },
+        });
+      }
+      if (pathname === "/repos/acme/widgets") {
+        return reply({
+          ...repository,
+          id: 1,
+          default_branch: "main",
+          private: false,
+          html_url: "https://github.com/acme/widgets",
+          clone_url: "https://github.com/acme/widgets.git",
+          ssh_url: "git@github.com:acme/widgets.git",
+        });
+      }
+      if (pathname === "/repos/acme/widgets/pulls" && request.method === "POST") {
+        const body = JSON.parse(text);
+        posted.push(body);
+        pulls.push({ ...body, number: pulls.length + 1 });
+        return reply({ number: pulls.length }, 201);
+      }
+      return reply({ message: `Not Found: ${pathname}` }, 404);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await NodeEvents.once(server, "listening");
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    posted,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
 }
 
 const original = NodeURL.fileURLToPath(new URL("../../../apps/server/src/bin.ts", import.meta.url));
@@ -60,7 +139,8 @@ let socket;
 
 try {
   await NodeFSP.mkdir(repoDir, { recursive: true });
-  if (scenario === "git-stacked-generate") {
+  const forge = scenario === "git-stacked-pr" ? await fakeForge() : null;
+  if (scenario === "git-stacked-generate" || forge) {
     // A stand-in for the Claude CLI; no provider is contacted.
     const reply = JSON.stringify({
       type: "result",
@@ -70,13 +150,14 @@ try {
         subject: "feat: Add the thing.",
         body: "- one\n",
         branch: "add-thing",
+        ...(forge ? { title: "feat: add the thing", body: "## Summary\n- one\n" } : {}),
       },
     });
     // The native server runs only native executables, so the stand-in is compiled.
     const source = NodePath.join(base, "fake-claude.rs");
     await NodeFSP.writeFile(
       source,
-      `fn main() { let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); println!("{}", r#"${reply}"#); }\n`,
+      `fn main() { let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); println!("{}", r###"${reply}"###); }\n`,
     );
     const binaryPath = NodePath.join(base, "fake-claude.exe");
     NodeChildProcess.execFileSync("rustc", [source, "-o", binaryPath], { windowsHide: true });
@@ -106,6 +187,44 @@ try {
     if (key.startsWith("T3CODE_RUST_")) delete env[key];
   }
 
+  const preload = [];
+  if (forge) {
+    // GitHub's Git transport and API are both stood in locally; nothing leaves the machine.
+    const posix = (path) => path.replaceAll("\\", "/");
+    const ssh = NodePath.join(base, "fake-ssh.sh");
+    await NodeFSP.writeFile(
+      ssh,
+      `for last; do :; done\ncmd=\${last%% *}\nexec git "\${cmd#git-}" '${posix(NodePath.join(base, "remote.git"))}'\n`,
+    );
+    const rewrite = NodePath.join(base, "fake-fetch.mjs");
+    await NodeFSP.writeFile(
+      rewrite,
+      `const real = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.host !== "api.github.com") return real(input, init);
+  return real(process.env.T3CODE_GITHUB_API_BASE_URL + url.pathname + url.search, init);
+};
+`,
+    );
+    preload.push("--import", NodeURL.pathToFileURL(rewrite).href);
+    // A global `insteadOf` rule would send this remote to the real GitHub.
+    const gitConfig = NodePath.join(base, "gitconfig");
+    await NodeFSP.writeFile(
+      gitConfig,
+      "[user]\n\tname = Parity\n\temail = parity@example.invalid\n",
+    );
+    Object.assign(env, {
+      GIT_CONFIG_GLOBAL: gitConfig,
+      GIT_TERMINAL_PROMPT: "0",
+      GH_TOKEN: "fake-forge-token",
+      GH_REPO: "",
+      GIT_SSH_COMMAND: `sh '${posix(ssh)}'`,
+      GIT_SSH_VARIANT: "simple",
+      T3CODE_GITHUB_API_BASE_URL: forge.url,
+    });
+  }
+
   const flags = [
     "serve",
     "--host",
@@ -120,7 +239,7 @@ try {
   ];
   child = NodeChildProcess.spawn(
     native ?? process.execPath,
-    native ? flags : [original, ...flags],
+    native ? flags : [...preload, original, ...flags],
     {
       env,
       cwd: NodeURL.fileURLToPath(new URL("../../../", import.meta.url)),
@@ -192,7 +311,9 @@ try {
   let request = 0;
   async function rpc(tag, payload, chunks = []) {
     const id = String(++request);
-    const replies = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(25_000) });
+    const replies = NodeEvents.on(socket, "message", {
+      signal: AbortSignal.timeout(forge ? 90_000 : 25_000),
+    });
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
     for await (const [event] of replies) {
       const frame = JSON.parse(event.data);
@@ -585,6 +706,56 @@ try {
         .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
         .replace(/\[([^\]" ]+) [0-9a-f]{7,}\]/g, "[$1 <short>]"),
     );
+  } else if (scenario === "git-stacked-pr") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (action, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action, ...extra },
+        events,
+      );
+      return { exit: exit._tag, events };
+    };
+    const change = (name) => NodeFSP.writeFile(NodePath.join(repoDir, name), `${name}\n`);
+    const commit = async (name) => {
+      await change(name);
+      git("add", name);
+      git("commit", "-m", `add ${name}`);
+    };
+    const seen = {};
+    git("branch", "-M", "main");
+    git("init", "--bare", "-b", "main", NodePath.join(base, "remote.git"));
+    git("remote", "add", "origin", "git@github.com:acme/widgets.git");
+    await NodeFSP.mkdir(NodePath.join(repoDir, ".github"));
+    await change(".github/pull_request_template.md");
+    git("add", ".github");
+    git("commit", "-m", "add template");
+    git("push", "-u", "origin", "main");
+    seen.onBase = await run("create_pr");
+    git("switch", "-c", "feature/x");
+    await change("one.txt");
+    seen.created = await run("commit_push_pr", { commitMessage: "feat: one" });
+    seen.existing = await run("create_pr");
+    git("switch", "-c", "feature/y");
+    await commit("two.txt");
+    seen.pushedFirst = await run("create_pr");
+    git("switch", "--detach");
+    seen.detached = await run("create_pr");
+    seen.posted = forge.posted;
+    output = JSON.parse(
+      JSON.stringify(seen)
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>"),
+    );
+    forge.close();
   } else if (scenario === "vcs-worktree") {
     const wt = await rpc("vcs.createWorktree", {
       cwd: repoDir,

@@ -334,10 +334,12 @@ fn local_session(
 
 pub(crate) struct Authority {
     pub(crate) workflows: crate::workflow_host::Host,
+    pub(super) thread_find: super::thread_find::Finder,
     pub(super) activity: super::activity::Activity,
     pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
     pub(super) codex_signin: Arc<crate::codex_managed::signin::SignIn>,
     pub(super) grok_signin: Arc<crate::provider_run::cursor::signin::SignIn>,
+    pub(super) acp_signin: Arc<super::acp_registry::signin::SignIn>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
@@ -403,6 +405,7 @@ impl Authority {
         Ok(Self {
             path: dir.join("statev2.sqlite"),
             workflows: Default::default(),
+            thread_find: Default::default(),
             state_reads: Mutex::default(),
             key: fs::read(key_path)?
                 .try_into()
@@ -414,6 +417,7 @@ impl Authority {
             codex_install: Default::default(),
             codex_signin: Default::default(),
             grok_signin: Default::default(),
+            acp_signin: Default::default(),
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),
@@ -602,6 +606,13 @@ impl Authority {
         Ok(v)
     }
     pub fn mcp_principal(&self, token: &str) -> Result<McpPrincipal> {
+        self.principal(token, true)
+    }
+    /// A peer link's session whatever the setting, for routes that answer an off setting themselves.
+    pub fn link_principal(&self, token: &str) -> Result<McpPrincipal> {
+        self.principal(token, false)
+    }
+    fn principal(&self, token: &str, links_must_be_on: bool) -> Result<McpPrincipal> {
         let v = self.verify_claims(token, "session", true)?;
         let peer = v["plk"] == 1;
         let ceiling = v["rtc"].as_str().unwrap_or("read-only");
@@ -626,7 +637,7 @@ impl Authority {
             || v["method"] != "bearer-access-token"
             || (!peer && v["mcp"] != 1 && agent.is_none() && !matches!(ceiling, "full-access" | "read-only"))
             || v["scopes"] != json!(expected)
-            || peer && !crate::environment_cli::enabled(self.dir())
+            || peer && links_must_be_on && !crate::environment_cli::enabled(self.dir())
         {
             return Err("Unsupported MCP credential".into());
         }
@@ -1076,7 +1087,7 @@ impl Authority {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1212,7 +1223,7 @@ mod tests {
         assert!(!a.has_scope(&sid, "orchestration:read"));
     }
 
-    fn linked() -> (tempfile::TempDir, Authority, String, String) {
+    pub(crate) fn linked() -> (tempfile::TempDir, Authority, String, String) {
         let (dir, a, _, _) = paired();
         fs::write(
             dir.path().join("settings.json"),

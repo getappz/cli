@@ -833,6 +833,7 @@ fn execute(
         preview: preview
             .filter(|_| !compact && policy.allows_preview())
             .map(|service| service.authorize()),
+        instance: Some(instance.to_owned()),
         antigravity: antigravity_config.map(|config| provider_run::AntigravityLaunch {
             dir: dir.to_owned(),
             instance: instance.to_owned(),

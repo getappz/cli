@@ -51,7 +51,7 @@ static LOOKUP: Mutex<()> = Mutex::new(());
 
 /// `ProviderLatestVersions.cached` with `fallbackToStale`: a found version is kept for an hour,
 /// a miss for a minute, and a miss falls back to the last version found.
-fn cached(key: &str, lookup: impl FnOnce() -> Option<String>) -> Option<String> {
+pub(super) fn cached(key: &str, lookup: impl FnOnce() -> Option<String>) -> Option<String> {
     let _serial = LOOKUP.lock().unwrap_or_else(|error| error.into_inner());
     let fresh = |cache: &Cache| {
         cache.entries.get(key).and_then(|entry| {
@@ -76,6 +76,28 @@ fn cached(key: &str, lookup: impl FnOnce() -> Option<String>) -> Option<String> 
         }
         None => stale(&cache),
     }
+}
+
+/// A lookup that a failure does not answer from the last version found, as Node's update
+/// verification (`fallbackToStale: false`).
+pub(super) fn cached_fresh(key: &str, lookup: impl FnOnce() -> Option<String>) -> Option<String> {
+    let _serial = LOOKUP.lock().unwrap_or_else(|error| error.into_inner());
+    let version = lookup();
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    cache.entries.insert(key.to_owned(), Cached { version: version.clone(), at: Instant::now() });
+    if let Some(version) = &version {
+        cache.last_known.insert(key.to_owned(), version.clone());
+    }
+    version
+}
+
+pub(super) fn invalidate(key: &str) {
+    CACHE.lock().unwrap_or_else(|error| error.into_inner()).entries.remove(key);
+}
+
+/// Node's `fetchNpmLatestVersion` from `registry`.
+pub(super) fn registry_latest(registry: &str, package: &str) -> Option<String> {
+    fetch(registry, &percent_encoding::utf8_percent_encode(package, URI_COMPONENT).to_string())
 }
 
 /// `resolveLatestProviderVersion` for a manual install: npm owns registry, scoped auth and proxy
@@ -110,7 +132,7 @@ const URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHAN
     .remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~')
     .remove(b'*').remove(b'\'').remove(b'(').remove(b')');
 
-fn npm(environment: &[(String, String)]) -> Option<PathBuf> {
+pub(super) fn npm(environment: &[(String, String)]) -> Option<PathBuf> {
     let path = crate::provider_run::instance_path(environment)
         .map(Into::into)
         .or_else(|| env::var_os("PATH"))?;

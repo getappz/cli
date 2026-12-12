@@ -9,7 +9,16 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
 const args = process.argv.slice(2);
-const scenarios = ["vcs-init-refs", "vcs-status-review", "vcs-worktree", "git-stacked-commit"];
+const scenarios = [
+  "vcs-init-refs",
+  "vcs-status-review",
+  "vcs-worktree",
+  "git-stacked-commit",
+  "git-stacked-push",
+  "git-stacked-branch",
+  "git-stacked-files",
+  "git-stacked-generate",
+];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
   const selected = args.slice(2).length ? args.slice(2) : scenarios;
@@ -51,6 +60,38 @@ let socket;
 
 try {
   await NodeFSP.mkdir(repoDir, { recursive: true });
+  if (scenario === "git-stacked-generate") {
+    // A stand-in for the Claude CLI; no provider is contacted.
+    const reply = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      structured_output: {
+        subject: "feat: Add the thing.",
+        body: "- one\n",
+        branch: "add-thing",
+      },
+    });
+    // The native server runs only native executables, so the stand-in is compiled.
+    const source = NodePath.join(base, "fake-claude.rs");
+    await NodeFSP.writeFile(
+      source,
+      `fn main() { let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); println!("{}", r#"${reply}"#); }\n`,
+    );
+    const binaryPath = NodePath.join(base, "fake-claude.exe");
+    NodeChildProcess.execFileSync("rustc", [source, "-o", binaryPath], { windowsHide: true });
+    const settings = JSON.stringify({
+      textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
+      providerInstances: {
+        codex: { driver: "codex", enabled: false, config: {} },
+        claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath } },
+      },
+    });
+    for (const state of ["dev", "userdata"]) {
+      await NodeFSP.mkdir(NodePath.join(base, state), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(base, state, "settings.json"), settings);
+    }
+  }
   const env = {
     ...process.env,
     CI: "1",
@@ -302,6 +343,248 @@ try {
           .replaceAll(sha.slice(0, 7), "<short>"),
       );
     output = stable({ created, empty, moved, log: git("log", "-1", "--format=%B") });
+  } else if (scenario === "git-stacked-push") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (action, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action, ...extra },
+        events,
+      );
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events };
+    };
+    const change = (name) =>
+      NodeFSP.writeFile(
+        NodePath.join(repoDir, name),
+        `${name}
+`,
+      );
+    const commit = async (name) => {
+      await change(name);
+      git("add", name);
+      git("commit", "-m", `add ${name}`);
+    };
+    const remoteDir = NodePath.join(base, "remote.git").replaceAll("\\", "/");
+    const seen = {};
+    git("branch", "-M", "main");
+    git("init", "--bare", remoteDir);
+    seen.noRemote = await run("push");
+    git("remote", "add", "origin", remoteDir);
+    seen.firstPublish = await run("push");
+    seen.upToDate = await run("push");
+    await commit("on-default.txt");
+    seen.onDefault = await run("push");
+    git("switch", "-c", "feature/x");
+    await change("feature.txt");
+    seen.commitPush = await run("commit_push", { commitMessage: "feat: feature" });
+    seen.commitPushEmpty = await run("commit_push", { commitMessage: "feat: nothing" });
+    await commit("remote-only.txt");
+    git("push", "origin", "feature/x");
+    git("reset", "--hard", "HEAD~1");
+    await commit("diverged.txt");
+    seen.rejected = await run("push");
+    git("switch", "-c", "topic", "--track", "origin/main");
+    await commit("topic.txt");
+    seen.fromBase = await run("push");
+    seen.moved = await run("push", { expectedBranch: "elsewhere" });
+    git("switch", "--detach");
+    seen.detached = await run("push");
+    git("switch", "topic");
+    git("remote", "set-url", "origin", `${remoteDir}-missing`);
+    await commit("unreachable.txt");
+    seen.unreachable = await run("push");
+    git("remote", "set-url", "origin", remoteDir);
+    seen.config = git("config", "--get-regexp", "^branch\\.");
+    seen.remoteRefs = NodeChildProcess.execFileSync(
+      "git",
+      ["for-each-ref", "--format=%(refname) %(subject)"],
+      { cwd: remoteDir, encoding: "utf8", windowsHide: true },
+    );
+    // Commit ids and each server's own temporary directory differ between the two runs.
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7}\]/g, "[$1 <short>]"),
+    );
+  } else if (scenario === "git-stacked-branch") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (action, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action, featureBranch: true, ...extra },
+        events,
+      );
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events };
+    };
+    const change = (name) => NodeFSP.writeFile(NodePath.join(repoDir, name), `${name}\n`);
+    const remoteDir = NodePath.join(base, "remote.git").replaceAll("\\", "/");
+    const seen = {};
+    git("branch", "-M", "main");
+    git("init", "--bare", remoteDir);
+    git("remote", "add", "origin", remoteDir);
+    git("push", "-u", "origin", "main");
+    seen.nothing = await run("commit", { commitMessage: "Add nothing" });
+    seen.pushOnly = await run("push");
+    await change("one.txt");
+    seen.created = await run("commit", { commitMessage: "Ajouter l'été: Đà!\n\nBody." });
+    git("switch", "main");
+    await change("two.txt");
+    seen.numbered = await run("commit_push", { commitMessage: "Ajouter l'été: Đà!" });
+    await change("three.txt");
+    seen.moved = await run("commit", { commitMessage: "x", expectedBranch: "elsewhere" });
+    git("switch", "--detach");
+    seen.detached = await run("commit_push", { commitMessage: "fix/from detached" });
+    seen.config = git("config", "--get-regexp", "^branch\\.");
+    seen.graph = git("log", "--all", "--format=%D %s", "--topo-order");
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7}\]/g, "[$1 <short>]"),
+    );
+  } else if (scenario === "git-stacked-files") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (filePaths, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        {
+          actionId: "action-1",
+          cwd: repoDir,
+          action: "commit",
+          commitMessage: "feat: chosen",
+          filePaths,
+          ...extra,
+        },
+        events,
+      );
+      // The native server does not name hooks yet; their output and timing are not compared.
+      const compared = events.filter((event) => !event.kind.startsWith("hook_"));
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events: compared };
+    };
+    const change = async (name, text = name) => {
+      await NodeFSP.mkdir(NodePath.dirname(NodePath.join(repoDir, name)), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(repoDir, name), `${text}\n`);
+    };
+    const state = () => ({
+      status: git("status", "--porcelain=v1", "--untracked-files=all"),
+      files: git("show", "--name-status", "--format=%s", "HEAD"),
+    });
+    const seen = {};
+    git("branch", "-M", "main");
+    for (const name of ["gone.txt", "kept.txt", "staged.txt"]) await change(name);
+    git("add", "-A");
+    git("commit", "-m", "base");
+
+    await change("kept.txt", "edited");
+    await change("staged.txt", "edited");
+    git("add", "staged.txt");
+    await change("dir/new [1].txt");
+    await change("other.txt");
+    git("rm", "--quiet", "gone.txt");
+    seen.chosen = [await run(["kept.txt", "dir/new [1].txt", "gone.txt"]), state()];
+    seen.unchanged = [await run(["kept.txt"]), state()];
+    // Node words a failed Git command generically, so only the failing step is compared.
+    const missing = await run(["absent.txt"]);
+    seen.missing = [missing.exit, missing.error?.operation, state()];
+    seen.featureNothing = [await run(["kept.txt"], { featureBranch: true }), state()];
+    seen.feature = [await run(["other.txt"], { featureBranch: true }), state()];
+
+    // A hook's own files join the commit; the index follows them unless they were staged already.
+    await NodeFSP.writeFile(
+      NodePath.join(repoDir, ".git", "hooks", "pre-commit"),
+      "#!/bin/sh\necho hooked > hooked.txt\ngit add hooked.txt\n",
+      { mode: 0o755 },
+    );
+    await change("kept.txt", "again");
+    seen.hooked = [await run(["kept.txt"]), state()];
+    await NodeFSP.rm(NodePath.join(repoDir, ".git", "hooks", "pre-commit"));
+
+    git("stash", "push", "--include-untracked", "--quiet");
+    git("switch", "--quiet", "-c", "side");
+    await change("kept.txt", "side");
+    git("commit", "-qam", "side");
+    git("switch", "--quiet", "main");
+    await change("kept.txt", "main");
+    git("commit", "-qam", "main");
+    try {
+      git("merge", "side");
+    } catch {}
+    await change("another.txt");
+    seen.merging = [await run(["another.txt"]), state()];
+
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7,}\]/g, "[$1 <short>]"),
+    );
+  } else if (scenario === "git-stacked-generate") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action: "commit", ...extra },
+        events,
+      );
+      return { exit: exit._tag, events };
+    };
+    const change = (name) => NodeFSP.writeFile(NodePath.join(repoDir, name), `${name}\n`);
+    const seen = {};
+    git("branch", "-M", "main");
+    seen.nothing = await run();
+    await change("one.txt");
+    seen.generated = [await run(), git("log", "-1", "--format=%B")];
+    await change("two.txt");
+    await change("three.txt");
+    seen.chosen = [await run({ filePaths: ["two.txt"] }), git("status", "--porcelain=v1")];
+    seen.feature = [await run({ featureBranch: true }), git("log", "-1", "--format=%D %B")];
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7,}\]/g, "[$1 <short>]"),
+    );
   } else if (scenario === "vcs-worktree") {
     const wt = await rpc("vcs.createWorktree", {
       cwd: repoDir,

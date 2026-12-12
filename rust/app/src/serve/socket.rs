@@ -454,10 +454,16 @@ fn git_action(
     frames: &tokio::sync::mpsc::UnboundedSender<(RpcId, Value, bool)>,
 ) {
     let reply = if authority.has_scope(session, OPERATE_SCOPE) {
-        let result = super::git_stacked::run(payload, &mut |event| {
-            let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
-            let _ = frames.send((id.clone(), frame, false));
-        });
+        let project = authority.project_of(payload);
+        let result = super::git_stacked::run(
+            authority.dir(),
+            project.as_deref(),
+            payload,
+            &mut |event| {
+                let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
+                let _ = frames.send((id.clone(), frame, false));
+            },
+        );
         authority.git_refs.invalidate();
         subscriptions::repository_changed();
         match result {
@@ -2172,6 +2178,54 @@ async fn process(
                         match super::pull_requests::handle(a.dir(), &tag, &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| {
+                    matches!(
+                        *t,
+                        "issues.list" | "issues.detail" | "issues.comments" | "issues.candidates"
+                    )
+                        || super::issues::rpc::writes(t)
+                }) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if super::issues::rpc::writes(&tag) {
+                            OPERATE_SCOPE
+                        } else {
+                            READ_SCOPE
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::issues::rpc::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "issues.linkedThreads" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, READ_SCOPE) {
+                            return scope_denied(&request_id, READ_SCOPE);
+                        }
+                        match crate::provider_jobs::issue_links::linked_threads(a.dir(), &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(_) => failure(
+                                &request_id,
+                                json!({"_tag":"IssueOperationError","operation":"linkedThreads",
+                                    "detail":"Could not load linked threads."}),
+                            ),
                         }
                     })
                     .await

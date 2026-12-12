@@ -49,7 +49,7 @@ pub(super) fn git_cmd_env(
     git_run(cwd, args, input, index, GIT_CMD_TIMEOUT)
 }
 
-fn git_run(
+pub(super) fn git_run(
     cwd: &Path,
     args: &[&str],
     input: Option<&[u8]>,

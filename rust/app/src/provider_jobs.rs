@@ -28,12 +28,15 @@ mod citations;
 mod context;
 mod create_threads;
 pub(crate) use create_threads::create_threads;
+mod thread_import;
+pub(crate) use thread_import::thread_import;
 mod edit;
 mod fork;
 pub(crate) mod guest_share;
 mod handoff;
 mod idle_compaction;
 pub(crate) mod interrupt;
+pub(crate) mod issue_links;
 mod lean_ctx;
 mod managed;
 mod merge_back;
@@ -53,6 +56,7 @@ pub(crate) mod settlement;
 mod setup_script;
 pub(crate) mod stop_workflow;
 mod title;
+pub(crate) use title::write_source_control_text;
 mod visit;
 mod worker;
 pub(crate) use worker::active_turn_count;
@@ -444,6 +448,9 @@ pub(crate) fn dispatch_browser_command(
     }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return organize::dispatch(dir, input, authorized);
+    }
+    if issue_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
+        return issue_links::dispatch(dir, input, authorized);
     }
     if pull_request_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return pull_request_links::dispatch(dir, input, authorized);

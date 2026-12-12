@@ -235,6 +235,40 @@ fn the_command_works_from_a_user_folder_with_accents() {
     success(f.run(&["uninstall", "--yes"]));
     assert!(!launcher.exists());
 }
+// cmd reads a batch file line by line, so one that is deleted or rewritten while it runs
+// must not have anything left to read.
+#[cfg(windows)]
+#[test]
+fn the_command_can_remove_itself_and_still_reports_the_exit_code() {
+    let f = Fixture::new();
+    success(f.run(&["install"]));
+    // The launcher 0.1.13 wrote is still recognized as ours, and replaced.
+    let launcher = f.bin.join(LINK);
+    let current = fs::read_to_string(&launcher).unwrap();
+    let previous = current.replace("(goto) 2>nul & ", "");
+    assert_ne!(previous, current);
+    fs::write(&launcher, previous).unwrap();
+    success(f.run(&["install"]));
+    assert_eq!(fs::read_to_string(&launcher).unwrap(), current);
+    let through_launcher = |args: &[&str]| {
+        let donor = f.cmd();
+        let mut c = Command::new(f.bin.join(LINK));
+        for (key, value) in donor.get_envs() {
+            match value {
+                Some(value) => c.env(key, value),
+                None => c.env_remove(key),
+            };
+        }
+        c.args(args).output().unwrap()
+    };
+    assert_eq!(
+        through_launcher(&["update", "../elsewhere"]).status.code(),
+        Some(1)
+    );
+    let removed = through_launcher(&["uninstall", "--yes"]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!f.bin.join(LINK).exists());
+}
 #[test]
 fn update_checks_archive_and_database_before_switching_launchers() {
     let f = Fixture::new();

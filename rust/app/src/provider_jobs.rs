@@ -26,18 +26,23 @@ mod checkpoint;
 pub(crate) mod checkpoint_diff;
 mod citations;
 mod context;
+mod create_threads;
+pub(crate) use create_threads::create_threads;
 mod edit;
 mod fork;
 pub(crate) mod guest_share;
 mod handoff;
 mod idle_compaction;
 pub(crate) mod interrupt;
+pub(crate) mod issue_links;
 mod lean_ctx;
 mod managed;
 mod merge_back;
 pub(crate) mod organize;
 mod projection;
+mod pull_request_commands;
 pub(crate) mod pull_request_links;
+pub(crate) mod pull_request_sync;
 mod run_output;
 pub(crate) use run_output::submit_output;
 pub(crate) mod approvals;
@@ -193,7 +198,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
-pub(crate) use control::{force_stop, stop_instance_sessions};
+pub(crate) use control::{force_stop, stop_instance_sessions, stop_thread};
 pub(crate) use organize::{adopt_folder, unfinished_work};
 pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
 
@@ -1290,10 +1295,18 @@ fn submit_tx(
             let asked = launch_worktree::asked(
                 tx, dir, principal, browser, &mode, args["interactionMode"].as_str().unwrap_or("default"),
             )?;
+            launch.tracked = Some(tid.clone());
             launch.checkout = Some(launch_worktree::Checkout::create(
-                tx, dir, &project, root, strategy,
+                tx, dir, &tid, &project, root, strategy,
                 browser.is_some_and(|b| b.scheduled.is_some()), asked, authorized,
             )?);
+        }
+        if let Some((path, branch)) = existing
+            && let Some(launch) = workspace.as_deref_mut()
+        {
+            crate::worktree_setup::begin(&tid, Some(branch), None, &["setup-script", "agent"]);
+            crate::worktree_setup::prepared(&tid, branch, &path.to_string_lossy());
+            launch.tracked = Some(tid.clone());
         }
         // Node waits on the script only for a worktree its launch prepared or reused.
         let observed = existing.is_some() || workspace.as_deref().is_some_and(|launch| launch.checkout.is_some());

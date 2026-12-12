@@ -43,6 +43,7 @@ mod gc;
 mod git_branch;
 mod git_fetch;
 mod git_pr;
+mod git_stacked;
 pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
@@ -67,6 +68,7 @@ pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
 pub(crate) use pull_requests::create as pull_request_create;
+pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;
 mod mcp_apps;
 pub(crate) mod project_clones;
@@ -1466,6 +1468,7 @@ async fn run(config: Config) -> Result<()> {
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
         () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
+        () = crate::provider_jobs::pull_request_sync::run(dir.clone()), if local_execution => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}

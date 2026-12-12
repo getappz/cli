@@ -31,12 +31,30 @@ pub(super) fn git_cmd_input(
     git_cmd_env(cwd, args, input, None)
 }
 
+pub(super) fn git_cmd_timeout(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::result::Result<(i32, String, String), String> {
+    git_run(cwd, args, None, None, timeout)
+}
+
 /// `index` replaces the repository's index for this command.
 pub(super) fn git_cmd_env(
     cwd: &Path,
     args: &[&str],
     input: Option<&[u8]>,
     index: Option<&Path>,
+) -> std::result::Result<(i32, String, String), String> {
+    git_run(cwd, args, input, index, GIT_CMD_TIMEOUT)
+}
+
+fn git_run(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+    timeout: Duration,
 ) -> std::result::Result<(i32, String, String), String> {
     // A file, so that a large input cannot deadlock against the output pipes.
     let input = match input {
@@ -87,7 +105,7 @@ pub(super) fn git_cmd_env(
     };
     let out_thread = read_pipe(stdout_pipe);
     let err_thread = read_err(stderr_pipe);
-    let deadline = Instant::now() + GIT_CMD_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,

@@ -44,6 +44,7 @@ pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
 mod limit_sources;
+mod link_pairing;
 mod link_thread;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
@@ -236,7 +237,7 @@ fn parse_port(text: &str) -> Result<u16> {
 
 struct Ready {
     connect_dir: PathBuf,
-    connector: crate::connect_cli::reachability::ConnectorState,
+    connector: Arc<crate::connect_cli::reachability::ConnectorState>,
     descriptor: Value,
     session: Value,
     rpc_config: Arc<Value>,
@@ -517,6 +518,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
             return scheduled_tasks::hook(authority, request).await;
+        }
+        if request.method() == Method::POST && path == link_pairing::ROUTE {
+            return link_pairing::handle(authority.clone(), request).await;
         }
         if request.method() == Method::GET && link_thread::serves(path) {
             return link_thread::handle(authority.clone(), request).await;
@@ -942,6 +946,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 ready.rpc_config.clone(),
                 ready.lifecycle.clone(),
                 codex.clone(),
+                ready.connector.clone(),
                 request,
             )
             .await;
@@ -1269,6 +1274,8 @@ async fn run(config: Config) -> Result<()> {
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
+    descriptor["capabilities"]["linkClientPairing"] = true.into();
+    descriptor["capabilities"]["linkPairingForLink"] = true.into();
     let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();

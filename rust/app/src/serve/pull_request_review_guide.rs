@@ -496,3 +496,55 @@ pub(crate) fn mcp_call(dir: &Path, principal: &McpPrincipal, tool: &str, args: &
     let guides: Vec<Value> = args["pullRequests"].as_array().into_iter().flatten().map(write).collect();
     Ok(json!({ "guides": guides }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_out_the_head_and_reads_its_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&origin).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            all.extend_from_slice(args);
+            git(cwd, &all).unwrap()
+        };
+        run(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join("kept.txt"), "one\n").unwrap();
+        run(&origin, &["add", "."]);
+        run(&origin, &["commit", "-qm", "base"]);
+        run(temp.path(), &["clone", "-q", "origin", "project"]);
+        // The head exists only on the remote, so the checkout has to fetch it.
+        run(&origin, &["checkout", "-qb", "feature"]);
+        std::fs::write(origin.join("kept.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(origin.join("new file.txt"), "new\n").unwrap();
+        run(&origin, &["add", "."]);
+        run(&origin, &["commit", "-qm", "head"]);
+        let head = run(&origin, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        let subject = Subject {
+            project: "p".into(),
+            root: project.clone(),
+            host: "github.com".into(),
+            repository: "o/r".into(),
+            number: 1,
+        };
+        let detail = json!({"baseBranch":"main","headBranch":"feature"});
+        let state = temp.path().join("userdata");
+        let checkout = Checkout::new(&state, &subject, "origin", &detail, &head, "run").unwrap();
+        assert!(checkout.path.starts_with(temp.path().join("worktrees")));
+        let empty = serde_json::from_value(json!({"stops":[]})).unwrap();
+        let guide = change::normalize(empty, &checkout.change().unwrap());
+        assert_eq!(
+            serde_json::to_value(guide).unwrap()["stops"][0]["files"],
+            json!([{"path":"kept.txt"},{"path":"new file.txt"}])
+        );
+        let path = checkout.path.clone();
+        drop(checkout);
+        assert!(!path.exists());
+        assert_eq!(git(&project, &["for-each-ref", "refs/t3"]).unwrap(), "");
+    }
+}

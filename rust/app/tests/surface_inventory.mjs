@@ -294,6 +294,9 @@ export function inventory() {
       "server.checkOtlpEndpoint": ["server-checks"],
     },
     mcp: {
+      // review_guide_parity.mjs
+      write_pull_request_guides: ["write while guides are off", "write nothing", "read only write"],
+      read_pull_request_guide: ["read a repository with no project"],
       t3_thread_search: [
         "thread title search",
         "thread message search",

@@ -269,8 +269,6 @@
       "orchestration.getTurnDiff",
       "orchestration.getWorkflowScript",
       "orchestration.getWorktreeThreadIds",
-      "orchestration.searchThread",
-      "orchestration.searchThreadStream",
       "orchestration.searchThreads",
       "orchestration.stopWorkflow",
       "orchestration.subscribeCommandOutput",

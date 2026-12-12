@@ -436,6 +436,7 @@ async fn process(
     let mut pending: Option<Pending> = None;
     let mut updating: Option<update::Update> = None;
     let mut streams = subscriptions::Subscriptions::new(lifecycle, http_sources);
+    let (find_frames, mut find_results) = tokio::sync::mpsc::unbounded_channel();
     let mut commits = crate::provider_jobs::projection_commits();
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -485,6 +486,14 @@ async fn process(
                 let (reply, finished)=updating.as_mut().unwrap().respond(outcome);
                 if finished { updating = None; }
                 if socket.send(reply_frame(reply)).await.is_err(){break}
+                continue;
+            }
+            Some((id, frame))=find_results.recv()=> {
+                if let Some(reply) = streams.find_reply(&id, frame)
+                    && socket.send(reply_frame(reply)).await.is_err()
+                {
+                    break;
+                }
                 continue;
             }
             message=socket.recv()=>message
@@ -642,6 +651,33 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         provider_auth::transfer(&a, &session, &request_id, &payload, &method, &codex)
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
+                    Some("orchestration.searchThread" | "orchestration.searchThreadStream")
+                ) {
+                    if !authority.has_scope(&sid, READ_SCOPE) {
+                        read_denied(id)
+                    } else {
+                        let a = authority.clone();
+                        let payload = input["payload"].clone();
+                        let frames = find_frames.clone();
+                        let key = id.clone();
+                        let search = tokio::task::spawn_blocking(move || {
+                            a.thread_find.search(a.dir(), &payload, move |frame| {
+                                let _ = frames.send((key.clone(), frame));
+                            })
+                        });
+                        match search.await {
+                            Ok(Ok(search)) => {
+                                let unary = input["tag"] == "orchestration.searchThread";
+                                streams.start_find(id, search, unary);
+                                rpc.finish(Exit::Success);
+                                continue;
+                            }
+                            Ok(Err(error)) => failure(id, thread_find::error(&error)),
+                            Err(_) => exit(id, None),
+                        }
+                    }
                 } else if input["tag"] == "provider.chatgpt.handoff.subscribe" {
                     if !authority.has_scope(&sid, provider_auth::MANAGE) {
                         scope_denied(id, provider_auth::MANAGE)

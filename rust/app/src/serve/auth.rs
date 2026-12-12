@@ -334,6 +334,7 @@ fn local_session(
 
 pub(crate) struct Authority {
     pub(crate) workflows: crate::workflow_host::Host,
+    pub(super) thread_find: super::thread_find::Finder,
     pub(super) activity: super::activity::Activity,
     pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
     pub(super) codex_signin: Arc<crate::codex_managed::signin::SignIn>,
@@ -404,6 +405,7 @@ impl Authority {
         Ok(Self {
             path: dir.join("statev2.sqlite"),
             workflows: Default::default(),
+            thread_find: Default::default(),
             state_reads: Mutex::default(),
             key: fs::read(key_path)?
                 .try_into()

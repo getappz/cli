@@ -69,6 +69,7 @@ pub(crate) mod shell;
 mod socket;
 mod terminal;
 mod thread_detail;
+mod thread_find;
 pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
 pub(crate) mod usage;
 mod workflow_script;

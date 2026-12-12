@@ -95,6 +95,8 @@ pub(super) fn base(
         "providersEnabled": providers_enabled,
         "availableEditors": [],
         "threadLinkMetadata": true,
+        "threadFind": true,
+        "threadFindProgressive": true,
         "observability": {
             "logsDirectoryPath": crate::observability::logs_dir(dir),
             "localTracingEnabled": crate::observability::enabled(),

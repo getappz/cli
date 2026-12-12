@@ -1,6 +1,6 @@
 use super::{
     Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, failure, json, missing_thread, read_denied, reply_frame,
-    lifecycle::Lifecycle, rpc_config, scheduled_tasks, shell, thread_detail, thread_id,
+    lifecycle::Lifecycle, rpc_config, scheduled_tasks, shell, thread_detail, thread_find, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,6 +45,13 @@ struct Subscription {
     previous_sources: Option<Vec<Value>>,
 }
 
+struct Find {
+    /// Dropping it cancels the search.
+    _search: thread_find::Search,
+    unary: bool,
+    last: Option<Value>,
+}
+
 pub(super) struct Subscriptions {
     feed: WorkflowFeed,
     shell: shell::Feed,
@@ -52,6 +59,7 @@ pub(super) struct Subscriptions {
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
+    finds: BTreeMap<RpcId, Find>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
 }
@@ -65,13 +73,48 @@ impl Subscriptions {
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
+            finds: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
             http_sources,
         }
     }
 
     pub(super) fn contains(&self, id: &RpcId) -> bool {
-        self.active.contains_key(id) || self.desktop.contains_key(id) || self.vcs.contains_key(id)
+        self.active.contains_key(id)
+            || self.desktop.contains_key(id)
+            || self.vcs.contains_key(id)
+            || self.finds.contains_key(id)
+    }
+
+    pub(super) fn start_find(&mut self, id: &RpcId, search: thread_find::Search, unary: bool) {
+        let find = Find {
+            _search: search,
+            unary,
+            last: None,
+        };
+        self.finds.insert(id.clone(), find);
+    }
+
+    /// The socket frame a search result becomes; a unary call answers once, with the last one.
+    pub(super) fn find_reply(&mut self, id: &RpcId, frame: thread_find::Frame) -> Option<Value> {
+        let find = self.finds.get_mut(id)?;
+        Some(match frame {
+            thread_find::Frame::Result(value) if find.unary => {
+                find.last = Some(value);
+                return None;
+            }
+            thread_find::Frame::Result(value) => {
+                json!({"_tag":"Chunk","requestId":id,"values":[value]})
+            }
+            thread_find::Frame::Done => {
+                let last = self.finds.remove(id)?.last;
+                exit(id, Some(last.unwrap_or(Value::Null)))
+            }
+            thread_find::Frame::Failed(error) => {
+                self.finds.remove(id);
+                failure(id, thread_find::error(&error))
+            }
+        })
     }
 
     pub(super) fn start_terminal(&mut self, id: &RpcId, stream: crate::serve::terminal::Output, scope: &'static str) {
@@ -217,6 +260,7 @@ impl Subscriptions {
         if self.active.remove(id).is_none()
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
+            && self.finds.remove(id).is_none()
         {
             return None;
         }

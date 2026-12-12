@@ -220,6 +220,7 @@ async function rpc({ origin, request, cookie }, tag, payload) {
       encodeURIComponent(ticket),
   );
   const signal = AbortSignal.timeout(20_000);
+  const chunks = [];
   try {
     await NodeEvents.once(socket, "open", { signal });
     const messages = NodeEvents.on(socket, "message", { signal });
@@ -227,7 +228,14 @@ async function rpc({ origin, request, cookie }, tag, payload) {
     for await (const [event] of messages) {
       const frame = JSON.parse(event.data);
       if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-      if (frame._tag === "Exit" && frame.requestId === "1") return frame.exit;
+      // A server holds a stream's next chunk until this one is acknowledged.
+      if (frame._tag === "Chunk" && frame.requestId === "1") {
+        chunks.push(...frame.values);
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: "1" }));
+      }
+      if (frame._tag === "Exit" && frame.requestId === "1") {
+        return chunks.length > 0 ? { ...frame.exit, chunks } : frame.exit;
+      }
     }
   } finally {
     socket.close();

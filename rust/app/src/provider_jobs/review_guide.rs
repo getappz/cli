@@ -194,15 +194,18 @@ pub(crate) fn run(
         command
     };
     let answer = if provider == Provider::Claude {
+        let (chosen, effort) = claude_choices(&launch.config["customModels"], &selection);
+        let mut merged = claude_settings(&launch, root)?;
+        deep_merge(&mut merged, chosen);
         let settings = temp.path().join("settings.json");
-        fs::write(&settings, claude_settings(&launch, root)?.to_string())?;
+        fs::write(&settings, merged.to_string())?;
         let mut exec = command();
         exec.args(["--print", "--output-format", "json", "--json-schema", &schema()]);
         if model != "default" {
             exec.args(["--model", model]);
         }
-        if let Some(effort) = model_option(&selection, "effort") {
-            exec.args(["--effort", effort]);
+        if let Some(effort) = effort {
+            exec.args(["--effort", &effort]);
         }
         exec.arg("--settings").arg(&settings).args([
             "--tools",
@@ -278,6 +281,69 @@ pub(crate) fn run(
         serde_json::from_str(&read(&output)?).map_err(|_| "Codex returned invalid structured output.")?
     };
     Ok(answer)
+}
+
+/// The selection's options as Node's Claude text generation reads them: the settings they add and
+/// the `--effort` to pass.
+fn claude_choices(custom: &Value, selection: &Value) -> (Value, Option<String>) {
+    let model = selection["model"].as_str().unwrap_or_default();
+    let stated = model_option(selection, "effort");
+    let mut settings = json!({});
+    let Some((capabilities, effort_map)) =
+        crate::provider_jobs::catalog::claude_model_options(custom, model)
+    else {
+        let effort = stated.filter(|effort| ["low", "medium", "high", "xhigh", "max"].contains(effort));
+        return (settings, effort.map(str::to_owned));
+    };
+    let descriptor = |id: &str| {
+        capabilities["optionDescriptors"].as_array().into_iter().flatten().find(|item| item["id"] == id)
+    };
+    let toggle = |id: &str| descriptor(id).filter(|item| item["type"] == "boolean");
+    let chosen = |id: &str| {
+        selection["options"].as_array().into_iter().flatten().find(|item| item["id"] == id)?["value"].as_bool()
+    };
+    if toggle("thinking").is_some()
+        && let Some(thinking) = chosen("thinking")
+    {
+        settings["alwaysThinkingEnabled"] = thinking.into();
+    }
+    if let Some(fast) = toggle("fastMode")
+        && chosen("fastMode").or_else(|| fast["currentValue"].as_bool()) == Some(true)
+    {
+        settings["fastMode"] = true.into();
+    }
+    // Ultracode was an effort level before it became its own toggle; that level ran at xhigh.
+    let legacy = toggle("ultracode").is_some() && stated == Some("ultracode");
+    if let Some(ultracode) = toggle("ultracode")
+        && let Some(on) = chosen("ultracode")
+            .or(legacy.then_some(true))
+            .or_else(|| ultracode["currentValue"].as_bool())
+    {
+        settings["ultracode"] = on.into();
+    }
+    let stated = if legacy { Some("xhigh") } else { stated };
+    let effort = descriptor("effort").and_then(|effort| {
+        let options = || effort["options"].as_array().into_iter().flatten();
+        let fallback = || {
+            effort["currentValue"]
+                .as_str()
+                .or_else(|| options().find(|option| option["isDefault"] == true)?["id"].as_str())
+        };
+        let Some(stated) = stated else {
+            return fallback();
+        };
+        // A prompt keyword such as ultrathink runs at the default level.
+        if effort["promptInjectedValues"].as_array().is_some_and(|values| values.iter().any(|v| v == stated)) {
+            return options().find(|option| option["isDefault"] == true)?["id"].as_str();
+        }
+        if options().any(|option| option["id"] == stated) { Some(stated) } else { fallback() }
+    });
+    let effort = effort.and_then(|effort| match effort_map.get(effort) {
+        Some(mapped) => mapped.as_str(),
+        None => Some(effort),
+    });
+    let effort = effort.filter(|effort| super::option_ident(effort) && !effort.starts_with('-'));
+    (settings, effort.map(str::to_owned))
 }
 
 /// The `--settings` launch argument as Node reads it: inline JSON, or a file relative to the
@@ -383,6 +449,38 @@ fn claude_settings(launch: &Launch, root: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_options_become_settings_and_effort() {
+        let pick = |model: &str, options: Value| {
+            claude_choices(&Value::Null, &json!({"model":model,"options":options}))
+        };
+        let text = |effort: &str| Some(effort.to_owned());
+        // Nothing chosen: the model's default effort, and fast mode stays the user's own.
+        assert_eq!(pick("claude-opus-5-5", json!([])), (json!({}), text("medium")));
+        assert_eq!(
+            pick("claude-opus-5-5", json!([{"id":"fastMode","value":true},{"id":"effort","value":"ultracode"}])),
+            (json!({"fastMode":true,"ultracode":true}), text("xhigh"))
+        );
+        // The toggle wins over the legacy level, and a prompt keyword runs at the default.
+        assert_eq!(
+            pick("claude-opus-5-5", json!([{"id":"ultracode","value":false},{"id":"effort","value":"ultracode"}])),
+            (json!({"ultracode":false}), text("xhigh"))
+        );
+        assert_eq!(
+            pick("claude-opus-5-5", json!([{"id":"effort","value":"ultrathink"}])),
+            (json!({}), text("medium"))
+        );
+        assert_eq!(
+            pick("claude-haiku-4-5", json!([{"id":"thinking","value":false},{"id":"effort","value":"high"}])),
+            (json!({"alwaysThinkingEnabled":false}), None)
+        );
+        // A model the catalog does not describe keeps only a level the CLI knows.
+        assert_eq!(
+            pick("some-model", json!([{"id":"thinking","value":true},{"id":"effort","value":"high"}])),
+            (json!({}), text("high"))
+        );
+    }
 
     #[test]
     fn launch_argument_settings_read_inline_and_project_files() {

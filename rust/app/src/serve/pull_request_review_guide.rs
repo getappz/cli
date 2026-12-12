@@ -232,7 +232,14 @@ fn write(
         settled_review: &change::settled_review(&activity),
         instructions,
     });
-    let answer = review_guide::run(dir, &config, &subject.project, &selection, &checkout.path, &prompt)
+    let answer = review_guide::run(
+        dir,
+        &config,
+        (&subject.project, &subject.root),
+        &selection,
+        &checkout.path,
+        &prompt,
+    )
         .map_err(|error| error.to_string())?;
     let guide: change::Guide = serde_json::from_value(answer)
         .map_err(|_| "The provider returned invalid structured output.".to_owned())?;

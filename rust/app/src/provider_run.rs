@@ -30,6 +30,7 @@ mod opencode_remote;
 pub(crate) use opencode_remote::server_url as open_code_url;
 mod muse;
 mod pi;
+pub(crate) use pi::tokenize_args;
 pub(crate) use local_acp::{
     Agent as AcpAgent, Options as LocalAcpOptions, extract_release_archive,
     registry as acp_registry,

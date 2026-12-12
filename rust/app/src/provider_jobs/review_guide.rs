@@ -171,7 +171,7 @@ fn agent(dir: &Path, config: &Value, project: &str, selection: &Value) -> Result
 pub(crate) fn run(
     dir: &Path,
     config: &Value,
-    project: &str,
+    (project, root): (&str, &Path),
     selection: &Value,
     checkout: &Path,
     prompt: &str,
@@ -195,7 +195,7 @@ pub(crate) fn run(
     };
     let answer = if provider == Provider::Claude {
         let settings = temp.path().join("settings.json");
-        fs::write(&settings, claude_settings(&launch).to_string())?;
+        fs::write(&settings, claude_settings(&launch, root)?.to_string())?;
         let mut exec = command();
         exec.args(["--print", "--output-format", "json", "--json-schema", &schema()]);
         if model != "default" {
@@ -280,9 +280,65 @@ pub(crate) fn run(
     Ok(answer)
 }
 
-/// The user's and no one else's settings, keeping from `permissions` only the deny rules: allow
-/// rules or a default mode would approve calls beyond the investigation's own list.
-fn claude_settings(launch: &Launch) -> Value {
+/// The `--settings` launch argument as Node reads it: inline JSON, or a file relative to the
+/// project, never the checkout under review.
+fn launch_arg_settings(launch_args: &str, root: &Path) -> Result<Option<Value>> {
+    let tokens = provider_run::tokenize_args(launch_args);
+    let mut tokens = tokens.iter().map(String::as_str).peekable();
+    let mut found = None;
+    while let Some(token) = tokens.next() {
+        if token == "--" {
+            break;
+        }
+        let Some(flag) = token.strip_prefix("--") else {
+            continue;
+        };
+        let (flag, value) = match flag.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => {
+                let takes_dashes = flag == "append-system-prompt";
+                (flag, tokens.next_if(|next| takes_dashes || !next.starts_with("--")))
+            }
+        };
+        if flag == "settings" {
+            found = Some(value.unwrap_or_default().trim().to_owned());
+        }
+    }
+    let Some(value) = found else {
+        return Ok(None);
+    };
+    let file = (!value.is_empty() && !value.starts_with('{')).then(|| {
+        root.join(crate::serve::provider_configuration::expand_home_path(&value))
+    });
+    let text = match &file {
+        Some(path) => fs::read_to_string(path).ok(),
+        None => Some(value),
+    };
+    match text.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+        Some(settings) if settings.is_object() => Ok(Some(settings)),
+        _ => Err(format!(
+            "Claude could not read the --settings launch argument{} as a JSON object. Fix it in the Claude launch arguments, then send the message again.",
+            file.map(|path| format!(" at {}", path.display())).unwrap_or_default()
+        )
+        .into()),
+    }
+}
+
+/// Objects merge key by key; anything else in `patch` replaces what is there.
+fn deep_merge(current: &mut Value, patch: Value) {
+    match (current, patch) {
+        (Value::Object(current), Value::Object(patch)) => {
+            for (key, value) in patch {
+                deep_merge(current.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (current, patch) => *current = patch,
+    }
+}
+
+/// The user's settings file and the launch argument's settings, keeping from `permissions` only the
+/// deny rules: allow rules or a default mode would approve calls beyond the investigation's own list.
+fn claude_settings(launch: &Launch, root: &Path) -> Result<Value> {
     let variable = |name: &str| {
         launch
             .environment
@@ -301,15 +357,73 @@ fn claude_settings(launch: &Launch) -> Value {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let deny = settings["permissions"]["deny"].take();
+    let launch_args = launch.config["launchArgs"].as_str().unwrap_or_default();
+    let argument = launch_arg_settings(launch_args, root)?;
+    let mut deny: Vec<Value> = Vec::new();
+    for source in std::iter::once(&settings).chain(argument.as_ref()) {
+        for rule in source["permissions"]["deny"].as_array().into_iter().flatten() {
+            if !deny.contains(rule) {
+                deny.push(rule.clone());
+            }
+        }
+    }
+    if let Some(argument) = argument {
+        deep_merge(&mut settings, argument);
+    }
     if let Some(map) = settings.as_object_mut() {
         map.remove("permissions");
     }
-    if deny.as_array().is_some_and(|rules| !rules.is_empty()) {
+    if !deny.is_empty() {
         settings["permissions"] = json!({ "deny": deny });
     }
     settings["disableAllHooks"] = true.into();
-    settings
+    Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_argument_settings_read_inline_and_project_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("extra.json"), r#"{"model":"file"}"#).unwrap();
+        let read = |args: &str| launch_arg_settings(args, root.path());
+        assert_eq!(read("--verbose").unwrap(), None);
+        // The last one wins, and the system prompt may start with dashes.
+        assert_eq!(
+            read(r#"--settings extra.json --settings='{"model":"inline"}'"#).unwrap(),
+            Some(json!({"model":"inline"}))
+        );
+        assert_eq!(read("--settings extra.json").unwrap(), Some(json!({"model":"file"})));
+        assert_eq!(read("--append-system-prompt --settings").unwrap(), None);
+        for bad in ["--settings", "--settings missing.json", "--settings '{'"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn launch_argument_settings_merge_and_keep_only_deny_rules() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("settings.json"),
+            r#"{"env":{"A":"1","B":"1"},"permissions":{"allow":["Write"],"deny":["Edit"]}}"#,
+        )
+        .unwrap();
+        let launch = Launch::new(
+            root.path(),
+            "claudeAgent",
+            "claudeAgent",
+            &json!({"environment":[{"name":"CLAUDE_CONFIG_DIR","value":root.path()}],"config":{
+                "launchArgs":r#"--settings '{"env":{"B":"2"},"permissions":{"allow":["Bash"],"deny":["Edit","Read(x)"]}}'"#
+            }}),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_settings(&launch, root.path()).unwrap(),
+            json!({"env":{"A":"1","B":"2"},"permissions":{"deny":["Edit","Read(x)"]},"disableAllHooks":true})
+        );
+    }
 }
 
 fn read(path: &Path) -> Result<String> {

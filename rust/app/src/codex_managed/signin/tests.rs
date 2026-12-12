@@ -584,3 +584,64 @@ fn a_rejected_refresh_token_remembers_the_account() {
     let (active, sessions) = account::sessions(&account::slot(dir, "codex")).unwrap();
     assert_eq!((active, sessions.len()), (None, 1));
 }
+
+/// Signs in through the loopback callback, answering the token request with `scope`.
+fn sign_in_with(sign_in: &Arc<SignIn>, dir: &Path, issuer: &Issuer, base: &str, token: &Mutex<Option<Value>>,
+    method: Option<&str>, scope: &str, callback_client: &str) -> url::Url {
+    sign_in.start(dir, "codex", "client", method, None, false, || Ok(())).unwrap();
+    let waiting = wait_for(sign_in, dir, "client", "waiting");
+    let authorize = url::Url::parse(waiting["authorizationUrl"].as_str().unwrap()).unwrap();
+    let param = |key: &str| authorize.query_pairs().find(|(name, _)| name == key).unwrap().1.into_owned();
+    *token.lock().unwrap() = Some(json!({
+        "access_token":"access","refresh_token":"refresh","token_type":"Bearer","expires_in":3600,"scope":scope,
+        "id_token":issuer.token(json!({"iss":base,"aud":"oaiapp_new","sub":"user-1","email":"me@example.com",
+            "exp":seconds() + 600.0,"nonce":param("nonce")}))
+    }));
+    ureq::get(&format!("{}?code=c&state={}&client_id={callback_client}", param("redirect_uri"), param("state"))).call().ok();
+    authorize
+}
+
+#[test]
+fn declined_sharing_asks_for_consent_on_an_explicit_retry_then_rechecks_scopes() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let token = Arc::new(Mutex::new(None));
+    let (base, _requests) = openid(issuer.clone(), token.clone(), 16);
+    let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
+    let first = sign_in_with(&sign_in, dir, &issuer, &base, &token, None, "openid profile", "oaiapp_new");
+    assert!(first.query_pairs().all(|(name, _)| name != "prompt"));
+    let failed = wait_for(&sign_in, dir, "client", "failed");
+    assert_eq!(failed["message"], "Signed in with ChatGPT, but token sharing is disabled. Sign in again and enable token sharing, or use another provider.");
+    assert_eq!(registrations(dir, "codex").unwrap().profiles[0]["sharingEnabled"], false);
+    let retry = sign_in_with(&sign_in, dir, &issuer, &base, &token, Some("chatgpt-profile:oaiapp_new"), "openid profile", "oaiapp_new");
+    let param = |key: &str| retry.query_pairs().find(|(name, _)| name == key).map(|(_, value)| value.into_owned());
+    assert_eq!(param("prompt").as_deref(), Some("consent"));
+    assert_eq!(param("client_id").as_deref(), Some("oaiapp_new"));
+    assert!(param("force_reconsent").is_none());
+    assert!(param("scope").unwrap().contains("chatgpt.tokens.use.direct"));
+    // The retry still lacks the sharing scope, so the connection stays unusable.
+    wait_for(&sign_in, dir, "client", "failed");
+    assert!(account::access(&account::slot(dir, "codex"), None, |_, _| unreachable!(), |_| {}).is_err());
+}
+
+#[test]
+fn a_conflicting_callback_client_on_reauthorization_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let issuer = Arc::new(Issuer::new());
+    let token = Arc::new(Mutex::new(None));
+    let (base, requests) = openid(issuer.clone(), token.clone(), 16);
+    let sign_in = Arc::new(SignIn::with_discovery(format!("{base}/discovery")));
+    sign_in_with(&sign_in, dir, &issuer, &base, &token, None, "openid chatgpt.tokens.use.direct", "oaiapp_new");
+    wait_for(&sign_in, dir, "client", "succeeded");
+    let stored = || (std::fs::read(account::slot(dir, "codex")).unwrap(), std::fs::read(registration_slot(dir, "codex")).unwrap());
+    let before = stored();
+    let retry = sign_in_with(&sign_in, dir, &issuer, &base, &token, None, "openid chatgpt.tokens.use.direct", "oaiapp_untrusted_callback");
+    assert!(retry.query_pairs().any(|(name, value)| name == "client_id" && value == "oaiapp_new"));
+    let failed = wait_for(&sign_in, dir, "client", "failed");
+    assert_eq!(failed["message"], "ChatGPT registration is incomplete. Start sign-in again.");
+    assert_eq!(requests.try_iter().filter(|request| request.starts_with("/token")).count(), 1);
+    assert_eq!(stored(), before);
+    assert_eq!(account::inspect(&account::slot(dir, "codex")).unwrap().client_id(), "oaiapp_new");
+}

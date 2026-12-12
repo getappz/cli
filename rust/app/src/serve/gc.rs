@@ -128,13 +128,6 @@ fn prune_legacy_v1_events(db_path: &Path) {
             Err(_) => break,
         }
     }
-    if let Ok(2) = db.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0)) {
-        if let Ok(freelist) = db.query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0)) {
-            if freelist > 256 {
-                let _ = db.execute_batch("PRAGMA incremental_vacuum(256)");
-            }
-        }
-    }
     let _ = io::ErrorKind::Other;
 }
 

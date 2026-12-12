@@ -161,6 +161,23 @@ fn thread_id(input: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty() && *id == id.trim())
 }
 
+/// A linked environment's thread page or item, as the reply frame.
+fn peer_thread_read(authority: &auth::Authority, session: &str, id: &RpcId, history: bool, payload: &Value) -> Value {
+    if !authority.has_scope(session, READ_SCOPE) {
+        return read_denied(id);
+    }
+    let reply = if history {
+        crate::environment_cli::thread::history(authority.dir(), payload)
+    } else {
+        crate::environment_cli::thread::item(authority.dir(), payload)
+    };
+    match reply {
+        Some(Ok(value)) => exit(id, Some(value)),
+        Some(Err(error)) => failure(id, error),
+        None => exit(id, None),
+    }
+}
+
 fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
     for scope in [OPERATE_SCOPE, READ_SCOPE] {
         if !authority.has_scope(session, scope) {
@@ -427,6 +444,10 @@ async fn process(
                 if !changed { break; }
                 continue;
             }
+            frame = streams.relayed() => {
+                if socket.send(reply_frame(frame)).await.is_err() { break; }
+                continue;
+            }
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),
@@ -590,6 +611,27 @@ async fn process(
                     pending = Some(Pending {
                         id: id.clone(),
                         canceled,
+                        framed: true,
+                        task,
+                        span: std::mem::take(&mut rpc),
+                    });
+                    continue;
+                }
+                if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str()
+                    && pending.is_none()
+                {
+                    // The linked environment can take a while to answer: the socket keeps reading frames.
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let history = tag == "peerLinks.threadHistoryPage";
+                    let task = tokio::task::spawn_blocking(move || {
+                        Some(peer_thread_read(&a, &session, &request_id, history, &payload))
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         framed: true,
                         task,
                         span: std::mem::take(&mut rpc),
@@ -1515,6 +1557,31 @@ async fn process(
                             return scope_denied(&request_id, required_scope);
                         }
                         exit(&request_id, Some(value))
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "peerLinks.subscribeThread" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let permitted = tokio::task::spawn_blocking(move || a.has_scope(&session, READ_SCOPE))
+                        .await
+                        .unwrap_or(false);
+                    if !permitted {
+                        read_denied(id)
+                    } else if streams.start_relay(id, authority.dir(), &input) {
+                        rpc.finish(Exit::Success);
+                        continue;
+                    } else {
+                        exit(id, None)
+                    }
+                } else if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let history = tag == "peerLinks.threadHistoryPage";
+                    tokio::task::spawn_blocking(move || {
+                        peer_thread_read(&a, &session, &request_id, history, &payload)
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))

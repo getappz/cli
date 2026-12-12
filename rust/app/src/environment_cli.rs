@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 use url::Url;
 pub(crate) mod oauth;
 pub(crate) mod rpc;
+pub(crate) mod thread;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Why linking or calling a peer failed, with Node's `PeerLinkError` reason.
@@ -220,6 +221,19 @@ fn probe(addr: &str) -> Result<Value> {
     probe_within(addr, within)
 }
 
+/// The first address that answers as `id` and whose answer `accepts`, with that answer. A link
+/// made over https never falls back to plain http.
+fn answering_origin(urls: &[String], id: &str, accepts: impl Fn(&Value) -> bool) -> Option<(String, Value)> {
+    let primary = urls.first().and_then(|url| origin(url).ok())?;
+    urls.iter()
+        .filter_map(|url| origin(url).ok())
+        .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
+        .find_map(|url| {
+            let peer = probe(&url).ok().filter(|v| v["environmentId"] == id && accepts(v))?;
+            Some((url, peer))
+        })
+}
+
 /// Only stored, unexpired links can receive a schedule request. Confirm the peer's
 /// identity before the credential leaves this server.
 pub(crate) fn remote_schedule(
@@ -241,16 +255,12 @@ pub(crate) fn remote_schedule(
             return Err("Changing scheduled tasks in a linked environment requires a full-access link.".into());
         }
         let urls: Vec<String> = serde_json::from_str(&urls)?;
-        let primary = urls.first().ok_or("The link has no address.").and_then(|url| {
+        urls.first().ok_or("The link has no address.").and_then(|url| {
             origin(url).map_err(|_| "The link has no valid address.")
         })?;
-        let target = urls.iter().filter_map(|url| origin(url).ok())
-            .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-            .find(|url| probe(url).is_ok_and(|v| {
-                v["environmentId"] == id && v["capabilities"]["linkFence"] == true
-                    && v["capabilities"]["mcpModeLimitHeader"] == true
-            }))
-            .ok_or("The linked environment could not be reached.")?;
+        let (target, _) = answering_origin(&urls, id, |v| {
+            v["capabilities"]["linkFence"] == true && v["capabilities"]["mcpModeLimitHeader"] == true
+        }).ok_or("The linked environment could not be reached.")?;
         let token = fs::read_to_string(secret_file(dir, &secret)?)?;
         let transport = agent();
         let version = "2025-06-18";
@@ -519,12 +529,7 @@ impl ProjectPeer {
             .and_then(|path| Ok(fs::read_to_string(path)?))
             .map_err(|_| Status::FORBIDDEN)?;
         let urls: Vec<String> = serde_json::from_str(&urls).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        let primary = urls.first().and_then(|url| origin(url).ok()).ok_or(Status::BAD_GATEWAY)?;
-        let origin = urls.iter().filter_map(|url| origin(url).ok())
-            .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-            .find(|url| probe(url).is_ok_and(|v| {
-                v["environmentId"] == id && v["capabilities"]["linkedProjectDispatch"] == true
-            }))
+        let (origin, _) = answering_origin(&urls, id, |v| v["capabilities"]["linkedProjectDispatch"] == true)
             .ok_or(Status::BAD_GATEWAY)?;
         Ok(Self { origin, token })
     }

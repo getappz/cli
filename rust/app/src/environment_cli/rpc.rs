@@ -27,7 +27,7 @@ fn reply(result: Result<Value>) -> Reply {
     }))
 }
 
-fn open(dir: &Path) -> Result<Connection> {
+pub(super) fn open(dir: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
         dir.join("statev2.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,

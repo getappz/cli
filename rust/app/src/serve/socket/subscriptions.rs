@@ -6,6 +6,7 @@ use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod desktop;
+mod relay;
 mod vcs;
 pub(super) use vcs::changed as repository_changed;
 
@@ -52,6 +53,7 @@ pub(super) struct Subscriptions {
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
+    relays: relay::Relays,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
 }
@@ -65,13 +67,17 @@ impl Subscriptions {
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
+            relays: relay::Relays::new(),
             lifecycle: lifecycle.subscribe(),
             http_sources,
         }
     }
 
     pub(super) fn contains(&self, id: &RpcId) -> bool {
-        self.active.contains_key(id) || self.desktop.contains_key(id) || self.vcs.contains_key(id)
+        self.active.contains_key(id)
+            || self.desktop.contains_key(id)
+            || self.vcs.contains_key(id)
+            || self.relays.contains(id)
     }
 
     pub(super) fn start_terminal(&mut self, id: &RpcId, stream: crate::serve::terminal::Output, scope: &'static str) {
@@ -93,6 +99,15 @@ impl Subscriptions {
         };
         self.desktop.insert(id.clone(), stream);
         true
+    }
+
+    pub(super) fn start_relay(&mut self, id: &RpcId, dir: &std::path::Path, input: &Value) -> bool {
+        self.relays.start(id, dir, &input["payload"])
+    }
+
+    /// The next frame of a linked environment's thread stream.
+    pub(super) async fn relayed(&mut self) -> Value {
+        self.relays.next().await
     }
 
     pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
@@ -217,6 +232,7 @@ impl Subscriptions {
         if self.active.remove(id).is_none()
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
+            && !self.relays.interrupt(id)
         {
             return None;
         }

@@ -261,7 +261,10 @@ fn the_command_can_remove_itself_and_still_reports_the_exit_code() {
         }
         c.args(args).output().unwrap()
     };
-    assert_eq!(through_launcher(&["update", "../elsewhere"]).status.code(), Some(1));
+    assert_eq!(
+        through_launcher(&["update", "../elsewhere"]).status.code(),
+        Some(1)
+    );
     let removed = through_launcher(&["uninstall", "--yes"]);
     assert!(removed.status.success(), "{removed:?}");
     assert!(!f.bin.join(LINK).exists());

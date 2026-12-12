@@ -47,7 +47,9 @@ for (const [appearance, colors] of [
   ["light", T3_CODE_LIGHT_THEME_COLORS],
 ]) {
   const file = new URL(`mcp_server/html_preview_${appearance}.txt`, sources);
-  const fragment = htmlRenderThemeFragment(htmlRenderTheme(colors, appearance, HTML_RENDER_MEASURE_FONTS));
+  const fragment = htmlRenderThemeFragment(
+    htmlRenderTheme(colors, appearance, HTML_RENDER_MEASURE_FONTS),
+  );
   if (process.argv.includes("--write")) await NodeFSP.writeFile(file, fragment + "\n");
   NodeAssert.equal((await NodeFSP.readFile(file, "utf8")).trimEnd(), fragment);
 }

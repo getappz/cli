@@ -32,14 +32,19 @@ paired("HTML preview", async ({ home, state, client, native }, seen) => {
   const browser = process.env.T3_TEST_PREVIEW_BROWSER;
   if (!browser) return;
   const platform = {
-    "win32-x64": "win64", "win32-arm64": "win64", "linux-x64": "linux64",
-    "linux-arm64": "linux-arm64", "darwin-x64": "mac-x64", "darwin-arm64": "mac-arm64",
+    "win32-x64": "win64",
+    "win32-arm64": "win64",
+    "linux-x64": "linux64",
+    "linux-arm64": "linux-arm64",
+    "darwin-x64": "mac-x64",
+    "darwin-arm64": "mac-arm64",
   }[process.platform + "-" + process.arch];
   const destination = join(home, "tools", "chrome-headless-shell", platform);
   await mkdir(destination, { recursive: true });
   await cp(browser, join(destination, "158.0.8127.88"), { recursive: true });
 
-  const html = '<style>html{padding:0}body{margin:0} div{height:900px}@media(max-width:500px){div{height:1200px}}</style>' +
+  const html =
+    "<style>html{padding:0}body{margin:0} div{height:900px}@media(max-width:500px){div{height:1200px}}</style>" +
     '<div></div><script>console.log(matchMedia("(prefers-color-scheme: light)").matches)</script>';
   const result = await agent.call(tool, { html, width: 200, appearance: "light" });
   assert.equal(result.isError, false, JSON.stringify(result));

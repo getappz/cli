@@ -208,14 +208,13 @@ fn mutate(
         .map_err(|error| error.to_string().into())
 }
 
-fn authorize_write(
+/// The broadest modes this client may act with now, as a runtime rank and an
+/// interaction mode, with the link its thread's work came through.
+fn caller_limits(
     db: &Connection,
     principal: &McpPrincipal,
     caller: Option<&str>,
-    thread: &str,
-    target_run: Option<&str>,
-    queued_run: Option<&str>,
-) -> Result<bool> {
+) -> Result<(usize, String, Option<String>)> {
     use crate::provider_jobs::rank;
 
     if !db.query_row(
@@ -251,6 +250,28 @@ fn authorize_write(
         interaction = caller_interaction;
         link = caller_link;
     }
+    Ok((runtime, interaction, link))
+}
+
+/// Whether this client may act with full access, and whether its work is linked.
+pub(super) fn caller_access(db: &Connection, principal: &McpPrincipal) -> Result<(bool, bool)> {
+    let (runtime, interaction, link) =
+        caller_limits(db, principal, principal.thread_id.as_deref())?;
+    let full = runtime == crate::provider_jobs::rank("full-access")? && interaction == "default";
+    Ok((full, link.is_some()))
+}
+
+fn authorize_write(
+    db: &Connection,
+    principal: &McpPrincipal,
+    caller: Option<&str>,
+    thread: &str,
+    target_run: Option<&str>,
+    queued_run: Option<&str>,
+) -> Result<bool> {
+    use crate::provider_jobs::rank;
+
+    let (runtime, interaction, link) = caller_limits(db, principal, caller)?;
     let within_limits = |mode: &str, target_interaction: &str| -> Result<bool> {
         Ok(rank(mode)? <= runtime
             && (target_interaction == "plan" || target_interaction == "default" && interaction == "default"))

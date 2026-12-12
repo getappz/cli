@@ -1,7 +1,6 @@
-//! The `html_render` tool, as `apps/server/src/htmlRender/HtmlRender.ts` publishes a page. This
-//! server runs no headless browser, so a page is published without measured heights, as Node does
-//! when none is installed.
+//! Shared page preparation for HTML preview and publication.
 
+use super::html_browser;
 use crate::serve::{attachments::thread_segment, auth::McpPrincipal, workspace_files};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
@@ -43,7 +42,10 @@ fn refuse(message: impl Into<String>) -> Failure {
 }
 
 fn store_failure<E>(_: E) -> Failure {
-    ("orchestration_error", "The HTML render could not be saved.".into())
+    (
+        "orchestration_error",
+        "The HTML render could not be saved.".into(),
+    )
 }
 
 macro_rules! pattern {
@@ -57,27 +59,38 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
         .thread_id
         .as_deref()
         .ok_or(("capability_denied", "Access denied.".to_owned()))?;
-    let invalid = |field: &str| ("invalid_params", format!("Invalid arguments: {field}"));
-    let text = |field: &'static str, max: usize| match args.get(field) {
-        None => Ok(None),
-        Some(value) => value
-            .as_str()
-            .filter(|text| (1..=max).contains(&units(text)))
-            .map(Some)
-            .ok_or_else(|| invalid(field)),
-    };
-    let title = text("title", MAX_TITLE_UNITS)?.ok_or_else(|| invalid("title"))?;
+    let title = text(args, "title", MAX_TITLE_UNITS)?.ok_or_else(|| invalid("title"))?;
     let height = args["height"]
         .as_f64()
         .filter(|height| height.fract() == 0.0)
         .ok_or_else(|| invalid("height"))?;
-    let html = text("html", MAX_HTML_UNITS)?;
+    let source = page_source(dir, principal, args)?;
+    publish(dir, thread, &source, title, height)
+}
+
+fn invalid(field: &str) -> Failure {
+    ("invalid_params", format!("Invalid arguments: {field}"))
+}
+
+fn text<'a>(args: &'a Value, field: &str, max: usize) -> Result<Option<&'a str>, Failure> {
+    args.get(field)
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|text| (1..=max).contains(&units(text)))
+                .ok_or_else(|| invalid(field))
+        })
+        .transpose()
+}
+
+fn page_source(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result<String, Failure> {
+    let html = text(args, "html", MAX_HTML_UNITS)?;
     let path = match args.get("path") {
         None => None,
         Some(path) => Some(path.as_str().ok_or_else(|| invalid("path"))?),
     };
-    let source = match (html, path) {
-        (Some(html), None) => html.to_owned(),
+    match (html, path) {
+        (Some(html), None) => Ok(html.to_owned()),
         (None, Some(path)) => {
             // The server reads the file for the caller, so only a thread that reads files without
             // asking may pass a path.
@@ -87,11 +100,59 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
                     "Pass html instead of path: only full-access threads may pass a path.".into(),
                 ));
             }
-            read_page_file(dir, path)?
+            read_page_file(dir, path)
         }
-        _ => return Err(refuse("Pass exactly one of html or path.")),
+        _ => Err(refuse("Pass exactly one of html or path.")),
+    }
+}
+
+const DARK_FRAGMENT: &str = include_str!("html_preview_dark.txt");
+const LIGHT_FRAGMENT: &str = include_str!("html_preview_light.txt");
+const MEASURE_WIDTHS: &[u64] = &[320, 375, 430, 520, 640, 728, 860, 1000, 1144];
+
+pub(super) fn preview(
+    dir: &Path,
+    principal: &McpPrincipal,
+    args: &Value,
+) -> Result<Value, Failure> {
+    let width = match args.get("width") {
+        Some(value) => value
+            .as_f64()
+            .filter(|width| width.fract() == 0.0)
+            .ok_or_else(|| invalid("width"))?
+            .clamp(240.0, 1600.0) as u64,
+        None => 728,
     };
-    publish(dir, thread, &source, title, height)
+    let appearance = match args.get("appearance").map(Value::as_str) {
+        None | Some(Some("dark")) => "dark",
+        Some(Some("light")) => "light",
+        _ => return Err(invalid("appearance")),
+    };
+    let source = page_source(dir, principal, args)?;
+    let (html, missing) = prepare_page(&source)?;
+    let base = dir.parent().unwrap_or(dir);
+    let browser_error = |message| ("orchestration_error", message);
+    let executable = html_browser::executable(base).map_err(browser_error)?;
+    let fragment = if appearance == "light" {
+        LIGHT_FRAGMENT
+    } else {
+        DARK_FRAGMENT
+    };
+    let shot = html_browser::capture(&executable, &html, width, fragment.trim_end(), appearance)
+        .map_err(browser_error)?;
+    let mut metadata = json!({
+        "width":width, "contentHeight":shot.content_height, "capturedHeight":shot.captured_height,
+        "consoleMessages":shot.console,
+        "screenshot":{"mimeType":"image/png","width":width,"height":shot.captured_height},
+    });
+    if !missing.is_empty() {
+        metadata["missingImages"] = json!(missing);
+    }
+    Ok(json!({
+        "isError":false, "structuredContent":metadata,
+        "content":[{"type":"text","text":metadata.to_string()},
+            {"type":"image","mimeType":"image/png","data":shot.png}],
+    }))
 }
 
 fn publish(
@@ -108,7 +169,7 @@ fn publish(
     let attachments = dir.join("attachments");
     fs::create_dir_all(&attachments).map_err(store_failure)?;
     let file = attachments.join(format!("{attachment}.html"));
-    if let Err(error) = fs::write(&file, html) {
+    if let Err(error) = fs::write(&file, &html) {
         let _ = fs::remove_file(&file);
         return Err(store_failure(error));
     }
@@ -116,9 +177,16 @@ fn publish(
         "" => "HTML",
         title => title,
     };
+    let mut reference = json!({"attachmentId":attachment,"title":title,
+        "height":height.clamp(80.0, 2000.0) as u64});
+    if let Some(executable) = html_browser::installed(dir.parent().unwrap_or(dir))
+        && let Ok(heights) =
+            html_browser::measure(&executable, &html, MEASURE_WIDTHS, DARK_FRAGMENT.trim_end())
+    {
+        reference["heights"] = json!(heights);
+    }
     Ok(json!({
-        "htmlRender":{"attachmentId":attachment,"title":title,
-            "height":height.clamp(80.0, 2000.0) as u64},
+        "htmlRender":reference,
         "message":"Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
     }))
 }
@@ -190,13 +258,7 @@ fn link_count(file: &fs::File) -> std::io::Result<u64> {
 
 /// The page as it is stored: checked, given the theme head, with its local images inlined.
 fn prepare(source: &str) -> Result<String, Failure> {
-    if let Some(found) = viewport_height(source) {
-        return Err(refuse(format!(
-            "The page uses a viewport height unit ({found}). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set the height, or use fixed pixel heights."
-        )));
-    }
-    // The head goes in first so its scan never runs over inlined image data.
-    let (html, missing) = inline_local_images(&inject_head(source))?;
+    let (html, missing) = prepare_page(source)?;
     if !missing.is_empty() {
         return Err(refuse(format!(
             "These local images could not be read: {}. Use absolute paths to existing image files, or remove them.",
@@ -204,6 +266,16 @@ fn prepare(source: &str) -> Result<String, Failure> {
         )));
     }
     Ok(html)
+}
+
+fn prepare_page(source: &str) -> Result<(String, Vec<String>), Failure> {
+    if let Some(found) = viewport_height(source) {
+        return Err(refuse(format!(
+            "The page uses a viewport height unit ({found}). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set the height, or use fixed pixel heights."
+        )));
+    }
+    // The head goes in first so its scan never runs over inlined image data.
+    inline_local_images(&inject_head(source))
 }
 
 // ---- viewport height units -------------------------------------------------------------------

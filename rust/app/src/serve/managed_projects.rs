@@ -1,8 +1,8 @@
-//! `projects.ensureScratch` and `projects.createNew`: projects in folders the server
-//! makes under the T3 home. A thread's own folder inside scratch is not made here.
+//! `projects.ensureScratch`, `projects.createNew` and `projects.createFromThread`: projects
+//! in folders under the T3 home. A thread's own folder inside scratch is not made here.
 
 use super::git_vcs::git_cmd;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -16,6 +16,7 @@ const ICON_BACKGROUNDS: [&str; 15] = [
 ];
 const NO_SCRATCH_PROJECT: &str = "Failed to create the project for threads without a project.";
 const NO_FOLDER: &str = "Failed to create the project folder.";
+const NOT_OWN_FOLDER: &str = "Only a No project thread with its own folder can become a project.";
 
 /// The folder of the built-in "No project" project.
 pub(crate) fn scratch_root(dir: &Path) -> Option<PathBuf> {
@@ -28,12 +29,17 @@ pub(crate) fn same_folder(left: &Path, right: &Path) -> bool {
     real(left) == real(right)
 }
 
-fn project_at(dir: &Path, root: &Path) -> Result<Option<String>, String> {
+fn open_state(dir: &Path) -> Result<Connection, String> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|error| error.to_string())?;
     db.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|error| error.to_string())?;
+    Ok(db)
+}
+
+fn project_at(dir: &Path, root: &Path) -> Result<Option<String>, String> {
+    let db = open_state(dir)?;
     let projects = crate::project_cli::shell_projects(&db).map_err(|error| error.to_string())?;
     Ok(projects
         .iter()
@@ -45,7 +51,8 @@ fn project_at(dir: &Path, root: &Path) -> Result<Option<String>, String> {
         .and_then(|project| project["id"].as_str().map(str::to_owned)))
 }
 
-fn ensure_scratch(dir: &Path) -> Result<Value, String> {
+/// The scratch root, refused when the T3 home is inside a Git checkout.
+fn usable_scratch_root(dir: &Path) -> Result<PathBuf, String> {
     let (Some(home), Some(root)) = (dir.parent(), scratch_root(dir)) else {
         return Err("Threads without a project are not available on this environment.".into());
     };
@@ -58,6 +65,11 @@ fn ensure_scratch(dir: &Path) -> Result<Value, String> {
             home.display()
         ));
     }
+    Ok(root)
+}
+
+fn ensure_scratch(dir: &Path) -> Result<Value, String> {
+    let root = usable_scratch_root(dir)?;
     fs::create_dir_all(&root)
         .map_err(|_| "Failed to create the folder for threads without a project.")?;
     if let Some(id) = project_at(dir, &root)? {
@@ -273,9 +285,136 @@ pub(crate) fn create_named(
     Ok(created)
 }
 
+/// Node's `normalizeProjectPathForComparison`.
+fn folder_key(path: &str) -> String {
+    let path = path.trim();
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let mut key = path.trim_end_matches(['/', '\\']);
+    if key.is_empty() {
+        key = path;
+    }
+    if drive || path.starts_with("\\\\") {
+        key.replace('/', "\\").to_lowercase()
+    } else {
+        key.to_owned()
+    }
+}
+
+/// Turns a No project thread's folder into a project, in place, and moves every No project
+/// thread working in that folder into it. Running it again finishes a partial move.
+fn create_from_thread(dir: &Path, thread_id: &str) -> Result<Value, String> {
+    const UNREAD: &str = "Could not read the thread.";
+    const UNLISTED: &str = "Could not read the threads in this folder.";
+    const NOT_CREATED: &str = "Could not create the project.";
+    let db = open_state(dir)?;
+    let thread: Value = db
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads
+             WHERE thread_id=?1 AND deleted_at IS NULL",
+            [thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| UNREAD)?
+        .ok_or("Thread not found.")
+        .and_then(|payload| serde_json::from_str(&payload).map_err(|_| UNREAD))?;
+    let projects = crate::project_cli::shell_projects(&db)
+        .map_err(|_| "Could not read the thread's project.")?;
+    let root_of = |id: &Value| {
+        projects
+            .iter()
+            .find(|project| project["id"] == *id)
+            .and_then(|project| project["workspaceRoot"].as_str())
+    };
+    let scratch = usable_scratch_root(dir).map_err(|_| NOT_OWN_FOLDER)?;
+    let is_scratch =
+        |id: &Value| root_of(id).is_some_and(|root| same_folder(Path::new(root), &scratch));
+    let current = root_of(&thread["projectId"]);
+    let folder = thread["worktreePath"]
+        .as_str()
+        .or(current)
+        .ok_or(NOT_OWN_FOLDER)?;
+    let from_scratch = is_scratch(&thread["projectId"]);
+    // A thread already rooted at its folder is a partial earlier promotion; finish it.
+    if !(from_scratch || current == Some(folder))
+        || !Path::new(folder)
+            .parent()
+            .is_some_and(|parent| same_folder(parent, &scratch))
+    {
+        return Err(NOT_OWN_FOLDER.into());
+    }
+
+    let title = thread["title"].as_str().unwrap_or_default().to_owned();
+    let mut moving = Vec::new();
+    if from_scratch {
+        moving.push((thread_id.to_owned(), title.clone()));
+    }
+    let mut query = db
+        .prepare(
+            "SELECT thread_id,project_id,title,json_extract(payload_json,'$.worktreePath')
+             FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NULL AND thread_id<>?1
+               AND json_extract(payload_json,'$.worktreePath') IS NOT NULL
+             ORDER BY updated_at,thread_id",
+        )
+        .map_err(|_| UNLISTED)?;
+    let others = query
+        .query_map([thread_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|_| UNLISTED)?;
+    let key = folder_key(folder);
+    for other in others {
+        let (id, project, name, path) = other.map_err(|_| UNLISTED)?;
+        if folder_key(&path) == key && is_scratch(&project.into()) {
+            moving.push((id, name));
+        }
+    }
+    // Refused before the project exists, which cannot be undone.
+    for (id, name) in &moving {
+        if crate::provider_jobs::unfinished_work(&db, id)
+            .map_err(|_| format!("Could not read \"{name}\"."))?
+        {
+            return Err(format!(
+                "\"{name}\" is still working. Finish or stop it first."
+            ));
+        }
+    }
+
+    let project_id = match project_at(dir, Path::new(folder))? {
+        Some(id) => id,
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            let create = json!({"type":"project.create",
+                "commandId":format!("scratch-promotion-project:{id}"),
+                "projectId":id,"title":title,"workspaceRoot":folder});
+            if crate::project_cli::mutate_request(dir, &create).is_ok() {
+                id
+            } else {
+                // Another request may have registered it first.
+                project_at(dir, Path::new(folder))?.ok_or(NOT_CREATED)?
+            }
+        }
+    };
+    crate::provider_jobs::adopt_folder(dir, &moving, &project_id)?;
+    Ok(json!({"projectId":project_id}))
+}
+
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, String> {
     if tag == "projects.ensureScratch" {
         return ensure_scratch(dir);
+    }
+    if tag == "projects.createFromThread" {
+        let thread = payload["threadId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("Invalid thread identifier.")?;
+        return create_from_thread(dir, thread);
     }
     let name = payload["name"]
         .as_str()
@@ -287,7 +426,15 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, St
 
 #[cfg(test)]
 mod tests {
-    use super::folder_name;
+    use super::{folder_key, folder_name};
+
+    #[test]
+    fn folder_keys_match_node() {
+        assert_eq!(folder_key("C:/Work/App/"), folder_key("c:\\work\\app"));
+        assert_eq!(folder_key("/work/app/"), "/work/app");
+        assert_ne!(folder_key("/work/App"), folder_key("/work/app"));
+        assert_eq!(folder_key("/"), "/");
+    }
 
     #[test]
     fn folder_names_match_node() {

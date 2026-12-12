@@ -481,6 +481,57 @@ fn update_metadata(
     Ok(())
 }
 
+/// Whether a run or a request of the thread is still open, as Node's `threadHasUnfinishedWork`.
+pub(crate) fn unfinished_work(db: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                AND status NOT IN ('completed','failed','cancelled','interrupted','rolled_back'))
+             OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                WHERE thread_id=?1 AND status='pending')",
+        [thread_id],
+        |row| row.get(0),
+    )
+}
+
+/// Node's `thread.project.adopt-folder` for each `(id, title)`, with the threads' scheduled
+/// tasks. One transaction, so a failure moves nothing.
+pub(crate) fn adopt_folder(
+    dir: &Path,
+    threads: &[(String, String)],
+    project_id: &str,
+) -> std::result::Result<(), String> {
+    let run = || -> Result<()> {
+        let mut db = open(dir)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let at = timestamp(Utc::now());
+        for (thread_id, title) in threads {
+            if unfinished_work(&tx, thread_id)? {
+                return Err(format!("\"{title}\" is still working. Finish or stop it first.").into());
+            }
+            tx.execute(
+                "UPDATE scheduled_tasks SET project_id=?1 WHERE project_id<>?1 AND thread_id=?2",
+                [project_id, thread_id],
+            )?;
+            let mut thread = read_thread(&tx, thread_id)?;
+            // The thread lands in the project root, which is the folder it already works in.
+            thread["projectId"] = project_id.into();
+            thread["worktreePath"] = Value::Null;
+            thread["updatedAt"] = at.clone().into();
+            save_thread(&tx, thread_id, "thread.metadata-updated", &thread, &at)?;
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads SET project_id=?1 WHERE thread_id=?2",
+                [project_id, thread_id],
+            )?;
+        }
+        tx.commit()?;
+        for (thread_id, _) in threads {
+            publish_projection(thread_id);
+        }
+        Ok(())
+    };
+    run().map_err(|error| error.to_string())
+}
+
 fn has_running_delegated_tasks(tx: &Transaction, thread_id: &str) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents

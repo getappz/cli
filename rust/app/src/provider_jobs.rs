@@ -187,6 +187,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
 pub(crate) use control::{force_stop, stop_instance_sessions};
+pub(crate) use organize::{adopt_folder, unfinished_work};
 pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
 
 static PROJECTION_COMMITS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =

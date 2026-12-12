@@ -1,5 +1,5 @@
-// Paired Node/Rust cases for `projects.ensureScratch` and `projects.createNew`, each in a
-// disposable T3 home. No provider runs.
+// Paired Node/Rust cases for `projects.ensureScratch`, `projects.createNew` and
+// `projects.createFromThread`, each in a disposable T3 home. No provider runs.
 //
 //   node rust/app/tests/managed_projects_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -173,6 +173,146 @@ function projects(state) {
     .all();
 }
 
+const seededAt = new Date(Date.now() - 120_000).toISOString();
+
+function open(state) {
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000");
+  return db;
+}
+
+/** A thread of the No project, working in `worktreePath`. */
+function seedThread(state, projectId, id, worktreePath, archivedAt = null) {
+  using db = open(state);
+  const payload = {
+    id,
+    projectId,
+    title: id,
+    modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    providerInstanceId: "codex",
+    createdBy: "user",
+    creationSource: "web",
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath,
+    activeProviderThreadId: null,
+    forkedFrom: null,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+    archivedAt,
+    deletedAt: null,
+    lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+  };
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_threads
+      (thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,
+       interaction_mode,created_at,updated_at,archived_at,payload_json)
+      VALUES (?,?,?,'codex','codex','full-access','default',?,?,?,?)`,
+  ).run(id, projectId, id, seededAt, seededAt, archivedAt, JSON.stringify(payload));
+}
+
+function seedRun(state, threadId, status) {
+  using db = open(state);
+  const runId = threadId + "-run";
+  const done = status === "completed" ? seededAt : null;
+  const payload = {
+    id: runId,
+    threadId,
+    ordinal: 1,
+    providerInstanceId: "codex",
+    modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    providerThreadId: null,
+    userMessageId: runId + "-message",
+    rootNodeId: null,
+    activeAttemptId: null,
+    status,
+    requestedAt: seededAt,
+    startedAt: seededAt,
+    completedAt: done,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  db.prepare(
+    `INSERT OR REPLACE INTO orchestration_v2_projection_runs
+      (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+      VALUES (?,?,1,'codex','codex',?,?,?,?)`,
+  ).run(runId, threadId, status, seededAt, done, JSON.stringify(payload));
+}
+
+/** Turns a No project thread's folder into a project; answers and what was stored. */
+async function promotion({ home, state, client, number, folder, call, answers }) {
+  const scratch = (await client.call("projects.ensureScratch", {})).value.projectId;
+  const work = NodePath.join(home, "scratch", "2026-01-01-shared");
+  const elsewhere = NodePath.join(home, "scratch", "2026-01-01-elsewhere");
+  await NodeFSP.mkdir(work);
+  await NodeFSP.mkdir(elsewhere);
+  seedThread(state, scratch, "lead", work);
+  seedThread(state, scratch, "sibling", work, seededAt);
+  seedThread(state, scratch, "other", elsewhere);
+  seedThread(state, scratch, "rootless", null);
+  seedRun(state, "sibling", "running");
+  const task = await client.call("scheduledTasks.upsert", {
+    id: "scheduled-task:promotion",
+    title: "Follow the thread",
+    prompt: "Check status",
+    enabled: false,
+    schedule: { type: "interval", everyMs: 3_600_000 },
+    projectId: scratch,
+    threadId: "lead",
+    workspaceStrategy: { type: "root" },
+    modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+  });
+  NodeAssert.equal(task._tag, "Success", JSON.stringify(task));
+
+  const promote = (label, threadId) => call(label, "projects.createFromThread", { threadId });
+  await promote("missing", "nobody");
+  await promote("no folder of its own", "rootless");
+  await promote("busy", "lead");
+  seedRun(state, "sibling", "completed");
+  await promote("promoted", "lead");
+  await promote("again", "lead");
+  await promote("from the sibling", "sibling");
+
+  using db = open(state);
+  answers.push({
+    label: "threads",
+    value: db
+      .prepare(
+        `SELECT thread_id,project_id,json_extract(payload_json,'$.projectId') AS payload_project,
+          json_extract(payload_json,'$.worktreePath') AS worktree
+          FROM orchestration_v2_projection_threads ORDER BY thread_id`,
+      )
+      .all()
+      .map((row) => ({
+        id: row.thread_id,
+        project: number(row.project_id),
+        payloadProject: number(row.payload_project),
+        worktree: row.worktree === null ? null : folder(row.worktree),
+      })),
+  });
+  answers.push({
+    label: "task",
+    value: number(
+      db
+        .prepare("SELECT project_id FROM scheduled_tasks WHERE task_id='scheduled-task:promotion'")
+        .get().project_id,
+    ),
+  });
+  answers.push({
+    label: "promoted project",
+    value: db
+      .prepare(
+        `SELECT title,workspace_root FROM projection_projects
+          WHERE deleted_at IS NULL AND workspace_root=?`,
+      )
+      .all(work)
+      .map((row) => ({ title: row.title, root: folder(row.workspace_root) })),
+  });
+}
+
 async function scenario(context) {
   const { state } = context;
   const home = await NodeFSP.realpath(NodePath.join(state, ".."));
@@ -235,6 +375,7 @@ async function scenario(context) {
         staged: git("ls-files").stdout.trim(),
       });
     }
+    await promotion({ home, state, client, number, folder, call, answers });
   } finally {
     client.close();
   }

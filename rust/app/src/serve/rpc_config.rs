@@ -123,7 +123,7 @@ pub(super) fn effective_saved_settings(dir: &Path) -> Value {
     saved
 }
 
-pub(super) fn get_settings(dir: &Path) -> Value {
+pub(crate) fn get_settings(dir: &Path) -> Value {
     client_settings(&effective_saved_settings(dir))
 }
 

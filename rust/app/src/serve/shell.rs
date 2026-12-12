@@ -49,7 +49,7 @@ pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
     with_cached_reader(dir, |db| {
         let tx = db.unchecked_transaction()?;
         let sequence = snapshot_sequence(&tx)?;
-        let threads = read_threads(&tx, false, Some(thread_id), false)?;
+        let threads = read_threads(&tx, false, Some(thread_id), false, None)?;
         tx.commit()?;
         Ok(json!({"snapshotSequence": sequence, "threads": threads}))
     })
@@ -125,6 +125,74 @@ fn worktree_threads(db: &Connection, path: &str) -> Result<Value> {
     Ok(json!({"threadIds":ids}))
 }
 
+/// `getOlderSettledThreads`: settled top-level threads below a cursor, newest settle first, or
+/// with `limit` 0 their per-project counts. Mirrors Node's `listOlderSettledThreads`.
+pub(super) fn older_settled(dir: &Path, input: &Value) -> Result<Value> {
+    const INVALID: &str = "Invalid older settled threads request";
+    let before = &input["before"];
+    let settled_at = before["settledAt"].as_str().ok_or(INVALID)?;
+    let after_id = match &before["threadId"] {
+        Value::Null => None,
+        id => Some(id.as_str().ok_or(INVALID)?),
+    };
+    let projects = match &input["projectIds"] {
+        Value::Null => None,
+        ids if ids.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)) => {
+            Some(ids.to_string())
+        }
+        _ => return Err(INVALID.into()),
+    };
+    let limit = input["limit"]
+        .as_i64()
+        .filter(|limit| (0..=50).contains(limit))
+        .ok_or(INVALID)?;
+    with_cached_reader(dir, |db| {
+        let tx = db.unchecked_transaction()?;
+        // ISO strings in one format, so string order is time order.
+        let older = "SELECT t.thread_id, t.project_id,
+                 json_extract(t.payload_json, '$.settledAt') AS settled_at
+             FROM orchestration_v2_projection_threads t
+             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+               AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+               AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+               AND json_type(t.payload_json, '$.delegatedFrom') IS NOT 'object'
+               AND json_extract(t.payload_json, '$.settledOverride') = 'settled'
+               AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+               AND (?3 IS NULL OR t.project_id IN (SELECT value FROM json_each(?3)))";
+        let below = "(older.settled_at < ?1 OR (?2 IS NOT NULL AND older.settled_at = ?1 AND older.thread_id > ?2))";
+        let mut ids = Vec::<String>::new();
+        let mut counts = Vec::<Value>::new();
+        if limit > 0 {
+            let mut query = tx.prepare_cached(&format!(
+                "WITH older AS ({older}) SELECT older.thread_id FROM older WHERE {below}
+                 ORDER BY older.settled_at DESC, older.thread_id ASC LIMIT ?4"
+            ))?;
+            let mut rows = query.query(rusqlite::params![settled_at, after_id, projects, limit])?;
+            while let Some(row) = rows.next()? {
+                ids.push(row.get(0)?);
+            }
+        } else {
+            let mut query = tx.prepare_cached(&format!(
+                "WITH older AS ({older}) SELECT older.project_id, COUNT(*) FROM older
+                 WHERE {below} GROUP BY older.project_id"
+            ))?;
+            let mut rows = query.query(rusqlite::params![settled_at, after_id, projects])?;
+            while let Some(row) = rows.next()? {
+                counts.push(json!({"projectId":row.get::<_, String>(0)?,"count":row.get::<_, i64>(1)?}));
+            }
+        }
+        let mut threads = if ids.is_empty() {
+            Vec::new()
+        } else {
+            read_threads(&tx, false, None, false, Some(&json!(ids).to_string()))?
+        };
+        threads.sort_by_key(|thread| ids.iter().position(|id| thread["id"] == *id));
+        let sequence = snapshot_sequence(&tx)?;
+        tx.commit()?;
+        Ok(json!({"snapshotSequence":sequence,"threads":threads,"counts":counts}))
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Feed {
     db: Option<Connection>,
@@ -166,7 +234,7 @@ impl Feed {
 fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<Value> {
     let sequence = snapshot_sequence(db)?;
     let projects = crate::project_cli::shell_projects(db)?;
-    let threads = read_threads(db, archived, None, for_activity)?;
+    let threads = read_threads(db, archived, None, for_activity, None)?;
     let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":sequence,"projects":projects,
         "threads":threads});
     if !archived {
@@ -190,6 +258,7 @@ fn read_threads(
     archived: bool,
     family_of: Option<&str>,
     for_activity: bool,
+    only: Option<&str>,
 ) -> Result<Vec<Value>> {
     let visibility = crate::thread_history::LOCAL_VISIBILITY;
     let has_legacy: bool = db
@@ -342,6 +411,7 @@ fn read_threads(
                  SELECT CASE WHEN json_valid(member.payload_json)
                      THEN json_extract(member.payload_json, '$.lineage.rootThreadId') END
                  FROM orchestration_v2_projection_threads member WHERE member.thread_id=?2))
+           AND (?4 IS NULL OR t.thread_id IN (SELECT value FROM json_each(?4)))
          ORDER BY CASE WHEN ?2 IS NOT NULL THEN t.updated_at END ASC,
                   t.updated_at DESC, t.thread_id ASC",
         silent_run = latest::silent("orchestration_v2_projection_runs"),
@@ -350,7 +420,7 @@ fn read_threads(
         published_message = published_message,
         item_pub_filter = item_pub_filter,
     ))?;
-    let mut rows = query.query(rusqlite::params![archived, family_of, for_activity])?;
+    let mut rows = query.query(rusqlite::params![archived, family_of, for_activity, only])?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;

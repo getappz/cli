@@ -38,7 +38,7 @@ mod idle_compaction;
 pub(crate) mod interrupt;
 pub(crate) mod issue_links;
 mod lean_ctx;
-mod managed;
+pub(crate) mod managed;
 mod merge_back;
 pub(crate) mod organize;
 mod projection;

@@ -8,6 +8,10 @@ mod runtime_guards;
 // Removal is not wired yet.
 #[allow(dead_code)]
 mod worktree_checks;
+#[allow(dead_code)]
+mod worktree_owner;
+#[allow(dead_code)]
+mod worktree_rules;
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};

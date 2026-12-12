@@ -125,7 +125,7 @@ fn millis(value: &Value) -> Option<i64> {
 }
 
 /// Node's `threadIdle`, over a shell row read with its background work.
-fn thread_idle(thread: &Value, now_ms: i64, auto_resume: bool, snooze_limited: bool) -> bool {
+pub(super) fn thread_idle(thread: &Value, now_ms: i64, auto_resume: bool, snooze_limited: bool) -> bool {
     thread["activeRunId"].is_null()
         && matches!(
             thread["status"].as_str(),

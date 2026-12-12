@@ -174,7 +174,7 @@ fn unset(value: Option<&Value>) -> bool {
     value.is_none_or(|value| value.is_null() || value.as_str() == Some(""))
 }
 
-fn set_path(tree: &mut Value, path: &[&str], value: &Value, locked: bool) {
+pub(crate) fn set_path(tree: &mut Value, path: &[&str], value: &Value, locked: bool) {
     let [head, tail @ ..] = path else { return };
     if tail.is_empty() {
         if locked || tree.get(*head).is_none() {

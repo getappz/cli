@@ -508,7 +508,135 @@ fn sweep(dir: &Path, state: &mut State, host: &impl Host, scope_all: bool, now: 
     Ok(())
 }
 
+/// Threads that ran a close command, with the commands already read for.
+type CloseCommands = HashMap<String, HashSet<String>>;
+
+/// Reads a thread's unmerged links fresh, as Node's `refreshUnmergedLinks` does.
+fn refresh_unmerged(db: &Connection, thread_id: &str) -> Result<()> {
+    let payload: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads
+             WHERE thread_id=?1 AND deleted_at IS NULL AND archived_at IS NULL",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(payload) = payload {
+        request_unmerged(&serde_json::from_str(&payload)?);
+    }
+    Ok(())
+}
+
+/// A shell command that opened a pull request links it, and one that merged or closed one rereads
+/// the thread's links: once when it ends and again when the run ends, since `merge --auto` returns
+/// before it merges.
+fn react(dir: &Path, after: &mut i64, closed: &mut CloseCommands) -> Result<()> {
+    let db = open(dir)?;
+    let mut statement = db.prepare_cached(
+        "SELECT sequence,stream_id,event_type,payload_json FROM orchestration_events
+         WHERE sequence>?1 AND +aggregate_kind='thread'
+           AND +event_type IN ('turn-item.updated','run.updated') ORDER BY sequence",
+    )?;
+    let events = statement
+        .query_map([*after], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (sequence, thread_id, kind, payload) in events {
+        *after = sequence;
+        let payload: Value = serde_json::from_str(&payload)?;
+        let status = payload["status"].as_str().unwrap_or_default();
+        if kind == "run.updated" {
+            if matches!(
+                status,
+                "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
+            ) && closed.remove(&thread_id).is_some()
+            {
+                refresh_unmerged(&db, &thread_id)?;
+            }
+            continue;
+        }
+        if payload["type"] != "command_execution"
+            || matches!(status, "pending" | "running" | "waiting")
+        {
+            continue;
+        }
+        let item = payload["id"].as_str().unwrap_or_default();
+        let input = payload["input"].as_str().unwrap_or_default();
+        let output = payload["output"].as_str().unwrap_or_default();
+        for (key, url) in pull_request_commands::created(input, output) {
+            // Stable per command, so a repeated settlement cannot relink one the user unlinked.
+            let command_id = format!(
+                "server:pr-created-link:{thread_id}:{item}:{}/{}#{}",
+                key.host, key.repository, key.number
+            );
+            let linked = pull_request_links::dispatch(
+                dir,
+                &json!({"type":"thread.pull-request.link","commandId":command_id,
+                    "threadId":thread_id,"host":key.host,"repository":key.repository,
+                    "number":key.number,"url":url,"source":"created"}),
+                || true,
+            );
+            if let Err(error) = linked {
+                eprintln!("Linking a pull request a command created failed: {error}");
+            }
+        }
+        if pull_request_commands::closes(input)
+            && closed
+                .entry(thread_id.clone())
+                .or_default()
+                .insert(item.to_owned())
+        {
+            refresh_unmerged(&db, &thread_id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Follows thread events from this start on.
+async fn reactions(dir: PathBuf) {
+    let mut commits = projection_commits();
+    let latest = |dir: &Path| -> Result<i64> {
+        Ok(open(dir)?.query_row(
+            "SELECT coalesce(max(sequence),0) FROM orchestration_events",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let mut after = latest(&dir).unwrap_or(i64::MAX);
+    let mut closed = CloseCommands::default();
+    loop {
+        if matches!(
+            commits.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ) {
+            return;
+        }
+        // One read covers every commit so far.
+        while commits.try_recv().is_ok() {}
+        let dir = dir.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            if let Err(error) = react(&dir, &mut after, &mut closed) {
+                eprintln!("Pull request reaction failed: {error}");
+            }
+            (after, closed)
+        })
+        .await;
+        let Ok(held) = done else { return };
+        (after, closed) = held;
+    }
+}
+
 pub(crate) async fn run(dir: PathBuf) {
+    tokio::join!(sweeps(dir.clone()), reactions(dir));
+}
+
+async fn sweeps(dir: PathBuf) {
     let mut state = State::default();
     let mut tick = tokio::time::interval(SWEEP);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -641,5 +769,25 @@ mod tests {
         assert_eq!(*host.summaries.borrow(), [1, 1]);
         sweep(dir, &mut state, &host, true, now + 60_000 + QUIET_MS).unwrap();
         assert_eq!(*host.summaries.borrow(), [1, 1, 2]);
+
+        // A command that opened a pull request links it, once.
+        let mut db = open(dir).unwrap();
+        let tx = db.transaction().unwrap();
+        let item = json!({"id":"item","type":"command_execution","status":"completed",
+            "input":"gh pr create --fill","output":"https://github.com/o/r/pull/3\n"});
+        projection::event(&tx, "thread", None, "turn-item.updated", &item, at).unwrap();
+        tx.commit().unwrap();
+        let mut closed = CloseCommands::default();
+        react(dir, &mut 0, &mut closed).unwrap();
+        assert_eq!(links(dir)[2]["source"], "created");
+        pull_request_links::dispatch(
+            dir,
+            &json!({"type":"thread.pull-request.unlink","commandId":"c2",
+            "threadId":"thread","host":"github.com","repository":"o/r","number":3}),
+            || true,
+        )
+        .unwrap();
+        react(dir, &mut 0, &mut closed).unwrap();
+        assert_eq!(links(dir).len(), 2);
     }
 }

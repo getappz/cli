@@ -763,7 +763,11 @@ const resumeOnly = process.argv[3] === "resume-only";
 require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) return;
-  fs.appendFileSync(log, method + "\n");
+  const prompted = method === "session/resume" || method === "session/prompt";
+  fs.appendFileSync(log, method + (prompted ? " " + params.sessionId : "") + "\n");
+  if (method === "session/prompt") process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Resumed" } } } }) + "\n");
   if (method === "session/load") {
     const update = (sessionId, sessionUpdate, text, messageId) => process.stdout.write(JSON.stringify({
       jsonrpc: "2.0", method: "session/update",
@@ -788,6 +792,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         current: { apiType: "openai", baseUrl: "https://api.test" } },
       { providerId: "extra", supported: ["anthropic"] } ] },
     "providers/set": {}, "providers/disable": {}, logout: {}, "session/load": {}, "session/resume": {},
+    "session/prompt": { stopReason: "end_turn" },
   };
   const result = results[method];
   process.stdout.write(JSON.stringify(result === undefined
@@ -971,6 +976,63 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         assert_eq!(origin, "v1_import");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("session/resume") && !calls.contains("session/load"), "{calls}");
+    }
+
+    #[test]
+    fn a_turn_on_a_thread_imported_from_a_resume_only_agent_resumes_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, workspace, log) = fixture_args(dir.path(), &["resume-only"]);
+        let _workers = crate::provider_jobs::prepare(&state, None).unwrap();
+        let active = || true;
+        let payload = json!({"instanceId":"fake","projectId":"p","sessionId":"s1"});
+        let thread = import_session(&state, &payload, &active).unwrap()["threadId"].clone();
+        std::fs::remove_file(&log).unwrap();
+
+        // What the worker reads to start a turn on the thread.
+        let (resume, selection): (String, String) = rusqlite::Connection::open(state.join("statev2.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT n.native_session,json_extract(t.payload_json,'$.modelSelection')
+                 FROM native_provider_threads n JOIN orchestration_v2_projection_threads t USING(thread_id)
+                 WHERE thread_id=?1",
+                [thread.as_str().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let selection: Value = serde_json::from_str(&selection).unwrap();
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(state.join("settings.json")).unwrap()).unwrap();
+        let config = &settings["providerInstances"]["fake"]["config"];
+        let turn = crate::provider_run::Turn {
+            provider: crate::provider_run::Provider::LocalAcp,
+            executable: "node".into(),
+            environment: Vec::new(),
+            launch_args: Vec::new(),
+            local_acp: Some(crate::provider_run::LocalAcpOptions::new(config, &selection).unwrap()),
+            cursor: None,
+            cwd: workspace,
+            model: selection["model"].as_str().map(str::to_owned),
+            effort: None,
+            service_tier: None,
+            runtime_mode: "approval-required".into(),
+            plan: false,
+            prompt: "Continue".into(),
+            resume: Some(resume),
+            fork_session: false,
+            resume_cursor: None,
+            images: Vec::new(),
+            preview_thread_id: None,
+            delivery_scope: None,
+            preview: None,
+            skill_state_dir: None,
+            antigravity: None,
+            instance: Some("fake".into()),
+        };
+        let completed = crate::provider_run::run_exec(&turn, || true, |_| Ok(())).unwrap();
+        assert_eq!((completed.session_id.as_str(), completed.text.as_str()), ("s1", "Resumed"));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls, ["initialize", "session/resume s1", "session/prompt s1"]);
     }
 
     #[test]

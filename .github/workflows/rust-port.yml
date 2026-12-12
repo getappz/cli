@@ -38,6 +38,7 @@ jobs:
           sparse-checkout: |
             .cargo
             .github
+            packages/issue-tracker-linear/src/server
             packages/shared/src
             rust
 

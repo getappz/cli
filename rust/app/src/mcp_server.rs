@@ -41,6 +41,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_send","Send a message to a thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
+    ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
     ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
     ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
@@ -239,6 +240,15 @@ fn tool_schema(name: &str) -> Value {
             props["threadId"] = string.clone();
             props["modelSelection"] = json!({"type":"object"});
         }
+        "t3_thread_update" => {
+            for key in ["environmentId", "threadId"] {
+                props[key] = string.clone();
+            }
+            props["action"] = json!({"type":"string","enum":["rename","regenerate_title"]});
+            props["title"] = json!({"type":"string","minLength":1,"maxLength":512,"description":"New concise display title. Required only when action is rename."});
+            props["clientRequestId"] = json!({"type":"string","minLength":1,"maxLength":256,"description":"Stable idempotency key to reuse when retrying this mutation."});
+            required.push("action");
+        }
         "html_render" => {
             props["path"] = json!({"type":"string","description":"Absolute .html file path."});
             props["html"] = json!({"type":"string","minLength":1,"maxLength":512000,"description":"Inline HTML."});
@@ -375,6 +385,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_thread_launch"
                         | "t3_thread_send"
                         | "t3_thread_configure"
+                        | "t3_thread_update"
                 );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -421,6 +432,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_thread_configure" {
                     return configure::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_thread_update" {
+                    return configure::update(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 // Only a thread's agent can render, read-only runs included.

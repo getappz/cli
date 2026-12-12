@@ -1369,6 +1369,54 @@ for (const [name, native] of [
   );
 }
 
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread rename", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      seedThread(state, "named");
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === "t3_thread_update"),
+        "t3_thread_update must be listed",
+      );
+      const step = async (label, args, who = full) => {
+        const result = await who.call(args, "t3_thread_update");
+        const stored = row(state, "named");
+        seen["rename " + label] = {
+          result: outcome(result),
+          title: [stored.title, result.structuredContent?.title ?? null],
+        };
+        return result;
+      };
+      const rename = (title, extra = {}) => ({
+        threadId: "named",
+        action: "rename",
+        title,
+        ...extra,
+      });
+      await step("without target", { action: "rename", title: "Nope" });
+      await step("unknown thread", rename("Nope", { threadId: "nope" }));
+      await step("read only client", rename("Nope"), readOnly);
+      await step("above limit", rename("Nope"), low);
+      await step("first line", rename("  First line \n second ", { clientRequestId: "a b/1" }));
+      const renamed = await step(
+        "retry",
+        rename("  First line \n second ", { clientRequestId: "a b/1" }),
+      );
+      NodeAssert.equal(renamed.structuredContent.title, "First line", JSON.stringify(renamed));
+      NodeAssert.equal(row(state, "named").title, "First line");
+      NodeAssert.equal(seen["rename above limit"].result.code, "runtime_mode_escalation_denied");
+    }),
+  );
+}
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");

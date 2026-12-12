@@ -41,6 +41,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
 mod git_branch;
+mod git_branch_name;
 mod git_fetch;
 mod git_pr;
 mod git_push;

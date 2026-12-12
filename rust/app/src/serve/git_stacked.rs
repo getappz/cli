@@ -1,10 +1,11 @@
 //! `git.runStackedAction`. So far `commit`, `push` and `commit_push`, committing everything with
-//! the client's own message; any other request fails before it changes the repository.
+//! the client's own message, on a new feature branch if asked; any other request fails before it
+//! changes the repository.
 
 use super::git_vcs::{
     default_branch, git_cmd, git_cmd_env, git_cmd_timeout, git_error, vcs_refresh_status,
 };
-use super::{git_pr, git_push};
+use super::{git_branch_name, git_pr, git_push};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -49,12 +50,22 @@ pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(),
         publish(event);
     };
     let mut phase = Value::Null;
-    stacked(payload, &mut emit, &mut phase).inspect_err(|error| {
-        emit(json!({"kind":"action_failed","phase":phase,"message":message_of(error)}));
+    let mut created = None;
+    stacked(payload, &mut emit, &mut phase, &mut created).inspect_err(|error| {
+        let mut event = json!({"kind":"action_failed","phase":phase,"message":message_of(error)});
+        if let Some(branch) = &created {
+            event["createdBranch"] = branch.as_str().into();
+        }
+        emit(event);
     })
 }
 
-fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> Result<(), Value> {
+fn stacked(
+    payload: &Value,
+    emit: &mut dyn FnMut(Value),
+    phase: &mut Value,
+    created: &mut Option<String>,
+) -> Result<(), Value> {
     let cwd = payload["cwd"].as_str().map_or("", str::trim);
     let message = payload["commitMessage"]
         .as_str()
@@ -64,14 +75,13 @@ fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> R
     let wants_commit = matches!(action, "commit" | "commit_push");
     let wants_push = matches!(action, "push" | "commit_push");
     if !(wants_commit || wants_push)
-        || payload["featureBranch"] == true
         || !payload["filePaths"].is_null()
         || (wants_commit && message.is_empty())
     {
         return Err(refused(
             cwd,
             "This server can only commit all changes with a message you write, and push. Pull \
-             requests, feature branches, chosen files and generated messages are not ported yet.",
+             requests, chosen files and generated messages are not ported yet.",
         ));
     }
     let dir = Path::new(cwd);
@@ -83,7 +93,15 @@ fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> R
     if inside.0 != 0 {
         return Err(failed("GitVcsDriver.statusDetails", cwd, &inside));
     }
+    let feature = payload["featureBranch"] == true;
+    if feature && !wants_commit {
+        return Err(refused(
+            cwd,
+            "Feature-branch checkout is only supported for commit actions.",
+        ));
+    }
     let phases: Vec<&str> = [
+        feature.then_some("branch"),
         wants_commit.then_some("commit"),
         wants_push.then_some("push"),
     ]
@@ -91,18 +109,30 @@ fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> R
     .flatten()
     .collect();
     emit(json!({"kind":"action_started","phases":phases}));
-    if wants_push && head(dir, "GitVcsDriver.statusDetails")?.is_none() {
+    if wants_push && !feature && head(dir, "GitVcsDriver.statusDetails")?.is_none() {
         return Err(refused(cwd, "Cannot push from detached HEAD."));
     }
-    require_branch(dir, cwd, payload)?;
+    require_branch(dir, cwd, payload["expectedBranch"].as_str())?;
+    // A feature branch moves the checkout on purpose; otherwise later steps keep the same branch.
+    let expected = payload["expectedBranch"].as_str().filter(|_| !feature);
     let skipped = json!({"status":"skipped_not_requested"});
+    let mut branch = skipped.clone();
+    if feature {
+        *phase = "branch".into();
+        emit(
+            json!({"kind":"phase_started","phase":"branch","label":"Preparing feature branch..."}),
+        );
+        let subject = message.lines().next().unwrap_or("").trim();
+        let name = feature_branch(dir, cwd, subject, created)?;
+        branch = json!({"status":"created","name":name});
+    }
     let mut committed = skipped.clone();
     if wants_commit {
         *phase = "commit".into();
         emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
         let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
         let (subject, body) = (subject.trim(), body.trim());
-        committed = match commit(dir, cwd, payload, subject, body, emit)? {
+        committed = match commit(dir, cwd, expected, subject, body, emit)? {
             Some(sha) => json!({"status":"created","commitSha":sha,"subject":subject}),
             None => json!({"status":"skipped_no_changes"}),
         };
@@ -111,11 +141,11 @@ fn stacked(payload: &Value, emit: &mut dyn FnMut(Value), phase: &mut Value) -> R
     if wants_push {
         emit(json!({"kind":"phase_started","phase":"push","label":"Pushing..."}));
         *phase = "push".into();
-        push = git_push::push_current_branch(dir, payload["expectedBranch"].as_str())?;
+        push = git_push::push_current_branch(dir, expected)?;
     }
     let toast = toast(dir, action, &committed, &push);
     emit(json!({"kind":"action_finished","result":{
-        "action":action,"branch":skipped,"commit":committed,"push":push,"pr":skipped,
+        "action":action,"branch":branch,"commit":committed,"push":push,"pr":skipped,
         "toast":toast,
     }}));
     Ok(())
@@ -210,8 +240,8 @@ fn head(dir: &Path, operation: &str) -> Result<Option<String>, Value> {
     Ok((head.0 == 0).then(|| head.1.trim().to_owned()))
 }
 
-fn require_branch(dir: &Path, cwd: &str, payload: &Value) -> Result<(), Value> {
-    let Some(expected) = payload["expectedBranch"].as_str() else {
+fn require_branch(dir: &Path, cwd: &str, expected: Option<&str>) -> Result<(), Value> {
+    let Some(expected) = expected else {
         return Ok(());
     };
     if head(dir, "GitVcsDriver.commit")?.as_deref() == Some(expected) {
@@ -223,15 +253,8 @@ fn require_branch(dir: &Path, cwd: &str, payload: &Value) -> Result<(), Value> {
     ))
 }
 
-/// The new commit's id, or `None` when there was nothing to commit.
-fn commit(
-    dir: &Path,
-    cwd: &str,
-    payload: &Value,
-    subject: &str,
-    body: &str,
-    emit: &mut dyn FnMut(Value),
-) -> Result<Option<String>, Value> {
+/// Stages everything; false when that leaves nothing to commit.
+fn stage(dir: &Path, cwd: &str) -> Result<bool, Value> {
     const STAGE: &str = "GitVcsDriver.commit.addSelected";
     let unmerged = git(dir, &["diff", "--name-only", "--diff-filter=U"], STAGE)?;
     if !unmerged.1.trim().is_empty() {
@@ -253,17 +276,32 @@ fn commit(
         && staged(git(dir, &["diff", "--cached", "--quiet"], STAGE)?)
         && !stages_anything(dir, cwd)?
     {
-        return Ok(None);
+        return Ok(false);
     }
     let added = git(dir, &["add", "-A"], STAGE)?;
     if added.0 != 0 {
         return Err(failed(STAGE, cwd, &added));
     }
     if !merging && !staged(git(dir, &["diff", "--cached", "--quiet"], STAGE)?) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The new commit's id, or `None` when there was nothing to commit.
+fn commit(
+    dir: &Path,
+    cwd: &str,
+    expected: Option<&str>,
+    subject: &str,
+    body: &str,
+    emit: &mut dyn FnMut(Value),
+) -> Result<Option<String>, Value> {
+    if !stage(dir, cwd)? {
         return Ok(None);
     }
     // Staging can take a while, and another client may switch the checkout meanwhile.
-    require_branch(dir, cwd, payload)?;
+    require_branch(dir, cwd, expected)?;
     let mut args = vec!["commit", "-m", subject];
     if !body.is_empty() {
         args.extend(["-m", body]);
@@ -290,6 +328,68 @@ fn commit(
         return Err(failed(COMMIT, cwd, &head));
     }
     Ok(Some(head.1.trim().to_owned()))
+}
+
+/// Creates and checks out a branch named after the commit, from where the checkout stands.
+fn feature_branch(
+    dir: &Path,
+    cwd: &str,
+    subject: &str,
+    created: &mut Option<String>,
+) -> Result<String, Value> {
+    const STEP: &str = "GitVcsDriver.createRef";
+    let step_refused = |detail: String| json!({"_tag":"GitManagerError","operation":"runFeatureBranchStep","cwd":cwd,"detail":detail});
+    let stands_at = || -> Result<(Option<String>, Option<String>), Value> {
+        let branch = head(dir, STEP)?;
+        let start = match &branch {
+            Some(branch) => Some(format!("refs/heads/{branch}")),
+            None => {
+                let commit = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], STEP)?;
+                (commit.0 == 0).then(|| commit.1.trim().to_owned())
+            }
+        };
+        Ok((branch, start))
+    };
+    let before = stands_at()?;
+    if !stage(dir, cwd)? {
+        return Err(step_refused(
+            "Cannot create a feature branch because there are no changes to commit.".into(),
+        ));
+    }
+    let listed = git(
+        dir,
+        &[
+            "branch",
+            "--list",
+            "--no-column",
+            "--format=%(refname:lstrip=2)",
+        ],
+        "GitVcsDriver.listLocalBranchNames",
+    )?;
+    let name = git_branch_name::unused(listed.1.lines(), subject);
+    // Another client may switch the checkout while this one stages.
+    if stands_at()? != before {
+        let was = before.0.as_deref().unwrap_or("The starting commit");
+        return Err(step_refused(format!(
+            "{was} is no longer checked out at {cwd}. Nothing was changed."
+        )));
+    }
+    let mut args = vec!["branch", "--", name.as_str()];
+    args.extend(before.1.as_deref());
+    let made = git(dir, &args, STEP)?;
+    if made.0 != 0 {
+        return Err(failed(STEP, cwd, &made));
+    }
+    const SWITCH: &str = "GitVcsDriver.switchRef.checkout";
+    let switched = git(dir, &["checkout", &name], SWITCH)?;
+    // A failing post-checkout hook can leave HEAD on the new branch.
+    if head(dir, STEP)?.as_deref() == Some(name.as_str()) {
+        *created = Some(name.clone());
+    }
+    if switched.0 != 0 {
+        return Err(failed(SWITCH, cwd, &switched));
+    }
+    Ok(name)
 }
 
 fn stages_anything(dir: &Path, cwd: &str) -> Result<bool, Value> {

@@ -15,6 +15,7 @@ const scenarios = [
   "vcs-worktree",
   "git-stacked-commit",
   "git-stacked-push",
+  "git-stacked-branch",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -366,13 +367,59 @@ try {
     await commit("unreachable.txt");
     seen.unreachable = await run("push");
     git("remote", "set-url", "origin", remoteDir);
-    seen.config = git("config", "--get-regexp", "^branch\.");
+    seen.config = git("config", "--get-regexp", "^branch\\.");
     seen.remoteRefs = NodeChildProcess.execFileSync(
       "git",
       ["for-each-ref", "--format=%(refname) %(subject)"],
       { cwd: remoteDir, encoding: "utf8", windowsHide: true },
     );
     // Commit ids and each server's own temporary directory differ between the two runs.
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7}\]/g, "[$1 <short>]"),
+    );
+  } else if (scenario === "git-stacked-branch") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (action, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        { actionId: "action-1", cwd: repoDir, action, featureBranch: true, ...extra },
+        events,
+      );
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events };
+    };
+    const change = (name) => NodeFSP.writeFile(NodePath.join(repoDir, name), `${name}\n`);
+    const remoteDir = NodePath.join(base, "remote.git").replaceAll("\\", "/");
+    const seen = {};
+    git("branch", "-M", "main");
+    git("init", "--bare", remoteDir);
+    git("remote", "add", "origin", remoteDir);
+    git("push", "-u", "origin", "main");
+    seen.nothing = await run("commit", { commitMessage: "Add nothing" });
+    seen.pushOnly = await run("push");
+    await change("one.txt");
+    seen.created = await run("commit", { commitMessage: "Ajouter l'été: Đà!\n\nBody." });
+    git("switch", "main");
+    await change("two.txt");
+    seen.numbered = await run("commit_push", { commitMessage: "Ajouter l'été: Đà!" });
+    await change("three.txt");
+    seen.moved = await run("commit", { commitMessage: "x", expectedBranch: "elsewhere" });
+    git("switch", "--detach");
+    seen.detached = await run("commit_push", { commitMessage: "fix/from detached" });
+    seen.config = git("config", "--get-regexp", "^branch\\.");
+    seen.graph = git("log", "--all", "--format=%D %s", "--topo-order");
     const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
     let text = JSON.stringify(seen);
     for (const form of forms) text = text.replaceAll(form, "<base>");

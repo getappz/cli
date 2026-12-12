@@ -208,7 +208,7 @@ fn mutate(
         .map_err(|error| error.to_string().into())
 }
 
-fn authorize_write(
+pub(super) fn authorize_write(
     db: &Connection,
     principal: &McpPrincipal,
     caller: Option<&str>,

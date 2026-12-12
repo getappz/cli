@@ -1,7 +1,6 @@
-//! Node's one-click provider update (`providerMaintenanceRunner`) for the installs whose updater
-//! Node runs without a package manager of its own: the Claude and Codex native updaters and
-//! global npm, bun, pnpm, yarn and Volta installs. mise, Homebrew, Vite+ and the other
-//! installers Node knows stay manual-only here.
+//! Node's one-click provider update (`providerMaintenanceRunner`): the Claude and Codex native
+//! updaters, mise, Homebrew, and global npm, bun, pnpm, yarn and Volta installs. Vite+ and the
+//! other installers Node knows stay manual-only here.
 use super::{Key, version};
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +40,7 @@ impl Updater {
         let executable = match self.lock_key.as_str() {
             // Node names these installers rather than the path it found.
             "mise" => "mise".to_owned(),
+            "homebrew" => "brew".to_owned(),
             _ => {
                 let executable = quote_word(&self.executable);
                 // Windows terminals default to PowerShell, where a quoted executable needs `&`.
@@ -366,8 +366,9 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
     if volta {
         return Some(Updater { lock_key: "volta".into(), ..global("volta", vec!["install".into(), format!("{package}@latest")]) });
     }
+    // npm proof outranks a containing Homebrew keg; Homebrew Node globals still belong to npm.
     // Both drivers' updaters only find installs on their own paths, so the rest stay manual.
-    let prefix = npm_prefix(resolved, real, package)?;
+    let Some(prefix) = npm_prefix(resolved, real, package) else { return homebrew(real, environment) };
     Some(Updater {
         executable: "npm".into(),
         args: vec![
@@ -378,6 +379,43 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
         environment: environment.to_vec(),
         npm_prefix: Some(prefix),
     })
+}
+
+/// `homebrewOwnershipFromCommandPath`: the keg's prefix, name and whether it is a cask.
+fn homebrew_keg(real: &Path) -> Option<(String, String, bool)> {
+    let slashed = real.display().to_string().replace('\\', "/");
+    let keg = regex::Regex::new(r"(?i)^(.*)/(cellar|caskroom)/([^/]+)/[^/]+/").ok()?.captures(&slashed)?;
+    Some((keg[1].to_owned(), keg[3].to_owned(), keg[2].eq_ignore_ascii_case("caskroom")))
+}
+
+/// `resolveHomebrewProviderMaintenance`: `brew upgrade` once a `brew` reports the keg's prefix
+/// as its own. GUI servers may lack Homebrew on PATH, so the keg's own brew comes first.
+fn homebrew(real: &Path, environment: &[(String, String)]) -> Option<Updater> {
+    let (prefix, name, cask) = homebrew_keg(real)?;
+    let keg_brew = Path::new(&prefix).join("bin").join("brew");
+    let brew = if keg_brew.is_file() { keg_brew } else { version::tool(environment, "brew")? };
+    let reported = probe_with(&brew, environment, &["--prefix"], &[0], &[], PROBE_TIMEOUT)?;
+    let reported = reported.trim();
+    let reported = fs::canonicalize(reported).map(|path| super::dunce_path(&path)).unwrap_or_else(|_| reported.to_owned());
+    if reported.is_empty() || normalize(&reported) != normalize(&prefix) {
+        return None;
+    }
+    let mut args = vec!["upgrade".to_owned()];
+    args.extend(cask.then(|| "--cask".to_owned()));
+    args.push(name);
+    Some(Updater { executable: brew.display().to_string(), args, lock_key: "homebrew".into(), environment: environment.to_vec(), npm_prefix: None })
+}
+
+/// `parseHomebrewLatestVersion` over `brew info --json=v2 <name>`.
+pub(super) fn homebrew_latest(info: &str, cask: bool) -> Option<String> {
+    let info: Value = serde_json::from_str(info).ok()?;
+    let version = if cask {
+        info["casks"][0]["version"].as_str()?.split(',').next()?
+    } else {
+        info["formulae"][0]["versions"]["stable"].as_str()?
+    };
+    let version = version.trim();
+    (!version.is_empty() && version != "latest").then(|| version.to_owned())
 }
 
 /// The updater of an instance as the turn launcher would find its executable.
@@ -411,6 +449,12 @@ pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, enviro
     // can hold them behind the registry.
     let only: Option<Box<dyn FnOnce() -> Option<String> + '_>> = match (updater.lock_key.as_str(), mise_tool(driver)) {
         ("mise", Some(tool)) => Some(Box::new(move || mise_latest(updater, tool))),
+        // Brew's release can lag npm's.
+        ("homebrew", _) => Some(Box::new(move || {
+            let name = updater.args.last()?;
+            let info = probe_with(Path::new(&updater.executable), &updater.environment, &["info", "--json=v2", name], &[0], &[], PROBE_TIMEOUT)?;
+            homebrew_latest(&info, updater.args.iter().any(|arg| arg == "--cask"))
+        })),
         _ => None,
     };
     let installer: Option<Box<dyn FnOnce() -> Option<String> + '_>> = match updater.lock_key.as_str() {

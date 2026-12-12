@@ -309,6 +309,37 @@ fn mise_latest_installs_upgrade_through_mise() {
 }
 
 #[test]
+fn homebrew_kegs_upgrade_through_the_brew_that_owns_them() {
+    let root = tempfile::tempdir().unwrap();
+    let root = PathBuf::from(super::super::dunce_path(&fs::canonicalize(root.path()).unwrap()));
+    let (keg, tools) = (root.join("Cellar/codex/1.0.0/bin"), root.join("tools"));
+    fs::create_dir_all(&keg).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    let real = keg.join("codex");
+    fs::write(&real, "").unwrap();
+    let prefix = slashed(&root);
+    let info = r#"{"formulae":[{"versions":{"stable":"1.4.0"}}]}"#;
+    fake_tool(
+        &tools,
+        "brew",
+        &format!("if \"%1\"==\"--prefix\" echo {prefix}& exit /b 0\necho {info}"),
+        &format!("case \"$1\" in\n--prefix) echo '{prefix}';;\n*) echo '{info}';;\nesac"),
+    );
+    let environment = [("PATH".to_owned(), tools.display().to_string())];
+    let brew = resolve("codex", &real, &real, &environment).unwrap();
+    assert_eq!((brew.lock_key.as_str(), brew.args.as_slice()), ("homebrew", ["upgrade".to_owned(), "codex".into()].as_slice()));
+    assert_eq!(brew.command(), "brew upgrade codex");
+    assert_eq!(targeted(&brew, "1.2.3"), None);
+    let state = tempfile::tempdir().unwrap();
+    assert_eq!(latest(state.path(), "codex", Some(&brew), &environment, true).as_deref(), Some("1.4.0"));
+    // A brew that owns another prefix proves nothing.
+    let other = root.join("Other/Cellar/codex/1.0.0/bin/codex");
+    assert_eq!(resolve("codex", &other, &other, &environment), None);
+    assert_eq!(homebrew_latest(r#"{"casks":[{"version":"2.0.1,abc"}]}"#, true).as_deref(), Some("2.0.1"));
+    assert_eq!(homebrew_latest(r#"{"casks":[{"version":"latest"}]}"#, true), None);
+}
+
+#[test]
 fn a_hung_probe_is_no_answer() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(probe_with(&fake_probe(dir.path(), 0), &[], &["--version"], &[0], &[], PROBE_TIMEOUT).as_deref().map(str::trim), Some("9.9.9"));

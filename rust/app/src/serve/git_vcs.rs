@@ -393,6 +393,24 @@ pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result:
         working_tree["rootPath"] = json!(r);
     }
 
+    // The branch's own remote, then origin.
+    let provider = has_remote
+        .then(|| {
+            branch
+                .as_deref()
+                .and_then(|branch| {
+                    let key = format!("branch.{branch}.remote");
+                    let (0, out, _) = git_cmd(cwd, &["config", "--get", &key]).ok()? else {
+                        return None;
+                    };
+                    Some(out.trim().to_owned()).filter(|name| !name.is_empty())
+                })
+                .and_then(|name| remote_url(cwd, &name))
+                .or_else(|| remote_url(cwd, "origin"))
+        })
+        .flatten()
+        .and_then(|url| crate::forge_urls::provider_info(&url));
+
     let mut status = json!({
         "isRepo": true,
         "hasPrimaryRemote": has_remote,
@@ -406,6 +424,9 @@ pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result:
         "aheadOfDefaultCount": ahead_of_default,
         "pr": null
     });
+    if let Some(provider) = provider {
+        status["sourceControlProvider"] = provider;
+    }
     if let Some(changes) = branch_changes {
         status["branchChanges"] = changes;
     }

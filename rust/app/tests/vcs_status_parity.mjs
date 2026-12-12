@@ -210,7 +210,7 @@ async function settled(stream, done, label) {
 }
 
 // Fields Node adds that Rust does not report yet.
-const extra = ["sourceControlProvider", "pr", "refsRevision", "refsDigest"];
+const extra = ["pr", "refsRevision", "refsDigest"];
 
 function tidy(half) {
   if (half === null) return null;
@@ -302,6 +302,14 @@ async function scenario(client) {
   answers.push({ step: "refresh answer", status: tidy(refreshed.value) });
   await record("committed totals", () => held(status).local?.hasWorkingTreeChanges === false);
   git(project, "switch", "-q", "main");
+
+  // A reserved name, so neither server can reach the host it recognises.
+  git(project, "remote", "set-url", "origin", "https://gitlab.invalid:8443/group/project.git");
+  await client.call("vcs.refreshStatus", { cwd: project });
+  await record(
+    "forge remote",
+    () => held(status).local?.sourceControlProvider?.kind === "gitlab",
+  );
 
   git(project, "checkout", "-q", "--detach");
   await record("detached head", () => held(status).local?.refName === null);

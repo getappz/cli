@@ -473,7 +473,7 @@
     "nodeDispatch": "streamStatus, streamBranchStatus and refreshBranchStatus",
     "rustSource": "rust/app/src/serve/socket/subscriptions/vcs.rs",
     "rustDispatch": "socket.rs -> Subscriptions::start -> vcs::update",
-    "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. Branch change totals are paired too. No pull request or source control provider, and no background fetch."
+    "evidence": "vcs_status_parity.mjs pairs what a client holds after each step with Node, on Windows. Branch change totals and the remote's source control provider are paired too. A self-hosted forge the host name does not identify reads as unknown. No pull request, and no background fetch."
   },
   {
     "surface": "rpc",

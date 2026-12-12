@@ -1,5 +1,9 @@
-//! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them.
-use super::{Binding, TRACKER, project_bindings, valid_number, valid_scope};
+//! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them, and their
+//! dispatch to the other trackers' adapters.
+use super::details;
+use super::gitlab;
+use super::standalone::Standalone;
+use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
 use crate::serve::pull_requests;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -44,8 +48,14 @@ fn not_found(name: &str) -> Value {
     )
 }
 
-/// What a listing says about a repository it could not read.
+/// What a listing says about a repository or team it could not read.
 pub(super) fn message(error: &Value) -> String {
+    let tracker = error["tracker"].as_str();
+    if (tracker.and_then(Standalone::of).is_some() || tracker == Some(gitlab::TRACKER))
+        && let Some(detail) = error["detail"].as_str()
+    {
+        return detail.to_owned();
+    }
     match error["reason"].as_str() {
         Some("tool-missing") if error["_tag"] == "IssueUnavailableError" => {
             "GitHub CLI is not installed."
@@ -88,10 +98,10 @@ pub(super) fn translate(name: &str, error: &Value) -> Value {
 }
 
 /// Node's `requireProject`: a repository outside the project is read through it, never written.
-fn serve_ref(project: Option<Project>, input: &Value) -> Result<Served, Value> {
+fn serve_ref(tracker: &str, project: Option<Project>, input: &Value) -> Result<Served, Value> {
     let unsupported = || unavailable("tracker-unsupported");
     let project = project.ok_or_else(unsupported)?;
-    if input["tracker"] != TRACKER {
+    if input["tracker"] != tracker {
         return Err(unsupported());
     }
     let host = input["host"].as_str().map(|h| h.trim().to_lowercase());
@@ -103,7 +113,7 @@ fn serve_ref(project: Option<Project>, input: &Value) -> Result<Served, Value> {
     let mut on_host = project
         .bindings
         .iter()
-        .filter(|b| host.as_ref().is_none_or(|host| *host == b.host));
+        .filter(|b| b.tracker == tracker && host.as_ref().is_none_or(|host| *host == b.host));
     let own = on_host
         .clone()
         .find(|b| b.scope.eq_ignore_ascii_case(&scope));
@@ -119,18 +129,104 @@ fn serve_ref(project: Option<Project>, input: &Value) -> Result<Served, Value> {
 
 fn load(dir: &Path, project_id: &str) -> Option<Project> {
     let db = crate::serve::shell::open(dir).ok()?;
-    let (title, root): (String, String) = db
+    let title: String = db
         .query_row(
-            "SELECT title,workspace_root FROM projection_projects
-             WHERE project_id=?1 AND deleted_at IS NULL",
+            "SELECT title FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",
             [project_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .ok()?;
+    // A failed binding read must not serve the git host alone.
     Some(Project {
         title,
-        bindings: project_bindings(&root),
+        bindings: bindings_of(&db, project_id).ok()?,
     })
+}
+
+/// The scope a standalone reference is served on, and the account to read it with. A project
+/// bound to none still serves it with the first account.
+fn serve_standalone(
+    kind: Standalone,
+    project: Option<Project>,
+    input: &Value,
+) -> Result<(Served, Option<String>), Value> {
+    let unsupported = || unavailable("tracker-unsupported");
+    let project = project.ok_or_else(unsupported)?;
+    if input["host"]
+        .as_str()
+        .is_some_and(|host| host.trim().to_lowercase() != kind.host())
+    {
+        return Err(unsupported());
+    }
+    let scope = input["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mut teams = project
+        .bindings
+        .iter()
+        .filter(|b| b.tracker == kind.tracker());
+    let own = teams.clone().find(|b| b.scope.eq_ignore_ascii_case(&scope));
+    let first = teams.next();
+    let account = own.or(first).and_then(|b| b.account.clone());
+    let served = Served {
+        project_id: input["projectId"].as_str().unwrap_or_default().to_owned(),
+        title: project.title,
+        host: kind.host().to_owned(),
+        scope,
+        writable: own.is_some() || first.is_none(),
+    };
+    Ok((served, account))
+}
+
+fn read_only(name: &str) -> Value {
+    operation(
+        name,
+        "This issue belongs to a repository outside the selected project and cannot be changed from here.",
+        Some("read-only"),
+    )
+}
+
+/// The checks Node's `IssueService` makes before a write reaches any tracker.
+fn adapter_refusal(
+    internal_notes: bool,
+    name: &str,
+    served: &Served,
+    input: &Value,
+) -> Option<Value> {
+    if writes(&format!("issues.{name}")) && !served.writable {
+        return Some(read_only(name));
+    }
+    let blank = input["body"].as_str().unwrap_or_default().trim().is_empty();
+    let unchanged = ["title", "body", "labels", "assignees"]
+        .iter()
+        .all(|key| input[*key].is_null());
+    let detail = match name {
+        "comment" if blank => "A comment needs some text.",
+        "comment" if input["audience"] == "internal" && !internal_notes => {
+            "This tracker does not support internal notes."
+        }
+        "update" if unchanged => "Nothing to change.",
+        _ => return None,
+    };
+    Some(operation(name, detail, None))
+}
+
+/// The project an answer was read through, as every detail names it.
+fn addressed(tracker: &str, capabilities: Value, mut detail: Value, served: &Served) -> Value {
+    for (key, value) in [
+        ("tracker", tracker.into()),
+        ("host", served.host.clone().into()),
+        ("scope", served.scope.clone().into()),
+        ("projectId", served.project_id.clone().into()),
+        ("projectTitle", served.title.clone().into()),
+        ("writable", served.writable.into()),
+        ("capabilities", capabilities),
+    ] {
+        detail[key] = value;
+    }
+    detail
 }
 
 pub(crate) fn writes(tag: &str) -> bool {
@@ -140,26 +236,108 @@ pub(crate) fn writes(tag: &str) -> bool {
     )
 }
 
+/// One issue as one tracker account sees it; the host's credential is the server's own.
+fn detail_key(
+    dir: &Path,
+    tracker: &str,
+    account: Option<&str>,
+    served: &Served,
+    input: &Value,
+) -> String {
+    let issue = [
+        tracker,
+        &served.host,
+        account.unwrap_or_default(),
+        &served.scope,
+        input["key"].as_str().unwrap_or_default(),
+    ]
+    .join(" ")
+    .to_lowercase();
+    format!("{} {issue}", dir.display())
+}
+
+/// A detail is shared between readers; any other operation that writes drops it, however it ends.
+fn cached(
+    name: &str,
+    key: &str,
+    input: &Value,
+    run: impl FnOnce() -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    if name == "detail" {
+        let refresh = input["refresh"] == true;
+        return details::read(key, refresh, std::time::Instant::now(), run);
+    }
+    let answer = run();
+    if writes(&format!("issues.{name}")) {
+        details::forget(key);
+    }
+    answer
+}
+
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     if tag == "issues.list" {
         return super::list::handle(dir, payload);
     }
     let name = tag.strip_prefix("issues.").unwrap_or(tag);
-    let served = serve_ref(
-        load(dir, payload["projectId"].as_str().unwrap_or_default()),
-        payload,
-    )?;
-    let token = pull_requests::github_token(dir, &served.host).map_err(|e| translate(name, &e))?;
-    run(name, &served, payload, &|request| {
-        match request {
-            Request::Query(query, variables) => {
-                pull_requests::github_graphql(&served.host, &token, query, variables)
-            }
-            Request::Rest(method, path, body) => {
-                pull_requests::github_rest(method, &served.host, &token, &path, body)
-            }
+    if let Some(kind) = payload["tracker"].as_str().and_then(Standalone::of) {
+        let project = load(dir, payload["projectId"].as_str().unwrap_or_default());
+        let (served, account) = serve_standalone(kind, project, payload)?;
+        let internal_notes = kind != Standalone::Linear;
+        if let Some(refused) = adapter_refusal(internal_notes, name, &served, payload) {
+            return Err(refused);
         }
-        .map_err(|e| translate(name, &e))
+        let key = detail_key(dir, kind.tracker(), account.as_deref(), &served, payload);
+        let answer = cached(name, &key, payload, || {
+            let api = kind.api(dir, account.as_deref());
+            kind.run(name, &served.scope, payload, &*api)
+                .map_err(|e| e.wire(kind.tracker(), name))
+        })?;
+        return Ok(if name == "detail" {
+            addressed(kind.tracker(), kind.capabilities(), answer, &served)
+        } else {
+            answer
+        });
+    }
+    let project_id = payload["projectId"].as_str().unwrap_or_default();
+    if payload["tracker"] == gitlab::TRACKER {
+        let served = serve_ref(gitlab::TRACKER, load(dir, project_id), payload)?;
+        if let Some(refused) = adapter_refusal(false, name, &served, payload) {
+            return Err(refused);
+        }
+        let key = detail_key(dir, gitlab::TRACKER, None, &served, payload);
+        let answer = cached(name, &key, payload, || {
+            let api = gitlab::api(&served.host, &super::workspace_root(dir, project_id));
+            gitlab::run(name, &served.scope, payload, &api)
+                .map_err(|e| e.wire(gitlab::TRACKER, name))
+        })?;
+        // GitLab's capabilities are GitHub's.
+        return Ok(if name == "detail" {
+            addressed(gitlab::TRACKER, capabilities(), answer, &served)
+        } else {
+            answer
+        });
+    }
+    let served = serve_ref(TRACKER, load(dir, project_id), payload)?;
+    let key = detail_key(dir, TRACKER, None, &served, payload);
+    let answer = cached(name, &key, payload, || {
+        let token =
+            pull_requests::github_token(dir, &served.host).map_err(|e| translate(name, &e))?;
+        run(name, &served, payload, &|request| {
+            match request {
+                Request::Query(query, variables) => {
+                    pull_requests::github_graphql(&served.host, &token, query, variables)
+                }
+                Request::Rest(method, path, body) => {
+                    pull_requests::github_rest(method, &served.host, &token, &path, body)
+                }
+            }
+            .map_err(|e| translate(name, &e))
+        })
+    })?;
+    Ok(if name == "detail" {
+        addressed(TRACKER, capabilities(), answer, &served)
+    } else {
+        answer
     })
 }
 
@@ -730,11 +908,14 @@ mod tests {
         let project = Project {
             title: "p".into(),
             bindings: vec![Binding {
+                tracker: TRACKER,
                 host: "github.com".into(),
                 scope: "o/r".into(),
+                account: None,
             }],
         };
         serve_ref(
+            TRACKER,
             Some(project),
             &json!({"projectId":"project","tracker":"github","scope":scope}),
         )

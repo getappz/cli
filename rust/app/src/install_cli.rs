@@ -94,6 +94,12 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// cmd reads a batch file in the console's code page, so only plain ASCII survives it. A user
 /// folder outside that is left out by writing the target relative to the launcher (`%~dp0`).
 #[cfg(windows)]
+const LAUNCHER_HEAD: &str = "@echo off\r\nsetlocal DisableDelayedExpansion\r\n";
+// cmd reads a batch file line by line, and uninstall and update delete or rewrite this one while
+// it runs. `(goto)` leaves the batch file first, so there is nothing left to read afterwards.
+#[cfg(windows)]
+const LAUNCHER_LEAVE: &str = "(goto) 2>nul & ";
+#[cfg(windows)]
 fn batch_path(launcher_dir: &Path, target: &Path) -> Option<String> {
     let safe = |path: &&str| path.is_ascii() && !path.contains(['%', '"', '\n', '\r']);
     if let Some(path) = target.to_str().filter(safe) {
@@ -201,9 +207,11 @@ impl Layout {
                 return Ok(None);
             }
             let text = fs::read_to_string(link).unwrap_or_default();
+            // 0.1.13 wrote the program call without `LAUNCHER_LEAVE`.
             let Some(p) = text
-                .strip_prefix("@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"")
-                .and_then(|s| s.strip_suffix("\" %*\r\n"))
+                .strip_prefix(LAUNCHER_HEAD)
+                .map(|s| s.strip_prefix(LAUNCHER_LEAVE).unwrap_or(s))
+                .and_then(|s| s.strip_prefix('"')?.strip_suffix("\" %*\r\n"))
             else {
                 return Ok(None);
             };
@@ -281,10 +289,7 @@ impl Layout {
             let s = batch_path(parent, target)
                 .ok_or("This path cannot be represented safely in a Windows launcher.")?;
             let mut tmp = NamedTempFile::new_in(parent)?;
-            write!(
-                tmp,
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"{s}\" %*\r\n"
-            )?;
+            write!(tmp, "{LAUNCHER_HEAD}{LAUNCHER_LEAVE}\"{s}\" %*\r\n")?;
             if existing {
                 tmp.persist(link)?;
             } else {

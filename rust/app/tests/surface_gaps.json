@@ -299,7 +299,6 @@
       "secrets.answerRequest",
       "server.acceptAcpRegistryUrlAuth",
       "server.checkSecretSource",
-      "server.commitDesktopUpdate",
       "server.deleteAcpRegistrySession",
       "server.disableAcpRegistryProvider",
       "server.getStorageCleanupReport",

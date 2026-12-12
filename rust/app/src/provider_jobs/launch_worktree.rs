@@ -1,5 +1,6 @@
 use super::*;
 use std::process::{Command, Stdio};
+use crate::serve::layout_commands::Asked;
 use std::time::Instant;
 
 mod task_folder;
@@ -252,6 +253,38 @@ fn base_commit(
     Err(format!("Could not resolve worktree base {base:?}").into())
 }
 
+pub(super) fn asked(
+    tx: &Transaction,
+    dir: &Path,
+    principal: Option<&crate::serve::auth::McpPrincipal>,
+    browser: Option<&BrowserIds>,
+    mode: &str,
+    interaction: &str,
+) -> Result<Asked> {
+    let task_by_agent = browser
+        .and_then(|browser| browser.scheduled)
+        .is_some_and(|task| task.created_by == "agent");
+    if principal.is_none() && !task_by_agent {
+        return Ok(Asked::Permitted);
+    }
+    if let Some(principal) = principal
+        && crate::mcp_server::link_origin::fencing(tx, principal)?.is_some()
+    {
+        return Ok(Asked::RequestNotPermitted);
+    }
+    let full_access = match principal {
+        Some(principal) => crate::mcp_server::access::writes_environment(dir, principal).is_ok(),
+        None => mode == "full-access" && interaction == "default",
+    };
+    let limited = crate::policy_cli::installed_policy()
+        .ok()
+        .flatten()
+        .is_some_and(|(_, policy)| {
+            policy["limits"]["maxRuntimeMode"].as_str().is_some_and(|max| max != "full-access")
+        });
+    Ok(if full_access && !limited { Asked::Permitted } else { Asked::AgentBelowFullAccess })
+}
+
 pub(super) struct Checkout {
     container: Option<tempfile::TempDir>,
     path: PathBuf,
@@ -268,8 +301,10 @@ impl Checkout {
         root: &Path,
         strategy: &Value,
         scheduled: bool,
+        asked: Asked,
         authorized: &dyn Fn() -> bool,
     ) -> Result<Self> {
+        crate::serve::layout_commands::guard_create(tx, project, root, asked)?;
         let root = fs::canonicalize(root)?;
         let branch = strategy["branch"]
             .as_str()

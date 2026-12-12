@@ -753,6 +753,27 @@ async fn process(
                             Err(error) => failure(&request_id, error),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("workspace.layoutCommands" | "workspace.approveLayoutCommands")) = input["tag"].as_str() {
+                    let scope = if method == "workspace.layoutCommands" { "filesystem:read" } else { "terminal:operate" };
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let payload = input["payload"].clone();
+                    let approve = method == "workspace.approveLayoutCommands";
+                    let request_id = id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        let result = if approve {
+                            layout_commands::approve(a.dir(), &payload)
+                        } else {
+                            layout_commands::read(a.dir(), &payload)
+                        };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag @ ("filesystem.browse"
                 | "projects.listEntries"
                 | "projects.listIgnoredFiles"

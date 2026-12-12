@@ -218,6 +218,7 @@ export function inventory() {
         "rust/app/src/mcp_server.rs",
         "rust/app/src/mcp_server/preview_tabs.rs",
         "rust/app/src/serve/preview.rs",
+        "rust/app/src/serve/issues/mcp.rs",
         "rust/app/src/serve/attachments/delivery.rs",
       ],
       [/\(\s*"([a-z][a-z0-9_]+)",\s*"/g, /"name"\s*:\s*"([a-z][a-z0-9_]+)"/g],

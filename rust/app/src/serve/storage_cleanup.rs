@@ -2,6 +2,9 @@
 //! The worktree rules are not served yet, so the capability stays unadvertised.
 
 mod checkpoint_refs;
+// Removal is not wired yet.
+#[allow(dead_code)]
+mod worktree_checks;
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};

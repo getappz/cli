@@ -8,6 +8,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod breakdown;
+pub(crate) mod create;
+mod stack;
+
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 const READ_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -694,7 +698,7 @@ fn forget_reads(reference: Option<&Value>) {
             reference["number"].as_u64() != Some(*number) || !repository.eq_ignore_ascii_case(wanted)
         })
     };
-    for cache in [detail_cache(), activity_cache()] {
+    for cache in [detail_cache(), activity_cache(), breakdown::cache()] {
         if let Ok(mut held) = cache.lock() {
             held.retain(|key, _| kept(key));
         }
@@ -734,8 +738,8 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
             Ok(Value::Null)
         }
         "pullRequests.reportState" => Ok(Value::Null),
-        "pullRequests.changeBreakdown" => Ok(Value::Null),
-        "pullRequests.stack" => Ok(Value::Null),
+        "pullRequests.changeBreakdown" => breakdown::change_breakdown(dir, payload),
+        "pullRequests.stack" => stack::stack(dir, payload),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
         "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),
         "pullRequests.reviewGuide" => Ok(Value::Null),
@@ -749,7 +753,7 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         "pullRequests.list" => pull_request_inbox::list(dir, payload),
         "pullRequests.listStats" => pull_request_inbox::stats(dir, payload),
         "pullRequests.filterOptions" => pull_request_options::filter_options(dir, payload),
-        "pullRequests.routing" => Ok(json!({ "routes": [] })),
+        "pullRequests.routing" => routing(dir, payload),
         "pullRequests.routingIdentity" => routing_identity(dir, payload),
         "pullRequests.comment" => comment(dir, payload),
         "pullRequests.updateComment" => update_comment(dir, payload),
@@ -1148,6 +1152,18 @@ fn routing_identity(dir: &Path, payload: &Value) -> Result<Value, Value> {
         "provider": "github",
         "viewer": viewer,
     }))
+}
+
+fn routing(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let project = require_project(dir, payload)?;
+    let mut route = routing_identity(dir, &json!({ "host": project.host }))?;
+    let blank = |key: &str| route[key].as_str().is_none_or(|value| value.trim().is_empty());
+    if blank("viewer") || blank("accountId") {
+        return Err(operation_error("routeIdentity", "The signed-in account could not be verified."));
+    }
+    route["projectTitle"] = json!(project.title);
+    route["workspaceRoot"] = json!(project.workspace_root);
+    Ok(route)
 }
 
 fn comment(dir: &Path, payload: &Value) -> Result<Value, Value> {
@@ -1679,5 +1695,14 @@ mod tests {
         assert!(!held(1) && held(2));
         handle(Path::new("."), "pullRequests.invalidate", &json!({"filesViewedOnly":true})).unwrap();
         assert!(held(2));
+    }
+
+    #[test]
+    fn routing_resolves_the_project_before_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = json!({"projectId":"missing","repository":"o/r","number":1});
+        let error = handle(dir.path(), "pullRequests.routing", &reference).unwrap_err();
+        assert_eq!(error["_tag"], "PullRequestOperationError");
+        assert_eq!(error["operation"], "resolveRepository");
     }
 }

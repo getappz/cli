@@ -1,6 +1,7 @@
 #[path = "../../../http-baseline/rust/app/src/native_preview/engine.rs"]
 mod engine;
 mod page;
+mod recording;
 mod relay;
 
 use axum::{
@@ -10,6 +11,7 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use chromiumoxide::cdp::browser_protocol::page::{EnableParams, HandleJavaScriptDialogParams};
 use engine::{BUDGET, Cdp, Operation, Result, obscura_client};
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +23,7 @@ use std::{
     },
     time::Duration,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 pub(crate) const TOKEN_PREFIX: &str = "native-preview-";
@@ -35,6 +38,10 @@ const TOOLS: &[(&str, &str)] = &[
     (
         "preview_status",
         "Report tabs in this run, or report the URL and title of one tab.",
+    ),
+    (
+        "preview_dialog",
+        "Answer a pending browser dialog from preview_status. Use promptText for prompts. Headless tabs only (open:false).",
     ),
     (
         "preview_navigate",
@@ -65,6 +72,14 @@ const TOOLS: &[(&str, &str)] = &[
         "Set prefers-color-scheme in a headless tab (open:false): 'dark', 'light', or 'system' to clear the override. Visible tabs are refused.",
     ),
     (
+        "preview_recording_start",
+        "Start recording a headless Preview tab. Requires FFmpeg with VP8 support.",
+    ),
+    (
+        "preview_recording_stop",
+        "Stop recording and return a local WebM attachment (max 50 MiB).",
+    ),
+    (
         "t3_preview_close",
         "Close a Preview tab opened by this run.",
     ),
@@ -73,6 +88,7 @@ const TOOLS: &[(&str, &str)] = &[
 pub(crate) struct Preview {
     url: String,
     artifacts: PathBuf,
+    attachments: PathBuf,
     relay: Option<relay::Relay>,
     obscura: Option<PathBuf>,
     headless_slots: Arc<tokio::sync::Semaphore>,
@@ -84,6 +100,22 @@ pub(crate) struct Preview {
 struct Run {
     closed: AtomicBool,
     tabs: tokio::sync::Mutex<HashMap<String, Tab>>,
+    tab_controls: Mutex<HashMap<String, Option<HeadlessControl>>>,
+}
+
+#[derive(Clone)]
+struct HeadlessControl {
+    client: obscura_client::Client,
+    recording: Arc<tokio::sync::Mutex<Option<recording::Recording>>>,
+}
+
+impl HeadlessControl {
+    fn new(client: obscura_client::Client) -> Self {
+        Self {
+            client,
+            recording: Arc::default(),
+        }
+    }
 }
 
 enum Tab {
@@ -131,6 +163,11 @@ impl Drop for Credential {
             return;
         };
         run.closed.store(true, Ordering::Release);
+        for (_, control) in run.tab_controls.lock().unwrap().drain() {
+            if let Some(control) = control {
+                control.client.close();
+            }
+        }
         let state = self.state.clone();
         self.state.runtime.spawn(async move {
             let mut tabs = run.tabs.lock().await;
@@ -151,6 +188,7 @@ impl Preview {
         Ok(Some(Arc::new(Self {
             url: format!("{origin}/mcp"),
             artifacts: dir.join("browser-artifacts"),
+            attachments: dir.join("attachments"),
             relay,
             obscura,
             headless_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -253,6 +291,59 @@ impl Preview {
         let empty = json!({});
         let args = message["params"].get("arguments").unwrap_or(&empty);
         let tool = message["params"]["name"].as_str().unwrap_or("");
+        if run.closed.load(Ordering::Acquire) {
+            return Err("This provider run ended.".into());
+        }
+        let recording_tool = matches!(tool, "preview_recording_start" | "preview_recording_stop");
+        if recording_tool || matches!(tool, "preview_status" | "preview_dialog") {
+            let control = {
+                let controls = run.tab_controls.lock().unwrap();
+                match args.get("tabId") {
+                    Some(Value::String(id)) => controls.get_key_value(id),
+                    None if (recording_tool || tool == "preview_dialog") && controls.len() == 1 => {
+                        controls.iter().next()
+                    }
+                    _ => None,
+                }
+                .and_then(|(id, client)| Some((id.clone(), client.clone()?)))
+            };
+            if recording_tool {
+                let (id, control) = control.ok_or("Choose a headless Preview tab to record.")?;
+                let mut recording = control.recording.lock().await;
+                let result = if tool == "preview_recording_start" {
+                    if recording.is_none() {
+                        *recording = Some(
+                            recording::Recording::start(control.client, &self.attachments).await?,
+                        );
+                    }
+                    recording.as_ref().unwrap().status(&id)
+                } else {
+                    recording
+                        .take()
+                        .ok_or("No recording is active for this tab.")?
+                        .finish(&id, &self.attachments)
+                        .await?
+                };
+                return Ok((result, Some("obscura")));
+            }
+            if let Some((id, control)) = control {
+                let mut cdp = Cdp::Obscura(control.client);
+                let value = tokio::time::timeout(BUDGET, async {
+                    if tool == "preview_dialog" {
+                        resolve_dialog(&mut cdp, args).await?;
+                    }
+                    status(&id, &mut cdp, false).await
+                })
+                .await??;
+                return Ok((value, Some("obscura")));
+            }
+        }
+        if tool == "t3_preview_close"
+            && let Some(id) = args["tabId"].as_str()
+            && let Some(Some(control)) = run.tab_controls.lock().unwrap().get(id)
+        {
+            control.client.close();
+        }
         let mut tabs = run.tabs.lock().await;
         if run.closed.load(Ordering::Acquire) {
             return Err("This provider run ended.".into());
@@ -267,6 +358,7 @@ impl Preview {
             for id in visible {
                 if matches!(relay.exists(&id).await, Ok(false)) {
                     tabs.remove(&id);
+                    run.tab_controls.lock().unwrap().remove(&id);
                 }
             }
         }
@@ -275,7 +367,23 @@ impl Preview {
                 return Err("Close a Preview tab before opening another.".into());
             }
             let id = Uuid::new_v4().simple().to_string();
-            let (tab, value) = self.open(&id, args).await?;
+            let (mut tab, value) = self.open(&id, args).await?;
+            let control = if let Tab::Headless { cdp, .. } = &mut tab
+                && let Cdp::Obscura(client) = cdp.as_mut()
+            {
+                let control = HeadlessControl::new(client.clone());
+                client.resume_on_dialog = true;
+                Some(control)
+            } else {
+                None
+            };
+            {
+                let mut controls = run.tab_controls.lock().unwrap();
+                if run.closed.load(Ordering::Acquire) {
+                    return Err("This provider run ended.".into());
+                }
+                controls.insert(id.clone(), control);
+            }
             let backend = tab.backend();
             tabs.insert(id, tab);
             return Ok((value, Some(backend)));
@@ -297,13 +405,21 @@ impl Preview {
                 None,
             ));
         }
-        let id = args["tabId"].as_str().ok_or("Supply a Preview tabId.")?;
+        let id = match args.get("tabId") {
+            None if tool == "preview_dialog" && tabs.len() == 1 => {
+                tabs.keys().next().unwrap().clone()
+            }
+            Some(Value::String(id)) => id.clone(),
+            _ => return Err("Supply a Preview tabId.".into()),
+        };
+        let id = id.as_str();
         let tab = tabs
             .get_mut(id)
             .ok_or("This run does not own that Preview tab.")?;
         let backend = tab.backend();
         let shown = matches!(tab, Tab::Visible);
         if tool == "t3_preview_close" {
+            run.tab_controls.lock().unwrap().remove(id);
             let tab = tabs.remove(id).unwrap();
             self.close(id, tab).await?;
             return Ok((json!({"tabId":id,"closed":true}), Some(backend)));
@@ -313,7 +429,7 @@ impl Preview {
         if shown
             && matches!(
                 tool,
-                "preview_evaluate" | "preview_resize" | "preview_set_appearance"
+                "preview_evaluate" | "preview_resize" | "preview_set_appearance" | "preview_dialog"
             )
         {
             return Err(
@@ -333,6 +449,9 @@ impl Preview {
                 &mut visible
             }
         };
+        if !matches!(tool, "preview_dialog" | "preview_status") && cdp.has_dialog() {
+            return Err(engine::DIALOG_PENDING.into());
+        }
         // These bound their own run time.
         if tool == "preview_evaluate" {
             return Ok((page::evaluate(cdp, args).await?, Some(backend)));
@@ -343,6 +462,10 @@ impl Preview {
         let value = tokio::time::timeout(BUDGET, async {
             match tool {
                 "preview_act" if args["action"] != "click" => return page::act(cdp, args).await,
+                "preview_dialog" => {
+                    resolve_dialog(cdp, args).await?;
+                    return status(id, cdp, shown).await;
+                }
                 "preview_status" => return status(id, cdp, shown).await,
                 "preview_resize" => return page::resize(cdp, id, args).await,
                 "preview_set_appearance" => return page::set_appearance(cdp, id, args).await,
@@ -350,9 +473,11 @@ impl Preview {
             }
             let operation = engine::operation(message)
                 .ok_or("Unsupported native Preview operation or arguments.")?;
-            let value = engine::operate(cdp, &operation, &self.artifacts)
-                .await?
-                .ok_or("Native Preview cannot snapshot this document.")?;
+            let value = engine::operate(cdp, &operation, &self.artifacts).await;
+            if matches!(operation, Operation::Navigate { .. }) && cdp.has_dialog() {
+                return status(id, cdp, shown).await;
+            }
+            let value = value?.ok_or("Native Preview cannot snapshot this document.")?;
             if matches!(operation, Operation::Navigate { .. }) {
                 return status(id, cdp, shown).await;
             }
@@ -456,8 +581,11 @@ impl Preview {
         url: Option<&str>,
         shown: bool,
     ) -> Result<Value> {
+        if !shown {
+            engine::execute(cdp, EnableParams::default()).await?;
+        }
         if let Some(url) = url {
-            engine::operate(
+            let navigation = engine::operate(
                 cdp,
                 &Operation::Navigate {
                     url,
@@ -465,7 +593,10 @@ impl Preview {
                 },
                 &self.artifacts,
             )
-            .await?;
+            .await;
+            if !cdp.has_dialog() {
+                navigation?;
+            }
         }
         status(id, cdp, shown).await
     }
@@ -491,15 +622,70 @@ impl Tab {
     }
 }
 
+async fn resolve_dialog(cdp: &mut Cdp, args: &Value) -> Result<()> {
+    let accept = args["accept"]
+        .as_bool()
+        .ok_or("accept must be a boolean.")?;
+    let prompt_text = args
+        .get("promptText")
+        .map(|value| value.as_str().ok_or("promptText must be a string."))
+        .transpose()?;
+    let Cdp::Obscura(client) = cdp else {
+        return Err("No dialog is pending.".into());
+    };
+    let (generation, dialog) = client.dialog();
+    if dialog.is_null() {
+        return Err("No dialog is pending.".into());
+    }
+    if args.get("authChallengeId").is_some() {
+        return Err(
+            "The browser dialog has changed. Read its current status before responding.".into(),
+        );
+    }
+    let command = HandleJavaScriptDialogParams {
+        accept,
+        prompt_text: prompt_text.filter(|_| accept).map(str::to_owned),
+    };
+    client.execute(command).await?;
+    client.clear_dialog(generation);
+    Ok(())
+}
+
+fn dialog_text(value: &Value) -> &str {
+    let text = value.as_str().unwrap_or_default();
+    let mut remaining = 4000usize;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        match remaining.checked_sub(grapheme.encode_utf16().count()) {
+            Some(count) => remaining = count,
+            None => return &text[..offset],
+        }
+    }
+    text
+}
+
 async fn status(id: &str, cdp: &mut Cdp, shown: bool) -> Result<Value> {
-    let page = engine::evaluate(
-        cdp,
-        "({url:location.href,title:document.title,loading:document.readyState!=='complete'})",
-    )
-    .await?;
+    let page = if !cdp.has_dialog() {
+        engine::evaluate(
+            cdp,
+            "({url:location.href,title:document.title,loading:document.readyState!=='complete'})",
+        )
+        .await
+    } else {
+        Ok(Value::Null)
+    };
+    let pending = cdp.dialog().filter(|dialog| !dialog.is_null());
+    let (page, dialog) = if let Some(pending) = pending {
+        (
+            json!({"url":pending["url"],"loading":false}),
+            json!({"type":pending["type"],"message":dialog_text(&pending["message"]),
+                "defaultValue":dialog_text(&pending["defaultPrompt"])}),
+        )
+    } else {
+        (page?, Value::Null)
+    };
     Ok(
         json!({"available":true,"visible":shown,"tabId":id,"url":page["url"],"title":page["title"],
-        "loading":page["loading"],"control":{"owner":"agent","ownedByCaller":true,"generation":1}}),
+        "loading":page["loading"],"dialog":dialog,"control":{"owner":"agent","ownedByCaller":true,"generation":1}}),
     )
 }
 
@@ -516,7 +702,13 @@ fn schema(tool: &str) -> Value {
             json!({"url":string,"open":boolean,"reuseExistingTab":{"const":false}}),
             vec![],
         ),
-        "preview_status" => (json!({"tabId":tab}), vec![]),
+        "preview_status" | "preview_recording_start" | "preview_recording_stop" => {
+            (json!({"tabId":tab}), vec![])
+        }
+        "preview_dialog" => (
+            json!({"tabId":tab,"accept":boolean,"promptText":string,"authChallengeId":string}),
+            vec!["accept"],
+        ),
         "preview_navigate" => (
             json!({"tabId":tab,"url":string,
             "readiness":{"enum":["load","domContentLoaded"]}}),
@@ -569,6 +761,7 @@ mod tests {
             url: "http://127.0.0.1/mcp".into(),
             // Only `save:true` writes here.
             artifacts: PathBuf::new(),
+            attachments: PathBuf::new(),
             relay: None,
             obscura: obscura_client::configured_executable(),
             headless_slots: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -580,6 +773,234 @@ mod tests {
     fn request(name: &str, arguments: Value) -> Value {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":name,"arguments":arguments}})
+    }
+
+    #[tokio::test]
+    async fn reports_a_pending_dialog_and_resumes_the_original_evaluation() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let evaluation = socket.next().await.unwrap().unwrap();
+            let evaluation: Value = serde_json::from_str(evaluation.to_text().unwrap()).unwrap();
+            assert_eq!(evaluation["method"], "Runtime.evaluate");
+            socket
+                .send(Message::Text(
+                    json!({
+                        "method":"Page.javascriptDialogOpening",
+                        "params":{"url":"http://localhost:5173/","type":"prompt",
+                            "message":format!("Delete row?{}😀", " ".repeat(3988)),
+                    "defaultPrompt":format!("Delete row?{}🇺🇸", " ".repeat(3987)),
+                    "hasBrowserHandler":true}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let response = socket.next().await.unwrap().unwrap();
+            let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+            assert_eq!(response["method"], "Page.handleJavaScriptDialog");
+            assert_eq!(
+                response["params"],
+                json!({"accept":true,"promptText":"yes"})
+            );
+            for data in [
+                json!({"method":"Page.javascriptDialogClosed","params":{"result":true,"userInput":"yes"}}),
+                json!({"id":evaluation["id"],"result":{"result":{"type":"string","value":"yes"}}}),
+                json!({"id":response["id"],"result":{}}),
+            ] {
+                socket
+                    .send(Message::Text(data.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let status = socket.next().await.unwrap().unwrap();
+            let status: Value = serde_json::from_str(status.to_text().unwrap()).unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"id":status["id"],"result":{"result":{
+                        "type":"object","value":{"url":"http://localhost:5173/","title":"","loading":false}
+                    }}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let client = obscura_client::Client::test_connection(endpoint)
+            .await
+            .unwrap();
+        let run = Arc::new(Run::default());
+        run.tab_controls
+            .lock()
+            .unwrap()
+            .insert("tab".into(), Some(HeadlessControl::new(client.clone())));
+        let mut action_client = client.clone();
+        action_client.resume_on_dialog = true;
+        let state = headless_state();
+        run.tabs.lock().await.insert(
+            "tab".into(),
+            Tab::Headless {
+                cdp: Box::new(Cdp::Obscura(action_client)),
+                _slot: state.headless_slots.clone().try_acquire_owned().unwrap(),
+            },
+        );
+        let action = tokio::spawn({
+            let run = run.clone();
+            let state = state.clone();
+            async move {
+                state
+                    .call(
+                        &run,
+                        &request(
+                            "preview_evaluate",
+                            json!({
+                                "tabId":"tab", "expression":"prompt('Delete row?', 'no')"
+                            }),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .0
+            }
+        });
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        let mut cdp = Cdp::Obscura(client);
+        let pending = state
+            .call(&run, &request("preview_status", json!({"tabId":"tab"})))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(pending["title"], Value::Null);
+        assert_eq!(
+            pending["dialog"],
+            json!({
+                "type":"prompt",
+                "message":format!("Delete row?{}", " ".repeat(3988)),
+                "defaultValue":format!("Delete row?{}", " ".repeat(3987))
+            })
+        );
+        assert_eq!(
+            resolve_dialog(&mut cdp, &json!({"accept":false,"authChallengeId":"stale"}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "The browser dialog has changed. Read its current status before responding."
+        );
+        let answer = request(
+            "preview_dialog",
+            json!({"tabId":"tab","accept":true,"promptText":"yes"}),
+        );
+        let reply = state.call(&run, &answer);
+        let (reply, action) = tokio::join!(reply, action);
+        assert!(reply.unwrap().0["dialog"].is_null());
+        assert_eq!(action.unwrap(), json!({"value":"yes"}));
+        assert!(!cdp.has_dialog());
+        assert_eq!(
+            resolve_dialog(&mut cdp, &json!({"accept":false}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "No dialog is pending."
+        );
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_recording_saves_a_claimable_video() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let Some(encoder_path) = recording::encoder_path() else {
+            return;
+        };
+        let jpeg = tokio::process::Command::new(encoder_path)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=32x32",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-f",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(jpeg.status.success());
+        let jpeg = STANDARD.encode(jpeg.stdout);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(message))) = socket.next().await {
+                let request: Value = serde_json::from_str(&message).unwrap();
+                assert_eq!(request["method"], "Page.captureScreenshot");
+                let reply = json!({"id":request["id"],"result":{"data":jpeg}});
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let temporary = tempfile::tempdir().unwrap();
+        let mut preview = headless_state();
+        Arc::get_mut(&mut preview).unwrap().attachments = temporary.path().join("attachments");
+        let run = Run::default();
+        let client = obscura_client::Client::test_connection(endpoint)
+            .await
+            .unwrap();
+        run.tab_controls
+            .lock()
+            .unwrap()
+            .insert("tab".into(), Some(HeadlessControl::new(client)));
+        let start = request("preview_recording_start", json!({"tabId":"tab"}));
+        let first = preview.call(&run, &start).await.unwrap().0;
+        assert_eq!(first["recording"], true);
+        assert_eq!(first["maxSizeBytes"], 50 * 1024 * 1024);
+        assert_eq!(preview.call(&run, &start).await.unwrap().0, first);
+        let stop = request("preview_recording_stop", json!({"tabId":"tab"}));
+        let artifact = preview.call(&run, &stop).await.unwrap().0;
+        assert_eq!(artifact["mimeType"], "video/webm");
+        let data = tokio::fs::read(artifact["path"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(artifact["sizeBytes"], data.len());
+        assert!(data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]));
+        assert_eq!(
+            super::super::attachments::pending_upload_problem(
+                temporary.path(),
+                &json!({
+                    "id":artifact["id"],"type":"file","name":"recording.webm",
+                    "mimeType":artifact["mimeType"],"sizeBytes":artifact["sizeBytes"],
+                })
+            ),
+            None,
+        );
+        assert_eq!(
+            preview.call(&run, &stop).await.unwrap_err().to_string(),
+            "No recording is active for this tab."
+        );
+        drop(run);
+        peer.await.unwrap();
     }
 
     #[tokio::test]
@@ -833,6 +1254,7 @@ mod tests {
         let state = Arc::new(Preview {
             url: "http://127.0.0.1/mcp".into(),
             artifacts: PathBuf::new(),
+            attachments: PathBuf::new(),
             relay: None,
             obscura: None,
             headless_slots: Arc::new(tokio::sync::Semaphore::new(0)),

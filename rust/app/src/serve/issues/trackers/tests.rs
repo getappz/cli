@@ -18,12 +18,10 @@ fn linear_api(token: &str, operation: &str, _: Value) -> Result<Value, linear::F
 
 /// Jira as these settings see it: one project, reached with any credential that names a site.
 fn jira_api(stored: &str, operation: &str) -> Result<Value, linear::Failure> {
-    jira::connected(Ok(stored.to_owned()))("origin", Value::Null).map(|origin| {
-        Ok(match operation {
-            "origin" => origin,
-            "GET /rest/api/3/myself" => json!({"accountId":"1","displayName":"Ada"}),
-            _ => json!({"values":[{"key":"OPS","name":"Operations"}]}),
-        })
+    jira::connected(Ok(stored.to_owned()))("origin", Value::Null).map(|origin| match operation {
+        "origin" => origin,
+        "GET /rest/api/3/myself" => json!({"accountId":"1","displayName":"Ada"}),
+        _ => json!({"values":[{"key":"OPS","name":"Operations"}]}),
     })
 }
 

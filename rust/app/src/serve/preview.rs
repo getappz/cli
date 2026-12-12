@@ -1,6 +1,7 @@
 #[path = "../../../http-baseline/rust/app/src/native_preview/engine.rs"]
 mod engine;
 mod relay;
+mod script;
 
 use axum::{
     Json,
@@ -46,6 +47,14 @@ const TOOLS: &[(&str, &str)] = &[
     (
         "preview_snapshot",
         "Read a tab's accessibility snapshot. Set save:true to save a PNG to disk.",
+    ),
+    (
+        "preview_evaluate",
+        "Run JavaScript in a headless tab (open:false). Visible tabs are refused. Returns {value}, up to 64 KB, within 8 seconds. Top-level await is not supported; wrap it in an async function.",
+    ),
+    (
+        "preview_wait_for",
+        "Wait until all given conditions match: a css= locator, page text (case counts), and a URL part.",
     ),
     (
         "t3_preview_close",
@@ -291,6 +300,11 @@ impl Preview {
             self.close(id, tab).await?;
             return Ok((json!({"tabId":id,"closed":true}), Some(backend)));
         }
+        if tool == "preview_evaluate" && shown {
+            return Err(
+                "preview_evaluate runs in headless tabs only. Open one with open:false.".into(),
+            );
+        }
         let mut visible;
         let cdp = match tab {
             Tab::Headless { cdp, .. } => cdp.as_mut(),
@@ -304,6 +318,13 @@ impl Preview {
                 &mut visible
             }
         };
+        // These bound their own run time.
+        if tool == "preview_evaluate" {
+            return Ok((script::evaluate(cdp, args).await?, Some(backend)));
+        }
+        if tool == "preview_wait_for" {
+            return Ok((script::wait_for(cdp, id, args).await?, Some(backend)));
+        }
         let value = tokio::time::timeout(BUDGET, async {
             if tool == "preview_status" {
                 return status(id, cdp, shown).await;
@@ -492,6 +513,15 @@ fn schema(tool: &str) -> Value {
             json!({"tabId":tab,"save":boolean,"includeImage":{"const":false}}),
             vec!["tabId"],
         ),
+        "preview_evaluate" => (
+            json!({"tabId":tab,"expression":string,"awaitPromise":boolean}),
+            vec!["tabId", "expression"],
+        ),
+        "preview_wait_for" => (
+            json!({"tabId":tab,"locator":string,"selector":string,"text":string,"urlIncludes":string,
+            "timeoutMs":{"type":"integer","minimum":1,"maximum":script::MAX_WAIT_MS}}),
+            vec!["tabId"],
+        ),
         _ => (json!({"tabId":tab}), vec!["tabId"]),
     };
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
@@ -500,6 +530,87 @@ fn schema(tool: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs T3_OBSCURA_EXE and T3_OBSCURA_ALLOW_PRIVATE_NETWORK=1"]
+    async fn headless_tabs_evaluate_and_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let page = "<title>Fixture</title><p>Ready</p><script>setTimeout(() => \
+            document.body.insertAdjacentHTML('beforeend','<b id=late>Arrived</b>'), 700)</script>";
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move || async move { axum::response::Html(page) }),
+            )
+            .into_future(),
+        );
+        let artifacts = tempfile::tempdir().unwrap();
+        let state = Arc::new(Preview {
+            url: "http://127.0.0.1/mcp".into(),
+            artifacts: artifacts.path().into(),
+            relay: None,
+            obscura: obscura_client::configured_executable(),
+            headless_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            runs: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let credential = state.authorize();
+        let run = state.run(&credential.token).unwrap();
+        let tool = async |name: &str, arguments: Value| {
+            state
+                .call(&run, &json!({"params":{"name":name,"arguments":arguments}}))
+                .await
+                .map(|(value, _)| value)
+                .map_err(|error| error.to_string())
+        };
+        let opened = tool("preview_open", json!({"url":url,"open":false}))
+            .await
+            .unwrap();
+        let id = opened["tabId"].as_str().unwrap().to_owned();
+        let eval = async |expression: &str| {
+            tool("preview_evaluate", json!({"tabId":id,"expression":expression})).await
+        };
+
+        let waited = json!({"tabId":id,"locator":"css=#late","text":"Arrived","urlIncludes":"127.0.0.1"});
+        assert_eq!(
+            tool("preview_wait_for", waited).await.unwrap(),
+            json!({"tabId":id})
+        );
+        assert_eq!(
+            eval("({title:document.title,n:[1,null]})").await.unwrap(),
+            json!({"value":{"title":"Fixture","n":[1,null]}})
+        );
+        assert_eq!(eval("undefined").await.unwrap(), json!({"value":null}));
+        assert_eq!(
+            eval("new Promise(done => setTimeout(() => done(7), 100))")
+                .await
+                .unwrap(),
+            json!({"value":7})
+        );
+        assert!(eval("throw new Error('boom')").await.unwrap_err().contains("boom"));
+        assert!(
+            eval("'x'.repeat(64000)")
+                .await
+                .unwrap_err()
+                .contains("limit is 64000")
+        );
+        assert_eq!(
+            eval("new Promise(() => {})").await.unwrap_err(),
+            "Evaluation did not finish within 8 seconds."
+        );
+        assert!(eval("while (true) {}").await.is_err());
+        assert_eq!(eval("1 + 1").await.unwrap(), json!({"value":2}));
+        assert_eq!(
+            tool(
+                "preview_wait_for",
+                json!({"tabId":id,"text":"never","timeoutMs":300})
+            )
+            .await
+            .unwrap_err(),
+            "Waited 300ms without every condition holding."
+        );
+    }
 
     #[tokio::test]
     async fn run_credentials_isolate_tabs_and_expire_on_drop() {
@@ -528,6 +639,12 @@ mod tests {
             "This run does not own that Preview tab."
         );
         assert!(first_run.tabs.lock().await.contains_key("mine"));
+        let script = json!({"params":{"name":"preview_evaluate",
+            "arguments":{"tabId":"mine","expression":"1"}}});
+        assert_eq!(
+            state.call(&first_run, &script).await.unwrap_err().to_string(),
+            "preview_evaluate runs in headless tabs only. Open one with open:false."
+        );
         let token = first.token.clone();
         drop(first);
         assert!(state.run(&token).is_none());

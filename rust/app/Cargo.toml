@@ -1,6 +1,6 @@
 [package]
 name = "t3-migration-baseline"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 publish = false
 description = "Standalone Rust implementation of the T3 Code command-line interface"

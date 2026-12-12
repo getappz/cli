@@ -2057,8 +2057,16 @@ NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
       NodePath.join(state, "settings.json"),
       JSON.stringify({
         providerInstances: {
-          codex: { driver: "opencode", config: { serverUrl: "http://127.0.0.1:1" } },
-          gone: { driver: "pi", config: { binaryPath: NodePath.join(state, "no-pi") } },
+          codex: {
+            driver: "opencode",
+            enabled: true,
+            config: { serverUrl: "http://127.0.0.1:1" },
+          },
+          gone: {
+            driver: "pi",
+            enabled: true,
+            config: { binaryPath: NodePath.join(state, "no-pi") },
+          },
         },
       }),
     );

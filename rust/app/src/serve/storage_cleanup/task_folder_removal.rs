@@ -469,7 +469,7 @@ mod tests {
             verdict(None),
         )
         .unwrap();
-        assert_eq!(removal.removed, [state.tree.clone()]);
+        assert_eq!(removal.removed, std::slice::from_ref(&state.tree));
         assert_eq!(
             removal.kept[0].1,
             "has files that exist only in this folder"

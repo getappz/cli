@@ -85,7 +85,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/project/handlers.ts",
     "rustSource": "rust/app/src/provider_jobs/thread_import.rs",
-    "evidence": "A Rust fixture covers linked-only listing, the imported history, the continuation run and a replay. There is no paired comparison. Rust refuses a `bundle`, and does not read workspace provider snapshots.",
+    "evidence": "A Rust fixture covers linked-only listing, the imported history, the continuation run and a replay. thread_import_parity.mjs pairs them against Node over a real link sign-in: derived thread ids, replay, retry over another link, access ceilings, refusals and stored threads, messages and history (Windows run). Rust answers a schema refusal with a coded error where Node's schema rejects it. Rust refuses a `bundle`, and does not read workspace provider snapshots.",
     "nodeDispatch": "Project toolkit t3_thread_import -> ThreadImportService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::thread_import"
   },

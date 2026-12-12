@@ -87,7 +87,9 @@ credential and tabs. Use `preview_open` with `open: true` for a separate visible
 WebView2 window, or `open: false` for an Obscura tab with the native executable
 installed as described above. Pass the returned `tabId` to navigate, check
 status, click by coordinates or `css=` locator, read an accessibility snapshot,
-save a PNG, or close the tab. Tabs close when the run ends. PNGs saved with
+save a PNG, wait for a condition, or close the tab. Obscura tabs can also run
+JavaScript, resize the viewport, and set the color scheme; visible windows
+refuse those three. Tabs close when the run ends. PNGs saved with
 `preview_snapshot` and `save: true` are in `rust-desktop/userdata/browser-artifacts`.
 Use the hybrid mode for in-panel agent tabs, image attachments, reusable
 profiles, and broader browser automation.

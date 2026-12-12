@@ -1,7 +1,13 @@
-//! `preview_evaluate` and `preview_wait_for`.
+//! Page tools beyond navigate, click and snapshot.
 
 use super::{Result, engine};
-use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
+use chromiumoxide::cdp::{
+    browser_protocol::emulation::{
+        ClearDeviceMetricsOverrideParams, MediaFeature, SetDeviceMetricsOverrideParams,
+        SetEmulatedMediaParams,
+    },
+    js_protocol::runtime::EvaluateParams,
+};
 use engine::{BUDGET, Cdp};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -13,6 +19,26 @@ const DEFAULT_WAIT_MS: u64 = 15_000;
 /// Stays under the 35s tool timeout the Codex registration sets.
 pub(super) const MAX_WAIT_MS: u64 = 30_000;
 const POLL: Duration = Duration::from_millis(100);
+/// Node's `PREVIEW_VIEWPORT_PRESETS`, as id, width and height.
+const PRESETS: &[(&str, u32, u32)] = &[
+    ("iphone-se", 375, 667),
+    ("iphone-xr", 414, 896),
+    ("iphone-12-pro", 390, 844),
+    ("iphone-14-pro-max", 430, 932),
+    ("pixel-7", 412, 915),
+    ("samsung-galaxy-s8-plus", 360, 740),
+    ("samsung-galaxy-s20-ultra", 412, 915),
+    ("ipad-mini", 768, 1024),
+    ("ipad-air", 820, 1180),
+    ("ipad-pro", 1024, 1366),
+    ("surface-pro-7", 912, 1368),
+    ("surface-duo", 540, 720),
+    ("galaxy-z-fold-5", 344, 882),
+    ("asus-zenbook-fold", 853, 1280),
+    ("samsung-galaxy-a51-71", 412, 914),
+    ("nest-hub", 1024, 600),
+    ("nest-hub-max", 1280, 800),
+];
 
 /// Callers allow this for headless tabs only: in a visible window a script would
 /// get around the snapshot refusal for password fields and frames.
@@ -52,10 +78,9 @@ pub(super) async fn evaluate(cdp: &mut Cdp, args: &Value) -> Result<Value> {
     };
     let size = serde_json::to_vec(&value)?.len();
     if size > MAX_RESULT_BYTES {
-        return Err(format!(
-            "Evaluation result is {size} bytes; the limit is {MAX_RESULT_BYTES}."
-        )
-        .into());
+        return Err(
+            format!("Evaluation result is {size} bytes; the limit is {MAX_RESULT_BYTES}.").into(),
+        );
     }
     Ok(json!({"value":value}))
 }
@@ -63,7 +88,14 @@ pub(super) async fn evaluate(cdp: &mut Cdp, args: &Value) -> Result<Value> {
 pub(super) async fn wait_for(cdp: &mut Cdp, id: &str, args: &Value) -> Result<Value> {
     only(
         args,
-        &["tabId", "locator", "selector", "text", "urlIncludes", "timeoutMs"],
+        &[
+            "tabId",
+            "locator",
+            "selector",
+            "text",
+            "urlIncludes",
+            "timeoutMs",
+        ],
     )?;
     let condition = |key: &str| match args.get(key) {
         None => Ok(None),
@@ -127,6 +159,91 @@ pub(super) async fn wait_for(cdp: &mut Cdp, id: &str, args: &Value) -> Result<Va
         .await
         .map_err(|_| format!("Waited {timeout}ms without every condition holding."))??;
     Ok(json!({"tabId":id}))
+}
+
+pub(super) async fn resize(cdp: &mut Cdp, id: &str, args: &Value) -> Result<Value> {
+    only(
+        args,
+        &[
+            "tabId",
+            "mode",
+            "preset",
+            "width",
+            "height",
+            "orientation",
+            "timeoutMs",
+        ],
+    )?;
+    let setting = viewport_setting(args)?;
+    match setting["width"].as_i64().zip(setting["height"].as_i64()) {
+        Some((width, height)) => {
+            let request = SetDeviceMetricsOverrideParams::new(width, height, 1.0, false);
+            engine::execute(cdp, request).await?;
+        }
+        None => {
+            engine::execute(cdp, ClearDeviceMetricsOverrideParams::default()).await?;
+        }
+    }
+    let size = engine::evaluate(cdp, "[innerWidth, innerHeight]").await?;
+    Ok(json!({"tabId":id,"setting":setting,"viewport":{"width":size[0],"height":size[1]}}))
+}
+
+/// Node's `resolvePreviewViewport` and its input checks.
+fn viewport_setting(args: &Value) -> Result<Value> {
+    let given = |key: &str| args.get(key).is_some();
+    let (preset, size) = (given("preset"), given("width") || given("height"));
+    let turned = given("orientation");
+    match args["mode"].as_str() {
+        Some("fill") if !preset && !size && !turned => Ok(json!({"_tag":"fill"})),
+        Some("freeform") if !preset && !turned => {
+            let dimension = |key: &str| {
+                args[key]
+                    .as_u64()
+                    .filter(|value| (240..=3840).contains(value))
+                    .ok_or("width and height must both be integers from 240 to 3840.")
+            };
+            let (width, height) = (dimension("width")?, dimension("height")?);
+            if width * height > 3840 * 2160 {
+                return Err("Viewport area must not exceed 8294400 pixels.".into());
+            }
+            Ok(json!({"_tag":"freeform","width":width,"height":height}))
+        }
+        Some("preset") if !size => {
+            let &(name, width, height) = PRESETS
+                .iter()
+                .find(|(name, ..)| args["preset"] == *name)
+                .ok_or("Preset mode requires a known preset.")?;
+            let swap = match args.get("orientation").map(Value::as_str) {
+                None => false,
+                Some(Some("landscape")) => height >= width,
+                Some(Some("portrait")) => height < width,
+                Some(_) => return Err("orientation must be portrait or landscape.".into()),
+            };
+            let (width, height) = if swap {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            Ok(json!({"_tag":"preset","width":width,"height":height,"presetId":name}))
+        }
+        _ => Err(
+            "Use mode fill alone, freeform with width and height, or preset with preset.".into(),
+        ),
+    }
+}
+
+pub(super) async fn set_appearance(cdp: &mut Cdp, id: &str, args: &Value) -> Result<Value> {
+    only(args, &["tabId", "colorScheme"])?;
+    let features = match args["colorScheme"].as_str() {
+        Some("system") => Vec::new(),
+        Some(scheme @ ("light" | "dark")) => {
+            vec![MediaFeature::new("prefers-color-scheme", scheme)]
+        }
+        _ => return Err("colorScheme must be system, light or dark.".into()),
+    };
+    let request = SetEmulatedMediaParams::builder().features(features).build();
+    engine::execute(cdp, request).await?;
+    Ok(json!({"tabId":id,"colorScheme":args["colorScheme"]}))
 }
 
 fn only(args: &Value, allowed: &[&str]) -> Result<()> {

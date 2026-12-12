@@ -1,0 +1,791 @@
+//! Node's one-click provider update (`providerMaintenanceRunner`) for the installs whose updater
+//! Node runs without a package manager of its own: the Claude and Codex native updaters and
+//! global npm installs. mise, Homebrew, bun, pnpm, yarn, Vite+, Volta and the other installers
+//! Node knows stay manual-only here.
+use super::{Key, version};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Condvar, LazyLock, Mutex, mpsc},
+    thread,
+    time::{Duration, SystemTime},
+};
+
+const OUTPUT_MAX_BYTES: usize = 10_000;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const PROGRESS_MAX_LENGTH: usize = 200;
+const PARTIAL_LINE_MAX_LENGTH: usize = 4_096;
+pub(super) const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
+const UPDATE_ACTION_MESSAGE: &str = "Install the update now or review provider settings.";
+
+/// What runs an instance's update: `ProviderMaintenanceCapabilities.update`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Updater {
+    pub executable: String,
+    pub args: Vec<String>,
+    pub lock_key: String,
+    /// The instance's environment, plus what the updater itself needs.
+    pub environment: Vec<(String, String)>,
+    pub npm_prefix: Option<String>,
+}
+
+impl Updater {
+    /// The command a user could run instead (`updateCommand`).
+    pub(crate) fn command(&self) -> String {
+        let executable = quote_word(&self.executable);
+        // Windows terminals default to PowerShell, where a quoted executable needs `&`.
+        let executable = if cfg!(windows) && executable != self.executable {
+            format!("& {executable}")
+        } else {
+            executable
+        };
+        std::iter::once(executable)
+            .chain(self.args.iter().map(|arg| quote_word(arg)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// `installationTargetKey`: two requests for one key are one update.
+    fn target_key(&self, driver: &str) -> String {
+        ["installation", driver, &self.lock_key, &self.executable]
+            .into_iter()
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\0")
+    }
+}
+
+fn quote_word(word: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_./:@=-".contains(c) || (cfg!(windows) && c == '\\');
+    if !word.is_empty() && word.chars().all(safe) {
+        word.to_owned()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace(['\'', '\u{2018}', '\u{2019}'], "''"))
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+pub(super) fn normalize(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
+}
+
+fn codex_standalone_home(path: &str) -> Option<String> {
+    let slashed = path.replace('\\', "/");
+    let index = slashed.to_lowercase().rfind("/packages/standalone/")?;
+    let home = &slashed[..index];
+    let root = home.is_empty() || (home.len() == 2 && home.ends_with(':'));
+    Some(path[..index + usize::from(root)].to_owned())
+}
+
+fn native_path(driver: &str, path: &str) -> bool {
+    match driver {
+        "claudeAgent" => {
+            let normalized = normalize(path);
+            normalized.ends_with("/.local/bin/claude.exe")
+                || normalized.contains("/.local/share/claude/")
+                || normalized.contains("/claude/versions/")
+        }
+        "codex" => codex_standalone_home(path).is_some(),
+        _ => false,
+    }
+}
+
+/// `npmGlobalPrefixFromCommandPath`.
+pub(super) fn npm_prefix_from_path(real: &str, package: &str) -> Option<String> {
+    let slashed = real.replace('\\', "/");
+    let normalized = slashed.to_lowercase();
+    let index = normalized.rfind(&format!("/lib/node_modules/{}/", package.to_lowercase()))?;
+    let before = &normalized[..index];
+    if before.contains("/node_modules/") {
+        return None;
+    }
+    // mise tool layouts resemble npm globals; only globals under its Node install belong to npm.
+    if let Some(tool) = before.rfind("/mise/installs/").map(|at| &before[at + 15..])
+        && tool.split('/').count() == 2
+        && !tool.starts_with("node/")
+    {
+        return None;
+    }
+    Some(if index == 0 { "/".into() } else { slashed[..index].to_owned() })
+}
+
+/// `resolveNpmGlobalPrefix`: on Windows npm's shims sit beside `node_modules`.
+fn npm_prefix(resolved: &Path, real: &Path, package: &str) -> Option<String> {
+    let real_text = real.display().to_string();
+    if let Some(prefix) = npm_prefix_from_path(&real_text, package) {
+        return Some(prefix);
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let manifest = |prefix: &Path| package.split('/').fold(prefix.join("node_modules"), |path, part| path.join(part)).join("package.json").is_file();
+    let shims = resolved.parent()?;
+    if manifest(shims) {
+        return Some(shims.display().to_string());
+    }
+    let index = normalize(&real_text).find(&format!("/node_modules/{}/", package.to_lowercase())).filter(|index| *index > 0)?;
+    let prefix = Path::new(&real_text[..index]);
+    let name = real.file_stem()?.to_string_lossy();
+    (prefix.join(format!("{name}.cmd")).is_file() && manifest(prefix)).then(|| prefix.display().to_string())
+}
+
+/// Installs another installer owns, which Node leaves manual-only or updates with that installer.
+fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -> bool {
+    let normalized = normalize(path);
+    let value = |name: &str| super::environment_value(environment, name).filter(|value| !value.trim().is_empty());
+    let under = |root: Option<String>, segments: &[&str]| {
+        root.is_some_and(|root| {
+            let root = std::iter::once(normalize(&root).trim_end_matches('/').to_owned())
+                .chain(segments.iter().map(|segment| (*segment).to_owned()))
+                .collect::<Vec<_>>()
+                .join("/");
+            normalized.starts_with(&format!("{root}/")) && !normalized.starts_with(&format!("{root}/node/"))
+        })
+    };
+    let mise = (normalized.contains("/mise/installs/") && !normalized.contains("/mise/installs/node/"))
+        || normalized.contains("/mise/shims/")
+        || normalized.contains("/mise/command-wrappers/")
+        || under(value("MISE_DATA_DIR"), &["installs"])
+        || under(value("MISE_DATA_DIR"), &["shims"])
+        || under(value("MISE_INSTALLS_DIR"), &[]);
+    let winget = driver == "claudeAgent"
+        && regex::Regex::new(r"^[a-z]:/(?:users/[^/]+/appdata/local/microsoft|program files(?: \(x86\))?)/winget/(?:links|packages/anthropic\.claudecode_[^/]+)/claude\.exe$")
+            .is_ok_and(|pattern| pattern.is_match(&normalized));
+    let chocolatey = driver == "claudeAgent"
+        && (regex::Regex::new(r"/chocolatey/(?:bin|lib/claude-code/tools)/claude\.exe$").is_ok_and(|pattern| pattern.is_match(&normalized))
+            || value("ChocolateyInstall").is_some_and(|root| {
+                let root = normalize(root.trim_end_matches(['/', '\\']));
+                normalized == format!("{root}/bin/claude.exe") || normalized == format!("{root}/lib/claude-code/tools/claude.exe")
+            }));
+    mise || winget
+        || chocolatey
+        || normalized.starts_with("/nix/store/")
+        // MacPorts; Node asks `port provides`.
+        || normalized.starts_with("/opt/local/")
+        || regex::Regex::new(r"/(?:\.vite-plus|\.local/share/vite-plus|appdata/local/vite-plus)/bin/").is_ok_and(|pattern| pattern.is_match(&normalized))
+        || normalized.contains("/.bun/bin/")
+        || normalized.contains("/.bun/install/")
+        || normalized.contains("/pnpm/")
+        || regex::Regex::new(r"/yarn/(?:data/)?global/node_modules/").is_ok_and(|pattern| pattern.is_match(&normalized))
+        || normalized.contains("/volta/tools/")
+        || normalized.contains("/.volta/")
+}
+
+/// `resolvePackageManagedProviderMaintenance` for the updaters this server runs: `None` is a
+/// manual-only install. `resolved` is the executable found on PATH, `real` its target.
+pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &[(String, String)]) -> Option<Updater> {
+    let package = version::package(driver)?;
+    let paths = [resolved.display().to_string(), real.display().to_string()];
+    if paths.iter().any(|path| owned_elsewhere(driver, path, environment)) {
+        return None;
+    }
+    if paths.iter().any(|path| native_path(driver, path)) && npm_prefix_from_path(&paths[1], package).is_none() {
+        let mut environment = environment.to_vec();
+        if driver == "codex" {
+            // Standalone updates find their install through CODEX_HOME.
+            let home = paths.iter().rev().find_map(|path| codex_standalone_home(path))?;
+            environment.push(("CODEX_HOME".into(), home));
+        }
+        return Some(Updater {
+            executable: paths[0].clone(),
+            args: vec!["update".into()],
+            lock_key: format!("{driver}-native"),
+            environment,
+            npm_prefix: None,
+        });
+    }
+    // Both drivers' updaters only find installs on their own paths, so the rest stay manual.
+    let prefix = npm_prefix(resolved, real, package)?;
+    Some(Updater {
+        executable: "npm".into(),
+        args: vec![
+            "install".into(), "-g".into(), "--prefix".into(), prefix.clone(),
+            format!("--allow-scripts={package}"), format!("{package}@latest"),
+        ],
+        lock_key: format!("npm-global:{}", normalize(&prefix)),
+        environment: environment.to_vec(),
+        npm_prefix: Some(prefix),
+    })
+}
+
+/// The updater of an instance as the turn launcher would find its executable.
+pub(crate) fn resolve_instance(instance: &crate::provider_jobs::Instance, environment: &[(String, String)]) -> Option<Updater> {
+    if crate::codex_managed::managed(&instance.settings) {
+        return None;
+    }
+    let resolved = crate::provider_run::binary_on_instance_path(instance.provider, PathBuf::from(&instance.binary), environment)
+        .and_then(|binary| crate::provider_run::binary(&binary))
+        .ok()?;
+    let real = fs::canonicalize(&resolved).map(|path| PathBuf::from(super::dunce_path(&path))).unwrap_or_else(|_| resolved.clone());
+    resolve(instance.provider.driver(), &resolved, &real, environment)
+}
+
+/// The release an update would install, from the installer's own source when it has one.
+pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, environment: &[(String, String)], fresh: bool) -> Option<String> {
+    let package = version::package(driver)?;
+    let Some(updater) = updater else {
+        return version::latest(dir, package, environment, version::REGISTRY);
+    };
+    let (key, lookup): (String, Box<dyn FnOnce() -> Option<String> + '_>) = match (&updater.npm_prefix, driver) {
+        (Some(prefix), _) => (
+            format!("npm-global\0{}\0{package}", normalize(prefix)),
+            Box::new(|| npm_global_latest(prefix, package, environment)),
+        ),
+        (None, "claudeAgent") => {
+            let url = format!("{}/{}", releases_base(), claude_channel(environment));
+            (url.clone(), Box::new(move || claude_native_latest(&url)))
+        }
+        _ => (
+            format!("{}\0{package}", version::REGISTRY),
+            Box::new(|| version::registry_latest(version::REGISTRY, package)),
+        ),
+    };
+    if fresh {
+        version::invalidate(&key);
+        return version::cached_fresh(&key, lookup);
+    }
+    version::cached(&key, lookup)
+}
+
+fn releases_base() -> String {
+    #[cfg(test)]
+    if let Some(base) = TEST_RELEASES.lock().unwrap().clone() {
+        return base;
+    }
+    CLAUDE_RELEASES.into()
+}
+
+#[cfg(test)]
+static TEST_RELEASES: Mutex<Option<String>> = Mutex::new(None);
+
+/// `readUpdateChannel`: the last channel the user's and the managed settings name.
+fn claude_channel(environment: &[(String, String)]) -> &'static str {
+    let config = super::environment_value(environment, "CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".claude")));
+    let managed = if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/ClaudeCode")
+    } else if cfg!(windows) {
+        PathBuf::from(env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into())).join("ClaudeCode")
+    } else {
+        PathBuf::from("/etc/claude-code")
+    };
+    let mut drop_ins: Vec<_> = fs::read_dir(managed.join("managed-settings.d"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+        .collect();
+    drop_ins.sort();
+    let paths = config.map(|config| config.join("settings.json")).into_iter()
+        .chain([managed.join("managed-settings.json")])
+        .chain(drop_ins.into_iter().map(|name| managed.join("managed-settings.d").join(name)));
+    paths
+        .filter_map(|path| {
+            let settings: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+            match settings["autoUpdatesChannel"].as_str()? {
+                "stable" => Some("stable"),
+                "latest" => Some("latest"),
+                _ => None,
+            }
+        })
+        .next_back()
+        .unwrap_or("latest")
+}
+
+fn claude_native_latest(url: &str) -> Option<String> {
+    let text = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).build().get(url).call().ok()?.into_string().ok()?;
+    let text = text.trim();
+    let plain = text.split('.').count() == 3 && text.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    plain.then(|| text.to_owned())
+}
+
+/// `runNpmGlobalLatestVersions`: `npm outdated` applies npm's release-age settings, and an
+/// empty answer means the installed version is the eligible release.
+fn npm_global_latest(prefix: &str, package: &str, environment: &[(String, String)]) -> Option<String> {
+    let npm = version::npm(environment)?;
+    let run = |args: &[&str]| -> Option<Value> {
+        let mut command = Command::new(&npm);
+        crate::provider_run::apply_environment(&mut command, environment);
+        let output = command.args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        // Both exit 1 with a usable answer: updates are available, or other globals have problems.
+        matches!(output.status.code(), Some(0 | 1)).then_some(())?;
+        serde_json::from_slice(&output.stdout).ok()
+    };
+    let outdated = run(&["outdated", "-g", "--prefix", prefix, "--json", package])?;
+    if outdated.get("error").is_some() {
+        return None;
+    }
+    if let Some(latest) = outdated[package]["latest"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(latest.to_owned());
+    }
+    let listed = run(&["ls", "-g", "--prefix", prefix, "--depth", "0", "--json", package])?;
+    listed["dependencies"][package]["version"].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+/// The advisory fields an updater adds: `canUpdate`, `updateCommand` and the message.
+pub(super) fn apply_to_advisory(advisory: &mut Value, updater: Option<&Updater>) {
+    let Some(updater) = updater else { return };
+    advisory["canUpdate"] = true.into();
+    advisory["updateCommand"] = updater.command().into();
+    if advisory["status"] == "behind_latest" {
+        advisory["message"] = UPDATE_ACTION_MESSAGE.into();
+    }
+}
+
+// ---- The installation gate (`ProviderInstallationGate`) ----
+
+#[derive(Default)]
+struct Gate {
+    running: BTreeMap<String, usize>,
+    updating: BTreeSet<String>,
+}
+
+static GATE: LazyLock<(Mutex<Gate>, Condvar)> = LazyLock::new(Default::default);
+
+/// Provider work on an instance, admitted once no update of its installation is running or
+/// waiting; dropping it lets an update proceed.
+pub(crate) struct Running(String);
+
+pub(crate) fn enter(instance: &str) -> Running {
+    let (lock, changed) = &*GATE;
+    let mut gate = changed
+        .wait_while(lock.lock().unwrap_or_else(|e| e.into_inner()), |gate| gate.updating.contains(instance))
+        .unwrap_or_else(|e| e.into_inner());
+    *gate.running.entry(instance.to_owned()).or_default() += 1;
+    Running(instance.to_owned())
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let (lock, changed) = &*GATE;
+        let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = gate.running.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                gate.running.remove(&self.0);
+            }
+        }
+        changed.notify_all();
+    }
+}
+
+/// Runs an installation update after the instances' work in flight, holding back new work.
+fn drain<T>(instances: &[String], update: impl FnOnce() -> T) -> T {
+    let (lock, changed) = &*GATE;
+    {
+        let mut gate = changed
+            .wait_while(lock.lock().unwrap_or_else(|e| e.into_inner()), |gate| instances.iter().any(|id| gate.updating.contains(id)))
+            .unwrap_or_else(|e| e.into_inner());
+        gate.updating.extend(instances.iter().cloned());
+        drop(changed.wait_while(gate, |gate| instances.iter().any(|id| gate.running.contains_key(id))));
+    }
+    struct Release<'a>(&'a [String]);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            let (lock, changed) = &*GATE;
+            let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for id in self.0 {
+                gate.updating.remove(id);
+            }
+            changed.notify_all();
+        }
+    }
+    let _release = Release(instances);
+    update()
+}
+
+// ---- Locks: one update per installation here, and across servers on this machine ----
+
+static RUNNING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static LOCKS: LazyLock<Mutex<BTreeMap<String, std::sync::Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
+
+fn lock_directory() -> PathBuf {
+    env::temp_dir().join("t3code-provider-updates")
+}
+
+/// The lease Node's `proper-lockfile` takes: a `<file>.lock` directory whose mtime is renewed
+/// every 10 seconds and counts as stale after 60.
+fn machine_lock_path(lock_key: &str) -> PathBuf {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(lock_key.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    lock_directory().join(format!("{}.lock", &hex[..32]))
+}
+
+struct MachineLock {
+    path: PathBuf,
+    stop: mpsc::Sender<()>,
+}
+
+impl Drop for MachineLock {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+/// Without a usable lock directory the update runs anyway, as in Node.
+fn machine_lock(lock_key: &str) -> Option<MachineLock> {
+    let path = machine_lock_path(lock_key);
+    fs::create_dir_all(path.parent()?).ok()?;
+    loop {
+        match fs::create_dir(&path) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| SystemTime::now().duration_since(modified).unwrap_or_default() > Duration::from_secs(60));
+                if stale {
+                    let _ = fs::remove_dir(&path);
+                } else {
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let (stop, stopped) = mpsc::channel();
+    let renewed = path.clone();
+    thread::spawn(move || {
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_secs(10)) {
+            let _ = fs::File::open(&renewed).and_then(|dir| dir.set_modified(SystemTime::now()));
+        }
+    });
+    Some(MachineLock { path, stop })
+}
+
+// ---- Running the updater ----
+
+pub(super) struct Output {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// `splitOutputLines`: terminal cursor resets count as line ends.
+pub(super) fn split_lines(partial: &str, text: &str) -> (Vec<String>, String) {
+    let joined = format!("{partial}{text}");
+    let joined = regex::Regex::new(r"\x1b\[(?:0*1?G|999D)").map_or(joined.clone(), |pattern| pattern.replace_all(&joined, "\r").into_owned());
+    let mut lines: Vec<String> = joined.split("\r\n").flat_map(|part| part.split(['\r', '\n'])).map(str::to_owned).collect();
+    let last = lines.pop().unwrap_or_default();
+    let skip = last.chars().count().saturating_sub(PARTIAL_LINE_MAX_LENGTH);
+    (lines, last.chars().skip(skip).collect())
+}
+
+/// `toProgressLine`.
+pub(super) fn progress_line(line: &str) -> Option<String> {
+    if regex::Regex::new(r"\x1b(?:\[[0-9]*)?$").is_ok_and(|pattern| pattern.is_match(line)) {
+        return None;
+    }
+    let plain = regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+        .map_or(line.to_owned(), |pattern| pattern.replace_all(line, "").into_owned());
+    let text = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() <= PROGRESS_MAX_LENGTH {
+        text
+    } else {
+        format!("{}…", text.chars().take(PROGRESS_MAX_LENGTH - 1).collect::<String>())
+    })
+}
+
+/// Runs the updater to its end: killing an installer mid-install leaves the provider half
+/// replaced, so there is no timeout. `progress` gets the newest output line at most once a second.
+fn run_updater(updater: &Updater, progress: &(dyn Fn(&str) + Sync)) -> Result<Output, String> {
+    let executable = if updater.npm_prefix.is_some() {
+        version::npm(&updater.environment).ok_or("Failed to run update command npm: npm was not found.")?
+    } else {
+        PathBuf::from(&updater.executable)
+    };
+    let mut command = Command::new(&executable);
+    crate::provider_run::apply_environment(&mut command, &updater.environment);
+    command.args(&updater.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| format!("Failed to run update command {}: {error}", updater.executable))?;
+    let latest: Mutex<Option<String>> = Mutex::new(None);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (stdout, stderr) = thread::scope(|scope| {
+        let collect = |pipe: Option<Box<dyn Read + Send>>| {
+            let latest = &latest;
+            scope.spawn(move || {
+                let Some(mut pipe) = pipe else { return String::new() };
+                let (mut kept, mut partial, mut buffer) = (Vec::new(), String::new(), [0; 8192]);
+                while let Ok(read) = pipe.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    let room = OUTPUT_MAX_BYTES.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buffer[..read.min(room)]);
+                    let (lines, rest) = split_lines(&partial, &String::from_utf8_lossy(&buffer[..read]));
+                    partial = rest;
+                    if let Some(line) = progress_line(&partial).or_else(|| lines.iter().rev().find_map(|line| progress_line(line))) {
+                        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+                    }
+                }
+                String::from_utf8_lossy(&kept).into_owned()
+            })
+        };
+        let out = collect(stdout.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+        let err = collect(stderr.map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                thread::sleep(PROGRESS_INTERVAL);
+                if let Some(line) = latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    progress(&line);
+                }
+            }
+        });
+        let result = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        done.store(true, std::sync::atomic::Ordering::Release);
+        result
+    });
+    let status = child.wait().map_err(|error| error.to_string())?;
+    Ok(Output { code: status.code(), stdout, stderr })
+}
+
+fn command_output(output: &Output) -> Option<String> {
+    let joined = [output.stderr.as_str(), output.stdout.as_str()].iter().filter(|text| !text.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| {
+        let mut end = trimmed.len().min(OUTPUT_MAX_BYTES);
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_owned()
+    })
+}
+
+/// `failureMessage`: updaters may follow their error with hints, so the last line naming an
+/// error wins over the last line.
+pub(super) fn failure_message(output: &Output) -> String {
+    let summary = match output.code {
+        Some(code) if code != 0 => format!("Update command exited with code {code}"),
+        _ => "Update command failed".into(),
+    };
+    let streams: Vec<Vec<String>> = [&output.stderr, &output.stdout]
+        .iter()
+        .map(|text| text.split(['\r', '\n']).filter_map(progress_line).collect())
+        .collect();
+    let error = regex::Regex::new(r"(?i)error|fail").ok();
+    let reason = streams
+        .iter()
+        .find_map(|lines| lines.iter().rev().find(|line| error.as_ref().is_some_and(|pattern| pattern.is_match(line))).cloned())
+        .or_else(|| streams.iter().find_map(|lines| lines.last().cloned()));
+    match reason {
+        Some(reason) => format!("{summary}: {reason}"),
+        None => format!("{summary}."),
+    }
+}
+
+// ---- The update ----
+
+static STATES: LazyLock<Mutex<BTreeMap<Key, Value>>> = LazyLock::new(Default::default);
+
+/// Adds the update state the last update left on this instance (`applyProviderUpdateState`).
+pub(super) fn apply_state(key: &Key, entry: &mut serde_json::Map<String, Value>) {
+    match STATES.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+        Some(state) => entry.insert("updateState".into(), state.clone()),
+        None => entry.remove("updateState"),
+    };
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn state(status: &str, started_at: Option<&str>, finished_at: Option<&str>, message: &str, output: Option<String>) -> Value {
+    json!({"status": status, "startedAt": started_at, "finishedAt": finished_at, "message": message, "output": output})
+}
+
+pub(crate) fn error(provider: &str, reason: &str) -> Value {
+    json!({"_tag": "ServerProviderUpdateError", "provider": provider, "reason": reason})
+}
+
+struct Request {
+    dir: PathBuf,
+    driver: String,
+    instance: String,
+    target_version: Option<String>,
+}
+
+/// What a probe of an instance found, as its status entry: `installed`, `version`, `status`,
+/// `auth` and `message`.
+fn probed(dir: &Path, instance: &str) -> Option<Value> {
+    super::refresh(dir, Some(instance));
+    let statuses = super::STATUSES.lock().unwrap_or_else(|e| e.into_inner());
+    let (probed, checked_at) = statuses.get(&(dir.to_owned(), instance.to_owned()))?;
+    Some(match probed {
+        super::Probed::Codex(status) => status.fields(true, checked_at),
+        super::Probed::Claude(status) => status.fields(true, checked_at),
+        super::Probed::ConfigurationError(message) => json!({"installed": false, "status": "error", "message": message}),
+        _ => return None,
+    })
+}
+
+fn installed_version(fields: &Value) -> Option<&str> {
+    fields["version"].as_str().filter(|version| fields["installed"] == true && !version.is_empty())
+}
+
+/// `server.updateProvider`: runs the instance's updater, unless one for its installation is
+/// already running, and reports how it went on each enabled instance of that installation. The
+/// update outlives a caller that goes away.
+pub(crate) fn update_provider(dir: &Path, payload: &Value) -> Result<(), Value> {
+    let driver = payload["provider"].as_str().unwrap_or_default().to_owned();
+    let instance = payload["instanceId"].as_str().unwrap_or(&driver).to_owned();
+    let unsupported = || error(&driver, "This provider does not support one-click updates.");
+    let instances = {
+        let _settings = crate::serve::provider_configuration::lock_settings();
+        crate::provider_jobs::instances(dir)
+            .into_iter()
+            .filter(|candidate| candidate.provider.driver() == driver)
+            .map(|candidate| {
+                let environment = crate::serve::provider_configuration::environment(dir, &candidate.id, &candidate.settings).unwrap_or_default();
+                let updater = resolve_instance(&candidate, &environment);
+                (candidate, updater)
+            })
+            .collect::<Vec<_>>()
+    };
+    let updater = instances.iter().find(|(candidate, _)| candidate.id == instance).and_then(|(_, updater)| updater.clone()).ok_or_else(unsupported)?;
+    let target_key = updater.target_key(&driver);
+    // Enabled instances on the installation show its progress; a disabled one is not probed
+    // afterwards, so its state would never clear.
+    let recipients: Vec<String> = std::iter::once(instance.clone())
+        .chain(instances.iter().filter(|(candidate, other)| {
+            candidate.id != instance && candidate.enabled && other.as_ref().is_some_and(|other| other.target_key(&driver) == target_key)
+        }).map(|(candidate, _)| candidate.id.clone()))
+        .collect();
+    let sharing: Vec<String> = std::iter::once(instance.clone())
+        .chain(instances.iter().filter(|(candidate, other)| {
+            candidate.id != instance && other.as_ref().is_some_and(|other| other.lock_key == updater.lock_key)
+        }).map(|(candidate, _)| candidate.id.clone()))
+        .collect();
+    if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(target_key.clone()) {
+        return Err(error(&driver, "An update is already running for this provider."));
+    }
+    let request = Request { dir: dir.to_owned(), driver, instance, target_version: payload["targetVersion"].as_str().map(str::to_owned) };
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let set = |value: Option<Value>| {
+            let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+            for id in &recipients {
+                let key = (request.dir.clone(), id.clone());
+                match &value {
+                    Some(value) => states.insert(key, value.clone()),
+                    None => states.remove(&key),
+                };
+            }
+            drop(states);
+            super::changed();
+        };
+        set(Some(state("queued", None, None, "Waiting for another provider update to finish.", None)));
+        let lock = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(updater.lock_key.clone()).or_default().clone();
+        {
+            let _local = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _machine = machine_lock(&updater.lock_key);
+            set(Some(run(&request, &updater, &sharing, &|value| set(Some(value)))));
+        }
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&target_key);
+        let _ = done.send(());
+    });
+    let _ = finished.recv();
+    Ok(())
+}
+
+fn run(request: &Request, updater: &Updater, sharing: &[String], set: &(dyn Fn(Value) + Sync)) -> Value {
+    let started_at = now();
+    let running = |message: &str| set(state("running", Some(&started_at), None, message, None));
+    let failed = |message: &str, output: Option<String>| state("failed", Some(&started_at), Some(&now()), message, output);
+    running("Checking for the latest version");
+
+    // The executable may have changed since the request was made.
+    let fresh = {
+        let _settings = crate::serve::provider_configuration::lock_settings();
+        crate::provider_jobs::instances(&request.dir).into_iter().find(|candidate| candidate.id == request.instance).and_then(|candidate| {
+            let environment = crate::serve::provider_configuration::environment(&request.dir, &candidate.id, &candidate.settings).ok()?;
+            resolve_instance(&candidate, &environment)
+        })
+    };
+    let Some(fresh) = fresh.filter(|fresh| fresh.lock_key == updater.lock_key) else {
+        return failed("Provider installation changed. Refresh and try again.", None);
+    };
+    if request.target_version.is_some() {
+        return failed("This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings.", None);
+    }
+    let lookup = || latest(&request.dir, &request.driver, Some(&fresh), &fresh.environment, true);
+    let candidate = lookup();
+    let rating = version::compatibility(&request.driver, candidate.as_deref());
+    if rating.is_some_and(|rating| rating["status"] == "broken" || rating["status"] == "unsupported") {
+        return failed("The latest provider version is incompatible with this Appz Studio release. Review provider settings.", None);
+    }
+    let current = |fields: &Value, latest: Option<&str>| {
+        let advisory = version::advisory(installed_version(fields), latest.map(|version| version::Latest {
+            version: Some(version.to_owned()), checked_at: String::new(), install_path: None,
+        }).as_ref(), "");
+        advisory["status"] == "current"
+    };
+    if let Some(fields) = probed(&request.dir, &request.instance)
+        && fields["status"] != "error"
+        && current(&fields, lookup().as_deref())
+    {
+        return state("succeeded", Some(&started_at), Some(&now()), "Already up to date.", None);
+    }
+
+    running("Waiting for running provider work to finish.");
+    let output = drain(sharing, || {
+        running(&format!("Running {}", describe(&fresh)));
+        run_updater(&fresh, &|line| running(line))
+    });
+    let output = match output {
+        Ok(output) => output,
+        Err(message) => return failed(&message, None),
+    };
+    let finished_at = now();
+    if output.code != Some(0) {
+        use crate::observability::{Exit, Kind, Level, Span};
+        let span = Span::start("ProviderMaintenanceRunner.updateProvider", Kind::Internal, json!({"provider.driver": request.driver}), None);
+        span.log(Level::Warn, "Provider update command failed", json!({
+            "provider": request.driver, "command": describe(&fresh), "exitCode": output.code, "output": command_output(&output),
+        }));
+        span.finish(Exit::Success);
+        return state("failed", Some(&started_at), Some(&finished_at), &failure_message(&output), command_output(&output));
+    }
+
+    running("Verifying the installed version");
+    let fields = probed(&request.dir, &request.instance);
+    let latest = lookup();
+    let could_not_verify = fields.as_ref().is_none_or(|fields| {
+        fields["installed"] != true
+            || (fields["status"] == "error" && (fields["auth"]["status"] != "unauthenticated" || installed_version(fields).is_none()))
+    });
+    let startup_failure = fields.as_ref().filter(|fields| fields["status"] == "error").and_then(|fields| fields["message"].as_str()).map(str::trim).filter(|message| !message.is_empty());
+    let still_outdated = fields.as_ref().is_some_and(|fields| {
+        let advisory = version::advisory(installed_version(fields), latest.as_ref().map(|version| version::Latest {
+            version: Some(version.clone()), checked_at: String::new(), install_path: None,
+        }).as_ref(), "");
+        advisory["status"] == "behind_latest"
+    });
+    let (status, message) = match (could_not_verify, startup_failure, still_outdated) {
+        (true, Some(failure), _) => ("unchanged", format!("Update command completed, but the provider cannot start: {failure}")),
+        (true, None, _) => ("unchanged", "Update command completed, but Appz Studio could not verify the provider version.".into()),
+        (false, _, true) => ("unchanged", "Update command completed, but Appz Studio still detects an outdated provider version.".into()),
+        _ => ("succeeded", "Provider updated.".into()),
+    };
+    state(status, Some(&started_at), Some(&finished_at), &message, command_output(&output))
+}
+
+fn describe(updater: &Updater) -> String {
+    let executable = updater.executable.rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).unwrap_or(&updater.executable);
+    std::iter::once(executable).chain(updater.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+#[path = "update_tests.rs"]
+mod tests;

@@ -102,6 +102,22 @@ fn resolve<'a>(settings: &'a Value, project: &str, stored: &'a Value) -> &'a Val
     &settings[DEFAULTS]
 }
 
+/// Puts the default model and actions Settings holds for a project onto its record.
+pub(crate) fn overlay(settings: &Value, project: &mut Value) {
+    let id = project["id"].as_str().unwrap_or_default().to_owned();
+    let model = settings[OVERRIDES][&id]
+        .get(DEFAULT_MODEL_SELECTION)
+        .cloned()
+        .or_else(|| (settings[FOLDED] != true).then(|| project["defaultModelSelection"].clone()));
+    let actions = resolve(settings, &id, &project["scripts"]).clone();
+    project["defaultModelSelection"] = model.unwrap_or_default();
+    project["scripts"] = if actions.is_null() {
+        json!([])
+    } else {
+        actions
+    };
+}
+
 pub(crate) fn settle_command(settings: &Value, project: &str, stored: &Value) -> Option<String> {
     let scripts = scripts(resolve(settings, project, stored))?;
     let script = scripts

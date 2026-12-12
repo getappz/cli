@@ -95,6 +95,8 @@ pub(super) fn base(
         "providersEnabled": providers_enabled,
         "availableEditors": [],
         "threadLinkMetadata": true,
+        "threadFind": true,
+        "threadFindProgressive": true,
         "observability": {
             "logsDirectoryPath": crate::observability::logs_dir(dir),
             "localTracingEnabled": crate::observability::enabled(),
@@ -114,7 +116,7 @@ pub(super) fn state(dir: &Path, diagnostics: bool) -> Value {
         "editors":super::editors::config()})
 }
 
-pub(super) fn effective_saved_settings(dir: &Path) -> Value {
+pub(crate) fn effective_saved_settings(dir: &Path) -> Value {
     let mut saved = fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|text| crate::theme_cli::parse_settings(&text))
@@ -639,6 +641,21 @@ pub(super) fn edit_settings(
     })
 }
 
+/// `update` returns the secrets (`secrets/<name>.bin`) to write or remove with the settings.
+pub(crate) fn edit_settings_with_secrets(
+    dir: &Path,
+    managed_setting: &str,
+    update: impl Fn(&mut Value) -> Result<Vec<(String, Option<String>)>, ()>,
+) -> Result<Value, Value> {
+    edit_settings_inner(dir, managed_setting, || true, |settings| {
+        let mut secrets = limit_sources::SecretChanges::default();
+        for (name, value) in update(settings).map_err(|()| settings_error(dir, "normalize"))? {
+            secrets.stage(dir.join("secrets").join(format!("{name}.bin")), value);
+        }
+        Ok(secrets)
+    })
+}
+
 fn edit_settings_inner(
     dir: &Path,
     managed_setting: &str,
@@ -710,7 +727,7 @@ pub(crate) fn save_project_settings(
     }
 }
 
-pub(super) fn save_settings(
+pub(crate) fn save_settings(
     dir: &Path,
     payload: &Value,
     authorized: impl Fn() -> bool,

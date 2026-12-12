@@ -21,8 +21,10 @@ pub(crate) struct Options {
     remote: Option<super::opencode_remote::Remote>,
     server_password: Option<String>,
     auth_method_id: Option<String>,
-    /// The state directory and instance whose agent may ask the user to sign in at a URL.
-    url_auth: Option<(std::path::PathBuf, String)>,
+    /// Who answers the agent's requests to sign in at a URL.
+    url_auth: Option<UrlConsent>,
+    /// Advertises `auth.terminal`, as Node's sign-in runtime does when it has a PTY.
+    terminal_auth: bool,
     args: Vec<String>,
     options: Vec<Value>,
 }
@@ -32,6 +34,7 @@ impl Options {
         Ok(Self {
             registry: None,
             url_auth: None,
+            terminal_auth: false,
             remote: super::opencode_remote::Remote::from_config(config, selection)?,
             server_password: config["serverPassword"]
                 .as_str()
@@ -60,10 +63,48 @@ impl Options {
     }
 
     /// Lets the agent ask the user to sign in at a URL, as Node's ACP Registry adapter does.
-    pub(crate) fn with_url_auth(mut self, dir: &std::path::Path, instance: &str) -> Self {
-        self.url_auth = Some((dir.to_owned(), instance.to_owned()));
+    pub(crate) fn with_url_auth(self, dir: &std::path::Path, instance: &str) -> Self {
+        let (dir, instance) = (dir.to_owned(), instance.to_owned());
+        self.with_url_consent("t3-code-provider-test", move |params, active| {
+            crate::provider_status::url_auth_action(params).is_some_and(|action| {
+                crate::provider_status::request_url_auth(&dir, &instance, action, active)
+            })
+        })
+    }
+
+    /// Lets the agent ask to sign in at a URL; `ask` gets the elicitation's params and says
+    /// whether the user accepted it. `client` is the `clientInfo` name a management agent sends.
+    pub(crate) fn with_url_consent(
+        mut self,
+        client: &'static str,
+        ask: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.url_auth = Some(UrlConsent { client, ask: std::sync::Arc::new(ask) });
         self
     }
+
+    pub(crate) fn with_terminal_auth(mut self) -> Self {
+        self.terminal_auth = true;
+        self
+    }
+
+    /// The command `Agent::start` runs, without its working directory.
+    pub(crate) fn command(
+        &self,
+        executable: &Path,
+        environment: &[(String, String)],
+        active: &impl Fn() -> bool,
+    ) -> Result<Command, String> {
+        let mut command = launch(self, executable, environment, active)?;
+        super::apply_environment(&mut command, environment);
+        Ok(command)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UrlConsent {
+    client: &'static str,
+    ask: std::sync::Arc<dyn Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync>,
 }
 
 /// Answers a request the client does not serve: an ACP Registry agent's `url` elicitation waits
@@ -71,15 +112,12 @@ impl Options {
 fn answer(
     connection: &mut Connection,
     incoming: Incoming,
-    url_auth: Option<&(std::path::PathBuf, String)>,
+    url_auth: Option<&UrlConsent>,
     active: &dyn Fn() -> bool,
 ) -> Result<(), Failure> {
-    use crate::provider_status::{is_elicitation, request_url_auth, url_auth_action};
     match incoming {
-        Incoming::Request { id, method, params } if is_elicitation(&method) => {
-            let accepted = url_auth
-                .zip(url_auth_action(&params))
-                .is_some_and(|((dir, instance), action)| request_url_auth(dir, instance, action, active));
+        Incoming::Request { id, method, params } if crate::provider_status::is_elicitation(&method) => {
+            let accepted = url_auth.is_some_and(|consent| (consent.ask)(&params, active));
             let action = if accepted { "accept" } else { "decline" };
             connection.respond(id, Ok(json!({"action":action})))
         }
@@ -106,13 +144,13 @@ fn launch(
 /// Node's ACP management runtime: a fresh agent process, initialized without signing in, that
 /// answers management requests until it is dropped. Requests the agent makes are declined, so
 /// it gets no file or terminal access, and URL sign-in only for options `with_url_auth` (the
-/// status probe).
+/// status probe) or `with_url_consent` (sign-in).
 pub(crate) struct Agent {
     connection: Connection,
     /// The agent's `initialize` result.
     pub(crate) initialized: Value,
     deadline: Instant,
-    url_auth: Option<(std::path::PathBuf, String)>,
+    url_auth: Option<UrlConsent>,
 }
 
 impl Agent {
@@ -123,11 +161,10 @@ impl Agent {
         cwd: &Path,
         active: &impl Fn() -> bool,
     ) -> Result<Self, Failure> {
-        let mut command =
-            launch(options, executable, environment, active)
-                .map_err(Failure::Stopped)?;
+        let mut command = options
+            .command(executable, environment, active)
+            .map_err(Failure::Stopped)?;
         command.current_dir(cwd);
-        super::apply_environment(&mut command, environment);
         let connection = Connection::start(&mut command)
             .map_err(|_| Failure::Stopped("Could not start local ACP command".into()))?;
         let mut agent = Self {
@@ -137,14 +174,14 @@ impl Agent {
             url_auth: options.url_auth.clone(),
         };
         let mut capabilities = json!({
-            "auth":{"terminal":false},
+            "auth":{"terminal":options.terminal_auth},
             "fs":{"readTextFile":false,"writeTextFile":false},
             "terminal":false,
         });
         let mut client = "t3-code-session-manager";
-        if agent.url_auth.is_some() {
+        if let Some(consent) = &agent.url_auth {
             capabilities["elicitation"] = json!({"url":{}});
-            client = "t3-code-provider-test";
+            client = consent.client;
         }
         agent.initialized = agent.call(
             "initialize",
@@ -161,6 +198,11 @@ impl Agent {
             ));
         }
         Ok(agent)
+    }
+
+    /// Gives later calls until `deadline` instead of the management timeout.
+    pub(crate) fn extend(&mut self, deadline: Instant) {
+        self.deadline = deadline;
     }
 
     /// Whether the agent advertises `capability`, a pointer into its `agentCapabilities`.
@@ -184,6 +226,58 @@ impl Agent {
             answer(connection, incoming, url_auth.as_ref(), &waiting)
         };
         connection.request_while(method, params, deadline, active, requests)
+    }
+}
+
+impl Agent {
+    /// `session/load` and the history the agent replays while loading, as Node's
+    /// `readThreadSnapshot` after `openSession`: `(role, text)` with `user`, `assistant` or
+    /// `reasoning`. Only text content is kept, as in a Rust turn.
+    pub(crate) fn load_history(
+        &mut self,
+        session: &str,
+        cwd: &Path,
+        active: &impl Fn() -> bool,
+    ) -> Result<Vec<(&'static str, String)>, Failure> {
+        let Self { connection, deadline, url_auth, .. } = self;
+        let deadline = *deadline;
+        let waiting = || active() && Instant::now() < deadline;
+        let mut history: Vec<(&'static str, Option<String>, String)> = Vec::new();
+        let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
+        connection.request_while("session/load", params, deadline, active, |connection, incoming| {
+            if let Incoming::Notification { method, params } = &incoming
+                && method == "session/update"
+                && params["sessionId"] == session
+            {
+                replayed(&mut history, &params["update"]);
+            }
+            answer(connection, incoming, url_auth.as_ref(), &waiting)
+        })?;
+        Ok(history.into_iter().map(|(role, _, text)| (role, text)).collect())
+    }
+}
+
+/// Node's `appendLoadedHistory`: a chunk joins the last message unless its role or its
+/// `messageId` changes.
+fn replayed(history: &mut Vec<(&'static str, Option<String>, String)>, update: &Value) {
+    let role = match update["sessionUpdate"].as_str() {
+        Some("user_message_chunk") => "user",
+        Some("agent_message_chunk") => "assistant",
+        Some("agent_thought_chunk") => "reasoning",
+        _ => return,
+    };
+    let Some(text) = update["content"]["text"]
+        .as_str()
+        .filter(|text| update["content"]["type"] == "text" && !text.is_empty())
+    else {
+        return;
+    };
+    let message = update["messageId"].as_str().map(str::to_owned);
+    match history.last_mut() {
+        Some((last, id, buffer)) if *last == role && (message.is_none() || *id == message) => {
+            buffer.push_str(text);
+        }
+        _ => history.push((role, message, text.to_owned())),
     }
 }
 
@@ -581,6 +675,7 @@ mod tests {
             preview: None,
             skill_state_dir: None,
             antigravity: None,
+            instance: None,
             cursor: None,
         };
         let result = run(&turn, || true, |_| Ok(())).unwrap();

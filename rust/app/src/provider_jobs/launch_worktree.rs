@@ -1,5 +1,7 @@
 use super::*;
 use std::process::{Command, Stdio};
+use std::io::{Read, Seek};
+use crate::serve::layout_commands::Asked;
 use std::time::Instant;
 
 mod task_folder;
@@ -135,21 +137,37 @@ pub(super) fn existing(root: &Path, path: &Path) -> Result<()> {
 }
 
 fn checked_git(command: &mut Command, label: &str, authorized: &dyn Fn() -> bool) -> Result<()> {
+    match failed_git(command, label, authorized)? {
+        None => Ok(()),
+        Some((status, _)) => Err(format!("{label} ({status})").into()),
+    }
+}
+
+/// None when Git succeeded; otherwise its exit status and what it wrote to stderr.
+fn failed_git(
+    command: &mut Command,
+    label: &str,
+    authorized: &dyn Fn() -> bool,
+) -> Result<Option<(std::process::ExitStatus, String)>> {
+    let mut stderr = tempfile::tempfile()?;
     let mut child = provider_run::Tree::new(
         command
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "Never")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null()),
+            .stderr(stderr.try_clone()?),
     )?;
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
-                return Ok(());
+                return Ok(None);
             }
-            return Err(format!("{label} ({status})").into());
+            let mut text = String::new();
+            stderr.seek(std::io::SeekFrom::Start(0))?;
+            stderr.take(64 * 1024).read_to_string(&mut text)?;
+            return Ok(Some((status, text)));
         }
         if !authorized() {
             return Err("Missing orchestration permission".into());
@@ -166,10 +184,11 @@ fn fetch_base(
     remote: &str,
     branch: &str,
     authorized: &dyn Fn() -> bool,
-) -> Result<(String, Option<String>)> {
+) -> Result<Option<(String, Option<String>)>> {
     let remote_ref = format!("refs/remotes/{remote}/{branch}");
-    checked_git(
-        checkpoint::git(root).args([
+    let label = format!("Could not fetch worktree base {remote}/{branch}");
+    let failed = failed_git(
+        checkpoint::git(root).env("LC_ALL", "C").args([
             "-c",
             "core.hooksPath=/dev/null",
             "fetch",
@@ -180,10 +199,18 @@ fn fetch_base(
             remote,
             &format!("+refs/heads/{branch}:{remote_ref}"),
         ]),
-        &format!("Could not fetch worktree base {remote}/{branch}"),
+        &label,
         authorized,
     )?;
-    Ok((revision(root, &remote_ref)?, Some(remote_ref)))
+    if let Some((status, stderr)) = failed {
+        // As in Node: a remote that no longer has the branch leaves the local base to start from.
+        let missing = format!("fatal: couldn't find remote ref refs/heads/{branch}");
+        if stderr.lines().any(|line| line.trim_end() == missing) {
+            return Ok(None);
+        }
+        return Err(format!("{label} ({status})").into());
+    }
+    Ok(Some((revision(root, &remote_ref)?, Some(remote_ref))))
 }
 
 fn base_commit(
@@ -239,7 +266,9 @@ fn base_commit(
                 || tracking.is_some()
                 || revision(root, &format!("refs/remotes/{remote}/{branch}")).is_ok()
             {
-                return fetch_base(root, remote, branch, authorized);
+                if let Some(fetched) = fetch_base(root, remote, branch, authorized)? {
+                    return Ok(fetched);
+                }
             }
         }
     }
@@ -250,6 +279,38 @@ fn base_commit(
         return Ok((commit, None));
     }
     Err(format!("Could not resolve worktree base {base:?}").into())
+}
+
+pub(super) fn asked(
+    tx: &Transaction,
+    dir: &Path,
+    principal: Option<&crate::serve::auth::McpPrincipal>,
+    browser: Option<&BrowserIds>,
+    mode: &str,
+    interaction: &str,
+) -> Result<Asked> {
+    let task_by_agent = browser
+        .and_then(|browser| browser.scheduled)
+        .is_some_and(|task| task.created_by == "agent");
+    if principal.is_none() && !task_by_agent {
+        return Ok(Asked::Permitted);
+    }
+    if let Some(principal) = principal
+        && crate::mcp_server::link_origin::fencing(tx, principal)?.is_some()
+    {
+        return Ok(Asked::RequestNotPermitted);
+    }
+    let full_access = match principal {
+        Some(principal) => crate::mcp_server::access::writes_environment(dir, principal).is_ok(),
+        None => mode == "full-access" && interaction == "default",
+    };
+    let limited = crate::policy_cli::installed_policy()
+        .ok()
+        .flatten()
+        .is_some_and(|(_, policy)| {
+            policy["limits"]["maxRuntimeMode"].as_str().is_some_and(|max| max != "full-access")
+        });
+    Ok(if full_access && !limited { Asked::Permitted } else { Asked::AgentBelowFullAccess })
 }
 
 pub(super) struct Checkout {
@@ -268,8 +329,10 @@ impl Checkout {
         root: &Path,
         strategy: &Value,
         scheduled: bool,
+        asked: Asked,
         authorized: &dyn Fn() -> bool,
     ) -> Result<Self> {
+        crate::serve::layout_commands::guard_create(tx, project, root, asked)?;
         let root = fs::canonicalize(root)?;
         let branch = strategy["branch"]
             .as_str()

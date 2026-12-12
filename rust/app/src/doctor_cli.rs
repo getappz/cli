@@ -10,7 +10,7 @@ use std::{
 #[path = "doctor_store.rs"]
 mod store;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const BUSY: &str = "Stop the Appz Studio server and desktop app, including any version before 0.1.0, before repairing the database.";
+pub(crate) const BUSY: &str = "Stop the Appz Studio server and desktop app, including any version before 0.1.0, before repairing the database.";
 fn bytes(n: u64) -> String {
     let kib = n.div_ceil(1024);
     let mib = n as f64 / 1048576.0;
@@ -107,6 +107,11 @@ fn compact(path: &Path) -> Result<()> {
             })
             .unwrap_or_else(|| BUSY.into())
     })?;
+    repair(path)
+}
+
+/// The offline repair itself, for a caller that already owns the state directory.
+pub(crate) fn repair(path: &Path) -> Result<()> {
     let before = fs::metadata(path)?.len();
     let started = Instant::now();
     let mut c = db(path, true)?;

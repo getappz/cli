@@ -216,34 +216,7 @@ pub(crate) async fn operate(
             Ok(Some(json!({})))
         }
         Operation::Click { args } => {
-            let (x, y) = if let Some(css) = args["locator"]
-                .as_str()
-                .or_else(|| args["selector"].as_str())
-            {
-                let css = css.strip_prefix("css=").unwrap_or(css);
-                let css = serde_json::to_string(css)?;
-                let point = evaluate(cdp, format!(r#"(() => {{
-                    const elements = document.querySelectorAll({css});
-                    if (elements.length !== 1) return null;
-                    const e = elements[0];
-                    if (e.matches(':disabled') || e.closest('[aria-disabled=true]')) return null;
-                    e.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});
-                    const r = e.getBoundingClientRect();
-                    const x = (Math.max(r.left,0) + Math.min(r.right,innerWidth))/2;
-                    const y = (Math.max(r.top,0) + Math.min(r.bottom,innerHeight))/2;
-                    if (!r.width || !r.height || !e.contains(document.elementFromPoint(x,y))) return null;
-                    return [x,y];
-                }})()"#)).await?;
-                point[0]
-                    .as_f64()
-                    .zip(point[1].as_f64())
-                    .ok_or("The CSS locator did not resolve to one clickable element.")?
-            } else {
-                args["x"]
-                    .as_f64()
-                    .zip(args["y"].as_f64())
-                    .ok_or("Missing pointer coordinates.")?
-            };
+            let (x, y) = point(cdp, args).await?;
             let button = match args["button"].as_str() {
                 Some("right") => MouseButton::Right,
                 Some("middle") => MouseButton::Middle,
@@ -328,6 +301,42 @@ pub(crate) async fn operate(
             ))
         }
     }
+}
+
+/// The viewport point a click or hover lands on.
+pub(crate) async fn point(cdp: &mut Cdp, args: &Value) -> Result<(f64, f64)> {
+    let Some(css) = args["locator"]
+        .as_str()
+        .or_else(|| args["selector"].as_str())
+    else {
+        return Ok(args["x"]
+            .as_f64()
+            .zip(args["y"].as_f64())
+            .ok_or("Missing pointer coordinates.")?);
+    };
+    let css = serde_json::to_string(css.strip_prefix("css=").unwrap_or(css))?;
+    let point = evaluate(
+        cdp,
+        format!(
+            r#"(() => {{
+                const elements = document.querySelectorAll({css});
+                if (elements.length !== 1) return null;
+                const e = elements[0];
+                if (e.matches(':disabled') || e.closest('[aria-disabled=true]')) return null;
+                e.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});
+                const r = e.getBoundingClientRect();
+                const x = (Math.max(r.left,0) + Math.min(r.right,innerWidth))/2;
+                const y = (Math.max(r.top,0) + Math.min(r.bottom,innerHeight))/2;
+                if (!r.width || !r.height || !e.contains(document.elementFromPoint(x,y))) return null;
+                return [x,y];
+            }})()"#
+        ),
+    )
+    .await?;
+    Ok(point[0]
+        .as_f64()
+        .zip(point[1].as_f64())
+        .ok_or("The CSS locator did not resolve to one clickable element.")?)
 }
 
 async fn complex_document(cdp: &mut Cdp) -> Result<bool> {

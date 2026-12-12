@@ -59,6 +59,8 @@
       "entry": [
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
+        // Bundled for the Rust server by rust/app/tests/build_workflow_host.mjs.
+        "src/orchestration-v2/threadFindHelper.ts!",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
         "scripts/probe-claude-fork-local-rollback-replay.ts",

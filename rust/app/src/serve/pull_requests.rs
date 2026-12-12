@@ -686,11 +686,53 @@ pub(crate) fn fetch_github_pr_summary(repo: &str, host: &str, number: u64) -> Re
     }))
 }
 
+/// Drops cached reads: one pull request's, or all of them.
+fn forget_reads(reference: Option<&Value>) {
+    let kept = |(_, repository, number): &(String, String, u64)| {
+        reference.is_some_and(|reference| {
+            let wanted = reference["repository"].as_str().unwrap_or("").trim();
+            reference["number"].as_u64() != Some(*number) || !repository.eq_ignore_ascii_case(wanted)
+        })
+    };
+    for cache in [detail_cache(), activity_cache()] {
+        if let Ok(mut held) = cache.lock() {
+            held.retain(|key, _| kept(key));
+        }
+    }
+}
+
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
+    let answer = dispatch(dir, tag, payload);
+    // A write that may have reached the host, even one that failed, outdates what was read.
+    if matches!(
+        tag,
+        "pullRequests.comment"
+            | "pullRequests.updateComment"
+            | "pullRequests.runAction"
+            | "pullRequests.update"
+            | "pullRequests.setThreadResolution"
+            | "pullRequests.replyToThread"
+            | "pullRequests.submitReview"
+            | "pullRequests.setReaction"
+            | "pullRequests.requestReviewers"
+            | "pullRequests.setLabels"
+    ) {
+        forget_reads(Some(payload));
+    }
+    answer
+}
+
+fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     match tag {
         "pullRequests.linkedThreads" => crate::provider_jobs::pull_request_links::linked_threads(dir, payload)
             .map_err(|_| operation_error("linkedThreads", "Could not load linked threads.")),
-        "pullRequests.invalidate" => Ok(Value::Null),
+        "pullRequests.invalidate" => {
+            // No files-viewed read is cached here, so that narrower request has nothing to drop.
+            if payload["filesViewedOnly"] != true {
+                forget_reads(Some(&payload["reference"]).filter(|reference| !reference.is_null()));
+            }
+            Ok(Value::Null)
+        }
         "pullRequests.reportState" => Ok(Value::Null),
         "pullRequests.changeBreakdown" => Ok(Value::Null),
         "pullRequests.stack" => Ok(Value::Null),
@@ -1619,4 +1661,23 @@ fn set_labels(dir: &Path, payload: &Value) -> Result<Value, Value> {
         }
     }
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidating_a_reference_drops_only_its_cached_reads() {
+        let key = |number| ("github.com".to_owned(), "o/invalidate".to_owned(), number);
+        let held = |number| detail_cache().lock().unwrap().contains_key(&key(number));
+        for number in [1, 2] {
+            detail_cache().lock().unwrap().insert(key(number), (Value::Null, Instant::now()));
+        }
+        let reference = json!({"reference":{"repository":"O/Invalidate","number":1}});
+        handle(Path::new("."), "pullRequests.invalidate", &reference).unwrap();
+        assert!(!held(1) && held(2));
+        handle(Path::new("."), "pullRequests.invalidate", &json!({"filesViewedOnly":true})).unwrap();
+        assert!(held(2));
+    }
 }

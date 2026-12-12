@@ -37,6 +37,11 @@ pub(crate) async fn shutdown_requested() {
     STOP.notified().await;
 }
 
+/// Stops this server so its supervisor starts it again.
+pub(crate) fn stop() {
+    STOP.notify_one();
+}
+
 pub(crate) async fn request(version: &str, database: &Path) -> Result<String, String> {
     let context = CLIENT
         .get()

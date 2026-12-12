@@ -2052,12 +2052,13 @@ for (const [name, native] of [
 // Rust only: Node keeps agent MCP sessions in memory, so a fixture cannot bind one to a thread.
 NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
   withServer(NodePath.resolve(binary), async ({ state, request }) => {
-    // The prompted thread must not reach a real provider.
+    // An external server reads as installed without a probe, and the prompted thread reaches none.
     await NodeFSP.writeFile(
       NodePath.join(state, "settings.json"),
       JSON.stringify({
         providerInstances: {
-          codex: { driver: "codex", config: { binaryPath: NodePath.join(state, "no-codex") } },
+          codex: { driver: "opencode", config: { serverUrl: "http://127.0.0.1:1" } },
+          gone: { driver: "pi", config: { binaryPath: NodePath.join(state, "no-pi") } },
         },
       }),
     );
@@ -2103,6 +2104,12 @@ NodeTest.test("rust create_threads", { skip: selected === "node" }, () =>
     const unknown = await create({ threads: [{ target: { providerInstanceId: "absent" } }] });
     NodeAssert.equal(unknown.isError, true);
     NodeAssert.match(JSON.stringify(unknown), /provider_unavailable/);
+    const refusal = async (target) => JSON.stringify(await create({ threads: [{ target }] }));
+    NodeAssert.match(
+      await refusal({ providerInstanceId: "gone" }),
+      /Provider executable is not installed/,
+    );
+    NodeAssert.match(await refusal({ model: "nope" }), /Advertised models: default/);
 
     using db = open(state);
     const rows = (sql) => db.prepare(sql).all();

@@ -2,6 +2,7 @@
 //! caller's timeline. Each thread commits on its own, so a failure keeps the earlier ones, and a
 //! retry with the same `clientRequestId` returns what was committed.
 use super::*;
+mod target;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 /// What JavaScript's `encodeURIComponent` leaves alone.
@@ -161,11 +162,12 @@ fn caller(db: &Connection, session: &str, thread: &str) -> Outcome<Caller> {
     })
 }
 
-/// The model selection a new thread runs with, and the runtime modes its provider offers.
-fn target(
+/// Node's `resolveTargetRechecking`: a refusal may rest on a snapshot taken before the provider
+/// was probed or fixed, so probe it again before refusing.
+fn resolve_target(
     dir: &Path,
-    caller: &Caller,
-    providers: &[Value],
+    caller: &Value,
+    providers: &mut Vec<Value>,
     settings: &Value,
     request: &Value,
 ) -> Outcome<(Value, Vec<String>)> {
@@ -178,148 +180,29 @@ fn target(
             "Linked environment routing is unavailable in the native server.",
         ));
     }
-    let inherited = &caller.record["modelSelection"];
-    let project = caller.record["projectId"].as_str().unwrap_or_default();
-    let enabled_here = |instance: &str| {
-        settings["projectSettingsOverrides"][project]["providerInstances"][instance]["enabled"]
-            != false
-    };
-    let unavailable = |message: String| ("provider_unavailable", message);
-    let driver = request["driverKind"].as_str();
-    let instance = match (request["providerInstanceId"].as_str(), driver) {
-        (Some(instance), _) => instance.to_owned(),
-        (None, Some(driver)) => {
-            let mut candidates: Vec<&str> = providers
-                .iter()
-                .filter(|p| p["driver"] == driver && p["enabled"] == true)
-                .filter_map(|p| p["instanceId"].as_str())
-                .collect();
-            candidates.sort_by_key(|id| inherited["instanceId"] != *id);
-            candidates
-                .into_iter()
-                .find(|id| enabled_here(id))
-                .ok_or_else(|| {
-                    unavailable(format!(
-                        "No available V2 provider instance for driver {driver}."
-                    ))
-                })?
-                .to_owned()
+    let instance = request["providerInstanceId"].as_str().or_else(|| {
+        request["driverKind"]
+            .is_null()
+            .then(|| caller["modelSelection"]["instanceId"].as_str())
+            .flatten()
+    });
+    match (
+        target::resolve(caller, providers, settings, request),
+        instance,
+    ) {
+        (Err(("provider_unavailable" | "model_unavailable", _)), Some(instance)) => {
+            crate::provider_status::refresh(dir, Some(instance));
+            *providers = snapshot(dir);
+            target::resolve(caller, providers, settings, request)
         }
-        (None, None) => inherited["instanceId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-    };
-    let provider = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance.as_str())
-        .ok_or_else(|| unavailable(format!("Provider instance {instance} is not registered.")))?;
-    if let Some(driver) = driver.filter(|driver| provider["driver"] != *driver) {
-        return Err(invalid(format!(
-            "Provider instance {instance} uses driver {}, not {driver}.",
-            provider["driver"].as_str().unwrap_or_default()
-        )));
+        (resolved, _) => resolved,
     }
-    let constraint = if provider["enabled"] != true {
-        Some("Provider instance is disabled.")
-    } else if provider["auth"]["status"] == "unauthenticated" {
-        Some("Provider is not authenticated.")
-    } else {
-        None
-    };
-    if let Some(constraint) = constraint {
-        return Err(unavailable(format!(
-            "Provider {instance} cannot run a child task: {constraint}"
-        )));
-    }
-    if !enabled_here(&instance) {
-        return Err(invalid(format!(
-            "Provider instance \"{instance}\" is disabled for project {project}."
-        )));
-    }
-    let same_instance = inherited["instanceId"] == instance.as_str();
-    let models = provider["models"].as_array().map_or(&[][..], Vec::as_slice);
-    let requested = request["model"].as_str();
-    let model = requested
-        .or_else(|| inherited["model"].as_str().filter(|_| same_instance))
-        .or_else(|| models.first().and_then(|m| m["slug"].as_str()))
-        .ok_or_else(|| {
-            (
-                "model_unavailable",
-                format!("Provider {instance} has no model available for inheritance."),
-            )
-        })?;
-    if let Some(requested) = requested
-        && !models.is_empty()
-        && !models.iter().any(|m| {
-            m["slug"] == requested
-                || m["aliases"]
-                    .as_array()
-                    .is_some_and(|aliases| aliases.iter().any(|alias| alias == requested))
-        })
-    {
-        return Err((
-            "model_unavailable",
-            format!("Model {requested} is not advertised by provider {instance}."),
-        ));
-    }
-    // Given options override inherited ones; `[]` or `{}` clears them.
-    let mut options = (same_instance && inherited["model"] == model)
-        .then(|| inherited["options"].as_array().cloned())
-        .flatten();
-    let picked: Option<Vec<Value>> = match &request["options"] {
-        Value::Null => None,
-        Value::Array(entries) => Some(entries.clone()),
-        Value::Object(entries) => Some(
-            entries
-                .iter()
-                .map(|(id, value)| json!({"id":id,"value":value}))
-                .collect(),
-        ),
-        _ => return Err(invalid("Invalid options")),
-    };
-    if let Some(picked) = picked {
-        if picked.iter().any(|option| !option["id"].is_string()) {
-            return Err(invalid("Invalid options"));
-        }
-        let held = |option: &Value| {
-            same_instance
-                && inherited["options"]
-                    .as_array()
-                    .is_some_and(|held| held.contains(option))
-        };
-        if caller.record["runtimeMode"] != "full-access"
-            && picked
-                .iter()
-                .any(|option| option["id"] == "_t3/session-mode" && !held(option))
-        {
-            return Err((
-                "runtime_mode_escalation_denied",
-                "Option _t3/session-mode sets the agent's own mode. Only a full-access caller may set it; leave it out.".into(),
-            ));
-        }
-        let mut merged = if picked.is_empty() {
-            Vec::new()
-        } else {
-            options.unwrap_or_default()
-        };
-        for option in picked {
-            merged.retain(|held| held["id"] != option["id"]);
-            merged.push(option);
-        }
-        options = Some(merged);
-    }
-    let mut selection = json!({"instanceId":instance,"model":model});
-    if let Some(options) = options {
-        selection["options"] = options.into();
-    }
-    let supported = provider["supportedRuntimeModes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|mode| mode.as_str().map(str::to_owned))
-        .collect();
-    Ok((selection, supported))
+}
+
+fn snapshot(dir: &Path) -> Vec<Value> {
+    let mut providers = catalog(dir, &now());
+    crate::provider_status::overlay(dir, &mut providers);
+    providers
 }
 
 /// The child's runtime mode: never broader than its parent's.
@@ -469,8 +352,7 @@ pub(crate) fn create_threads(dir: &Path, principal: &McpPrincipal, args: &Value)
     let mut db = open(dir).map_err(broken)?;
     let caller = caller(&db, &principal.session_id, thread)?;
     let settings = settings(dir).map_err(broken)?;
-    let mut providers = catalog(dir, &now());
-    crate::provider_status::overlay(dir, &mut providers);
+    let mut providers = snapshot(dir);
     let environment = fs::read_to_string(dir.join("environment-id")).map_err(broken)?;
     let parent_runtime = caller.record["runtimeMode"]
         .as_str()
@@ -499,6 +381,17 @@ pub(crate) fn create_threads(dir: &Path, principal: &McpPrincipal, args: &Value)
                 format!("Unable to create thread {}: {error}", index + 1),
             )
         };
+        // Resolved before the transaction: a refusal probes the provider again.
+        let resolved = match record(&db, &tid).map_err(failed)? {
+            Some(_) => None,
+            None => Some(resolve_target(
+                dir,
+                &caller.record,
+                &mut providers,
+                &settings,
+                request.target,
+            )?),
+        };
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(broken)?;
@@ -507,7 +400,7 @@ pub(crate) fn create_threads(dir: &Path, principal: &McpPrincipal, args: &Value)
             Some(committed) => committed,
             None => {
                 let (mut selection, supported) =
-                    target(dir, &caller, &providers, &settings, request.target)?;
+                    resolved.ok_or_else(|| broken("The committed thread is gone"))?;
                 let instance = selection["instanceId"]
                     .as_str()
                     .unwrap_or_default()

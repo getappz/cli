@@ -190,9 +190,10 @@ pub(super) fn run(
         })?;
     drop(pair.slave);
     let (input, writes) = mpsc::sync_channel::<Vec<u8>>(16);
-    // On Unix, dropping the writer types "\n" + EOF into the login. Holding a sender here keeps
-    // the writer until this returns, so a cancel kills the login first.
-    let _writer = input.clone();
+    // Dropping the writer types Enter and end-of-file on Unix, which a login still waiting takes
+    // as an answer. Cancelling drops the flow's sender, so this one holds the writer open until
+    // the login is gone.
+    let _writer_open = input.clone();
     // fire-and-forget: both end when the PTY closes.
     std::thread::spawn(move || {
         for data in writes {
@@ -291,6 +292,24 @@ mod tests {
         let long = "x".repeat(600);
         let cut = last_printed_lines(&long);
         assert!(cut.starts_with('…') && cut.encode_utf16().count() == MAX_REASON);
+    }
+
+    // Windows sends nothing when the writer closes, so only Unix can show this.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_reads_nothing_when_the_flow_lets_go_of_the_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let answered = dir.path().join("answered");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "read answer; echo \"$answer\" > \"$0\""])
+            .arg(&answered);
+        let started = std::time::Instant::now();
+        let active = || started.elapsed() < Duration::from_secs(2);
+        // `show` drops the PTY it is given, as cancelling does.
+        let ran = run(&command, &serde_json::json!({}), dir.path(), &active, |_, _, _| {});
+        assert!(ran.is_err());
+        assert!(!answered.exists(), "the login was sent Enter");
     }
 
     #[test]

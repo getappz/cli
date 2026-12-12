@@ -1911,8 +1911,7 @@ async function runFolded(kind) {
 
     const shape = (rows) =>
       rows.map((row) => [row.sourceItemId, row.visibility, row.item.deferredWork ?? null]);
-    const anchor = (cursor) =>
-      cursor && JSON.parse(Buffer.from(cursor, "base64url").toString()).si;
+    const anchor = (cursor) => cursor && JSON.parse(Buffer.from(cursor, "base64url").toString()).si;
     const open = await server.get(
       "/bounded?deferWork=1&compactTurnItems=1&dedupeBodies=1&compactIds=1",
     );
@@ -1934,9 +1933,7 @@ async function runFolded(kind) {
       cursor = (await page("cursor=" + cursor + "&deferWork=1")).nextCursor;
     const newest = encodeCursor("a-200", ordinal);
     for (const target of ["user-2", "c-123-200", "user-121", "c-131-5", "user-132"]) {
-      const jumped = await page(
-        `cursor=${newest}&throughEntryId=${target}&detach=1&deferWork=1`,
-      );
+      const jumped = await page(`cursor=${newest}&throughEntryId=${target}&detach=1&deferWork=1`);
       if (jumped.nextCursor) await page("cursor=" + jumped.nextCursor + "&deferWork=1");
     }
     NodeAssert.ok(

@@ -329,6 +329,7 @@ fn dispatch_command(
     }
 
     let at = now();
+    let mut stopped = vec![thread_id.to_owned()];
     let hold = match command {
         Command::Interrupt {
             run_id, hold_queue, ..
@@ -340,12 +341,17 @@ fn dispatch_command(
                    AND job.state IN ('queued','running') AND run.status IN ('preparing','running'))",
                 params![run_id, thread_id], |row| row.get(0),
             )?;
-            if !interruptible {
+            if interruptible {
+                interrupt_run(&tx, thread_id, run_id, &at)?;
+            } else if hold_queue && delegating_run(&tx, thread_id)?.as_deref() == Some(run_id) {
+                projection::status(&tx, run_id, "interrupted", &at)?;
+            } else {
                 return Err("Run is not interruptible in this thread".into());
             }
-            interrupt_run(&tx, thread_id, run_id, &at)?;
             if hold_queue {
-                link_request::close_pending(&tx, thread_id, &at)?;
+                hold_stopped_thread(&tx, thread_id, &at, &mut stopped)?;
+            } else {
+                delegation::drop_wakes(&tx, thread_id, Some(run_id), &at)?;
             }
             hold_queue.then_some(true)
         }
@@ -428,7 +434,12 @@ fn dispatch_command(
     {
         projection::status(&tx, run_id, "preparing", &at)?;
     }
-    commit(tx, thread_id, &key, input)
+    let result = commit(tx, thread_id, &key, input)?;
+    // The caller publishes its own thread; a Stop also changed its delegates'.
+    for thread in &stopped[1..] {
+        publish_projection(thread);
+    }
+    Ok(result)
 }
 
 pub(super) fn active_codex(db: &Connection, tid: &str) -> Result<Option<(String, Value)>> {
@@ -602,11 +613,49 @@ fn stop_tree(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(run) = &run {
-        interrupt_run(tx, thread_id, run, at)?;
-    }
+    let run = match run {
+        Some(run) => {
+            interrupt_run(tx, thread_id, &run, at)?;
+            Some(run)
+        }
+        None => {
+            let run = delegating_run(tx, thread_id)?;
+            if let Some(run) = &run {
+                projection::status(tx, run, "interrupted", at)?;
+            }
+            run
+        }
+    };
+    hold_stopped_thread(tx, thread_id, at, stopped)?;
+    Ok(run)
+}
+
+/// The completed latest turn of a thread whose delegated tasks still run. Node's Stop reaches it
+/// and ends it as interrupted.
+fn delegating_run(tx: &Transaction, thread_id: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT run_id FROM (SELECT run_id,status FROM orchestration_v2_projection_runs
+                 WHERE thread_id=?1 AND status<>'queued' ORDER BY ordinal DESC LIMIT 1)
+             WHERE status='completed' AND EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents
+                 WHERE thread_id=?1 AND origin='app_owned' AND status IN ('idle','pending','running','waiting'))",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Node's `holdStoppedThread` and `delegated-tasks.stop`: what a Stop ends besides its turn.
+/// `stopped` collects the threads already reached.
+fn hold_stopped_thread(
+    tx: &Transaction,
+    thread_id: &str,
+    at: &str,
+    stopped: &mut Vec<String>,
+) -> Result<()> {
     set_queue_held(tx, thread_id, true, at)?;
     link_request::close_pending(tx, thread_id, at)?;
+    delegation::drop_wakes(tx, thread_id, None, at)?;
     if let Ok(mut thread) = organize::read_thread(tx, thread_id) {
         let mut ended = false;
         for link in thread["pullRequests"]
@@ -635,7 +684,7 @@ fn stop_tree(
     for child in children {
         stop_tree(tx, &child, at, stopped)?;
     }
-    Ok(run)
+    Ok(())
 }
 
 pub(super) fn interrupt_run(tx: &Transaction, thread_id: &str, run_id: &str, at: &str) -> Result<()> {

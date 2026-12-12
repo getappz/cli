@@ -734,6 +734,26 @@ fn withdraw(tx: &Transaction, task: &mut Value, state: &str, at: &str) -> Result
     save_parent_run(tx, &parent, &run, at)
 }
 
+/// Node's `disposeDelegatedCompletionCohort`: an interrupted turn is not woken by its tasks'
+/// results. `run` limits it to that turn's tasks; a Stop passes none.
+pub(super) fn drop_wakes(
+    tx: &Transaction,
+    thread: &str,
+    run: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    for mut task in rows(
+        tx,
+        "SELECT payload_json FROM orchestration_v2_projection_subagents
+         WHERE thread_id=?1 AND origin='app_owned' AND run_id IS NOT NULL AND (?2 IS NULL OR run_id=?2)
+           AND coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')",
+        params![thread, run],
+    )? {
+        withdraw(tx, &mut task, "disposed", at)?;
+    }
+    Ok(())
+}
+
 /// The first non-empty line, cut as Node's `subagentThreadTitle` cuts it.
 fn child_title(parent: &str, title: Option<&str>, task: &str, ordinal: i64) -> String {
     let Some(detail) = title

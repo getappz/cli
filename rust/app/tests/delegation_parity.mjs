@@ -1,6 +1,6 @@
 // Paired Node/Rust cases for `delegate_task`, `task_status` and `task_cancel`, called as a thread
-// over disposable state: a task settles, wakes its parent, and can be stopped. The only provider is
-// a fixture Codex. Needs rustc.
+// over disposable state: a task settles, wakes its parent, and can be stopped, by an agent or with
+// its parent. The only provider is a fixture Codex. Needs rustc.
 //
 //   node rust/app/tests/delegation_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -155,11 +155,99 @@ async function cases({ agent, db }) {
   return seen;
 }
 
+/**
+ * The Stop button on a parent with a running delegate. The parent's own turn is still running, has
+ * completed, or was interrupted without a Stop, which leaves the delegate running.
+ */
+async function stopCase({ agent, db, ui, endTurn }, parentTurn) {
+  const held = await agent.call("delegate_task", { task: "Keep working" });
+  const id = held.structuredContent?.taskId;
+  NodeAssert.ok(id, JSON.stringify(held));
+  await waitFor(
+    async () =>
+      (await agent.call("task_status", { taskId: id })).structuredContent?.status === "running",
+    () => "The held task did not start",
+  );
+  const task = () =>
+    JSON.parse(
+      db
+        .prepare(
+          "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE subagent_id=?",
+        )
+        .get(id).payload_json,
+    );
+  const child = task().childThreadId;
+  const runs = (thread) =>
+    db
+      .prepare(
+        "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal",
+      )
+      .all(thread)
+      .map(({ status }) => status);
+  const snapshot = () => ({
+    parent: runs("parent"),
+    child: runs(child),
+    task: task().status,
+    delivery: task().completionDelivery?.state,
+  });
+  const { run_id: runId } = db
+    .prepare(
+      "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id='parent' ORDER BY ordinal",
+    )
+    .get();
+  const interrupt = async (commandId, holdQueue) =>
+    (
+      await ui("orchestration.dispatchCommand", {
+        type: "run.interrupt",
+        commandId,
+        threadId: "parent",
+        runId,
+        ...(holdQueue ? { holdQueue } : {}),
+      })
+    )._tag;
+
+  const seen = {};
+  if (parentTurn !== "running") {
+    if (parentTurn === "completed") await endTurn();
+    else seen.interrupt = await interrupt("interrupt", false);
+    await waitFor(
+      () => runs("parent")[0] === parentTurn,
+      () => "The parent turn did not end: " + JSON.stringify(snapshot()),
+    );
+    seen.ended = snapshot();
+  }
+  seen.stop = await interrupt("stop", true);
+  // Node refuses to Stop an interrupted turn.
+  if (parentTurn === "interrupted") return seen;
+  await waitFor(
+    () => task().status !== "running",
+    () => "The delegate was not stopped: " + seen.stop + " " + JSON.stringify(snapshot()),
+  );
+  seen.stopped = snapshot();
+  return seen;
+}
+
 for (const [name, native] of [
   ["node", undefined],
   ["rust", NodePath.resolve(binary)],
 ]) {
   if (selected && selected !== name) continue;
+  for (const parentTurn of ["running", "completed", "interrupted"]) {
+    NodeTest.test(`${name} delegation stop, parent ${parentTurn}`, { timeout: 600_000 }, () =>
+      withParent(native, { scratch, settings }, async (parent) => {
+        const seen = await stopCase(parent, parentTurn);
+        outcomes.set(parentTurn + ":" + name, seen);
+        if (selected || process.env.DUMP) console.log("SEEN " + JSON.stringify(seen));
+        if (parentTurn === "interrupted") {
+          NodeAssert.equal(seen.ended.delivery, "disposed");
+          return;
+        }
+        NodeAssert.equal(seen.stop, "Success");
+        NodeAssert.deepEqual(seen.stopped.child, ["interrupted"]);
+        NodeAssert.equal(seen.stopped.delivery, "disposed");
+      }),
+    );
+  }
   NodeTest.test(name + " delegation", { timeout: 600_000 }, () =>
     withParent(native, { scratch, settings }, async (parent) => {
       const seen = await cases(parent);
@@ -175,11 +263,13 @@ for (const [name, native] of [
 }
 
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
-  const node = outcomes.get("node");
-  const rust = outcomes.get("rust");
-  NodeAssert.ok(node && rust, "both servers must have run");
-  const differences = Object.keys(node)
-    .filter((label) => !NodeUtil.isDeepStrictEqual(node[label], rust[label]))
-    .map((label) => ({ label, node: node[label], rust: rust[label] }));
+  const differences = ["", "running:", "completed:", "interrupted:"].flatMap((scenario) => {
+    const node = outcomes.get(scenario + "node");
+    const rust = outcomes.get(scenario + "rust");
+    NodeAssert.ok(node && rust, "both servers must have run");
+    return Object.keys(node)
+      .filter((label) => !NodeUtil.isDeepStrictEqual(node[label], rust[label]))
+      .map((label) => ({ label: scenario + label, node: node[label], rust: rust[label] }));
+  });
   NodeAssert.deepEqual(differences, []);
 });

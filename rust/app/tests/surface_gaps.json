@@ -269,7 +269,6 @@
       "issueTrackers.bindProject",
       "issueTrackers.connect",
       "issueTrackers.list",
-      "issues.react",
       "issues.templates",
       "orchestration.getOlderSettledThreads",
       "orchestration.getThreadLinkMetadata",

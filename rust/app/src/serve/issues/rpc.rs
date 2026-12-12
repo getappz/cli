@@ -60,7 +60,7 @@ pub(super) fn message(error: &Value) -> String {
 
 pub(super) fn capabilities() -> Value {
     json!({"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,
-        "reactions":false,"templates":false,"linkedPullRequests":true,"events":true,
+        "reactions":true,"templates":false,"linkedPullRequests":true,"events":true,
         "search":true})
 }
 
@@ -264,6 +264,51 @@ fn run(name: &str, served: &Served, input: &Value, send: &Call) -> Result<Value,
             Ok(Value::Null)
         }
         "update" => update(name, input, send, &verified, &path),
+        "react" => {
+            let content = match text("content") {
+                "thumbs-up" => "THUMBS_UP",
+                "thumbs-down" => "THUMBS_DOWN",
+                "laugh" => "LAUGH",
+                "hooray" => "HOORAY",
+                "confused" => "CONFUSED",
+                "heart" => "HEART",
+                "rocket" => "ROCKET",
+                "eyes" => "EYES",
+                _ => return Err(operation(name, "GitHub has no such reaction.", None)),
+            };
+            let subject = match trimmed(&input["subjectId"]) {
+                None => verified()?["id"].take(),
+                // Node ids are global: prove the comment belongs to this issue before writing.
+                Some(comment) => {
+                    let mut variables = issue()?;
+                    variables["commentId"] = comment.into();
+                    let found = send(Request::Query(COMMENT_SCOPE, variables))?;
+                    let expected = &found["repository"]["issue"]["id"];
+                    if !expected.is_string() || found["node"]["issue"]["id"] != *expected {
+                        return Err(operation(
+                            name,
+                            "The comment does not belong to the selected issue.",
+                            None,
+                        ));
+                    }
+                    comment.into()
+                }
+            };
+            let mutation = if input["reacted"] == false {
+                REMOVE_REACTION
+            } else {
+                ADD_REACTION
+            };
+            let data = send(Request::Query(
+                mutation,
+                json!({"subjectId":subject,"content":content}),
+            ))?;
+            // A refused mutation answers 200 with a null result.
+            if data["reaction"].is_null() {
+                return Err(operation(name, "The GitHub issue request failed.", None));
+            }
+            Ok(Value::Null)
+        }
         "candidates" => {
             let data = send(Request::Query(CANDIDATES, repo.clone()))?;
             let found = &data["repository"];
@@ -594,6 +639,20 @@ const CANDIDATES: &str = "query($owner: String!, $name: String!) {
   }
 }";
 
+const COMMENT_SCOPE: &str =
+    "query($owner: String!, $name: String!, $number: Int!, $commentId: ID!) {
+  repository(owner: $owner, name: $name) { issue(number: $number) { id } }
+  node(id: $commentId) { ... on IssueComment { issue { id } } }
+}";
+
+const ADD_REACTION: &str = "mutation($subjectId: ID!, $content: ReactionContent!) {
+  reaction: addReaction(input: { subjectId: $subjectId, content: $content }) { clientMutationId }
+}";
+
+const REMOVE_REACTION: &str = "mutation($subjectId: ID!, $content: ReactionContent!) {
+  reaction: removeReaction(input: { subjectId: $subjectId, content: $content }) { clientMutationId }
+}";
+
 macro_rules! comment_fields {
     () => {
         "pageInfo { hasPreviousPage startCursor }
@@ -726,6 +785,19 @@ mod tests {
             &|_| panic!("a refused write must not reach GitHub"),
         );
         assert_eq!(refused.unwrap_err()["reason"], "read-only");
+    }
+
+    #[test]
+    fn a_reaction_to_another_issues_comment_is_not_sent() {
+        let input = json!({"key":"7","subjectId":"C_1","content":"heart","reacted":true});
+        let refused = run("react", &served("o/r"), &input, &|request| {
+            let Request::Query(query, _) = request else {
+                panic!("reactions go through GraphQL")
+            };
+            assert_eq!(query, COMMENT_SCOPE);
+            Ok(json!({"repository":{"issue":{"id":"I_1"}},"node":{"issue":{"id":"I_2"}}}))
+        });
+        assert!(refused.is_err());
     }
 
     #[test]

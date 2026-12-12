@@ -2182,7 +2182,6 @@ async fn process(
                         "issues.list" | "issues.detail" | "issues.comments" | "issues.candidates"
                     )
                         || super::issues::rpc::writes(t)
-                            && *t != "issues.react"
                 }) {
                     let a = authority.clone();
                     let session = sid.clone();

@@ -247,6 +247,18 @@ impl Feed {
     }
 }
 
+/// Active and archived rows for `ids`, with the background work activity reads.
+pub(super) fn activity_rows(db: &Connection, ids: &[String]) -> Result<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = json!(ids).to_string();
+    let mut threads = read_threads(db, false, None, true, Some(&ids))?;
+    threads.extend(read_threads(db, true, None, true, Some(&ids))?);
+    Ok(threads)
+}
+
+/// `getThreadTitles`, `getThreadLinkMetadata` and `getWorktreeThreadIds`.
 fn read_snapshot(db: &Connection, archived: bool, for_activity: bool) -> Result<Value> {
     let sequence = snapshot_sequence(db)?;
     let projects = crate::project_cli::shell_projects(db)?;

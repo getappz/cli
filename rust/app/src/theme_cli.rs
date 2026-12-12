@@ -263,10 +263,7 @@ fn now() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 /// Rewrites the settings file with `change` applied, retrying when it changes underneath.
-fn update_settings(
-    path: &Path,
-    change: impl Fn(&mut serde_json::Map<String, Value>),
-) -> Result<()> {
+fn update_settings(path: &Path, change: impl Fn(&mut serde_json::Map<String, Value>)) -> Result<()> {
     for _ in 0..5 {
         let (before, mut v) = read_settings(path)?;
         change(v.as_object_mut().unwrap());

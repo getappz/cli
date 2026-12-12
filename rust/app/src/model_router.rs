@@ -20,29 +20,12 @@ impl Tier {
             (Provider::Claude, Self::Fast) => ("haiku", "low"),
             (Provider::Claude, Self::Balanced) => ("sonnet", "medium"),
             (Provider::Claude, Self::Deep) => ("opus", "high"),
-            (
-                Provider::Kiro
-                | Provider::Fx
-                | Provider::Antigravity
-                | Provider::LocalAcp
-                | Provider::Cursor
-                | Provider::OpenCode
-                | Provider::Pi
-                | Provider::Muse,
-                _,
-            ) => return None,
+            (Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse, _) => return None,
         };
         let option = match provider {
             Provider::Codex => "reasoningEffort",
             Provider::Claude => "effort",
-            Provider::Kiro
-            | Provider::Fx
-            | Provider::Antigravity
-            | Provider::LocalAcp
-            | Provider::Cursor
-            | Provider::OpenCode
-            | Provider::Pi
-            | Provider::Muse => return None,
+            Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => return None,
         };
         Some(json!({"instanceId":instance,"model":model,"options":[{"id":option,"value":effort}]}))
     }
@@ -231,10 +214,7 @@ mod tests {
             }
             assert!(tier.selection(Provider::Kiro, "kiro").is_none());
             assert!(tier.selection(Provider::Fx, "fx").is_none());
-            assert!(
-                tier.selection(Provider::Antigravity, "antigravity")
-                    .is_none()
-            );
+            assert!(tier.selection(Provider::Antigravity, "antigravity").is_none());
         }
     }
 

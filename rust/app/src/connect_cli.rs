@@ -398,38 +398,40 @@ fn relay_executable_name() -> &'static str {
 }
 
 fn probe_relay_executable(path: PathBuf, source: &str, timeout: Duration) -> Option<Value> {
-    if !path.is_file() {
-        return None;
-    }
-    let path = if path.is_relative() {
-        env::current_dir().ok()?.join(path)
-    } else {
-        path
-    };
-    let mut command = tokio::process::Command::new(&path);
-    command
-        .arg("version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    let output = runtime
-        .block_on(async { tokio::time::timeout(timeout, command.output()).await })
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let version = relay_client_version(&String::from_utf8_lossy(&output.stdout))?;
-    Some(json!({
-        "status":"available", "executablePath":path, "source":source, "version":version
-    }))
+        if !path.is_file() {
+            return None;
+        }
+        let path = if path.is_relative() {
+            env::current_dir().ok()?.join(path)
+        } else {
+            path
+        };
+        let mut command = tokio::process::Command::new(&path);
+        command
+            .arg("version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let output = runtime
+            .block_on(async {
+                tokio::time::timeout(timeout, command.output()).await
+            })
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let version = relay_client_version(&String::from_utf8_lossy(&output.stdout))?;
+        Some(json!({
+            "status":"available", "executablePath":path, "source":source, "version":version
+        }))
 }
 
 fn relay_client(state_dir: &Path) -> Value {

@@ -87,21 +87,9 @@ pub(crate) fn ask_question(
              WHERE r.run_id=?1 AND r.status='running' AND t.status='running'",
             [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?.ok_or("Provider question has no active turn")?;
-        let native = provider_turn::Native {
-            thread,
-            turn,
-            driver: Provider::OpenCode.driver(),
-        };
-        provider_turn::request(
-            &tx,
-            &tid,
-            rid,
-            &native,
-            &request,
-            "user_input",
-            &json!({"itemId":native_id,"questions":questions}),
-            &now(),
-        )?;
+        let native = provider_turn::Native { thread, turn, driver: Provider::OpenCode.driver() };
+        provider_turn::request(&tx, &tid, rid, &native, &request, "user_input",
+            &json!({"itemId":native_id,"questions":questions}), &now())?;
         tx.commit()?;
         tid
     };
@@ -115,10 +103,7 @@ pub(crate) fn ask_question(
     while active() {
         let payload = load(&db)?;
         if payload["status"] != "pending" {
-            return Ok(payload["answers"]
-                .as_object()
-                .cloned()
-                .filter(|_| payload["decision"].is_null()));
+            return Ok(payload["answers"].as_object().cloned().filter(|_| payload["decision"].is_null()));
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -488,50 +473,22 @@ mod tests {
         let tx = db.transaction().unwrap();
         tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
             VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.path().to_str(), at]).unwrap();
-        projection::create_thread(
-            &tx,
-            "thread",
-            "project",
-            "Thread",
-            &selection,
-            "opencode",
-            "approval-required",
-            "default",
-            "web",
-            None,
-            None,
-            None,
-            None,
-            &at,
-        )
-        .unwrap();
-        projection::create_run(
-            &tx, "thread", "run", "message", &selection, "opencode", "running", false, None, &at,
-        )
-        .unwrap();
+        projection::create_thread(&tx, "thread", "project", "Thread", &selection, "opencode",
+            "approval-required", "default", "web", None, None, None, None, &at).unwrap();
+        projection::create_run(&tx, "thread", "run", "message", &selection, "opencode", "running",
+            false, None, &at).unwrap();
         tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state)
             VALUES('run','thread','project',?1,'default','prompt','running')", [selection.to_string()]).unwrap();
-        provider_turn::start(
-            &tx,
-            "run",
-            Provider::OpenCode,
-            "opencode",
-            "fixture-session",
-            &at,
-        )
-        .unwrap();
+        provider_turn::start(&tx, "run", Provider::OpenCode, "opencode", "fixture-session", &at).unwrap();
         tx.commit().unwrap();
-        let questions = [
-            json!({"id":"question-0-scope","header":"Scope","question":"Which files?",
-            "multiSelect":true,"options":[{"label":"All","description":"Every file"}]}),
-        ];
+        let questions = [json!({"id":"question-0-scope","header":"Scope","question":"Which files?",
+            "multiSelect":true,"options":[{"label":"All","description":"Every file"}]})];
 
         std::thread::scope(|threads| {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let active = move || std::time::Instant::now() < deadline;
             let (scope, questions) = (&scope, &questions);
-            let waiter =
-                threads.spawn(move || ask_question(Some(scope), "que_1", questions, &active));
+            let waiter = threads.spawn(move || ask_question(Some(scope), "que_1", questions, &active));
             let request: String = loop {
                 if let Some(id) = db.query_row(
                     "SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests WHERE status='pending'",
@@ -547,20 +504,10 @@ mod tests {
             let item: Value = serde_json::from_str(&item).unwrap();
             assert_eq!(item["type"], "user_input_request");
             assert_eq!(item["questions"][0]["multiSelect"], true);
-            let answer = |answers: Value| {
-                json!({"type":"runtime-request.respond","commandId":"reply",
-                "threadId":"thread","requestId":request,"answers":answers})
-            };
-            assert!(
-                dispatch_browser_command(dir.path(), &answer(json!({"unknown":"x"})), || true)
-                    .is_err()
-            );
-            dispatch_browser_command(
-                dir.path(),
-                &answer(json!({"question-0-scope":["All"]})),
-                || true,
-            )
-            .unwrap();
+            let answer = |answers: Value| json!({"type":"runtime-request.respond","commandId":"reply",
+                "threadId":"thread","requestId":request,"answers":answers});
+            assert!(dispatch_browser_command(dir.path(), &answer(json!({"unknown":"x"})), || true).is_err());
+            dispatch_browser_command(dir.path(), &answer(json!({"question-0-scope":["All"]})), || true).unwrap();
             let answers = waiter.join().unwrap().unwrap().unwrap();
             assert_eq!(answers["question-0-scope"], json!(["All"]));
         });

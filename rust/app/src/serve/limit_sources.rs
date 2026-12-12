@@ -483,17 +483,9 @@ pub(super) async fn poll(dir: &Path, authority: Option<&std::sync::Arc<super::au
         let dir = dir.to_owned();
         let authority = authority.cloned();
         let _ = tokio::task::spawn_blocking(move || {
-            refresh_with_policy(
-                &dir,
-                false,
-                || true,
-                |performance, pause| {
-                    authority
-                        .as_ref()
-                        .is_some_and(|a| a.activity.poll_providers(performance, pause))
-                },
-            )
-        })
-        .await;
+            refresh_with_policy(&dir, false, || true, |performance, pause| {
+                authority.as_ref().is_some_and(|a| a.activity.poll_providers(performance, pause))
+            })
+        }).await;
     }
 }

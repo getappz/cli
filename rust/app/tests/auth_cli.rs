@@ -179,14 +179,8 @@ fn bearer_authenticates_and_live_revocation_prevents_ticket_use() {
     };
     assert_eq!(get()["authenticated"], true);
     for (path, body) in [
-        (
-            "/api/projects/design",
-            serde_json::json!({"action":"clear","projectId":"unused"}),
-        ),
-        (
-            "/api/design/turn",
-            serde_json::json!({"design":true,"type":"message.dispatch"}),
-        ),
+        ("/api/projects/design", serde_json::json!({"action":"clear","projectId":"unused"})),
+        ("/api/design/turn", serde_json::json!({"design":true,"type":"message.dispatch"})),
     ] {
         let response = ureq::post(&format!("http://127.0.0.1:{port}{path}"))
             .set("Authorization", &bearer)

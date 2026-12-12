@@ -269,44 +269,21 @@ impl ActivityLink {
         let Some(relay) = secrets.get(RELAY_URL)?.as_deref().and_then(secure_origin) else {
             return Ok(None);
         };
-        let Some(credential) = secrets
-            .get(RELAY_CREDENTIAL)?
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(credential) = secrets.get(RELAY_CREDENTIAL)?.filter(|value| !value.is_empty()) else {
             return Ok(None);
         };
-        let issuer = secrets
-            .get(ISSUER)?
-            .and_then(|value| secure_origin(value.trim()))
-            .unwrap_or_else(|| relay.clone())
-            .origin()
-            .ascii_serialization();
-        Ok(Some(Self {
-            relay,
-            issuer,
-            credential,
-        }))
+        let issuer = secrets.get(ISSUER)?.and_then(|value| secure_origin(value.trim()))
+            .unwrap_or_else(|| relay.clone()).origin().ascii_serialization();
+        Ok(Some(Self { relay, issuer, credential }))
     }
 
-    pub(crate) fn publish(
-        &self,
-        dir: &Path,
-        environment: &str,
-        thread: &str,
-        state: &Value,
-    ) -> Result<bool> {
+    pub(crate) fn publish(&self, dir: &Path, environment: &str, thread: &str, state: &Value) -> Result<bool> {
         if Self::load(dir)?.as_ref() != Some(self) {
             return Ok(false);
         }
         let key = SigningKey::load(&Secrets(dir.join("secrets")), false)?;
         let issued = now();
-        let mut proof = claims(
-            &format!("t3-env:{environment}"),
-            &self.issuer,
-            environment,
-            issued,
-            issued + 300,
-        );
+        let mut proof = claims(&format!("t3-env:{environment}"), &self.issuer, environment, issued, issued + 300);
         proof["environmentId"] = environment.into();
         proof["threadId"] = thread.into();
         proof["state"] = state.clone();
@@ -315,21 +292,8 @@ impl ActivityLink {
         url.path_segments_mut()
             .expect("HTTPS origin")
             .pop_if_empty()
-            .extend([
-                "v1",
-                "environments",
-                environment,
-                "threads",
-                thread,
-                "agent-activity",
-            ]);
-        let reply = relay_post(
-            &self.relay,
-            url.path(),
-            &self.credential,
-            &json!({"state": state, "proof": proof}),
-            10,
-        )?;
+            .extend(["v1", "environments", environment, "threads", thread, "agent-activity"]);
+        let reply = relay_post(&self.relay, url.path(), &self.credential, &json!({"state": state, "proof": proof}), 10)?;
         Ok(reply["ok"] == true)
     }
 }
@@ -1114,11 +1078,7 @@ impl RuntimeRecovery {
             return Ok(());
         };
         let signer = SigningKey::load(secrets, false)?;
-        let (link, origin, id) = (
-            connector.link.clone(),
-            connector.origin.clone(),
-            id.to_owned(),
-        );
+        let (link, origin, id) = (connector.link.clone(), connector.origin.clone(), id.to_owned());
         let (complete, reply) = tokio::sync::oneshot::channel();
         // Bounded by the request timeout and applied only by the supervisor, like recovery.
         std::thread::Builder::new()
@@ -1430,18 +1390,14 @@ pub(crate) fn prune_replay_markers(dir: &Path) {
             })
         });
         let dpop_marker = name.strip_prefix("dpop-proof-").is_some_and(|hash| {
-            hash.len() == 43
-                && hash
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            hash.len() == 43 && hash.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         });
-        if (relay_marker || dpop_marker)
-            && file
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(86_400))
+        if (relay_marker || dpop_marker) && file
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(86_400))
         {
             let _ = fs::remove_file(file.path());
         }
@@ -1587,10 +1543,7 @@ mod tests {
     #[test]
     fn retries_registration_on_the_relay_schedule_without_the_recovery_floor() {
         assert_eq!(relay_retry_delay(0, None, 0.5), Duration::from_secs(1));
-        assert_eq!(
-            relay_retry_delay(3, None, 0.0),
-            Duration::from_secs(8).mul_f64(0.8)
-        );
+        assert_eq!(relay_retry_delay(3, None, 0.0), Duration::from_secs(8).mul_f64(0.8));
         assert_eq!(relay_retry_delay(12, None, 0.5), Duration::from_secs(300));
         assert_eq!(
             relay_retry_delay(0, Some(Duration::from_secs(30)), 0.5),

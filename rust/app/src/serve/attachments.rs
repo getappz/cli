@@ -5,10 +5,7 @@ use std::{
     future::poll_fn,
     io::Read,
     pin::Pin,
-    sync::{
-        Mutex,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Mutex, atomic::{AtomicI64, Ordering}},
 };
 use tokio::io::AsyncWriteExt;
 mod claims;
@@ -16,13 +13,13 @@ pub(crate) mod delivery;
 #[cfg(test)]
 mod delivery_tests;
 pub(crate) use claims::{ClaimedAttachments, provider_inputs, thread_segment};
-pub(crate) use claims::{ReferenceFile, reference_file};
 pub(crate) use claims::{pending_upload_problem, thread_attachment_is_pending};
-mod document_text;
+pub(crate) use claims::{ReferenceFile, reference_file};
 pub(super) mod inline;
+mod document_text;
 pub(crate) use document_text::run as extract_document_text;
-mod assets;
 mod view;
+mod assets;
 pub(super) use assets::{asset_scope, create_url};
 pub(super) use view::{VIEW_PREFIX, issue_reference_view, issue_view, reference_view, view};
 
@@ -46,14 +43,9 @@ pub(crate) const INVALID_UPLOAD: &str = "Invalid attachment upload metadata.";
 fn is_image(path: &std::path::Path) -> io::Result<bool> {
     let mut head = Vec::new();
     fs::File::open(path)?.take(12).read_to_end(&mut head)?;
-    Ok([
-        &b"\x89PNG\r\n\x1a\n"[..],
-        b"\xff\xd8\xff",
-        b"GIF87a",
-        b"GIF89a",
-    ]
-    .iter()
-    .any(|signature| head.starts_with(signature))
+    Ok([&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff", b"GIF87a", b"GIF89a"]
+        .iter()
+        .any(|signature| head.starts_with(signature))
         || head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
 }
 
@@ -249,13 +241,10 @@ pub(crate) fn mcp_call(
     let now = auth::millis();
     uploads.retain(|_, upload| upload.discard_until > now);
     if prepare {
-        let mut result =
-            issue(authority, &principal.session_id, &input["upload"]).ok_or(INVALID_UPLOAD)?;
+        let mut result = issue(authority, &principal.session_id, &input["upload"])
+            .ok_or(INVALID_UPLOAD)?;
         uploads.insert(
-            result["attachmentId"]
-                .as_str()
-                .expect("issued attachment ID")
-                .into(),
+            result["attachmentId"].as_str().expect("issued attachment ID").into(),
             OwnedUpload {
                 owner,
                 // A pending file may arrive just before its signed URL expires.
@@ -269,9 +258,7 @@ pub(crate) fn mcp_call(
         }
         return Ok(result);
     }
-    let id = input["attachmentId"]
-        .as_str()
-        .map(str::trim)
+    let id = input["attachmentId"].as_str().map(str::trim)
         .filter(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
         .ok_or("Invalid attachment ID.")?;
     if !uploads.get(id).is_some_and(|upload| upload.owner == owner) {

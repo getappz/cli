@@ -16,9 +16,7 @@ use url::Url;
 mod manage;
 pub(crate) mod signin;
 pub(crate) use manage::{AUTHENTICATION, opaque, text as bounded_text, web_url};
-pub(super) use manage::{
-    configure_provider, delete_session, list_providers, list_sessions, logout,
-};
+pub(super) use manage::{configure_provider, delete_session, list_providers, list_sessions, logout};
 
 const SEARCH_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_SEARCH_LIMIT: usize = 20;

@@ -8,16 +8,8 @@ use std::{
     process::{Command, Output},
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const BIN: &str = if cfg!(windows) {
-    "appz-code.exe"
-} else {
-    "appz-code"
-};
-const LINK: &str = if cfg!(windows) {
-    "appz-code.cmd"
-} else {
-    "appz-code"
-};
+const BIN: &str = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+const LINK: &str = if cfg!(windows) { "appz-code.cmd" } else { "appz-code" };
 struct Fixture {
     root: tempfile::TempDir,
     home: PathBuf,
@@ -285,11 +277,7 @@ fn an_installed_executable_can_uninstall_itself() {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(f.image(VERSION))
             .unwrap();
-        let mut child = c
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         assert!(
             stdout
@@ -354,8 +342,7 @@ esac
                    "fromVersion": "0.0.1", "targetVersion": VERSION},
     });
     fs::write(&state, installed.to_string()).unwrap();
-    let selected =
-        || serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap();
+    let selected = || serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap();
     let v = "9.4.0";
     let (file, archive) = release_archive(&f, v, true);
     let hash = format!("{:x}", Sha256::digest(&archive));
@@ -379,30 +366,23 @@ esac
     assert_eq!(fs::read_link(f.bin.join(LINK)).unwrap(), f.image(VERSION));
     assert!(!f.home.join("manager-held-lease").exists());
 
-    let identical = f
-        .cmd()
+    let identical = f.cmd()
         .args(["update", v, "--yes"])
         .env("T3CODE_RELEASE_BASE_URL", &url)
         .env("FAIL_RESTART", "yes")
         .env("REPLACE_IDENTICAL_SELECTION", "yes")
-        .output()
-        .unwrap();
+        .output().unwrap();
     assert!(!identical.status.success());
-    assert_eq!(
-        selected(),
-        serde_json::json!({"protocol": 4, "activeVersion": v})
-    );
+    assert_eq!(selected(), serde_json::json!({"protocol": 4, "activeVersion": v}));
     fs::write(&state, installed.to_string()).unwrap();
 
     let external = serde_json::json!({"protocol": 4, "activeVersion": "0.0.2"});
-    let o = f
-        .cmd()
+    let o = f.cmd()
         .args(["update", v, "--yes"])
         .env("T3CODE_RELEASE_BASE_URL", &url)
         .env("FAIL_RESTART", "yes")
         .env("EXTERNAL_SELECTION", external.to_string())
-        .output()
-        .unwrap();
+        .output().unwrap();
     assert!(!o.status.success());
     assert_eq!(selected(), external);
     assert!(!f.home.join("manager-held-lease").exists());
@@ -411,32 +391,21 @@ esac
     let lock = runtime.join("service-state.json.selection-lock");
     fs::create_dir(&lock).unwrap();
     let proc_stat = fs::read_to_string("/proc/stat").unwrap();
-    let boot = proc_stat
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))
-        .unwrap();
+    let boot = proc_stat.lines().find_map(|line| line.strip_prefix("btime ")).unwrap();
     let owner = lock.join(format!(
         "{}.{boot}.00000000-0000-4000-8000-000000000000",
         std::process::id(),
     ));
     fs::write(&owner, "").unwrap();
-    let mut update = f
-        .cmd()
-        .args(["update", v])
+    let mut update = f.cmd().args(["update", v])
         .env("T3CODE_RELEASE_BASE_URL", url)
         .env("FAIL_RESTART", "yes")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let waited = loop {
         if fs::read_dir(runtime).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("service-state.json.selection-lock.")
+            entry.unwrap().file_name().to_string_lossy().starts_with("service-state.json.selection-lock.")
         }) {
             break true;
         }
@@ -450,28 +419,19 @@ esac
     if owns_lease {
         fs::remove_file(owner).unwrap();
         if let Err(error) = fs::remove_dir(lock) {
-            assert!(
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty,
-                ),
-                "could not release the fixture lease: {error}"
-            );
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty,
+            ), "could not release the fixture lease: {error}");
         }
     }
     if !waited || !owns_lease {
         let _ = update.kill();
     }
     let output = update.wait_with_output().unwrap();
-    assert!(
-        waited && unchanged && owns_lease,
-        "activation did not wait for the current lease: {output:?}"
-    );
+    assert!(waited && unchanged && owns_lease, "activation did not wait for the current lease: {output:?}");
     success(output);
-    assert_eq!(
-        selected(),
-        serde_json::json!({"protocol": 4, "activeVersion": v})
-    );
+    assert_eq!(selected(), serde_json::json!({"protocol": 4, "activeVersion": v}));
     let out = f.run(&["__service-launcher", "--base-dir", f.home.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Active child exited unexpectedly (0)."));

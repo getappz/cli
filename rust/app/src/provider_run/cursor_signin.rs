@@ -38,9 +38,7 @@ struct Slot {
 
 impl Slot {
     fn current(&self, flow: &Arc<Flow>) -> bool {
-        self.flow
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, flow))
+        self.flow.as_ref().is_some_and(|current| Arc::ptr_eq(current, flow))
     }
 
     fn update(&mut self, patch: Value) {
@@ -63,10 +61,7 @@ fn empty(instance: &str) -> Value {
 }
 
 fn finite(value: &Value) -> Option<Value> {
-    value
-        .as_f64()
-        .filter(|number| number.is_finite())
-        .map(|_| value.clone())
+    value.as_f64().filter(|number| number.is_finite()).map(|_| value.clone())
 }
 
 /// The record Node's `makeCursorCredentialStore` accepts, without unset optional keys.
@@ -81,10 +76,7 @@ fn credentials(value: &Value) -> Option<Value> {
     }
     saved.insert("createdAtMs".into(), finite(&value["createdAtMs"])?);
     if !value["apiKeyExpiresAtMs"].is_null() {
-        saved.insert(
-            "apiKeyExpiresAtMs".into(),
-            finite(&value["apiKeyExpiresAtMs"])?,
-        );
+        saved.insert("apiKeyExpiresAtMs".into(), finite(&value["apiKeyExpiresAtMs"])?);
     }
     if !value["email"].is_null() {
         saved.insert("email".into(), json!(value["email"].as_str()?));
@@ -94,18 +86,14 @@ fn credentials(value: &Value) -> Option<Value> {
 
 fn save(dir: &Path, instance: &str, value: &Value) -> Result<(), Failure> {
     let failed = ("start", "Could not save the Grok Build sign-in. Try again.");
-    let record = credentials(value).ok_or((
-        "start",
-        "Grok Build returned an unsupported credential format.",
-    ))?;
+    let record =
+        credentials(value).ok_or(("start", "Grok Build returned an unsupported credential format."))?;
     let path = crate::serve::usage::cursor_credential_slot(dir, instance);
     let parent = path.parent().ok_or(failed)?;
     std::fs::create_dir_all(parent).map_err(|_| failed)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| failed)?;
     serde_json::to_writer(&mut file, &record).map_err(|_| failed)?;
-    file.flush()
-        .and_then(|_| file.as_file().sync_all())
-        .map_err(|_| failed)?;
+    file.flush().and_then(|_| file.as_file().sync_all()).map_err(|_| failed)?;
     file.persist(&path).map_err(|_| failed)?;
     Ok(())
 }
@@ -173,9 +161,7 @@ impl SignIn {
             ));
         }
         let flow = self.with_slot(instance.id, |slot| {
-            if slot.operation == Operation::Login
-                && slot.flow.as_ref().is_some_and(|flow| flow.owner == owner)
-            {
+            if slot.operation == Operation::Login && slot.flow.as_ref().is_some_and(|flow| flow.owner == owner) {
                 return Ok(None);
             }
             if slot.operation != Operation::Idle {
@@ -192,25 +178,13 @@ impl SignIn {
             let mut state = empty(instance.id);
             state["phase"] = json!("starting");
             state["flowId"] = json!(id);
-            state["expiresAt"] =
-                json!(expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            state["expiresAt"] = json!(expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             state["message"] = json!("Starting Grok Build sign-in.");
-            *slot = Slot {
-                owner: Some(owner.to_owned()),
-                state,
-                operation: Operation::Login,
-                flow: Some(flow.clone()),
-            };
+            *slot = Slot { owner: Some(owner.to_owned()), state, operation: Operation::Login, flow: Some(flow.clone()) };
             Ok(Some(flow))
         })?;
-        let Some(flow) = flow else {
-            return Ok(self.watch(instance.id, owner));
-        };
-        let (sign_in, dir, id) = (
-            self.clone(),
-            instance.dir.to_owned(),
-            instance.id.to_owned(),
-        );
+        let Some(flow) = flow else { return Ok(self.watch(instance.id, owner)) };
+        let (sign_in, dir, id) = (self.clone(), instance.dir.to_owned(), instance.id.to_owned());
         let key_name = format!("T3 Code - {}", instance.display_name);
         // fire-and-forget: the flow ends on success, failure, cancellation or expiry.
         std::thread::spawn(move || {
@@ -237,13 +211,7 @@ impl SignIn {
     }
 
     /// Saves under the lock, so a cancelled flow never writes a late result.
-    fn commit(
-        &self,
-        dir: &Path,
-        instance: &str,
-        flow: &Arc<Flow>,
-        credentials: &Value,
-    ) -> Result<(), Failure> {
+    fn commit(&self, dir: &Path, instance: &str, flow: &Arc<Flow>, credentials: &Value) -> Result<(), Failure> {
         self.with_slot(instance, |slot| {
             if !slot.current(flow) {
                 return Ok(());
@@ -263,20 +231,13 @@ impl SignIn {
                 Ok(()) => ("succeeded", "Signed in with Grok Build."),
                 Err((_, detail)) => ("failed", detail),
             };
-            slot.update(
-                json!({"phase":phase,"authorizationUrl":null,"expiresAt":null,"message":message}),
-            );
+            slot.update(json!({"phase":phase,"authorizationUrl":null,"expiresAt":null,"message":message}));
             slot.operation = Operation::Idle;
             slot.flow = None;
         });
     }
 
-    pub(crate) fn cancel(
-        &self,
-        instance: &str,
-        owner: &str,
-        flow_id: &str,
-    ) -> Result<Value, Failure> {
+    pub(crate) fn cancel(&self, instance: &str, owner: &str, flow_id: &str) -> Result<Value, Failure> {
         self.with_slot(instance, |slot| {
             let flow = slot
                 .flow
@@ -284,20 +245,15 @@ impl SignIn {
                 .ok_or(("cancel", INACTIVE))?;
             flow.stopped.store(true, Ordering::Release);
             slot.operation = Operation::Idle;
-            slot.update(
-                json!({"phase":"cancelled","authorizationUrl":null,"expiresAt":null,
-                "message":"Grok Build sign-in was cancelled."}),
-            );
+            slot.update(json!({"phase":"cancelled","authorizationUrl":null,"expiresAt":null,
+                "message":"Grok Build sign-in was cancelled."}));
             Ok::<(), Failure>(())
         })?;
         Ok(self.watch(instance, owner))
     }
 
     pub(crate) fn complete(&self) -> Result<Value, Failure> {
-        Err((
-            "complete",
-            "Finish signing in on the page that opened. No redirect URL is needed.",
-        ))
+        Err(("complete", "Finish signing in on the page that opened. No redirect URL is needed."))
     }
 
     /// Node's `logout`: ends any sign-in, stops sessions, then clears the saved credential.
@@ -308,10 +264,7 @@ impl SignIn {
     ) -> Result<Value, Failure> {
         self.with_slot(instance.id, |slot| {
             if instance.configured_key {
-                return Err((
-                    "logout",
-                    "Remove CURSOR_API_KEY from this provider's environment to disconnect it.",
-                ));
+                return Err(("logout", "Remove CURSOR_API_KEY from this provider's environment to disconnect it."));
             }
             if slot.operation == Operation::Stopping {
                 return Err(("logout", "Grok Build setup is already stopping."));
@@ -324,10 +277,9 @@ impl SignIn {
         })?;
         let slot = crate::serve::usage::cursor_credential_slot(instance.dir, instance.id);
         let result = stop_sessions().and_then(|()| match std::fs::remove_file(slot) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err((
-                "logout",
-                "Could not clear the Grok Build sign-in. Try again.",
-            )),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(("logout", "Could not clear the Grok Build sign-in. Try again."))
+            }
             _ => Ok(()),
         });
         let mut state = empty(instance.id);
@@ -338,12 +290,7 @@ impl SignIn {
             state["message"] = json!("Grok Build sign-out failed. Try again.");
         }
         self.with_slot(instance.id, |slot| {
-            *slot = Slot {
-                owner: None,
-                state,
-                operation: Operation::Idle,
-                flow: None,
-            };
+            *slot = Slot { owner: None, state, operation: Operation::Idle, flow: None };
         });
         result.map(|()| self.watch(instance.id, ""))
     }

@@ -153,10 +153,7 @@ impl Delete<'_, '_> {
         // Node's `deleteForThread`: automations bound to the thread go with it, with their webhook
         // deliveries. The queued cleanup effect below finds nothing left to do.
         self.tx.execute("DELETE FROM scheduled_task_webhook_deliveries WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id=?1)",[self.thread])?;
-        self.tx.execute(
-            "DELETE FROM scheduled_tasks WHERE thread_id=?1",
-            [self.thread],
-        )?;
+        self.tx.execute("DELETE FROM scheduled_tasks WHERE thread_id=?1",[self.thread])?;
         for effect in [
             "scheduled-tasks.cleanup",
             "terminal.cleanup",

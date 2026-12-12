@@ -26,7 +26,7 @@ pub(super) fn create_thread(
     driver: &str,
     mode: &str,
     interaction: &str,
-    source: &str,
+    source:&str,
     created_by: Option<&str>,
     path: Option<&Path>,
     branch: Option<&str>,
@@ -42,12 +42,7 @@ pub(super) fn create_thread(
     insert_thread(tx, &thread, driver, at)
 }
 
-pub(super) fn insert_thread(
-    tx: &Transaction,
-    thread: &Value,
-    driver: &str,
-    at: &str,
-) -> Result<()> {
+pub(super) fn insert_thread(tx: &Transaction, thread: &Value, driver: &str, at: &str) -> Result<()> {
     let tid = thread["id"].as_str().ok_or("Missing thread id")?;
     tx.execute(
         "INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,provider_instance_id,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
@@ -75,12 +70,7 @@ pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<(
         .optional()?;
     if let Some((tid, payload)) = updated {
         event(
-            tx,
-            &tid,
-            None,
-            "thread.model-selection-updated",
-            &serde_json::from_str(&payload)?,
-            at,
+            tx, &tid, None, "thread.model-selection-updated", &serde_json::from_str(&payload)?, at,
         )?;
     }
     Ok(())
@@ -88,29 +78,18 @@ pub(super) fn apply_job_model(tx: &Transaction, rid: &str, at: &str) -> Result<(
 
 /// Titles an untitled thread from its first message, as the Node server does with `titleSeed`.
 /// A renamed thread, or a fresh root thread named on purpose, keeps its title.
-pub(super) fn seed_title(
-    tx: &Transaction,
-    tid: &str,
-    rid: &str,
-    seed: &str,
-    at: &str,
-) -> Result<()> {
+pub(super) fn seed_title(tx: &Transaction, tid: &str, rid: &str, seed: &str, at: &str) -> Result<()> {
     let (raw, messages): (String, i64) = tx.query_row(
         "SELECT payload_json,(SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1)
          FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [tid], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let mut thread: Value = serde_json::from_str(&raw)?;
     let title = thread["title"].as_str().unwrap_or("").trim();
-    let placeholder = title
-        .rsplit_once(" thread ")
+    let placeholder = title.rsplit_once(" thread ")
         .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
     let chosen = thread["titleRenamed"] == true
-        || (thread["forkedFrom"].is_null()
-            && thread["lineage"]["sideChat"] != true
-            && !title.is_empty()
-            && title != "New thread"
-            && !placeholder
-            && title != seed);
+        || (thread["forkedFrom"].is_null() && thread["lineage"]["sideChat"] != true
+            && !title.is_empty() && title != "New thread" && !placeholder && title != seed);
     if messages > 0 || chosen {
         return Ok(());
     }
@@ -122,28 +101,18 @@ pub(super) fn seed_title(
     event(tx, tid, None, "thread.metadata-updated", &thread, at)
 }
 
-pub(super) fn select_model(
-    tx: &Transaction,
-    tid: &str,
-    selection: &Value,
-    provider: Provider,
-    at: &str,
-) -> Result<()> {
+pub(super) fn select_model(tx: &Transaction, tid: &str, selection: &Value, provider: Provider, at: &str) -> Result<()> {
     let (old, raw): (String, String) = tx.query_row(
         "SELECT t.provider_instance_id,t.payload_json FROM orchestration_v2_projection_threads t
          JOIN projection_projects p ON p.project_id=t.project_id
          WHERE t.thread_id=?1 AND t.archived_at IS NULL AND t.deleted_at IS NULL
            AND p.archived_at IS NULL AND p.deleted_at IS NULL",
-        [tid],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+        [tid], |row| Ok((row.get(0)?,row.get(1)?)))?;
     let mut payload: Value = serde_json::from_str(&raw)?;
     if payload["modelSelection"] == *selection {
         return Ok(());
     }
-    let instance = selection["instanceId"]
-        .as_str()
-        .ok_or("Invalid provider instance")?;
+    let instance = selection["instanceId"].as_str().ok_or("Invalid provider instance")?;
     tx.execute(
         "INSERT OR IGNORE INTO native_provider_owner(thread_id,instance)
          SELECT thread_id,?2 FROM native_provider_threads WHERE thread_id=?1 AND native_session IS NOT NULL",
@@ -154,27 +123,10 @@ pub(super) fn select_model(
     let driver = provider.driver();
     tx.execute("UPDATE orchestration_v2_projection_threads SET provider_instance_id=?2,default_provider=?3,
          payload_json=?4,updated_at=?5 WHERE thread_id=?1", params![tid,instance,driver,payload.to_string(),at])?;
-    event(
-        tx,
-        tid,
-        None,
-        if old == instance {
-            "thread.model-selection-updated"
-        } else {
-            "thread.provider-switched"
-        },
-        &payload,
-        at,
-    )
+    event(tx, tid, None, if old == instance { "thread.model-selection-updated" } else { "thread.provider-switched" }, &payload, at)
 }
 
-pub(super) fn compacted(
-    tx: &Transaction,
-    tid: &str,
-    rid: &str,
-    driver: &str,
-    at: &str,
-) -> Result<()> {
+pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, at: &str) -> Result<()> {
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
         [tid],
@@ -219,16 +171,13 @@ pub(super) fn create_run(
     if let Some(schema) = output_schema {
         run["outputSchema"] = schema.clone();
     }
-    if status == "queued"
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+    if status == "queued" && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
          JOIN native_provider_jobs j USING(run_id)
          WHERE r.thread_id=?1 AND r.status='queued' AND j.state='queued'
            AND json_extract(r.payload_json,'$.queueHeld')=1)",
-            [tid],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+        [tid], |row| row.get::<_, bool>(0),
+    )? {
         run["queueHeld"] = Value::Bool(true);
     }
     tx.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![rid,tid,ordinal,driver,selection["instanceId"].as_str(),status,at,run.to_string()])?;
@@ -264,8 +213,7 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
             "SELECT CASE WHEN max(ordinal>?2 AND json_type(payload_json,'$.startedAt') IS 'text')
                          THEN max(ordinal)+1 ELSE ?2 END
              FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND ordinal>=?2",
-            params![tid, ordinal],
-            |row| row.get(0),
+            params![tid, ordinal], |row| row.get(0),
         )?;
         payload["ordinal"] = ordinal.into();
         payload["startedAt"] = at.into();
@@ -282,22 +230,14 @@ pub(super) fn status(tx: &Transaction, rid: &str, status: &str, at: &str) -> Res
     tx.execute("UPDATE orchestration_v2_projection_runs SET status=?1,completed_at=?2,payload_json=?3,ordinal=?4 WHERE run_id=?5",params![status,end,payload.to_string(),ordinal,rid])?;
     event(tx, &tid, Some(rid), "run.updated", &payload, at)?;
     // A run another server created keeps its own root node; recovery ends that one.
-    if status == "preparing"
-        || payload["rootNodeId"]
-            .as_str()
-            .is_some_and(|root| root != format!("node:{rid}"))
-    {
+    if status == "preparing" || payload["rootNodeId"].as_str().is_some_and(|root| root != format!("node:{rid}")) {
         return Ok(());
     }
     node(
         tx,
         &tid,
         rid,
-        if status == "queued" {
-            "pending"
-        } else {
-            status
-        },
+        if status == "queued" { "pending" } else { status },
         payload["startedAt"].as_str(),
         end,
         at,
@@ -309,39 +249,22 @@ pub(super) fn rollback_run(tx: &Transaction, rid: &str, at: &str) -> Result<()> 
         "UPDATE orchestration_v2_projection_runs SET status='rolled_back',
              payload_json=json_set(payload_json,'$.status','rolled_back')
          WHERE run_id=?1 RETURNING thread_id,payload_json",
-        [rid],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    event(
-        tx,
-        &thread,
-        Some(rid),
-        "run.updated",
-        &serde_json::from_str(&raw)?,
-        at,
-    )
+        [rid], |row| Ok((row.get(0)?,row.get(1)?)))?;
+    event(tx,&thread,Some(rid),"run.updated",&serde_json::from_str(&raw)?,at)
 }
 /// Ends a run that a previous server left unfinished, as Node's provider runtime recovery does at
 /// startup: the run and its unfinished nodes and items are cancelled and a notice explains why.
 pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Result<()> {
     let (tid, raw): (String, String) = tx.query_row(
-        "SELECT thread_id,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
-        [rid],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+        "SELECT thread_id,payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let run: Value = serde_json::from_str(&raw)?;
     super::provider_turn::end(tx, rid, "cancelled", at, None)?;
     status(tx, rid, "cancelled", at)?;
     let rows = |sql: &str| -> Result<Vec<(String, String)>> {
-        Ok(tx
-            .prepare(sql)?
-            .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
+        Ok(tx.prepare(sql)?.query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     };
-    for (node, raw) in rows(
-        "SELECT node_id,payload_json FROM orchestration_v2_projection_nodes
-        WHERE run_id=?1 AND status IN ('pending','running','waiting')",
-    )? {
+    for (node, raw) in rows("SELECT node_id,payload_json FROM orchestration_v2_projection_nodes
+        WHERE run_id=?1 AND status IN ('pending','running','waiting')")? {
         let mut payload: Value = serde_json::from_str(&raw)?;
         payload["status"] = "cancelled".into();
         payload["completedAt"] = at.into();
@@ -384,9 +307,7 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
             params![request, payload["status"].as_str().unwrap_or("pending"), payload["resolvedAt"].as_str(), payload.to_string()])?;
         event(tx, &tid, Some(rid), "runtime-request.updated", &payload, at)?;
     }
-    for (mid, raw) in rows(
-        "SELECT message_id,payload_json FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",
-    )? {
+    for (mid, raw) in rows("SELECT message_id,payload_json FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1")? {
         let mut payload: Value = serde_json::from_str(&raw)?;
         payload["streaming"] = false.into();
         payload["updatedAt"] = at.into();
@@ -396,9 +317,7 @@ pub(super) fn cancel_after_restart(tx: &Transaction, rid: &str, at: &str) -> Res
     }
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1", [&tid], |r| r.get(0))?;
-    let node = run["rootNodeId"]
-        .as_str()
-        .map_or_else(|| format!("node:{rid}"), str::to_owned);
+    let node = run["rootNodeId"].as_str().map_or_else(|| format!("node:{rid}"), str::to_owned);
     let item = id();
     let payload = json!({"id":item,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":run["providerThreadId"],"providerTurnId":null,
         "nativeItemRef":null,"parentItemId":null,"ordinal":ordinal,"status":"completed","title":"Server restarted",
@@ -415,7 +334,7 @@ pub(super) fn message(
     rid: &str,
     mid: &str,
     role: &str,
-    source: &str,
+    source:&str,
     text: &str,
     attachments: &[Value],
     context: Option<&Value>,
@@ -423,59 +342,24 @@ pub(super) fn message(
     sender: Option<Option<&str>>,
     at: &str,
 ) -> Result<()> {
-    message_state(
-        tx,
-        tid,
-        rid,
-        mid,
-        role,
-        source,
-        text,
-        attachments,
-        context,
-        scheduled,
-        at,
-        false,
-        None,
-        None,
-        sender,
-    )
+    message_state(tx, tid, rid, mid, role, source, text, attachments, context, scheduled, at, false, None, None, sender)
 }
 
 pub(super) fn message_state(
-    tx: &Transaction,
-    tid: &str,
-    rid: &str,
-    mid: &str,
-    role: &str,
-    source: &str,
-    text: &str,
-    attachments: &[Value],
-    context: Option<&Value>,
-    scheduled: Option<&ScheduledDispatch>,
-    at: &str,
-    streaming: bool,
-    approval: Option<&Value>,
-    idle_compaction: Option<&str>,
+    tx: &Transaction, tid: &str, rid: &str, mid: &str, role: &str, source: &str, text: &str,
+    attachments: &[Value], context: Option<&Value>, scheduled: Option<&ScheduledDispatch>, at: &str,
+    streaming: bool, approval: Option<&Value>, idle_compaction: Option<&str>,
     // An agent's own send, with the thread it sent from if it has one.
     sender: Option<Option<&str>>,
 ) -> Result<()> {
     let status = if streaming { "running" } else { "completed" };
     let completed = (!streaming).then_some(at);
     let root = format!("node:{rid}");
-    let node = approval
-        .and_then(|item| item["nodeId"].as_str())
-        .unwrap_or(&root);
+    let node = approval.and_then(|item| item["nodeId"].as_str()).unwrap_or(&root);
     let item = format!("item:{mid}");
     let user = role == "user";
     let created_by = scheduled.map_or(
-        if !user || idle_compaction.is_some() || sender.is_some() {
-            "agent"
-        } else if source == "server" {
-            "system"
-        } else {
-            "user"
-        },
+        if !user || idle_compaction.is_some() || sender.is_some() { "agent" } else if source == "server" { "system" } else { "user" },
         |task| task.created_by,
     );
 
@@ -518,8 +402,7 @@ pub(super) fn message_state(
             "queued_turn"
         } else {
             "turn_start"
-        }
-        .into();
+        }.into();
         v["attachments"] = json!(attachments);
         v["createdBy"] = created_by.into();
         v["creationSource"] = source.into();
@@ -543,56 +426,23 @@ pub(super) fn message_state(
 }
 
 pub(super) fn update_assistant(
-    tx: &Transaction,
-    tid: &str,
-    rid: &str,
-    mid: &str,
-    text: &str,
-    streaming: bool,
-    at: &str,
+    tx: &Transaction, tid: &str, rid: &str, mid: &str, text: &str, streaming: bool, at: &str,
 ) -> Result<()> {
     let message: String = tx.query_row(
         "UPDATE orchestration_v2_projection_messages SET streaming=?2,updated_at=?3,search_text=?4,
             payload_json=json_set(payload_json,'$.streaming',json(?5),'$.updatedAt',?3,'$.text',?4)
          WHERE message_id=?1 RETURNING payload_json",
-        params![
-            mid,
-            streaming,
-            at,
-            text,
-            if streaming { "true" } else { "false" }
-        ],
-        |row| row.get(0),
+        params![mid, streaming, at, text, if streaming { "true" } else { "false" }], |row| row.get(0),
     )?;
-    event(
-        tx,
-        tid,
-        Some(rid),
-        "message.updated",
-        &serde_json::from_str(&message)?,
-        at,
-    )?;
+    event(tx, tid, Some(rid), "message.updated", &serde_json::from_str(&message)?, at)?;
     let item: String = tx.query_row(
         "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,
             payload_json=json_set(payload_json,'$.status',?2,'$.updatedAt',?3,'$.text',?4,
                 '$.streaming',json(?5),'$.completedAt',?6)
          WHERE turn_item_id=?1 RETURNING payload_json",
-        params![
-            format!("item:{mid}"),
-            if streaming { "running" } else { "completed" },
-            at,
-            text,
-            if streaming { "true" } else { "false" },
-            (!streaming).then_some(at)
-        ],
+        params![format!("item:{mid}"), if streaming { "running" } else { "completed" }, at, text,
+            if streaming { "true" } else { "false" }, (!streaming).then_some(at)],
         |row| row.get(0),
     )?;
-    event(
-        tx,
-        tid,
-        Some(rid),
-        "turn-item.updated",
-        &serde_json::from_str(&item)?,
-        at,
-    )
+    event(tx, tid, Some(rid), "turn-item.updated", &serde_json::from_str(&item)?, at)
 }

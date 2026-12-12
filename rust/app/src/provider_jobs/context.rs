@@ -1,7 +1,7 @@
 //! Composer context records: binding them to stored attachments, and the provider-facing text
 //! (Node's `remapComposerContextAttachments` and `projectComposerContextForProvider`).
 
-use super::{Result, citations};
+use super::{citations, Result};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use regex::Regex;
 use serde_json::Value;
@@ -24,15 +24,11 @@ pub(super) fn bind(context: &Value, sent: &[Value], stored: &[Value]) -> Result<
         Some(records) if version && records.len() <= 200 => records,
         _ => return Err("Invalid message context".into()),
     };
-    let ids: HashMap<&str, &Value> = sent
-        .iter()
-        .zip(stored)
+    let ids: HashMap<&str, &Value> = sent.iter().zip(stored)
         .filter_map(|(sent, stored)| Some((sent["id"].as_str()?, &stored["id"])))
         .collect();
     for record in records {
-        if !matches!(record["kind"].as_str(), Some("image" | "file")) {
-            continue;
-        }
+        if !matches!(record["kind"].as_str(), Some("image" | "file")) { continue }
         if let Some(id) = record["attachmentId"].as_str().and_then(|id| ids.get(id)) {
             record["attachmentId"] = (*id).clone();
         }
@@ -59,21 +55,13 @@ pub(super) fn provider_text(text: &str, records: &[Value]) -> String {
     }
     let mut by_id: HashMap<&str, Option<&Value>> = HashMap::new();
     for record in records {
-        let Some(id) = record["contextId"].as_str() else {
-            continue;
-        };
-        by_id
-            .entry(id)
-            .and_modify(|seen| *seen = None)
-            .or_insert(Some(record));
+        let Some(id) = record["contextId"].as_str() else { continue };
+        by_id.entry(id).and_modify(|seen| *seen = None).or_insert(Some(record));
     }
     // A chip wrapped in backticks stays a chip; only an unbound link there is an example.
     let code = code_ranges(text, true);
     let example = |r: &Reference| {
-        !by_id.contains_key(r.id)
-            && code
-                .iter()
-                .any(|&(start, end)| start <= r.start && r.end <= end)
+        !by_id.contains_key(r.id) && code.iter().any(|&(start, end)| start <= r.start && r.end <= end)
     };
     let record = |r: &Reference| by_id.get(r.id).copied().flatten();
     let mut body = String::new();
@@ -91,8 +79,7 @@ pub(super) fn provider_text(text: &str, records: &[Value]) -> String {
     body.push_str(&text[cursor..]);
     let body = citations::expand(&body);
     let mut seen = std::collections::HashSet::new();
-    let entries: Vec<String> = references
-        .iter()
+    let entries: Vec<String> = references.iter()
         .filter(|r| !example(r) && seen.insert(r.id))
         .map(|r| {
             let record = record(r);
@@ -103,10 +90,7 @@ pub(super) fn provider_text(text: &str, records: &[Value]) -> String {
     if entries.is_empty() {
         return body;
     }
-    format!(
-        "{body}\n\n<t3_context version=\"1\">\n{}\n</t3_context>",
-        entries.join("\n")
-    )
+    format!("{body}\n\n<t3_context version=\"1\">\n{}\n</t3_context>", entries.join("\n"))
 }
 
 fn references(text: &str) -> Vec<Reference<'_>> {
@@ -114,47 +98,28 @@ fn references(text: &str) -> Vec<Reference<'_>> {
         return Vec::new();
     }
     let fences = code_ranges(text, false);
-    LINK.captures_iter(text)
-        .filter_map(|m| {
-            let whole = m.get(0)?;
-            let (start, end) = (whole.start(), whole.end());
-            if fences.iter().any(|&(s, e)| start < e && s < end) {
-                return None;
-            }
-            let rest = m.get(3)?.as_str().strip_prefix("t3-context://v1/")?;
-            let (kind, id) = rest.split_once('/')?;
-            if id.contains('/') || !KIND.is_match(kind) || !ID.is_match(id) {
-                return None;
-            }
-            Some(Reference {
-                kind,
-                id,
-                label: label(&m[2], kind),
-                source: whole.as_str(),
-                start,
-                end,
-            })
-        })
-        .collect()
+    LINK.captures_iter(text).filter_map(|m| {
+        let whole = m.get(0)?;
+        let (start, end) = (whole.start(), whole.end());
+        if fences.iter().any(|&(s, e)| start < e && s < end) {
+            return None;
+        }
+        let rest = m.get(3)?.as_str().strip_prefix("t3-context://v1/")?;
+        let (kind, id) = rest.split_once('/')?;
+        if id.contains('/') || !KIND.is_match(kind) || !ID.is_match(id) {
+            return None;
+        }
+        Some(Reference { kind, id, label: label(&m[2], kind), source: whole.as_str(), start, end })
+    }).collect()
 }
 
 fn collapse(text: &str, strip: &[char]) -> String {
-    text.replace(strip, " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    text.replace(strip, " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn label(raw: &str, kind: &str) -> String {
-    let label: String = collapse(raw, &['[', ']', '\\', '\r', '\n'])
-        .chars()
-        .take(200)
-        .collect();
-    if label.is_empty() {
-        kind.to_owned()
-    } else {
-        label
-    }
+    let label: String = collapse(raw, &['[', ']', '\\', '\r', '\n']).chars().take(200).collect();
+    if label.is_empty() { kind.to_owned() } else { label }
 }
 
 fn marker(kind: &str, label: &str, id: &str) -> String {
@@ -165,9 +130,7 @@ fn marker(kind: &str, label: &str, id: &str) -> String {
 fn kind_name(kind: &str) -> String {
     let spaced = kind.replace('-', " ");
     let mut chars = spaced.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
 /// Payload text cannot close the envelope and forge records.
@@ -176,22 +139,12 @@ fn escape_payload(text: &str) -> String {
 }
 
 fn escape_attribute(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    value.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn entry(kind: &str, id: &str, record: Option<&Value>) -> String {
-    let open = format!(
-        "<context kind=\"{}\" id=\"{}\"",
-        escape_attribute(kind),
-        escape_attribute(id)
-    );
-    let Some(record) = record else {
-        return format!("{open} unavailable=\"true\"/>");
-    };
+    let open = format!("<context kind=\"{}\" id=\"{}\"", escape_attribute(kind), escape_attribute(id));
+    let Some(record) = record else { return format!("{open} unavailable=\"true\"/>") };
     let body = match record.get("payload") {
         Some(payload) => payload.to_string(),
         None => payload(record),
@@ -208,10 +161,7 @@ fn n(record: &Value, key: &str) -> String {
 }
 
 fn indent(text: &str) -> String {
-    text.split('\n')
-        .map(|line| format!("  {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.split('\n').map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
 }
 
 fn quoted(value: &str) -> String {
@@ -219,15 +169,8 @@ fn quoted(value: &str) -> String {
 }
 
 fn element(element: &Value) -> Vec<String> {
-    let mut lines = vec![
-        format!("url: {}", s(element, "pageUrl")),
-        format!("tag: {}", s(element, "tagName")),
-    ];
-    for (key, name) in [
-        ("pageTitle", "title"),
-        ("selector", "selector"),
-        ("componentName", "component"),
-    ] {
+    let mut lines = vec![format!("url: {}", s(element, "pageUrl")), format!("tag: {}", s(element, "tagName"))];
+    for (key, name) in [("pageTitle", "title"), ("selector", "selector"), ("componentName", "component")] {
         if !s(element, key).is_empty() {
             lines.push(format!("{name}: {}", s(element, key)));
         }
@@ -354,17 +297,14 @@ fn code_ranges(text: &str, inline: bool) -> Vec<(usize, usize)> {
     if !text.contains(if inline { "`" } else { "```" }) && !text.contains("~~~") {
         return Vec::new();
     }
-    Parser::new(text)
-        .into_offset_iter()
-        .filter_map(|(event, range)| match event {
-            Event::Code(_) if inline => Some((range.start, range.end)),
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
-                let source = text[range.clone()].trim_end_matches(['\n', '\r']);
-                closed_fence(source).then(|| (range.start, range.start + source.len()))
-            }
-            _ => None,
-        })
-        .collect()
+    Parser::new(text).into_offset_iter().filter_map(|(event, range)| match event {
+        Event::Code(_) if inline => Some((range.start, range.end)),
+        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+            let source = text[range.clone()].trim_end_matches(['\n', '\r']);
+            closed_fence(source).then(|| (range.start, range.start + source.len()))
+        }
+        _ => None,
+    }).collect()
 }
 
 /// A fenced block's source ends with a closer of its own fence character and at least its length;
@@ -375,9 +315,7 @@ fn closed_fence(source: &str) -> bool {
         let len = line.chars().take_while(|&x| x == c).count();
         (len >= 3).then_some((c, len))
     };
-    let Some(last) = source.rfind(['\n', '\r']).map(|at| &source[at + 1..]) else {
-        return false;
-    };
+    let Some(last) = source.rfind(['\n', '\r']).map(|at| &source[at + 1..]) else { return false };
     let last = last.trim_start_matches([' ', '\t', '>']);
     match (fence(source.trim_start_matches([' ', '\t'])), fence(last)) {
         (Some((c, len)), Some((close, close_len))) => {
@@ -399,10 +337,7 @@ mod tests {
 
     #[test]
     fn text_without_references_is_unchanged() {
-        assert_eq!(
-            provider_text("plain [x](https://a)", &[image()]),
-            "plain [x](https://a)"
-        );
+        assert_eq!(provider_text("plain [x](https://a)", &[image()]), "plain [x](https://a)");
     }
 
     #[test]
@@ -430,9 +365,7 @@ mod tests {
         let inline = "`[a](t3-context://v1/file/f1)`";
         assert_eq!(provider_text(inline, &[]), inline);
         // A bound chip in backticks is still a chip.
-        assert!(
-            provider_text("`![s](t3-context://v1/image/img1)`", &[image()]).contains("<t3_context")
-        );
+        assert!(provider_text("`![s](t3-context://v1/image/img1)`", &[image()]).contains("<t3_context"));
     }
 
     #[test]
@@ -447,23 +380,16 @@ mod tests {
         let indented = "    ```\n[a](t3-context://v1/file/f1)\n    ```";
         assert!(provider_text(indented, &[]).contains("[File: a; ref=f1]"));
         // An unclosed fence is not code: chips appended after it keep their context.
-        assert!(
-            provider_text("```\n[a](t3-context://v1/file/f1)", &[]).contains("[File: a; ref=f1]")
-        );
+        assert!(provider_text("```\n[a](t3-context://v1/file/f1)", &[]).contains("[File: a; ref=f1]"));
     }
 
     #[test]
     fn assistant_quotes_are_expanded_with_or_without_context() {
-        let quote =
-            "[Assistant quote](t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=)";
-        assert!(
-            provider_text(quote, &[]).starts_with("[assistant-quote-1]\n\n<assistant_citations>")
-        );
+        let quote = "[Assistant quote](t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=)";
+        assert!(provider_text(quote, &[]).starts_with("[assistant-quote-1]\n\n<assistant_citations>"));
         let both = format!("{quote} ![shot.png](t3-context://v1/image/img1)");
         let out = provider_text(&both, &[image()]);
-        assert!(out.starts_with(
-            "[assistant-quote-1] [Image: shot.png; ref=img1]\n\n<assistant_citations>"
-        ));
+        assert!(out.starts_with("[assistant-quote-1] [Image: shot.png; ref=img1]\n\n<assistant_citations>"));
         assert!(out.ends_with("</assistant_citations>\n\n<t3_context version=\"1\">\n<context kind=\"image\" id=\"img1\">\nname: shot.png\nmimeType: image/png\nsizeBytes: 42\nattachmentId: att-1\n</context>\n</t3_context>"));
     }
 
@@ -477,12 +403,7 @@ mod tests {
     #[test]
     fn bind_remaps_uploaded_ids_and_rejects_bad_shapes() {
         let context = json!({"version":1,"records":[image()]});
-        let bound = bind(
-            &context,
-            &[json!({"id":"att-1"})],
-            &[json!({"id":"stored-1"})],
-        )
-        .unwrap();
+        let bound = bind(&context, &[json!({"id":"att-1"})], &[json!({"id":"stored-1"})]).unwrap();
         assert_eq!(bound["records"][0]["attachmentId"], "stored-1");
         assert!(bind(&json!({"version":2,"records":[]}), &[], &[]).is_err());
     }

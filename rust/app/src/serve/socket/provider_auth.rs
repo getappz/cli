@@ -17,8 +17,7 @@ enum Driver {
 fn require(authority: &auth::Authority, instance: &str, operation: &str) -> Result<Driver, Value> {
     let settings = rpc_config::get_settings(authority.dir());
     let entry = &settings["providerInstances"][instance];
-    let driver =
-        |name: &str| entry["driver"] == name || (instance == name && entry["driver"].is_null());
+    let driver = |name: &str| entry["driver"] == name || (instance == name && entry["driver"].is_null());
     if driver("codex") && crate::codex_managed::managed(entry) {
         return Ok(Driver::Codex);
     }
@@ -28,11 +27,7 @@ fn require(authority: &auth::Authority, instance: &str, operation: &str) -> Resu
     if entry["driver"] == "acpRegistry" {
         return Ok(Driver::Acp);
     }
-    Err(setup_error(
-        instance,
-        operation,
-        "This provider does not support sign-in in Appz Studio.",
-    ))
+    Err(setup_error(instance, operation, "This provider does not support sign-in in Appz Studio."))
 }
 
 /// What Node's Cursor driver reads from the instance settings and its environment.
@@ -42,30 +37,22 @@ fn grok<'a>(
     settings: &'a Value,
 ) -> crate::provider_run::cursor::signin::Instance<'a> {
     let entry = &settings["providerInstances"][instance];
-    let configured_key =
-        crate::serve::provider_configuration::environment(authority.dir(), instance, entry)
-            .is_ok_and(|environment| {
-                environment.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case("CURSOR_API_KEY") && !value.trim().is_empty()
-                })
-            });
+    let configured_key = crate::serve::provider_configuration::environment(authority.dir(), instance, entry)
+        .is_ok_and(|environment| {
+            environment
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("CURSOR_API_KEY") && !value.trim().is_empty())
+        });
     crate::provider_run::cursor::signin::Instance {
         dir: authority.dir(),
         id: instance,
-        display_name: entry["displayName"]
-            .as_str()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("Grok Build"),
+        display_name: entry["displayName"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or("Grok Build"),
         enabled: entry["enabled"] != false,
         configured_key,
     }
 }
 
-pub(super) fn watch(
-    authority: &auth::Authority,
-    sid: &str,
-    instance: &str,
-) -> Result<Value, Value> {
+pub(super) fn watch(authority: &auth::Authority, sid: &str, instance: &str) -> Result<Value, Value> {
     Ok(match require(authority, instance, "subscribe")? {
         Driver::Codex => authority.codex_signin.watch(authority.dir(), instance, sid),
         Driver::Grok => authority.grok_signin.watch(instance, sid),
@@ -74,9 +61,7 @@ pub(super) fn watch(
 }
 
 fn operation_id(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 128 && id.trim() == *id)
+    value.as_str().filter(|id| !id.is_empty() && id.len() <= 128 && id.trim() == *id)
 }
 
 /// Node's `ProviderAuthService.stopSessions`, run before a credential change.
@@ -87,12 +72,8 @@ fn stop_sessions(
 ) -> impl FnOnce() -> Result<(), (&'static str, &'static str)> + Send + 'static {
     let (dir, instance, codex) = (dir.to_owned(), instance.to_owned(), codex.clone());
     move || {
-        crate::provider_jobs::stop_instance_sessions(&dir, &instance, &codex).map_err(|_| {
-            (
-                "stopSessions",
-                "Could not stop all sessions for this provider. Try again.",
-            )
-        })
+        crate::provider_jobs::stop_instance_sessions(&dir, &instance, &codex)
+            .map_err(|_| ("stopSessions", "Could not stop all sessions for this provider. Try again."))
     }
 }
 
@@ -129,18 +110,14 @@ pub(super) fn mutate(
             return match grok_mutate(authority, sid, payload, instance, operation) {
                 Ok(Some(state)) => exit(request, Some(state)),
                 Ok(None) => exit(request, None),
-                Err((operation, detail)) => {
-                    failure(request, setup_error(instance, operation, detail))
-                }
+                Err((operation, detail)) => failure(request, setup_error(instance, operation, detail)),
             };
         }
         Ok(Driver::Acp) => {
             return match acp_mutate(authority, sid, payload, instance, operation, codex) {
                 Ok(Some(state)) => exit(request, Some(state)),
                 Ok(None) => exit(request, None),
-                Err((operation, detail)) => {
-                    failure(request, setup_error(instance, operation, &detail))
-                }
+                Err((operation, detail)) => failure(request, setup_error(instance, operation, &detail)),
             };
         }
         Err(error) => return failure(request, error),
@@ -150,9 +127,7 @@ pub(super) fn mutate(
     let result = match operation {
         "logout" => sign_in.logout(dir, instance, stop_sessions),
         "removeMethod" => {
-            let Some(method) = operation_id(&payload["methodId"]) else {
-                return exit(request, None);
-            };
+            let Some(method) = operation_id(&payload["methodId"]) else { return exit(request, None) };
             sign_in.remove_method(dir, instance, method)
         }
         "start" => {
@@ -168,20 +143,10 @@ pub(super) fn mutate(
                 Some(Some("client")) => true,
                 Some(_) => return exit(request, None),
             };
-            sign_in.start(
-                dir,
-                instance,
-                sid,
-                method,
-                payload["returnUrl"].as_str(),
-                client_callback,
-                stop_sessions,
-            )
+            sign_in.start(dir, instance, sid, method, payload["returnUrl"].as_str(), client_callback, stop_sessions)
         }
         _ => {
-            let Some(flow) = operation_id(&payload["flowId"]) else {
-                return exit(request, None);
-            };
+            let Some(flow) = operation_id(&payload["flowId"]) else { return exit(request, None) };
             if operation == "cancel" {
                 sign_in.cancel(instance, sid, flow)
             } else {
@@ -204,21 +169,14 @@ pub(super) fn mutate(
 
 /// `ProviderAuthResponse`.
 fn valid_response(response: &Value) -> bool {
-    let bounded = |value: &Value, max: usize| {
-        value
-            .as_str()
-            .is_some_and(|text| text.encode_utf16().count() <= max)
-    };
+    let bounded = |value: &Value, max: usize| value.as_str().is_some_and(|text| text.encode_utf16().count() <= max);
     match response["type"].as_str() {
         Some("browser") => matches!(response["action"].as_str(), Some("accept" | "decline")),
         Some("terminal") => {
-            let between =
-                |value: &Value, max| value.as_u64().is_some_and(|n| (1..=max).contains(&n));
+            let between = |value: &Value, max| value.as_u64().is_some_and(|n| (1..=max).contains(&n));
             bounded(&response["data"], 4_096)
                 && response.get("binary").is_none_or(Value::is_boolean)
-                && response
-                    .get("size")
-                    .is_none_or(|size| between(&size["cols"], 500) && between(&size["rows"], 200))
+                && response.get("size").is_none_or(|size| between(&size["cols"], 500) && between(&size["rows"], 200))
         }
         Some("credentials") => response["values"].as_object().is_some_and(|values| {
             values.len() <= 16 && values.values().all(|value| bounded(value, 16_384))
@@ -240,12 +198,8 @@ fn grok_mutate(
     let flow = || operation_id(&payload["flowId"]);
     Ok(Some(match operation {
         "start" => {
-            if payload
-                .get("methodId")
-                .is_some_and(|id| operation_id(id).is_none())
-                || payload
-                    .get("callbackMode")
-                    .is_some_and(|mode| mode != "server" && mode != "client")
+            if payload.get("methodId").is_some_and(|id| operation_id(id).is_none())
+                || payload.get("callbackMode").is_some_and(|mode| mode != "server" && mode != "client")
             {
                 return Ok(None);
             }
@@ -253,10 +207,7 @@ fn grok_mutate(
         }
         "logout" => sign_in.logout(grok(authority, instance, &settings), || Ok(()))?,
         "removeMethod" => {
-            return Err((
-                "removeMethod",
-                "This provider does not support removing saved sign-in methods.",
-            ));
+            return Err(("removeMethod", "This provider does not support removing saved sign-in methods."));
         }
         "cancel" => {
             let Some(flow) = flow() else { return Ok(None) };
@@ -283,9 +234,7 @@ fn acp_mutate(
     let (sign_in, dir) = (&authority.acp_signin, authority.dir());
     let stop_sessions = {
         let (dir, codex) = (dir.to_owned(), codex.clone());
-        move |instance: &str| {
-            crate::provider_jobs::stop_instance_sessions(&dir, instance, &codex).is_ok()
-        }
+        move |instance: &str| crate::provider_jobs::stop_instance_sessions(&dir, instance, &codex).is_ok()
     };
     let changed = {
         let dir = dir.to_owned();
@@ -301,10 +250,7 @@ fn acp_mutate(
                     None => return Ok(None),
                 },
             };
-            if payload
-                .get("callbackMode")
-                .is_some_and(|mode| mode != "server" && mode != "client")
-            {
+            if payload.get("callbackMode").is_some_and(|mode| mode != "server" && mode != "client") {
                 return Ok(None);
             }
             sign_in.start(dir, instance, sid, method, stop_sessions, changed)?
@@ -319,8 +265,7 @@ fn acp_mutate(
             sign_in.cancel(instance, sid, flow)?
         }
         "respond" => {
-            let (Some(flow), Some(interaction)) = (flow(), operation_id(&payload["interactionId"]))
-            else {
+            let (Some(flow), Some(interaction)) = (flow(), operation_id(&payload["interactionId"])) else {
                 return Ok(None);
             };
             sign_in.respond(instance, sid, flow, interaction, &payload["response"])?
@@ -347,11 +292,7 @@ pub(super) fn transfer(
     let Some(instance) = super::provider_install::instance_id(&payload["instanceId"]) else {
         return exit(request, None);
     };
-    let operation = if method == "provider.chatgpt.import-profile" {
-        "import"
-    } else {
-        "export"
-    };
+    let operation = if method == "provider.chatgpt.import-profile" { "import" } else { "export" };
     match require(authority, instance, operation) {
         Ok(Driver::Codex) => {}
         Ok(Driver::Grok | Driver::Acp) => {
@@ -362,20 +303,13 @@ pub(super) fn transfer(
     }
     let dir = authority.dir();
     let result = if operation == "export" {
-        let Some(method) = payload["methodId"].as_str() else {
-            return exit(request, None);
-        };
+        let Some(method) = payload["methodId"].as_str() else { return exit(request, None) };
         crate::codex_managed::signin::reconnect_profile(dir, instance, method)
     } else {
         if !crate::codex_managed::signin::valid_transfer(&payload["profile"]) {
             return exit(request, None);
         }
-        authority.codex_signin.import_profile(
-            dir,
-            instance,
-            &payload["profile"],
-            stop_sessions(dir, instance, codex),
-        )
+        authority.codex_signin.import_profile(dir, instance, &payload["profile"], stop_sessions(dir, instance, codex))
     };
     match result {
         Ok(value) => exit(request, Some(value)),
@@ -384,37 +318,24 @@ pub(super) fn transfer(
 }
 
 /// Starts `provider.chatgpt.handoff.subscribe`; the caller has checked `providers:manage`.
-pub(super) fn handoff(
-    authority: &auth::Authority,
-    sid: &str,
-    payload: &Value,
-) -> Result<crate::codex_managed::signin::Handoff, Option<Value>> {
+pub(super) fn handoff(authority: &auth::Authority, sid: &str, payload: &Value) -> Result<crate::codex_managed::signin::Handoff, Option<Value>> {
     let instance = super::provider_install::instance_id(&payload["instanceId"]).ok_or(None)?;
     let text = |key: &str, limit: usize| payload[key].as_str().filter(|value| value.len() <= limit);
-    let environment_id = text("environmentId", 256)
-        .filter(|id| !id.trim().is_empty())
-        .ok_or(None)?;
+    let environment_id = text("environmentId", 256).filter(|id| !id.trim().is_empty()).ok_or(None)?;
     let return_url = text("returnUrl", 4_096).ok_or(None)?;
     text("attemptId", 128).ok_or(None)?;
     let profile = match &payload["profile"] {
         Value::Null if payload.get("profile").is_some() => None,
-        profile => Some(
-            crate::codex_managed::signin::valid_profile(profile)
-                .ok_or(None)?
-                .clone(),
-        ),
+        profile => Some(crate::codex_managed::signin::valid_profile(profile).ok_or(None)?.clone()),
     };
     authority
         .codex_signin
-        .handoff(
-            authority.dir(),
-            crate::codex_managed::signin::HandoffRequest {
-                instance: instance.to_owned(),
-                owner: sid.to_owned(),
-                environment_id: environment_id.to_owned(),
-                return_url: return_url.to_owned(),
-                profile,
-            },
-        )
+        .handoff(authority.dir(), crate::codex_managed::signin::HandoffRequest {
+            instance: instance.to_owned(),
+            owner: sid.to_owned(),
+            environment_id: environment_id.to_owned(),
+            return_url: return_url.to_owned(),
+            profile,
+        })
         .map_err(|(operation, detail)| Some(setup_error(instance, operation, detail)))
 }

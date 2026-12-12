@@ -18,16 +18,8 @@ pub(crate) const IMAGE_ID: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "/END"
 );
-const BIN: &str = if cfg!(windows) {
-    "appz-code.exe"
-} else {
-    "appz-code"
-};
-const LAUNCHER: &str = if cfg!(windows) {
-    "appz-code.cmd"
-} else {
-    "appz-code"
-};
+const BIN: &str = if cfg!(windows) { "appz-code.exe" } else { "appz-code" };
+const LAUNCHER: &str = if cfg!(windows) { "appz-code.cmd" } else { "appz-code" };
 fn metadata(p: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
@@ -421,15 +413,8 @@ pub(crate) fn prepare_service_update(
     let lock = layout.lock().map_err(|error| error.to_string())?;
     Ok(move || {
         let _lock = lock;
-        release::download(
-            &layout,
-            &version,
-            &source,
-            None,
-            require_published,
-            &database,
-        )
-        .map_err(|error| error.to_string())?;
+        release::download(&layout, &version, &source, None, require_published, &database)
+            .map_err(|error| error.to_string())?;
         Ok(version)
     })
 }

@@ -26,14 +26,12 @@ fn token_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
 }
 
 fn detail_cache() -> &'static Mutex<HashMap<(String, String, u64), (Value, Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String, u64), (Value, Instant)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<(String, String, u64), (Value, Instant)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn activity_cache() -> &'static Mutex<HashMap<(String, String, u64), (Value, Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String, u64), (Value, Instant)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<(String, String, u64), (Value, Instant)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -142,7 +140,10 @@ fn parse_github_remote(remote: &str) -> Option<(String, String)> {
 pub(crate) fn parse_pr_reference(cwd: &Path, reference: &str) -> Result<(String, u64), String> {
     let trimmed = reference.trim();
     if let Ok(url) = url::Url::parse(trimmed) {
-        let segments: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.collect())
+            .unwrap_or_default();
         if segments.len() >= 4 && segments[2] == "pull" {
             let num = segments[3]
                 .parse::<u64>()
@@ -156,26 +157,20 @@ pub(crate) fn parse_pr_reference(cwd: &Path, reference: &str) -> Result<(String,
         .map_err(|_| format!("Invalid pull request reference: {reference}"))?;
     let remote = super::git_vcs::origin_remote_url(cwd)
         .ok_or_else(|| "No origin remote found in repository".to_owned())?;
-    let (_, repo) =
-        parse_github_remote(&remote).ok_or_else(|| format!("Unsupported remote URL: {remote}"))?;
+    let (_, repo) = parse_github_remote(&remote)
+        .ok_or_else(|| format!("Unsupported remote URL: {remote}"))?;
     Ok((repo, num))
 }
 
 fn require_project(dir: &Path, payload: &Value) -> Result<ProjectInfo, Value> {
     let project_id = payload["projectId"].as_str().unwrap_or("").trim();
     let req_repo = payload["repository"].as_str().unwrap_or("").trim();
-    let req_host = payload["host"]
-        .as_str()
-        .map(|s| s.trim().to_ascii_lowercase());
+    let req_host = payload["host"].as_str().map(|s| s.trim().to_ascii_lowercase());
 
     let db = crate::serve::shell::open(dir)
         .map_err(|e| operation_error("resolveRepository", &format!("Database error: {e}")))?;
-    let projects = crate::project_cli::shell_projects(&db).map_err(|e| {
-        operation_error(
-            "resolveRepository",
-            &format!("Failed to list projects: {e}"),
-        )
-    })?;
+    let projects = crate::project_cli::shell_projects(&db)
+        .map_err(|e| operation_error("resolveRepository", &format!("Failed to list projects: {e}")))?;
 
     let selected = projects
         .iter()
@@ -305,17 +300,13 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
                     Err(unavailable_error(
                         "cli-unauthenticated",
                         Some("github"),
-                        Some(&format!(
-                            "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
-                        )),
+                        Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
                     ))
                 }
                 Ok(_) => Err(unavailable_error(
                     "cli-unauthenticated",
                     Some("github"),
-                    Some(&format!(
-                        "No GitHub credential for {host}: run `gh auth login --hostname {host}`."
-                    )),
+                    Some(&format!("No GitHub credential for {host}: run `gh auth login --hostname {host}`.")),
                 )),
                 Err(e) => Err(e),
             }
@@ -323,9 +314,7 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(unavailable_error(
             "cli-missing",
             Some("github"),
-            Some(&format!(
-                "No GitHub credential for {host}: set GH_TOKEN, or install the GitHub CLI and run `gh auth login`."
-            )),
+            Some(&format!("No GitHub credential for {host}: set GH_TOKEN, or install the GitHub CLI and run `gh auth login`.")),
         )),
         Err(err) => Err(operation_error("resolveCredential", &err.to_string())),
     }
@@ -347,12 +336,7 @@ fn rest_endpoint(host: &str, path: &str) -> String {
     }
 }
 
-pub(super) fn github_graphql(
-    host: &str,
-    token: &str,
-    query: &str,
-    variables: Value,
-) -> Result<Value, Value> {
+pub(super) fn github_graphql(host: &str, token: &str, query: &str, variables: Value) -> Result<Value, Value> {
     let url = graphql_endpoint(host);
     let body = json!({ "query": query, "variables": variables });
     let body_str = serde_json::to_string(&body)
@@ -391,10 +375,7 @@ pub(super) fn github_graphql(
         )),
         Err(ureq::Error::Status(status, r)) => {
             let text = r.into_string().unwrap_or_default();
-            Err(operation_error(
-                "graphql",
-                &format!("GitHub HTTP {status}: {text}"),
-            ))
+            Err(operation_error("graphql", &format!("GitHub HTTP {status}: {text}")))
         }
         Err(e) => Err(operation_error("graphql", &e.to_string())),
     }
@@ -434,10 +415,7 @@ pub(super) fn github_rest(
         }
         Err(ureq::Error::Status(status, r)) => {
             let text = r.into_string().unwrap_or_default();
-            Err(operation_error(
-                "rest",
-                &format!("GitHub HTTP {status}: {text}"),
-            ))
+            Err(operation_error("rest", &format!("GitHub HTTP {status}: {text}")))
         }
         Err(e) => Err(operation_error("rest", &e.to_string())),
     }
@@ -462,10 +440,7 @@ fn github_raw(host: &str, token: &str, path: &str, accept: &str) -> Result<Strin
         )),
         Err(ureq::Error::Status(status, r)) => {
             let text = r.into_string().unwrap_or_default();
-            Err(operation_error(
-                "rest",
-                &format!("GitHub HTTP {status}: {text}"),
-            ))
+            Err(operation_error("rest", &format!("GitHub HTTP {status}: {text}")))
         }
         Err(e) => Err(operation_error("rest", &e.to_string())),
     }
@@ -672,11 +647,7 @@ query PullRequestActivity($owner: String!, $name: String!, $number: Int!) {
 }
 "#;
 
-pub(crate) fn fetch_github_pr_summary(
-    repo: &str,
-    host: &str,
-    number: u64,
-) -> Result<Value, String> {
+pub(crate) fn fetch_github_pr_summary(repo: &str, host: &str, number: u64) -> Result<Value, String> {
     let token = std::env::var("GH_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
         .ok()
@@ -715,10 +686,8 @@ pub(crate) fn fetch_github_pr_summary(
 
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     match tag {
-        "pullRequests.linkedThreads" => {
-            crate::provider_jobs::pull_request_links::linked_threads(dir, payload)
-                .map_err(|_| operation_error("linkedThreads", "Could not load linked threads."))
-        }
+        "pullRequests.linkedThreads" => crate::provider_jobs::pull_request_links::linked_threads(dir, payload)
+            .map_err(|_| operation_error("linkedThreads", "Could not load linked threads.")),
         "pullRequests.invalidate" => Ok(Value::Null),
         "pullRequests.reportState" => Ok(Value::Null),
         "pullRequests.changeBreakdown" => Ok(Value::Null),
@@ -779,10 +748,7 @@ fn detail(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let repo_node = &data["repository"];
     let pr = &repo_node["pullRequest"];
     if pr.is_null() {
-        return Err(operation_error(
-            "detail",
-            &format!("Pull request #{number} not found."),
-        ));
+        return Err(operation_error("detail", &format!("Pull request #{number} not found.")));
     }
 
     let checks: Vec<Value> = pr["commits"]["nodes"]
@@ -912,10 +878,7 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
     )?;
     let pr = &data["repository"]["pullRequest"];
     if pr.is_null() {
-        return Err(operation_error(
-            "activity",
-            &format!("Pull request #{number} not found."),
-        ));
+        return Err(operation_error("activity", &format!("Pull request #{number} not found.")));
     }
 
     let mut comments = Vec::new();
@@ -1017,9 +980,7 @@ fn activity(dir: &Path, payload: &Value) -> Result<Value, Value> {
         })
         .unwrap_or_default();
 
-    let total_count = pr["comments"]["totalCount"]
-        .as_u64()
-        .unwrap_or(comments.len() as u64);
+    let total_count = pr["comments"]["totalCount"].as_u64().unwrap_or(comments.len() as u64);
     let out = json!({
         "author": map_actor(&pr["author"]),
         "comments": comments,
@@ -1101,20 +1062,14 @@ fn list(dir: &Path, payload: &Value) -> Result<Value, Value> {
     };
 
     for proj in &projects {
-        let Some(id) = proj["id"].as_str() else {
-            continue;
-        };
-        let Some(root) = proj["workspaceRoot"].as_str() else {
-            continue;
-        };
+        let Some(id) = proj["id"].as_str() else { continue };
+        let Some(root) = proj["workspaceRoot"].as_str() else { continue };
         let Some((host, repo)) = super::git_vcs::origin_remote_url(Path::new(root))
             .and_then(|u| parse_github_remote(&u))
         else {
             continue;
         };
-        let Ok(token) = github_token(dir, &host) else {
-            continue;
-        };
+        let Ok(token) = github_token(dir, &host) else { continue };
         if let Ok(Value::Array(arr)) = github_rest(
             "GET",
             &host,
@@ -1165,12 +1120,7 @@ fn list(dir: &Path, payload: &Value) -> Result<Value, Value> {
 fn routing_identity(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let host = payload["host"].as_str().unwrap_or("github.com").trim();
     let token = github_token(dir, host)?;
-    let data = github_graphql(
-        host,
-        &token,
-        "query { viewer { databaseId login } }",
-        json!({}),
-    )?;
+    let data = github_graphql(host, &token, "query { viewer { databaseId login } }", json!({}))?;
     let viewer = data["viewer"]["login"].as_str().unwrap_or("").to_owned();
     let id = data["viewer"]["databaseId"]
         .as_u64()
@@ -1245,12 +1195,7 @@ fn run_action(dir: &Path, payload: &Value) -> Result<Value, Value> {
                 Some(json!({})),
             )?;
         }
-        _ => {
-            return Err(operation_error(
-                "runAction",
-                &format!("Unsupported action: {action}"),
-            ));
-        }
+        _ => return Err(operation_error("runAction", &format!("Unsupported action: {action}"))),
     }
     Ok(Value::Null)
 }
@@ -1332,21 +1277,13 @@ pub(crate) fn diff(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let project = require_project(dir, payload)?;
     let token = github_token(dir, &project.host)?;
     let number = payload["number"].as_u64().unwrap_or(0);
-    let commit = payload["commit"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let commit = payload["commit"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let path = if let Some(sha) = commit {
         format!("/repos/{}/commits/{sha}", project.repository)
     } else {
         format!("/repos/{}/pulls/{number}", project.repository)
     };
-    let patch = github_raw(
-        &project.host,
-        &token,
-        &path,
-        "application/vnd.github.v3.diff",
-    )?;
+    let patch = github_raw(&project.host, &token, &path, "application/vnd.github.v3.diff")?;
     Ok(json!({
         "patch": patch,
         "truncated": false,
@@ -1390,13 +1327,8 @@ fn diff_file_contents(dir: &Path, payload: &Value) -> Result<Value, Value> {
             file_path.trim_start_matches('/'),
             git_ref
         );
-        github_raw(
-            &project.host,
-            &token,
-            &api_path,
-            "application/vnd.github.v3.raw",
-        )
-        .unwrap_or_default()
+        github_raw(&project.host, &token, &api_path, "application/vnd.github.v3.raw")
+            .unwrap_or_default()
     };
     let old_contents = if change_type == "new" {
         String::new()
@@ -1446,9 +1378,7 @@ fn files_viewed(dir: &Path, payload: &Value) -> Result<Value, Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let truncated = files_node["pageInfo"]["hasNextPage"]
-        .as_bool()
-        .unwrap_or(false);
+    let truncated = files_node["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
     Ok(json!({ "files": files, "truncated": truncated }))
 }
 
@@ -1469,21 +1399,14 @@ fn set_files_viewed(dir: &Path, payload: &Value) -> Result<Value, Value> {
     };
     if let Some(files) = payload["files"].as_array() {
         for f in files {
-            let Some(path) = f["path"].as_str() else {
-                continue;
-            };
+            let Some(path) = f["path"].as_str() else { continue };
             let viewed = f["viewed"].as_bool().unwrap_or(true);
             let mutation = if viewed {
                 "mutation($id: ID!, $path: String!) { markFileAsViewed(input: { pullRequestId: $id, path: $path }) { clientMutationId } }"
             } else {
                 "mutation($id: ID!, $path: String!) { unmarkFileAsViewed(input: { pullRequestId: $id, path: $path }) { clientMutationId } }"
             };
-            github_graphql(
-                &project.host,
-                &token,
-                mutation,
-                json!({ "id": pr_id, "path": path }),
-            )?;
+            github_graphql(&project.host, &token, mutation, json!({ "id": pr_id, "path": path }))?;
         }
     }
     Ok(Value::Null)
@@ -1500,12 +1423,7 @@ fn update_comment(dir: &Path, payload: &Value) -> Result<Value, Value> {
     } else {
         "mutation($id: ID!, $body: String!) { updateIssueComment(input: { id: $id, body: $body }) { issueComment { id } } }"
     };
-    github_graphql(
-        &project.host,
-        &token,
-        mutation,
-        json!({ "id": id, "body": body }),
-    )?;
+    github_graphql(&project.host, &token, mutation, json!({ "id": id, "body": body }))?;
     Ok(Value::Null)
 }
 
@@ -1521,12 +1439,7 @@ fn set_reaction(dir: &Path, payload: &Value) -> Result<Value, Value> {
         "heart" => "HEART",
         "rocket" => "ROCKET",
         "eyes" => "EYES",
-        other => {
-            return Err(operation_error(
-                "setReaction",
-                &format!("Unsupported reaction: {other}"),
-            ));
-        }
+        other => return Err(operation_error("setReaction", &format!("Unsupported reaction: {other}"))),
     };
     let reacted = payload["reacted"].as_bool().unwrap_or(true);
     let subject_id = if let Some(sid) = payload["subjectId"].as_str().filter(|s| !s.is_empty()) {
@@ -1573,15 +1486,14 @@ fn reviewer_candidates(dir: &Path, payload: &Value) -> Result<Value, Value> {
         query,
         json!({ "owner": owner, "name": name, "number": number, "search": search }),
     )?;
-    let requested: std::collections::HashSet<String> =
-        data["repository"]["pullRequest"]["reviewRequests"]["nodes"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|n| n["requestedReviewer"]["login"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+    let requested: std::collections::HashSet<String> = data["repository"]["pullRequest"]["reviewRequests"]["nodes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| n["requestedReviewer"]["login"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let users = &data["repository"]["assignableUsers"];
     let candidates: Vec<Value> = users["nodes"]
         .as_array()
@@ -1627,10 +1539,7 @@ fn request_reviewers(dir: &Path, payload: &Value) -> Result<Value, Value> {
         method,
         &project.host,
         &token,
-        &format!(
-            "/repos/{}/pulls/{number}/requested_reviewers",
-            project.repository
-        ),
+        &format!("/repos/{}/pulls/{number}/requested_reviewers", project.repository),
         Some(json!({ "reviewers": users, "team_reviewers": teams })),
     )?;
     Ok(Value::Null)
@@ -1679,11 +1588,7 @@ fn set_labels(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let applied = payload["applied"].as_bool().unwrap_or(true);
     let changed: Vec<String> = payload["labels"]
         .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     if applied {
         github_rest(
@@ -1695,16 +1600,12 @@ fn set_labels(dir: &Path, payload: &Value) -> Result<Value, Value> {
         )?;
     } else {
         for label in changed {
-            let encoded =
-                url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>();
+            let encoded = url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>();
             let _ = github_rest(
                 "DELETE",
                 &project.host,
                 &token,
-                &format!(
-                    "/repos/{}/issues/{number}/labels/{encoded}",
-                    project.repository
-                ),
+                &format!("/repos/{}/issues/{number}/labels/{encoded}", project.repository),
                 None,
             )?;
         }

@@ -20,7 +20,9 @@ impl Drop for Server {
 
 fn http_get(port: u16, path: &str) -> Option<u16> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -97,10 +99,7 @@ fn rpc_call(
         };
         let frame: Value = serde_json::from_str(&text).unwrap();
         if frame["requestId"] == id && frame["_tag"] == "Exit" {
-            assert_eq!(
-                frame["exit"]["_tag"], "Success",
-                "rpc {tag} failed: {frame}"
-            );
+            assert_eq!(frame["exit"]["_tag"], "Success", "rpc {tag} failed: {frame}");
             return frame["exit"]["value"].clone();
         }
     }
@@ -207,13 +206,8 @@ fn diagnostics_rpcs_return_structured_data_over_websocket() {
         .unwrap();
     let cookie_hdr = format!("Cookie: {cookie}\r\n");
 
-    let (t_status, _, ticket_body) = auth_request(
-        port,
-        "/api/auth/websocket-ticket/rpc",
-        "POST",
-        &cookie_hdr,
-        "",
-    );
+    let (t_status, _, ticket_body) =
+        auth_request(port, "/api/auth/websocket-ticket/rpc", "POST", &cookie_hdr, "");
     assert_eq!(t_status, 200);
     let ticket = ticket_body["ticket"].as_str().unwrap();
 

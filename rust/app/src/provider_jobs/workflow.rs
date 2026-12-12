@@ -111,16 +111,10 @@ pub(super) fn prepare_workspace(
     if !at_root && !existing && kind != Some("worktree") {
         return Err("Unsupported workflow workspace".into());
     }
-    let requested_branch = strategy
-        .get("branch")
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::trim)
-                .filter(|branch| !branch.is_empty() && !branch.starts_with('-'))
-                .ok_or("Invalid workflow workspace branch")
-        })
-        .transpose()?;
+    let requested_branch = strategy.get("branch").map(|value| {
+        value.as_str().map(str::trim).filter(|branch| !branch.is_empty() && !branch.starts_with('-'))
+            .ok_or("Invalid workflow workspace branch")
+    }).transpose()?;
     let root: String = tx.query_row(
         "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
         [project],
@@ -128,17 +122,11 @@ pub(super) fn prepare_workspace(
     )?;
     let root = Path::new(&root);
     let current_branch = |path: &Path| {
-        git_project_value(path, &["symbolic-ref", "--quiet", "HEAD"])
-            .ok()
+        git_project_value(path, &["symbolic-ref", "--quiet", "HEAD"]).ok()
             .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned))
     };
     if at_root {
-        return Ok(Some((
-            None,
-            requested_branch
-                .map(str::to_owned)
-                .or_else(|| current_branch(root)),
-        )));
+        return Ok(Some((None, requested_branch.map(str::to_owned).or_else(|| current_branch(root)))));
     }
     let project_file = match fs::read_to_string(root.join("t3.json")) {
         Ok(source) => crate::theme_cli::parse_settings(&source).ok_or("Invalid t3.json")?,
@@ -146,10 +134,7 @@ pub(super) fn prepare_workspace(
         Err(error) => return Err(error.into()),
     };
     if existing {
-        let path = strategy["worktreePath"]
-            .as_str()
-            .map(str::trim)
-            .map(Path::new)
+        let path = strategy["worktreePath"].as_str().map(str::trim).map(Path::new)
             .filter(|path| path.is_absolute() && path.is_dir())
             .ok_or("The existing workflow worktree must be an absolute Git checkout path")?;
         if checkpoint::root(path)?.is_none() {

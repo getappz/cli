@@ -99,9 +99,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     if let Some(requested) = &edit.model_selection {
         update_follow_up_model(&mut selection, requested)?;
     }
-    let instance = selection["instanceId"]
-        .as_str()
-        .ok_or("Invalid saved model selection")?;
+    let instance = selection["instanceId"].as_str().ok_or("Invalid saved model selection")?;
     let (selected_provider, _) = driver(&settings(dir)?, instance)?;
     if let Some((original, claimed)) = &mut staged {
         if message["attachments"] != *original {
@@ -111,14 +109,9 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         message["attachments"] = json!(claimed.metadata);
     }
     if let Some(sent) = edit.context.as_ref().filter(|context| !context.is_null()) {
-        let stored = staged
-            .as_ref()
-            .map_or(&[][..], |(_, claimed)| claimed.metadata.as_slice());
-        message["context"] = context::bind(
-            sent,
-            edit.attachments.as_deref().unwrap_or_default(),
-            stored,
-        )?;
+        let stored = staged.as_ref().map_or(&[][..], |(_, claimed)| claimed.metadata.as_slice());
+        message["context"] =
+            context::bind(sent, edit.attachments.as_deref().unwrap_or_default(), stored)?;
     }
     let prompt = context::provider_text(edit.text, records(message.get("context")));
     let attachments = message["attachments"]
@@ -166,26 +159,17 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         &message,
         &at,
     )?;
-    let item: Option<String> = tx
-        .query_row(
-            "UPDATE orchestration_v2_projection_turn_items
+    let item: Option<String> = tx.query_row(
+        "UPDATE orchestration_v2_projection_turn_items
          SET updated_at=?1,payload_json=json_patch(
                json_set(payload_json,'$.text',?2,'$.updatedAt',?1,'$.attachments',json(?3)),
                -- a null context removes the key, as the message has none
                json_object('context',json(?6)))
          WHERE run_id=?4 AND type='user_message' AND json_extract(payload_json,'$.messageId')=?5
          RETURNING payload_json",
-            params![
-                at,
-                edit.text,
-                message["attachments"].to_string(),
-                edit.run_id,
-                mid,
-                message.get("context").map(Value::to_string)
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
+        params![at, edit.text, message["attachments"].to_string(), edit.run_id, mid,
+            message.get("context").map(Value::to_string)], |row| row.get(0),
+    ).optional()?;
     if let Some(item) = item {
         projection::event(
             &tx,

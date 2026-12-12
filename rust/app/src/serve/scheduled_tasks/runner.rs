@@ -289,9 +289,7 @@ pub(super) fn run_now(dir: &Path, id: &str) -> Result<Option<String>> {
         .map_err(|_| TaskError::new("Could not load schedule task.", id))?
         .ok_or_else(|| TaskError::new("Schedule task not found.", id))?;
     if task.schedule == Schedule::Webhook {
-        return Err(
-            TaskError::new("Webhook tasks run when their URL receives a request.", id).into(),
-        );
+        return Err(TaskError::new("Webhook tasks run when their URL receives a request.", id).into());
     }
     let context = Context {
         zone: schedule::local_zone(),
@@ -484,14 +482,7 @@ fn run_task(
             Trigger::Webhook(hook) => Some(hook.delivery_id),
             _ => None,
         };
-        release_stuck_run(
-            db,
-            context,
-            task,
-            &started_iso,
-            &error.to_string(),
-            delivery,
-        );
+        release_stuck_run(db, context, task, &started_iso, &error.to_string(), delivery);
     }
     result
 }
@@ -578,8 +569,7 @@ fn fire(
             &active,
             started,
             held.then_some(HELD_OCCURRENCE_ERROR),
-        )
-        .map(|_| None);
+        ).map(|_| None);
     }
     // Reject queued deliveries after pause, same-id recreation or trigger changes.
     if let Trigger::Webhook(hook) = trigger {
@@ -635,12 +625,7 @@ fn fire(
     }
     let key = match trigger {
         Trigger::Webhook(hook) => format!("{}:webhook:{}", active.id, hook.delivery_id),
-        _ => format!(
-            "{}:{}:{}",
-            active.id,
-            started.timestamp_millis(),
-            trigger.name()
-        ),
+        _ => format!("{}:{}:{}", active.id, started.timestamp_millis(), trigger.name()),
     };
     let fire = Fire {
         command_id: format!("scheduled-task:{key}"),
@@ -693,14 +678,7 @@ fn fire(
                 let counted = tx.execute(
                     "UPDATE scheduled_task_webhook_pending SET state=?1
                      WHERE delivery_id=?2 AND state NOT IN ('completed','failed')",
-                    params![
-                        if status == "succeeded" {
-                            "completed"
-                        } else {
-                            "failed"
-                        },
-                        hook.delivery_id
-                    ],
+                    params![if status == "succeeded" { "completed" } else { "failed" }, hook.delivery_id],
                 )?;
                 if counted == 0 {
                     tx.commit()?;
@@ -1189,7 +1167,11 @@ mod tests {
             None,
             "new_thread",
         );
-        fire_at(&mut db, START, Err("Worktree checkout failed".into()));
+        fire_at(
+            &mut db,
+            START,
+            Err("Worktree checkout failed".into()),
+        );
         assert_eq!(
             row(&db, "due-failed"),
             json!({"next":"2026-12-05T10:01:00.000Z","last":START,"status":"failed",
@@ -1463,54 +1445,27 @@ mod tests {
     #[test]
     fn a_manual_run_ignores_pause_and_schedule_and_advances_the_next_run_from_now() {
         let mut db = db();
-        insert(
-            &db,
-            "later",
-            EVERY_MINUTE,
-            Some("2026-12-05T11:00:00.000Z"),
-            None,
-            "new_thread",
-        );
+        insert(&db, "later", EVERY_MINUTE, Some("2026-12-05T11:00:00.000Z"), None, "new_thread");
         insert(&db, "paused", EVERY_MINUTE, None, None, "new_thread");
-        db.execute(
-            "UPDATE scheduled_tasks SET enabled=0 WHERE task_id='paused'",
-            [],
-        )
-        .unwrap();
+        db.execute("UPDATE scheduled_tasks SET enabled=0 WHERE task_id='paused'", []).unwrap();
         for id in ["later", "paused"] {
             let (result, calls) = run_manually(&mut db, id, START);
             result.unwrap();
             // The manual trigger is part of the idempotency key, so it never replays a scheduled run.
-            assert_eq!(
-                calls,
-                [format!("scheduled-task-message:{id}:1796464800000:manual")]
-            );
+            assert_eq!(calls, [format!("scheduled-task-message:{id}:1796464800000:manual")]);
         }
         let later = row(&db, "later");
-        assert_eq!(
-            (later["status"].as_str(), later["runs"].as_i64()),
-            (Some("succeeded"), Some(1))
-        );
+        assert_eq!((later["status"].as_str(), later["runs"].as_i64()), (Some("succeeded"), Some(1)));
         assert_eq!(later["next"], "2026-12-05T10:01:00.000Z");
         // A paused task stays paused: no next run.
         let paused = row(&db, "paused");
-        assert_eq!(
-            (paused["status"].as_str(), paused["next"].is_null()),
-            (Some("succeeded"), true)
-        );
+        assert_eq!((paused["status"].as_str(), paused["next"].is_null()), (Some("succeeded"), true));
     }
 
     #[test]
     fn a_manual_run_does_not_wait_for_a_queued_occurrence_and_keeps_a_new_thread_unbound() {
         let mut db = db();
-        insert(
-            &db,
-            "manual-queued",
-            EVERY_MINUTE,
-            Some("2026-12-05T11:00:00.000Z"),
-            Some("thread-1"),
-            "continue",
-        );
+        insert(&db, "manual-queued", EVERY_MINUTE, Some("2026-12-05T11:00:00.000Z"), Some("thread-1"), "continue");
         queue_message(&db, "manual-queued", true);
         let (result, calls) = run_manually(&mut db, "manual-queued", START);
         result.unwrap();
@@ -1556,35 +1511,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
         let schema: String = db()
-            .query_row(
-                "SELECT group_concat(sql, ';') FROM sqlite_master WHERE type='table'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT group_concat(sql, ';') FROM sqlite_master WHERE type='table'", [], |row| row.get(0))
             .unwrap();
         file.execute_batch(&schema).unwrap();
-        insert(
-            &file,
-            "run-now-hook",
-            r#"{"type":"webhook","signature":null}"#,
-            None,
-            None,
-            "new_thread",
-        );
-        insert(
-            &file,
-            "run-now-busy",
-            EVERY_MINUTE,
-            None,
-            None,
-            "new_thread",
-        );
+        insert(&file, "run-now-hook", r#"{"type":"webhook","signature":null}"#, None, None, "new_thread");
+        insert(&file, "run-now-busy", EVERY_MINUTE, None, None, "new_thread");
         let refusal = |id: &str| run_now(dir.path(), id).unwrap_err().to_string();
         assert_eq!(refusal("missing"), "Schedule task not found.");
-        assert_eq!(
-            refusal("run-now-hook"),
-            "Webhook tasks run when their URL receives a request."
-        );
+        assert_eq!(refusal("run-now-hook"), "Webhook tasks run when their URL receives a request.");
         let _running = Reservation::new("run-now-busy").unwrap();
         assert_eq!(refusal("run-now-busy"), "Schedule task is already running.");
         assert_eq!(row(&file, "run-now-busy")["status"], "never");

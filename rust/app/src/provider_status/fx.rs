@@ -134,10 +134,7 @@ impl Status {
                 let mut entry = Map::new();
                 entry.insert("name".into(), backend.name.as_str().into());
                 if backend.signed_in == Some(false) {
-                    entry.insert(
-                        "unavailableReason".into(),
-                        backend.sign_in_hint.as_str().into(),
-                    );
+                    entry.insert("unavailableReason".into(), backend.sign_in_hint.as_str().into());
                 }
                 Value::Object(entry)
             })
@@ -313,9 +310,7 @@ fn configured_backends(environment: &[(String, String)]) -> Vec<String> {
 /// fx's own id rule, `^[A-Za-z][\w-]*$`.
 fn valid_backend_id(id: &str) -> bool {
     let mut chars = id.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic())
+    chars.next().is_some_and(|first| first.is_ascii_alphabetic())
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
 }
 
@@ -395,11 +390,7 @@ pub(super) fn probe(binary: &str, environment: &[(String, String)]) -> Status {
             return Status::new(true, None, "error", unknown())
                 .message("Failed to run `fx --version`.");
         }
-        Ran::Exited {
-            code: 0,
-            stdout,
-            stderr,
-        } => cli_version(&format!("{stdout}\n{stderr}")),
+        Ran::Exited { code: 0, stdout, stderr } => cli_version(&format!("{stdout}\n{stderr}")),
         // `parseCliVersionResult`: a failed run reports no version.
         Ran::Exited { .. } => {
             return Status::new(true, None, "error", unknown())
@@ -480,10 +471,7 @@ pub(super) fn probe(binary: &str, environment: &[(String, String)]) -> Status {
         ),
         _ if listing_failed => (
             "warning",
-            Some(
-                "fx is installed but model listing failed. Model options may be incomplete."
-                    .to_owned(),
-            ),
+            Some("fx is installed but model listing failed. Model options may be incomplete.".to_owned()),
         ),
         _ => ("ready", None),
     };
@@ -526,26 +514,14 @@ mod tests {
         assert!(decode_status("not json").is_none());
         assert_eq!(status_backend(None), "gateway");
         assert_eq!(status_backend(Some(" local ")), "local");
-        assert_eq!(
-            auth_of(Some("missing")),
-            json!({"status":"unauthenticated"})
-        );
+        assert_eq!(auth_of(Some("missing")), json!({"status":"unauthenticated"}));
         assert_eq!(auth_of(Some(" ")), json!({"status":"unknown"}));
-        assert_eq!(
-            auth_of(Some("oauth ")),
-            json!({"status":"authenticated","label":"oauth"})
-        );
+        assert_eq!(auth_of(Some("oauth ")), json!({"status":"authenticated","label":"oauth"}));
     }
 
     #[test]
     fn a_backend_id_follows_fxs_rule() {
-        for (id, valid) in [
-            ("local", true),
-            ("a-b_c1", true),
-            ("1a", false),
-            ("a b", false),
-            ("", false),
-        ] {
+        for (id, valid) in [("local", true), ("a-b_c1", true), ("1a", false), ("a b", false), ("", false)] {
             assert_eq!(valid_backend_id(id), valid, "{id}");
         }
     }
@@ -570,21 +546,13 @@ mod tests {
             fields["subProviders"],
             json!([{"name":"GATEWAY"},{"name":"CODEX","unavailableReason":"sign in to codex"},{"name":"GROK"}])
         );
-        assert_eq!(
-            fields["supportedRuntimeModes"],
-            json!(["approval-required", "auto"])
-        );
+        assert_eq!(fields["supportedRuntimeModes"], json!(["approval-required", "auto"]));
         status.full_access = true;
         assert_eq!(
             status.fields(true, "now")["supportedRuntimeModes"],
             json!(["approval-required", "auto", "full-access"])
         );
         assert_eq!(status.fields(false, "now")["status"], "disabled");
-        assert!(
-            Status::pending(true)
-                .fields(true, "now")
-                .get("subProviders")
-                .is_none()
-        );
+        assert!(Status::pending(true).fields(true, "now").get("subProviders").is_none());
     }
 }

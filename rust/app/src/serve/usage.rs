@@ -14,9 +14,7 @@ mod antigravity;
 mod cache;
 mod consent;
 mod cursor;
-pub(crate) use cursor::{
-    credential_slot as cursor_credential_slot, stored_key as stored_cursor_key,
-};
+pub(crate) use cursor::{credential_slot as cursor_credential_slot, stored_key as stored_cursor_key};
 mod dedupe;
 mod grok;
 mod limits;
@@ -705,13 +703,9 @@ fn summarize(
                             retained_since,
                             await_refresh,
                         ),
-                        "antigravity" => antigravity::scan(
-                            dir,
-                            &allowed,
-                            settings_ref,
-                            window.scan_since,
-                            window,
-                        ),
+                        "antigravity" => {
+                            antigravity::scan(dir, &allowed, settings_ref, window.scan_since, window)
+                        }
                         "opencode" => {
                             let mut opencode_seen = HashSet::new();
                             allowed
@@ -719,8 +713,7 @@ fn summarize(
                                 .flat_map(|(_, instance)| opencode::roots(instance))
                                 .filter(|root| opencode_seen.insert(root.clone()))
                                 .map(|root| {
-                                    let scan =
-                                        opencode::scan_root(&root, window.scan_since, window);
+                                    let scan = opencode::scan_root(&root, window.scan_since, window);
                                     (root, scan)
                                 })
                                 .collect()

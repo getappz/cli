@@ -113,13 +113,8 @@ impl Auth {
 /// recommends.
 fn advisory(version: &str) -> Option<(String, Option<String>)> {
     let advisory = super::version::compatibility("antigravity", Some(version))?;
-    let recommended = advisory["recommendedVersion"]
-        .as_str()
-        .or(advisory["recommendedRange"].as_str());
-    Some((
-        advisory["status"].as_str()?.to_owned(),
-        recommended.map(str::to_owned),
-    ))
+    let recommended = advisory["recommendedVersion"].as_str().or(advisory["recommendedRange"].as_str());
+    Some((advisory["status"].as_str()?.to_owned(), recommended.map(str::to_owned)))
 }
 
 /// `parseAntigravityVersion`.
@@ -333,10 +328,8 @@ fn command_candidates_on_path(command: &str, path: Option<&str>) -> Vec<PathBuf>
             .into_iter()
             .collect();
     }
-    let search_path = path
-        .map(std::ffi::OsString::from)
-        .or_else(|| env::var_os("PATH"))
-        .unwrap_or_default();
+    let search_path = path.map(std::ffi::OsString::from)
+        .or_else(|| env::var_os("PATH")).unwrap_or_default();
     env::split_paths(&search_path)
         .filter(|entry| !entry.as_os_str().is_empty() && (path.is_none() || entry.is_absolute()))
         .filter_map(|entry| first_file(entry.join(command)))
@@ -359,9 +352,7 @@ fn expand_home(path: &str) -> String {
 /// `AntigravityInstallation.resolve`: the custom executable, else the managed install, else `agy`
 /// on PATH. `base` is the T3 home (the state folder's parent).
 pub(crate) fn resolve_executable(
-    base: &Path,
-    binary_path: &str,
-    environment: &[(String, String)],
+    base: &Path, binary_path: &str, environment: &[(String, String)],
 ) -> Result<Executable, String> {
     let path = crate::provider_run::instance_path(environment);
     let (platform, arch) = target();
@@ -1276,13 +1267,9 @@ mod tests {
             (found.path, found.version, found.managed),
             (agy.clone(), None, false)
         );
-        let path = env::join_paths([dir.path()])
-            .unwrap()
-            .into_string()
-            .unwrap();
+        let path = env::join_paths([dir.path()]).unwrap().into_string().unwrap();
         for binary in ["", "agy"] {
-            let found =
-                resolve_executable(dir.path(), binary, &[("PATH".into(), path.clone())]).unwrap();
+            let found = resolve_executable(dir.path(), binary, &[("PATH".into(), path.clone())]).unwrap();
             assert_eq!(found.path, agy);
         }
         assert!(

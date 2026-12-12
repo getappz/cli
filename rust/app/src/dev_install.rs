@@ -47,39 +47,21 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 fn run(release: bool, dry_run: bool) -> Result<(), String> {
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-    let manifest = manifest(&cwd).ok_or(
-        "Run t3 dev-install inside a Appz Studio checkout (one with rust/app/Cargo.toml).",
-    )?;
-    let target =
-        std::env::current_exe().map_err(|e| format!("cannot determine the running t3: {e}"))?;
-    eprintln!(
-        "Building {} ({})",
-        manifest.display(),
-        if release { "release" } else { "debug" }
-    );
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let manifest = manifest(&cwd).ok_or("Run t3 dev-install inside a Appz Studio checkout (one with rust/app/Cargo.toml).")?;
+    let target = std::env::current_exe().map_err(|e| format!("cannot determine the running t3: {e}"))?;
+    eprintln!("Building {} ({})", manifest.display(), if release { "release" } else { "debug" });
     let built = build(&manifest, release)?;
     if !built.exists() {
-        return Err(format!(
-            "cargo reported {} but it does not exist",
-            built.display()
-        ));
+        return Err(format!("cargo reported {} but it does not exist", built.display()));
     }
     verify(&built).map_err(|e| format!("the new build failed verification: {e}"))?;
     if same_file(&built, &target) {
-        return Err(format!(
-            "refusing to install over the build output itself ({}). \
-            Run dev-install from your installed t3.",
-            target.display()
-        ));
+        return Err(format!("refusing to install over the build output itself ({}). \
+            Run dev-install from your installed t3.", target.display()));
     }
     if dry_run {
-        println!(
-            "Dry run: would install {} -> {}",
-            built.display(),
-            target.display()
-        );
+        println!("Dry run: would install {} -> {}", built.display(), target.display());
         return Ok(());
     }
     replace(&built, &target).map_err(|e| format!("installing {}: {e}", target.display()))?;
@@ -95,38 +77,22 @@ fn manifest(cwd: &Path) -> Option<PathBuf> {
         if nested.is_file() {
             return Some(nested);
         }
-        (dir.ends_with("rust/app") && dir.join("Cargo.toml").is_file())
-            .then(|| dir.join("Cargo.toml"))
+        (dir.ends_with("rust/app") && dir.join("Cargo.toml").is_file()).then(|| dir.join("Cargo.toml"))
     })
 }
 
 fn build(manifest: &Path, release: bool) -> Result<PathBuf, String> {
     let mut cmd = Command::new("cargo");
-    cmd.args([
-        "build",
-        "--locked",
-        "--bin",
-        "appz-code",
-        "--message-format",
-        "json-render-diagnostics",
-        "--manifest-path",
-    ])
-    .arg(manifest);
+    cmd.args(["build", "--locked", "--bin", "appz-code", "--message-format", "json-render-diagnostics", "--manifest-path"])
+        .arg(manifest);
     if release {
         cmd.arg("--release");
     }
     // Progress goes to the terminal; stdout carries the JSON naming the binary.
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
         .map_err(|e| format!("failed to run cargo build: {e}"))?;
     let mut json = String::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("stdout is piped")
-        .read_to_string(&mut json);
+    let read = child.stdout.take().expect("stdout is piped").read_to_string(&mut json);
     let status = child.wait().map_err(|e| format!("waiting on cargo: {e}"))?;
     read.map_err(|e| format!("reading cargo output: {e}"))?;
     if !status.success() {
@@ -145,13 +111,8 @@ fn executable(json: &str) -> Option<PathBuf> {
 }
 
 fn verify(binary: &Path) -> Result<(), String> {
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to run --version: {e}"))?;
+    let mut child = Command::new(binary).arg("--version").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn().map_err(|e| format!("failed to run --version: {e}"))?;
     let deadline = Instant::now() + VERIFY_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -177,16 +138,9 @@ fn verify(binary: &Path) -> Result<(), String> {
 /// be renamed, so a locked target moves aside under a unique `.old-*` name, swept by later installs.
 fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
     let dir = target.parent().unwrap_or(Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(&format!("{name}.old-"))
-        {
+        if entry.file_name().to_string_lossy().starts_with(&format!("{name}.old-")) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -198,9 +152,7 @@ fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
     if std::fs::rename(&staged, target).is_ok() {
         return Ok(());
     }
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let aside = dir.join(format!("{name}.old-{}-{unique}", std::process::id()));
     if let Err(error) = std::fs::rename(target, &aside) {
         let _ = std::fs::remove_file(&staged);
@@ -229,26 +181,13 @@ mod tests {
     #[test]
     fn executable_reads_the_t3_artifact_under_a_target_triple() {
         let json = concat!(
-            r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}"#,
-            "\n",
-            r#"{"reason":"compiler-artifact","target":{"name":"appz-code"},"executable":"/repo/target/x86_64-pc-windows-msvc/release/appz-code.exe"}"#,
-            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"serde"},"executable":null}"#, "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"appz-code"},"executable":"/repo/target/x86_64-pc-windows-msvc/release/appz-code.exe"}"#, "\n",
             "not json\n",
-            r#"{"reason":"build-finished","success":true}"#,
-            "\n",
+            r#"{"reason":"build-finished","success":true}"#, "\n",
         );
-        assert_eq!(
-            executable(json),
-            Some(PathBuf::from(
-                "/repo/target/x86_64-pc-windows-msvc/release/appz-code.exe"
-            ))
-        );
-        assert_eq!(
-            executable(
-                r#"{"reason":"compiler-artifact","target":{"name":"appz-code"},"executable":null}"#
-            ),
-            None
-        );
+        assert_eq!(executable(json), Some(PathBuf::from("/repo/target/x86_64-pc-windows-msvc/release/appz-code.exe")));
+        assert_eq!(executable(r#"{"reason":"compiler-artifact","target":{"name":"appz-code"},"executable":null}"#), None);
     }
 
     #[test]
@@ -258,12 +197,7 @@ mod tests {
         std::fs::create_dir_all(app.join("src")).unwrap();
         std::fs::write(app.join("Cargo.toml"), "").unwrap();
         for cwd in [root.path().to_owned(), app.clone(), app.join("src")] {
-            assert_eq!(
-                manifest(&cwd),
-                Some(app.join("Cargo.toml")),
-                "{}",
-                cwd.display()
-            );
+            assert_eq!(manifest(&cwd), Some(app.join("Cargo.toml")), "{}", cwd.display());
         }
     }
 

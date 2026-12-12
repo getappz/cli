@@ -88,31 +88,24 @@ pub(crate) fn fork_codex(
     if let Some(cursor) = cursor {
         params["lastTurnId"] = cursor.into();
     }
-    with_app_server(
-        executable,
-        cwd,
-        environment,
-        launch_args,
-        active,
-        |request| {
-            let result = request(
-                serde_json::json!({"id":1,"method":"thread/fork","params":params}),
-                Some(1),
-            )?;
-            let fork = result["thread"]["id"]
-                .as_str()
-                .filter(|value| *value != source && uuid::Uuid::parse_str(value).is_ok())
-                .ok_or("Codex did not return a fresh fork session")?;
-            if let Some(cursor) = cursor {
-                // Unknown fork parameters can be ignored by older app servers.
-                let history = request(turns_request(fork, 1, "notLoaded"), Some(2))?;
-                if history["data"][0]["id"] != cursor {
-                    return Err("Codex fork did not end at the selected native turn".into());
-                }
+    with_app_server(executable, cwd, environment, launch_args, active, |request| {
+        let result = request(
+            serde_json::json!({"id":1,"method":"thread/fork","params":params}),
+            Some(1),
+        )?;
+        let fork = result["thread"]["id"]
+            .as_str()
+            .filter(|value| *value != source && uuid::Uuid::parse_str(value).is_ok())
+            .ok_or("Codex did not return a fresh fork session")?;
+        if let Some(cursor) = cursor {
+            // Unknown fork parameters can be ignored by older app servers.
+            let history = request(turns_request(fork, 1, "notLoaded"), Some(2))?;
+            if history["data"][0]["id"] != cursor {
+                return Err("Codex fork did not end at the selected native turn".into());
             }
-            Ok(fork.to_owned())
-        },
-    )
+        }
+        Ok(fork.to_owned())
+    })
 }
 
 pub(crate) fn rewind_codex(
@@ -215,30 +208,23 @@ pub(super) fn exec_cursor(
     active: impl FnMut() -> bool,
 ) -> Option<String> {
     // exec --json omits the turn ID. Correlate its successful turn with persisted history.
-    with_app_server(
-        &turn.executable,
-        &turn.cwd,
-        &turn.environment,
-        &turn.launch_args,
-        active,
-        |request| {
-            let history = request(turns_request(source, 2, "full"), Some(2))?;
-            let turns = &history["data"];
-            if turns[1]["completedAt"]
-                .as_u64()
-                .is_some_and(|at| at >= started)
-            {
-                return Ok(None);
-            }
-            Ok(codex_exec_cursor(
-                &turns[0],
-                &turn.prompt,
-                reply,
-                started,
-                finished,
-            ))
-        },
-    )
+    with_app_server(&turn.executable, &turn.cwd, &turn.environment, &turn.launch_args, active, |request| {
+        let history = request(turns_request(source, 2, "full"), Some(2))?;
+        let turns = &history["data"];
+        if turns[1]["completedAt"]
+            .as_u64()
+            .is_some_and(|at| at >= started)
+        {
+            return Ok(None);
+        }
+        Ok(codex_exec_cursor(
+            &turns[0],
+            &turn.prompt,
+            reply,
+            started,
+            finished,
+        ))
+    })
     .ok()
     .flatten()
 }
@@ -394,8 +380,7 @@ fn with_app_server<T>(
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
-    let executable =
-        super::binary_on_instance_path(super::Provider::Codex, executable.into(), environment)?;
+    let executable = super::binary_on_instance_path(super::Provider::Codex, executable.into(), environment)?;
     let mut command = Command::new(binary(&executable)?);
     command.current_dir(cwd).arg("app-server").args(launch_args);
     crate::codex_managed::apply_environment(&mut command, environment, launch_args);
@@ -414,30 +399,17 @@ pub(super) struct AppServer {
 
 impl AppServer {
     pub(super) fn spawn(mut command: Command) -> Result<Self, String> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut process = Tree::new(&mut command).map_err(|error| error.to_string())?;
-        let input = process
-            .child
-            .stdin
-            .take()
-            .ok_or("Codex app server stdin unavailable")?;
-        let output = process
-            .child
-            .stdout
-            .take()
-            .ok_or("Codex app server stdout unavailable")?;
+        let input = process.child.stdin.take().ok_or("Codex app server stdin unavailable")?;
+        let output = process.child.stdout.take().ok_or("Codex app server stdout unavailable")?;
         let (sender, receiver) = mpsc::sync_channel(0);
         thread::spawn(move || {
             let mut reader = BufReader::new(output);
             loop {
                 match read_codex_line(&mut reader, CODEX_MESSAGE_LIMIT) {
                     Ok(Some(line)) => {
-                        if sender.send(Ok(line)).is_err() {
-                            break;
-                        }
+                        if sender.send(Ok(line)).is_err() { break; }
                     }
                     Ok(None) => break,
                     Err(error) => {
@@ -447,12 +419,7 @@ impl AppServer {
                 }
             }
         });
-        Ok(Self {
-            process,
-            input,
-            receiver,
-            next_id: 1,
-        })
+        Ok(Self { process, input, receiver, next_id: 1 })
     }
 
     pub(super) fn next_id(&mut self) -> u64 {
@@ -467,21 +434,15 @@ impl AppServer {
 
     pub(super) fn send(&mut self, message: Value) -> Result<(), String> {
         serde_json::to_writer(&mut self.input, &message).map_err(|error| error.to_string())?;
-        writeln!(self.input)
-            .and_then(|_| self.input.flush())
-            .map_err(|error| error.to_string())
+        writeln!(self.input).and_then(|_| self.input.flush()).map_err(|error| error.to_string())
     }
 
     pub(super) fn receive(&self) -> Result<Option<Value>, String> {
         match self.receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 let line = line?;
-                if line.iter().all(u8::is_ascii_whitespace) {
-                    return Ok(None);
-                }
-                serde_json::from_slice(&line)
-                    .map(Some)
-                    .map_err(|_| CODEX_JSON_ERROR.into())
+                if line.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
+                serde_json::from_slice(&line).map(Some).map_err(|_| CODEX_JSON_ERROR.into())
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err("Codex app server exited".into()),
@@ -500,10 +461,7 @@ impl AppServer {
         }
         self.send(message)?;
         while Instant::now() < deadline && active() {
-            if let Some(frame) = self.receive()?
-                && frame["id"] == id
-                && frame["method"].is_null()
-            {
+            if let Some(frame) = self.receive()? && frame["id"] == id && frame["method"].is_null() {
                 return Self::result(frame);
             }
         }
@@ -512,29 +470,15 @@ impl AppServer {
 
     pub(super) fn result(mut frame: Value) -> Result<Value, String> {
         if !frame["error"].is_null() {
-            return Err(frame["error"]["message"]
-                .as_str()
-                .unwrap_or("Codex app-server request failed")
-                .into());
+            return Err(frame["error"]["message"].as_str().unwrap_or("Codex app-server request failed").into());
         }
-        frame
-            .get_mut("result")
-            .map(Value::take)
-            .ok_or("Missing Codex app-server result".into())
+        frame.get_mut("result").map(Value::take).ok_or("Missing Codex app-server result".into())
     }
 
     pub(super) fn initialize(
-        &mut self,
-        params: Value,
-        deadline: Instant,
-        active: &mut impl FnMut() -> bool,
+        &mut self, params: Value, deadline: Instant, active: &mut impl FnMut() -> bool,
     ) -> Result<Value, String> {
-        let result = self.request(
-            json!({"id":0,"method":"initialize","params":params}),
-            0,
-            deadline,
-            active,
-        )?;
+        let result = self.request(json!({"id":0,"method":"initialize","params":params}), 0, deadline, active)?;
         self.send(json!({"method":"initialized"}))?;
         Ok(result)
     }
@@ -552,9 +496,7 @@ fn run_app_server<T>(
         &mut dyn FnMut(Value, Option<u64>) -> Result<Value, String>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
-    run_initialized(command, timeout, turn_client(), active, |_, request| {
-        operation(request)
-    })
+    run_initialized(command, timeout, turn_client(), active, |_, request| operation(request))
 }
 
 /// Runs a prepared app-server command with the caller's `initialize` params.

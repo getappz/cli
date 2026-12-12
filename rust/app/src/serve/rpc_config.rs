@@ -136,9 +136,7 @@ fn defaults() -> &'static serde_json::Map<String, Value> {
 }
 
 fn parse_idle_compaction_mode(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .filter(|mode| matches!(*mode, "off" | "beforeCacheExpires" | "onReturn"))
+    value.as_str().filter(|mode| matches!(*mode, "off" | "beforeCacheExpires" | "onReturn"))
 }
 
 pub(crate) fn idle_compaction_mode(saved: &Value) -> &str {
@@ -186,21 +184,13 @@ pub(super) fn client_settings(saved: &Value) -> Value {
             let driver = provider_slug(&instance["driver"])?;
             let mut projected = json!({"driver": driver});
             for key in ["displayName", "accentColor", "usageAccess"] {
-                if let Some(value) = instance[key]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(value) = instance[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     projected[key] = value.into();
                 }
             }
             let enabled = instance["enabled"].as_bool();
             let legacy = instance["config"]["enabled"].as_bool();
-            if let Some(enabled) = if legacy == Some(false) {
-                legacy
-            } else {
-                enabled.or(legacy)
-            } {
+            if let Some(enabled) = if legacy == Some(false) { legacy } else { enabled.or(legacy) } {
                 projected["enabled"] = enabled.into();
             }
             provider_configuration::project(instance, &mut projected);
@@ -301,10 +291,7 @@ fn ordinary_setting(key: &str, value: &Value) -> Option<Value> {
         return None;
     }
     if key == "leanCtxWorkspaces"
-        && !value.as_array()?.iter().all(|root| {
-            root.as_str()
-                .is_some_and(|path| Path::new(path).is_absolute())
-        })
+        && !value.as_array()?.iter().all(|root| root.as_str().is_some_and(|path| Path::new(path).is_absolute()))
     {
         return None;
     }
@@ -498,26 +485,19 @@ pub(super) fn provider_slug(value: &Value) -> Option<&str> {
     value.as_str().filter(|slug| {
         slug.len() <= 64
             && slug.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && slug
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            && slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     })
 }
 
 fn mutate_provider_instance(
-    dir: &Path,
-    settings: &mut Value,
-    mutation: &Value,
-    secrets: &mut limit_sources::SecretChanges,
+    dir: &Path, settings: &mut Value, mutation: &Value, secrets: &mut limit_sources::SecretChanges,
 ) -> Result<(), Value> {
     let error = || settings_error(dir, "normalize");
     let id = provider_slug(&mutation["instanceId"]).ok_or_else(error)?;
     if settings.get("providerInstances").is_none() {
         settings["providerInstances"] = json!({});
     }
-    let instances = settings["providerInstances"]
-        .as_object_mut()
-        .ok_or_else(error)?;
+    let instances = settings["providerInstances"].as_object_mut().ok_or_else(error)?;
     let existing = instances.get(id);
     match mutation["operation"].as_str() {
         Some("create") if existing.is_some() => {
@@ -540,24 +520,14 @@ fn mutate_provider_instance(
             }
             if let Some(config) = instance.get("config") {
                 updated["config"] = provider_configuration::write_config(
-                    dir,
-                    id,
-                    updated["driver"].as_str().unwrap(),
-                    config,
-                    previous.and_then(|entry| entry.get("config")),
-                    secrets,
-                )
-                .ok_or_else(error)?;
+                    dir, id, updated["driver"].as_str().unwrap(), config,
+                    previous.and_then(|entry| entry.get("config")), secrets,
+                ).ok_or_else(error)?;
             }
             if let Some(environment) = instance.get("environment") {
                 updated["environment"] = provider_configuration::write_environment(
-                    dir,
-                    id,
-                    environment,
-                    previous.and_then(|entry| entry.get("environment")),
-                    secrets,
-                )
-                .ok_or_else(error)?;
+                    dir, id, environment, previous.and_then(|entry| entry.get("environment")), secrets,
+                ).ok_or_else(error)?;
             }
             if let Some(existing) = existing {
                 provider_configuration::remove_unused(dir, id, existing, &updated, secrets);
@@ -572,15 +542,9 @@ fn mutate_provider_instance(
             }
             if let Some(entry) = removed {
                 if entry["driver"] != id {
-                    if let Some(overrides) = settings
-                        .get_mut("projectSettingsOverrides")
-                        .and_then(Value::as_object_mut)
-                    {
+                    if let Some(overrides) = settings.get_mut("projectSettingsOverrides").and_then(Value::as_object_mut) {
                         for entry in overrides.values_mut() {
-                            if let Some(instances) = entry
-                                .get_mut("providerInstances")
-                                .and_then(Value::as_object_mut)
-                            {
+                            if let Some(instances) = entry.get_mut("providerInstances").and_then(Value::as_object_mut) {
                                 instances.shift_remove(id);
                             }
                         }
@@ -733,15 +697,10 @@ pub(crate) fn save_project_settings(
     let Some(defaults) = defaults else {
         return Ok(());
     };
-    let written = edit_settings(
-        dir,
-        "projectSettingsOverrides",
-        || true,
-        |settings| {
-            crate::project_scripts::save_project(settings, project, &defaults)
-                .ok_or_else(|| settings_error(dir, "normalize"))
-        },
-    );
+    let written = edit_settings(dir, "projectSettingsOverrides", || true, |settings| {
+        crate::project_scripts::save_project(settings, project, &defaults)
+            .ok_or_else(|| settings_error(dir, "normalize"))
+    });
     match defaults {
         // Cleanup after a deletion is best-effort, as in Node.
         ProjectDefaults::Forget => Ok(()),
@@ -914,28 +873,15 @@ pub(super) fn save_settings(
                     for (id, instance) in value.as_object().ok_or_else(error)? {
                         let id =
                             provider_instance_id(&Value::from(id.as_str())).ok_or_else(error)?;
-                        mutate_provider_instance(
-                            dir,
-                            settings,
-                            &json!({
-                                "operation":"upsert", "instanceId":id, "instance":instance,
-                            }),
-                            &mut secrets,
-                        )?;
+                        mutate_provider_instance(dir, settings, &json!({
+                            "operation":"upsert", "instanceId":id, "instance":instance,
+                        }), &mut secrets)?;
                         instances.insert(id.clone(), settings[key][&id].clone());
                     }
                     if let Some(old) = settings[key].as_object() {
                         for (id, entry) in old {
-                            if !instances.contains_key(id)
-                                && provider_slug(&Value::from(id.as_str())).is_some()
-                            {
-                                provider_configuration::remove_unused(
-                                    dir,
-                                    id,
-                                    entry,
-                                    &Value::Null,
-                                    &mut secrets,
-                                );
+                            if !instances.contains_key(id) && provider_slug(&Value::from(id.as_str())).is_some() {
+                                provider_configuration::remove_unused(dir, id, entry, &Value::Null, &mut secrets);
                             }
                         }
                     }
@@ -1178,10 +1124,7 @@ pub(super) fn snapshot(dir: &Path, base: &Value, mut state: Value) -> Value {
             },
         ));
     }
-    config
-        .as_object_mut()
-        .unwrap()
-        .shift_remove("providersEnabled");
+    config.as_object_mut().unwrap().shift_remove("providersEnabled");
     let mut providers = if base["providersEnabled"] == true {
         crate::provider_jobs::catalog(dir, &server_time())
     } else {
@@ -1263,26 +1206,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = base(dir.path(), &json!({}), &json!({}), true).unwrap();
         let catalog = || snapshot(dir.path(), &base, state(dir.path(), false));
-        let has_fixture = |value: &Value| {
-            value["providers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|provider| provider["instanceId"] == "fixture")
-        };
-        let payload = |operation, instance| {
-            json!({"patch":{},"providerInstanceMutation":{
-                "instanceId":"fixture", "operation":operation, "instance":instance,
-            }})
-        };
+        let has_fixture = |value: &Value| value["providers"].as_array().unwrap().iter()
+            .any(|provider| provider["instanceId"] == "fixture");
+        let payload = |operation, instance| json!({"patch":{},"providerInstanceMutation":{
+            "instanceId":"fixture", "operation":operation, "instance":instance,
+        }});
         let instance = |environment| json!({"driver":"codex","environment":environment});
-        let first = payload(
-            "create",
-            instance(json!([
-                {"name":"CODEX_HOME","value":"/example","sensitive":false},
-                {"name":"PARITY_TOKEN","value":"fixture-token","sensitive":true},
-            ])),
-        );
+        let first = payload("create", instance(json!([
+            {"name":"CODEX_HOME","value":"/example","sensitive":false},
+            {"name":"PARITY_TOKEN","value":"fixture-token","sensitive":true},
+        ])));
         assert!(save_settings(dir.path(), &first, || false).is_err());
         assert!(!dir.path().join("secrets").exists());
         let view = save_settings(dir.path(), &first, || true).unwrap();
@@ -1292,23 +1225,10 @@ mod tests {
         assert!(!view.to_string().contains("fixture-token"));
         let rows = &view["providerInstances"]["fixture"]["environment"];
         assert_eq!(rows[0]["value"], "/example");
-        assert_eq!(
-            rows[1],
-            json!({"name":"PARITY_TOKEN","value":"","sensitive":true,"valueRedacted":true})
-        );
-        save_settings(
-            dir.path(),
-            &payload("upsert", instance(rows.clone())),
-            || true,
-        )
-        .unwrap();
+        assert_eq!(rows[1], json!({"name":"PARITY_TOKEN","value":"","sensitive":true,"valueRedacted":true}));
+        save_settings(dir.path(), &payload("upsert", instance(rows.clone())), || true).unwrap();
         let saved = effective_saved_settings(dir.path());
-        let env = provider_configuration::environment(
-            dir.path(),
-            "fixture",
-            &saved["providerInstances"]["fixture"],
-        )
-        .unwrap();
+        let env = provider_configuration::environment(dir.path(), "fixture", &saved["providerInstances"]["fixture"]).unwrap();
         assert_eq!(env[1], ("PARITY_TOKEN".into(), "fixture-token".into()));
         let bad = payload("upsert", instance(json!([{"name":"a=b","value":"bad"}])));
         assert!(save_settings(dir.path(), &bad, || true).is_err());
@@ -1320,26 +1240,20 @@ mod tests {
     #[test]
     fn provider_api_key_rotation_is_private_and_instance_scoped() {
         let dir = tempfile::tempdir().unwrap();
-        let patch = |id, key| {
-            json!({"patch":{},"providerInstanceMutation":{
-                "operation":"upsert","instanceId":id,"instance":{
-                    "driver":"antigravity","enabled":true,"config":{"authMethod":"gemini-api-key","apiKey":key},
-                },
-            }})
-        };
+        let patch = |id, key| json!({"patch":{},"providerInstanceMutation":{
+            "operation":"upsert","instanceId":id,"instance":{
+                "driver":"antigravity","enabled":true,"config":{"authMethod":"gemini-api-key","apiKey":key},
+            },
+        }});
         for key in ["first-fixture-key", "rotated-fixture-key"] {
             let output = save_settings(dir.path(), &patch("fixture", key), || true).unwrap();
             let saved = effective_saved_settings(dir.path());
             let config = output["providerInstances"]["fixture"]["config"].clone();
             assert_eq!(config["apiKey"], "••••••");
             assert!(!saved.to_string().contains(key));
-            let recovered =
-                provider_configuration::antigravity_config(dir.path(), "fixture", config.clone())
-                    .unwrap();
+            let recovered = provider_configuration::antigravity_config(dir.path(), "fixture", config.clone()).unwrap();
             assert_eq!(recovered["apiKey"], key);
-            assert!(
-                provider_configuration::antigravity_config(dir.path(), "other", config).is_err()
-            );
+            assert!(provider_configuration::antigravity_config(dir.path(), "other", config).is_err());
         }
         let before = fs::read(dir.path().join("settings.json")).unwrap();
         assert!(save_settings(dir.path(), &patch("other", "••••••"), || true).is_err());
@@ -1349,46 +1263,23 @@ mod tests {
     #[test]
     fn open_code_remote_password_is_private_and_instance_scoped() {
         let dir = tempfile::tempdir().unwrap();
-        let upsert = |id, url, password| {
-            json!({"patch":{},"providerInstanceMutation":{
-                "operation":"upsert","instanceId":id,"instance":{
-                    "driver":"opencode","enabled":true,"config":{"serverUrl":url,"serverPassword":password},
-                },
-            }})
-        };
+        let upsert = |id, url, password| json!({"patch":{},"providerInstanceMutation":{
+            "operation":"upsert","instanceId":id,"instance":{
+                "driver":"opencode","enabled":true,"config":{"serverUrl":url,"serverPassword":password},
+            },
+        }});
         let url = "http://127.0.0.1:4096/gateway";
         for password in ["fixture-secret", "rotated-fixture-secret", "••••••"] {
-            let output =
-                save_settings(dir.path(), &upsert("open-code", url, password), || true).unwrap();
+            let output = save_settings(dir.path(), &upsert("open-code", url, password), || true).unwrap();
             let config = output["providerInstances"]["open-code"]["config"].clone();
             assert_eq!(config["serverPassword"], "••••••");
             assert_eq!(config["serverUrl"], url);
-            assert!(
-                !effective_saved_settings(dir.path())
-                    .to_string()
-                    .contains("fixture-secret")
-            );
-            let recovered =
-                provider_configuration::open_code_config(dir.path(), "open-code", config.clone())
-                    .unwrap();
-            assert_eq!(
-                recovered["serverPassword"],
-                if password == "••••••" {
-                    "rotated-fixture-secret"
-                } else {
-                    password
-                }
-            );
+            assert!(!effective_saved_settings(dir.path()).to_string().contains("fixture-secret"));
+            let recovered = provider_configuration::open_code_config(dir.path(), "open-code", config.clone()).unwrap();
+            assert_eq!(recovered["serverPassword"], if password == "••••••" { "rotated-fixture-secret" } else { password });
             assert!(provider_configuration::open_code_config(dir.path(), "other", config).is_err());
         }
-        assert!(
-            save_settings(
-                dir.path(),
-                &upsert("open-code", "http://name:password@127.0.0.1", ""),
-                || true
-            )
-            .is_err()
-        );
+        assert!(save_settings(dir.path(), &upsert("open-code", "http://name:password@127.0.0.1", ""), || true).is_err());
     }
 
     #[test]
@@ -1402,25 +1293,10 @@ mod tests {
         let mut echoed_reference = reference.clone();
         echoed_reference["label"] = json!("Work");
         for (url, saved, incoming, expected) in [
-            (
-                "HTTPS://ORIGINAL.example:443/gateway//",
-                stored.clone(),
-                mask.clone(),
-                mask.clone(),
-            ),
+            ("HTTPS://ORIGINAL.example:443/gateway//", stored.clone(), mask.clone(), mask.clone()),
             (moved, stored.clone(), mask.clone(), json!("")),
-            (
-                "https://original.example:8443/gateway",
-                stored.clone(),
-                mask.clone(),
-                json!(""),
-            ),
-            (
-                "https://original.example/other",
-                stored.clone(),
-                mask.clone(),
-                json!(""),
-            ),
+            ("https://original.example:8443/gateway", stored.clone(), mask.clone(), json!("")),
+            ("https://original.example/other", stored.clone(), mask.clone(), json!("")),
             (moved, reference.clone(), mask.clone(), json!("")),
             (moved, reference.clone(), reference.clone(), json!("")),
             (moved, reference.clone(), echoed_reference, json!("")),
@@ -1441,19 +1317,12 @@ mod tests {
             if expected == "" {
                 let saved = effective_saved_settings(dir.path());
                 let config = saved["providerInstances"]["open-code"]["config"].clone();
-                let launched = provider_configuration::launch_config(
-                    dir.path(),
-                    "open-code",
-                    "opencode",
-                    config,
-                )
-                .unwrap();
+                let launched =
+                    provider_configuration::launch_config(dir.path(), "open-code", "opencode", config)
+                        .unwrap();
                 assert_eq!(launched["serverPassword"], "");
                 assert!(
-                    !dir.path()
-                        .join("secrets")
-                        .read_dir()
-                        .is_ok_and(|mut files| files.next().is_some())
+                    !dir.path().join("secrets").read_dir().is_ok_and(|mut files| files.next().is_some())
                 );
             }
         }
@@ -1462,11 +1331,7 @@ mod tests {
     #[test]
     fn existing_provider_options_round_trip_and_use_the_instance_path() {
         let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join(if cfg!(windows) {
-            "parity-fixture.exe"
-        } else {
-            "parity-fixture"
-        });
+        let binary = dir.path().join(if cfg!(windows) { "parity-fixture.exe" } else { "parity-fixture" });
         fs::copy(std::env::current_exe().unwrap(), binary).unwrap();
         let codex = json!({"setupMode":"managed","shadowHomePath":"~/shadow",
             "launchArgs":"--enable fixture","binaryPath":"parity-fixture"});
@@ -1479,20 +1344,10 @@ mod tests {
                 "environment":[{"name":"PATH","value":dir.path()}]},
         }}});
         // Exercise settings originally written by Node as well as a Rust save.
-        fs::write(
-            dir.path().join("settings.json"),
-            payload["patch"].to_string(),
-        )
-        .unwrap();
+        fs::write(dir.path().join("settings.json"), payload["patch"].to_string()).unwrap();
         let projected = client_settings(&effective_saved_settings(dir.path()));
-        assert_eq!(
-            projected["providerInstances"]["codex-fixture"]["config"],
-            codex
-        );
-        assert_eq!(
-            projected["providerInstances"]["claude-fixture"]["config"],
-            claude
-        );
+        assert_eq!(projected["providerInstances"]["codex-fixture"]["config"], codex);
+        assert_eq!(projected["providerInstances"]["claude-fixture"]["config"], claude);
         let saved = save_settings(dir.path(), &payload, || true).unwrap();
         assert_eq!(saved["providerInstances"], projected["providerInstances"]);
         crate::provider_jobs::validate_project_provider(dir.path(), "claude-fixture").unwrap();
@@ -1503,32 +1358,22 @@ mod tests {
         const RUN: &str = "T3_TEST_PROVIDER_SECRET_STATE";
         let Some(state) = std::env::var_os(RUN) else {
             let dir = tempfile::tempdir().unwrap();
-            let vault = dir
-                .path()
-                .join(format!("vault{}", std::env::consts::EXE_SUFFIX));
+            let vault = dir.path().join(format!("vault{}", std::env::consts::EXE_SUFFIX));
             crate::provider_run::compiler::copy_fixture("provider", &vault);
             let script = dir.path().join("read-secret.cjs");
-            fs::write(
-                &script,
-                r#"
+            fs::write(&script, r#"
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 assert.deepEqual(JSON.parse(fs.readFileSync(0)), {action: "read", names: ["fixture"]});
 process.stdout.write(JSON.stringify({values: ["fixture resolved value"]}));
-"#,
-            )
-            .unwrap();
+"#).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "serve::rpc_config::tests::provider_secret_references_materialize_from_settings_without_storing_values"])
                 .env(RUN, dir.path())
                 .env("T3CODE_VAULT_PATH", vault)
                 .env("T3_PARITY_SCRIPT", script)
                 .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
             return;
         };
         let dir = Path::new(&state);
@@ -1540,39 +1385,20 @@ process.stdout.write(JSON.stringify({values: ["fixture resolved value"]}));
                 "config":{"authMethod":"gemini-api-key","apiKey":reference}},
         }}});
         let projected = save_settings(dir, &payload, || true).unwrap();
-        assert_eq!(
-            projected["providerInstances"]["open"]["config"]["serverPassword"],
-            reference
-        );
-        assert_eq!(
-            projected["providerInstances"]["ag"]["config"]["apiKey"],
-            reference
-        );
+        assert_eq!(projected["providerInstances"]["open"]["config"]["serverPassword"], reference);
+        assert_eq!(projected["providerInstances"]["ag"]["config"]["apiKey"], reference);
         let saved = effective_saved_settings(dir);
         let open = &saved["providerInstances"]["open"];
-        assert_eq!(
-            provider_configuration::environment(dir, "open", open).unwrap(),
-            [("FIXTURE".into(), "fixture resolved value".into())]
-        );
-        for (id, driver, key) in [
-            ("open", "opencode", "serverPassword"),
-            ("ag", "antigravity", "apiKey"),
-        ] {
+        assert_eq!(provider_configuration::environment(dir, "open", open).unwrap(),
+            [("FIXTURE".into(), "fixture resolved value".into())]);
+        for (id, driver, key) in [("open", "opencode", "serverPassword"), ("ag", "antigravity", "apiKey")] {
             let config = saved["providerInstances"][id]["config"].clone();
             let actual = provider_configuration::launch_config(dir, id, driver, config).unwrap();
             assert_eq!(actual[key], "fixture resolved value");
         }
-        assert!(
-            !fs::read_to_string(dir.join("settings.json"))
-                .unwrap()
-                .contains("fixture resolved value")
-        );
+        assert!(!fs::read_to_string(dir.join("settings.json")).unwrap().contains("fixture resolved value"));
         assert!(!projected.to_string().contains("fixture resolved value"));
-        assert!(
-            crate::provider_jobs::instances(dir)
-                .iter()
-                .any(|item| item.id == "ag")
-        );
+        assert!(crate::provider_jobs::instances(dir).iter().any(|item| item.id == "ag"));
     }
 
     #[test]
@@ -1580,32 +1406,19 @@ process.stdout.write(JSON.stringify({values: ["fixture resolved value"]}));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let config = json!({"apiKey":"private"});
-        fs::write(
-            &path,
-            json!({"providerInstances":{"fixture":{
-                "driver":"codex", "config":config, "usageAccess":"denied"
-            }}})
-            .to_string(),
-        )
-        .unwrap();
-        let update = |instance| {
-            json!({"patch":{},"providerInstanceMutation":{
-                "operation":"upsert", "instanceId":"fixture", "instance":instance
-            }})
-        };
+        fs::write(&path, json!({"providerInstances":{"fixture":{
+            "driver":"codex", "config":config, "usageAccess":"denied"
+        }}}).to_string()).unwrap();
+        let update = |instance| json!({"patch":{},"providerInstanceMutation":{
+            "operation":"upsert", "instanceId":"fixture", "instance":instance
+        }});
         let payload = update(json!({"driver":"codex","displayName":"Renamed"}));
         let settings = save_settings(dir.path(), &payload, || true).unwrap();
-        assert_eq!(
-            settings["providerInstances"]["fixture"],
-            json!({
-                "driver":"codex", "displayName":"Renamed", "usageAccess":"denied"
-            })
-        );
+        assert_eq!(settings["providerInstances"]["fixture"], json!({
+            "driver":"codex", "displayName":"Renamed", "usageAccess":"denied"
+        }));
         let saved = fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&saved).unwrap()["providerInstances"]["fixture"]["config"],
-            config
-        );
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["providerInstances"]["fixture"]["config"], config);
         let unsupported = update(json!({"driver":"codex","config":{"apiKey":"new"}}));
         assert!(save_settings(dir.path(), &unsupported, || true).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), saved);
@@ -1615,16 +1428,8 @@ process.stdout.write(JSON.stringify({values: ["fixture resolved value"]}));
     fn saves_idle_compaction_from_current_and_legacy_clients() {
         let dir = tempfile::tempdir().unwrap();
         for (patch, mode, compact) in [
-            (
-                json!({"idleCompaction":"off","compactIdleThreads":true}),
-                "off",
-                false,
-            ),
-            (
-                json!({"compactIdleThreads":true}),
-                "beforeCacheExpires",
-                true,
-            ),
+            (json!({"idleCompaction":"off","compactIdleThreads":true}), "off", false),
+            (json!({"compactIdleThreads":true}), "beforeCacheExpires", true),
             (json!({"compactIdleThreads":"onReturn"}), "onReturn", false),
         ] {
             let settings = save_settings(dir.path(), &json!({"patch": patch}), || true).unwrap();
@@ -1632,12 +1437,8 @@ process.stdout.write(JSON.stringify({values: ["fixture resolved value"]}));
             assert_eq!(settings["compactIdleThreads"], compact);
             assert_eq!(get_settings(dir.path())["idleCompaction"], mode);
         }
-        let error = save_settings(
-            dir.path(),
-            &json!({"patch":{"idleCompaction":"invalid"}}),
-            || true,
-        )
-        .unwrap_err();
+        let error = save_settings(dir.path(), &json!({"patch":{"idleCompaction":"invalid"}}), || true)
+            .unwrap_err();
         assert_eq!(error["operation"], "normalize");
         assert_eq!(get_settings(dir.path())["idleCompaction"], "onReturn");
     }

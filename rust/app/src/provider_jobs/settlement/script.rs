@@ -180,7 +180,12 @@ pub(crate) fn shells(script: &str) -> impl Iterator<Item = Command> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        command.args(["-NoLogo", "-NonInteractive", "-EncodedCommand", &encoded]);
+        command.args([
+            "-NoLogo",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ]);
         command
     })
 }

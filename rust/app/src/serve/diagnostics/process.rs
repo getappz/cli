@@ -326,12 +326,7 @@ fn scan_windows_tree(root_pid: u32) -> Result<ProcessTreeScan, String> {
                 let mut buf = [0u16; 1024];
                 let mut len = buf.len() as u32;
                 if unsafe {
-                    QueryFullProcessImageNameW(
-                        handle,
-                        PROCESS_NAME_WIN32,
-                        buf.as_mut_ptr(),
-                        &mut len,
-                    )
+                    QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
                 } != 0
                 {
                     command = String::from_utf16_lossy(&buf[..len as usize]);
@@ -348,9 +343,8 @@ fn scan_windows_tree(root_pid: u32) -> Result<ProcessTreeScan, String> {
                 let mut exit_t = creation;
                 let mut kernel = creation;
                 let mut user = creation;
-                if unsafe {
-                    GetProcessTimes(handle, &mut creation, &mut exit_t, &mut kernel, &mut user)
-                } != 0
+                if unsafe { GetProcessTimes(handle, &mut creation, &mut exit_t, &mut kernel, &mut user) }
+                    != 0
                 {
                     let created_ms = ft_to_u64(creation) / 10_000;
                     start_time_ms = created_ms.saturating_sub(WINDOWS_EPOCH_TO_UNIX_MS);
@@ -437,10 +431,7 @@ fn scan_linux_tree(root_pid: u32) -> Result<ProcessTreeScan, String> {
         };
         let mut after = stat[close_paren + 2..].split_whitespace();
         let _state = after.next();
-        let ppid = after
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
+        let ppid = after.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         all_pids.insert(pid);
         if pid != ppid && ppid != 0 {
             children.entry(ppid).or_default().push(pid);
@@ -560,14 +551,8 @@ fn scan_ps_tree(root_pid: u32) -> Result<ProcessTreeScan, String> {
             continue;
         };
         scanned_count += 1;
-        let rss_kb = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let vsz_kb = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let rss_kb = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let vsz_kb = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let command = parts.collect::<Vec<_>>().join(" ");
         let name = Path::new(&command)
             .file_name()
@@ -633,8 +618,9 @@ fn unix_cpu_utilization() -> Option<f64> {
         let result = guard.and_then(|(p_idle, p_total)| {
             let d_total = total.saturating_sub(p_total);
             let d_idle = idle.saturating_sub(p_idle);
-            (d_total > 0)
-                .then(|| ((d_total.saturating_sub(d_idle)) as f64 / d_total as f64).clamp(0.0, 1.0))
+            (d_total > 0).then(|| {
+                ((d_total.saturating_sub(d_idle)) as f64 / d_total as f64).clamp(0.0, 1.0)
+            })
         });
         *guard = Some((idle, total));
         result

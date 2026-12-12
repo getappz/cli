@@ -1,11 +1,7 @@
 use crate::{
     model_router::Tier,
     provider_run::{self, Provider, Turn},
-    serve::{
-        attachments::{ClaimedAttachments, provider_inputs},
-        auth::McpPrincipal,
-        usage,
-    },
+    serve::{attachments::{ClaimedAttachments, provider_inputs}, auth::McpPrincipal, usage},
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -22,15 +18,15 @@ use std::{
     time::Duration,
 };
 pub(crate) mod catalog;
+mod control;
+pub(crate) mod interactive;
 mod checkpoint;
 mod citations;
 mod context;
-mod control;
 mod edit;
 mod fork;
 mod handoff;
 mod idle_compaction;
-pub(crate) mod interactive;
 mod lean_ctx;
 mod managed;
 mod merge_back;
@@ -103,8 +99,7 @@ pub(crate) fn rank(mode: &str) -> Result<usize> {
 }
 pub(crate) fn settings(dir: &Path) -> Result<Value> {
     match fs::read(dir.join("settings.json")) {
-        Ok(b) => crate::theme_cli::parse_settings(std::str::from_utf8(&b)?)
-            .ok_or_else(|| "Invalid settings file".into()),
+        Ok(b) => crate::theme_cli::parse_settings(std::str::from_utf8(&b)?).ok_or_else(|| "Invalid settings file".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(e.into()),
     }
@@ -115,38 +110,18 @@ fn driver(settings: &Value, instance: &str) -> Result<(Provider, PathBuf)> {
 /// Whether an instance is off: the instance's own `enabled`, else its config's, else the
 /// driver's default (Kiro, fx and Antigravity are opt-in).
 fn disabled(item: &Value, provider: Provider) -> bool {
-    let enabled = item["enabled"]
-        .as_bool()
-        .or_else(|| item["config"]["enabled"].as_bool());
+    let enabled = item["enabled"].as_bool().or_else(|| item["config"]["enabled"].as_bool());
     match provider {
-        Provider::Kiro
-        | Provider::Fx
-        | Provider::Antigravity
-        | Provider::Cursor
-        | Provider::OpenCode
-        | Provider::Pi
-        | Provider::Muse => enabled != Some(true),
+        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => enabled != Some(true),
         _ => item["enabled"] == false || item["config"]["enabled"] == false,
     }
 }
 /// `driver`, or with `listed_if_disabled` the executable of a disabled instance too.
-fn resolve(
-    settings: &Value,
-    instance: &str,
-    listed_if_disabled: bool,
-) -> Result<(Provider, PathBuf)> {
-    resolve_instance(
-        &settings["providerInstances"][instance],
-        instance,
-        listed_if_disabled,
-    )
+fn resolve(settings: &Value, instance: &str, listed_if_disabled: bool) -> Result<(Provider, PathBuf)> {
+    resolve_instance(&settings["providerInstances"][instance], instance, listed_if_disabled)
 }
 
-fn resolve_instance(
-    item: &Value,
-    instance: &str,
-    listed_if_disabled: bool,
-) -> Result<(Provider, PathBuf)> {
+fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> Result<(Provider, PathBuf)> {
     let kind = item["driver"].as_str().unwrap_or(instance);
     let (provider, default) = match kind {
         "codex" => (Provider::Codex, "codex"),
@@ -166,59 +141,32 @@ fn resolve_instance(
         return Err("Provider disabled".into());
     }
     let cfg = &item["config"];
-    if provider == Provider::Cursor
-        && !cfg.is_null()
-        && !cfg.as_object().is_some_and(|options| {
-            options.iter().all(|(key, value)| {
-                crate::serve::provider_configuration::public_option(kind, key, value)
-            })
-        })
-    {
+    if provider == Provider::Cursor && !cfg.is_null() && !cfg.as_object().is_some_and(|options| {
+        options.iter().all(|(key, value)| crate::serve::provider_configuration::public_option(kind, key, value))
+    }) {
         return Err("Invalid Grok Build provider configuration".into());
     }
     if provider == Provider::LocalAcp {
-        let key = if cfg["source"] == "local" {
-            "commandPath"
-        } else {
-            "agentId"
-        };
-        if cfg[key]
-            .as_str()
-            .is_none_or(|value| value.trim().is_empty())
-        {
-            return Err(
-                "ACP Registry execution requires a local command or registry agent ID".into(),
-            );
+        let key = if cfg["source"] == "local" { "commandPath" } else { "agentId" };
+        if cfg[key].as_str().is_none_or(|value| value.trim().is_empty()) {
+            return Err("ACP Registry execution requires a local command or registry agent ID".into());
         }
     }
     let supported = |key: &str, value: &Value| match key {
         "enabled" | "binaryPath" | "customModels" => true,
         "apiEndpoint" => crate::serve::provider_configuration::public_option(kind, key, value),
-        "launchArgs" | "shadowHomePath" | "setupMode" | "autoCompactWindow" | "idleCompaction" => {
-            crate::serve::provider_configuration::public_option(kind, key, value)
-        }
+        "launchArgs" | "shadowHomePath" | "setupMode" | "autoCompactWindow" | "idleCompaction" =>
+            crate::serve::provider_configuration::public_option(kind, key, value),
         "authMethod" | "gcpProject" | "gcpLocation" => provider == Provider::Antigravity,
         "apiKey" => provider == Provider::Antigravity && (value.is_string() || value.is_object()),
-        "source" => {
-            provider == Provider::LocalAcp && matches!(value.as_str(), Some("local" | "registry"))
-        }
-        "agentId" | "authMethodId" | "commandPath" | "commandArgs" => {
-            provider == Provider::LocalAcp
-        }
-        "distribution" => {
-            provider == Provider::LocalAcp
-                && matches!(value.as_str(), Some("auto" | "binary" | "npx" | "uvx"))
-        }
+        "source" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("local" | "registry")),
+        "agentId" | "authMethodId" | "commandPath" | "commandArgs" => provider == Provider::LocalAcp,
+        "distribution" => provider == Provider::LocalAcp && matches!(value.as_str(), Some("auto" | "binary" | "npx" | "uvx")),
         "homePath" => matches!(provider, Provider::Codex | Provider::Claude) && value.is_string(),
-        "serverUrl" => {
-            provider == Provider::OpenCode
-                && value.as_str().is_some_and(|url| {
-                    url.trim().is_empty() || provider_run::open_code_url(url).is_some()
-                })
-        }
-        "serverPassword" => {
-            provider == Provider::OpenCode && (value.is_string() || value.is_object())
-        }
+        "serverUrl" => provider == Provider::OpenCode && value.as_str().is_some_and(|url| {
+            url.trim().is_empty() || provider_run::open_code_url(url).is_some()
+        }),
+        "serverPassword" => provider == Provider::OpenCode && (value.is_string() || value.is_object()),
         _ => false,
     };
     if cfg.as_object().is_some_and(|o| {
@@ -231,28 +179,12 @@ fn resolve_instance(
     }) {
         return Err("Provider-specific configuration requires an unsupported option".into());
     }
-    if provider == Provider::OpenCode
-        && cfg["serverUrl"]
-            .as_str()
-            .and_then(provider_run::open_code_url)
-            .is_some()
-    {
+    if provider == Provider::OpenCode && cfg["serverUrl"].as_str().and_then(provider_run::open_code_url).is_some() {
         return Ok((provider, PathBuf::new()));
     }
-    let key = if provider == Provider::LocalAcp {
-        "commandPath"
-    } else {
-        "binaryPath"
-    };
-    let executable = cfg[key]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(default);
-    Ok((
-        provider,
-        crate::serve::provider_configuration::expand_home_path(executable).into(),
-    ))
+    let key = if provider == Provider::LocalAcp { "commandPath" } else { "binaryPath" };
+    let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
+    Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
 pub(crate) use control::{force_stop, stop_instance_sessions};
 pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
@@ -273,39 +205,18 @@ pub(crate) fn submit(
     args: &Value,
     principal: &McpPrincipal,
 ) -> std::result::Result<Value, String> {
-    let op = || -> Result<Value> {
+    let op=||->Result<Value>{
         let mut db = open(dir)?;
-        if tool == "t3_thread_launch"
-            && args["modelSelection"].is_null()
-            && args["message"].is_string()
-        {
+        if tool == "t3_thread_launch" && args["modelSelection"].is_null() && args["message"].is_string() {
             // Read usage before taking the write lock, then recheck settings and receipts in the transaction.
             let _ = prepare_submission(
-                &db,
-                dir,
-                tool,
-                args,
-                &principal.scopes,
-                &principal.runtime_mode_ceiling,
-                None,
-                true,
+                &db, dir, tool, args, &principal.scopes, &principal.runtime_mode_ceiling, None, true,
             );
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let mut workspace = setup_script::Launch::default();
-        let result = submit_tx(
-            &tx,
-            dir,
-            tool,
-            args,
-            &principal.scopes,
-            &principal.runtime_mode_ceiling,
-            None,
-            &mut claimed,
-            Some(&mut workspace),
-            &|| true,
-        )?;
+        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), &|| true)?;
         if tool == "t3_thread_launch"
             && let Some(thread) = result["threadId"].as_str()
             && let Some(origin) = crate::mcp_server::link_origin::caller(&tx, principal)?
@@ -314,14 +225,12 @@ pub(crate) fn submit(
         }
         tx.commit()?;
         workspace.keep(dir);
-        worker::notify();
-        claimed.keep();
+        worker::notify();claimed.keep();
         if let Some(thread) = result["threadId"].as_str() {
             publish_projection(thread);
         }
         Ok(result)
-    };
-    op().map_err(|e| e.to_string())
+    };op().map_err(|e|e.to_string())
 }
 /// A thread a link starts carries that link, from its creation on, so its fence holds after a replay.
 fn stamp_link_origin(tx: &Transaction, thread: &str, origin: &Value) -> Result<()> {
@@ -374,30 +283,19 @@ pub(crate) struct ScheduledDispatch<'a> {
 
 /// Launches a thread with the automation's prompt (`args` has `projectId`) or queues it behind the
 /// bound thread's active run. The same command id replays the same result.
-pub(crate) fn dispatch_scheduled(
-    dir: &Path,
-    args: &Value,
-    task: &ScheduledDispatch,
-) -> Result<Value> {
+pub(crate) fn dispatch_scheduled(dir: &Path, args: &Value, task: &ScheduledDispatch) -> Result<Value> {
     let launch = args.get("projectId").is_some();
     let mut args = args.clone();
     if launch && is_worktree_without_repositories(&args["workspaceStrategy"]) {
-        let root: Option<String> = open(dir)?
-            .query_row(
-                "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
-                [args["projectId"].as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let root: Option<String> = open(dir)?.query_row(
+            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [args["projectId"].as_str()], |row| row.get(0),
+        ).optional()?;
         if let Some(root) = root {
-            args["workspaceStrategy"] =
-                resolve_workspace_strategy(&args["workspaceStrategy"], &root);
+            args["workspaceStrategy"] = resolve_workspace_strategy(&args["workspaceStrategy"], &root);
         }
     }
-    if [task.command_id, task.message_id]
-        .into_iter()
-        .any(|id| !valid_browser_id(id))
-    {
+    if [task.command_id, task.message_id].into_iter().any(|id| !valid_browser_id(id)) {
         return Err("Invalid automation identifier".into());
     }
     let browser = BrowserIds {
@@ -414,35 +312,17 @@ pub(crate) fn dispatch_scheduled(
         workflow_origin: None,
         agent: None,
     };
-    submit_browser(
-        dir,
-        if launch {
-            "t3_thread_launch"
-        } else {
-            "t3_thread_send"
-        },
-        &args,
-        &browser,
-        || true,
-    )
-    .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
-        Some(rusqlite::Error::QueryReturnedNoRows) => {
-            let missing = if launch {
-                "The project was not found."
-            } else {
-                "The thread was not found."
-            };
-            missing.into()
-        }
-        _ => error,
-    })
+    submit_browser(dir, if launch { "t3_thread_launch" } else { "t3_thread_send" }, &args, &browser, || true)
+        .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::QueryReturnedNoRows) => {
+                let missing = if launch { "The project was not found." } else { "The thread was not found." };
+                missing.into()
+            }
+            _ => error,
+        })
 }
 
-pub(crate) fn launch_browser(
-    dir: &Path,
-    input: &Value,
-    authorized: impl Fn() -> bool,
-) -> Result<Value> {
+pub(crate) fn launch_browser(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Launch {
@@ -476,7 +356,9 @@ pub(crate) fn launch_browser(
     let launch: Launch = serde_json::from_value(input.clone())?;
     let message = launch.initial_message.as_ref();
     let source = launch.creation_source.as_deref().unwrap_or("web");
-    if launch.reuse_existing_thread == Some(true) || !matches!(source, "web" | "mobile") {
+    if launch.reuse_existing_thread == Some(true)
+        || !matches!(source, "web" | "mobile")
+    {
         return Err("Only a new web or mobile thread is supported".into());
     }
     let thread_id = launch.thread_id.unwrap_or_else(id);
@@ -494,15 +376,10 @@ pub(crate) fn launch_browser(
         workflow_origin: None,
         agent: None,
     };
-    if [
-        Some(browser.command_id),
-        Some(&launch.project_id),
-        browser.thread,
-        browser.message,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|id| !valid_browser_id(id))
+    if [Some(browser.command_id), Some(&launch.project_id), browser.thread, browser.message]
+        .into_iter()
+        .flatten()
+        .any(|id| !valid_browser_id(id))
         || !launch.model_selection.is_object()
     {
         return Err("Invalid launch identifier or model selection".into());
@@ -547,16 +424,10 @@ pub(crate) fn dispatch_browser_command(
     if input["type"] == "checkpoint.rollback" {
         return checkpoint::rollback(dir, input, authorized);
     }
-    if matches!(
-        input["type"].as_str(),
-        Some("thread.model-selection.set" | "provider.switch")
-    ) {
+    if matches!(input["type"].as_str(), Some("thread.model-selection.set" | "provider.switch")) {
         return select_model(dir, input, authorized);
     }
-    if matches!(
-        input["type"].as_str(),
-        Some("thread.settle" | "thread.unsettle")
-    ) {
+    if matches!(input["type"].as_str(), Some("thread.settle" | "thread.unsettle")) {
         return settlement::dispatch(dir, input, authorized, |_| {});
     }
     if organize::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
@@ -565,16 +436,7 @@ pub(crate) fn dispatch_browser_command(
     if pull_request_links::COMMANDS.contains(&input["type"].as_str().unwrap_or_default()) {
         return pull_request_links::dispatch(dir, input, authorized);
     }
-    if matches!(
-        input["type"].as_str(),
-        Some(
-            "run.interrupt"
-                | "queue.resume"
-                | "queued-run.start"
-                | "queued-run.cancel"
-                | "queued-run.reorder"
-        )
-    ) {
+    if matches!(input["type"].as_str(), Some("run.interrupt" | "queue.resume" | "queued-run.start" | "queued-run.cancel" | "queued-run.reorder")) {
         return control::dispatch(dir, input, authorized);
     }
     #[derive(serde::Deserialize)]
@@ -618,30 +480,13 @@ pub(crate) fn dispatch_browser_command(
         return Err("Invalid message or thread identifier".into());
     }
     let requested_mode = match command.dispatch_mode["type"].as_str() {
-        Some("start_immediately")
-            if command.dispatch_mode == json!({"type":"start_immediately"}) =>
-        {
-            "auto"
-        }
-        Some("queue_after_active")
-            if command.dispatch_mode == json!({"type":"queue_after_active"}) =>
-        {
-            "queue"
-        }
+        Some("start_immediately") if command.dispatch_mode == json!({"type":"start_immediately"}) => "auto",
+        Some("queue_after_active") if command.dispatch_mode == json!({"type":"queue_after_active"}) => "queue",
         Some(kind @ ("steer_active" | "restart_active"))
-            if command
-                .dispatch_mode
-                .as_object()
-                .is_some_and(|object| object.len() == 2)
-                && command.dispatch_mode["targetRunId"]
-                    .as_str()
-                    .is_some_and(valid_browser_id) =>
+            if command.dispatch_mode.as_object().is_some_and(|object| object.len() == 2)
+                && command.dispatch_mode["targetRunId"].as_str().is_some_and(valid_browser_id) =>
         {
-            if kind == "steer_active" {
-                "steer"
-            } else {
-                "restart"
-            }
+            if kind == "steer_active" { "steer" } else { "restart" }
         }
         _ => return Err("Unsupported message dispatch mode".into()),
     };
@@ -656,12 +501,7 @@ pub(crate) fn dispatch_browser_command(
             return Err("Resume the queue without attachments after an aborted rebase.".into());
         }
         return control::resume_after_rebase_abort(
-            dir,
-            input,
-            &command.command_id,
-            &command.thread_id,
-            stopped_run,
-            authorized,
+            dir, input, &command.command_id, &command.thread_id, stopped_run, authorized,
         );
     }
     let browser = BrowserIds {
@@ -672,11 +512,7 @@ pub(crate) fn dispatch_browser_command(
         source: &command.creation_source,
         command_id: &command.command_id,
         input,
-        title_seed: command
-            .title_seed
-            .as_deref()
-            .map(str::trim)
-            .filter(|seed| !seed.is_empty()),
+        title_seed: command.title_seed.as_deref().map(str::trim).filter(|seed| !seed.is_empty()),
         worktree: None,
         scheduled: None,
         workflow_origin: None,
@@ -687,19 +523,10 @@ pub(crate) fn dispatch_browser_command(
 }
 
 pub(crate) fn project_submission(
-    tx: &Transaction,
-    dir: &Path,
-    args: &Value,
-    key: &str,
-    thread: &str,
-    launch: bool,
-    workspace: Option<(&Path, &str, &str)>,
+    tx: &Transaction, dir: &Path, args: &Value, key: &str, thread: &str,
+    launch: bool, workspace: Option<(&Path, &str, &str)>,
 ) -> Result<Value> {
-    let tool = if launch {
-        "t3_thread_launch"
-    } else {
-        "t3_thread_send"
-    };
+    let tool = if launch { "t3_thread_launch" } else { "t3_thread_send" };
     let browser = BrowserIds {
         thread: launch.then_some(thread),
         message: None,
@@ -715,65 +542,33 @@ pub(crate) fn project_submission(
         agent: None,
     };
     let scopes = ["orchestration:operate".into()];
-    match prepare_submission(
-        tx,
-        dir,
-        tool,
-        args,
-        &scopes,
-        "auto-accept-edits",
-        Some(&browser),
-        false,
-    )? {
+    match prepare_submission(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser), false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
         PreparedSubmission::New(_) => (),
     }
     if let Some((path, branch, base)) = workspace {
-        let root: String = tx.query_row(
-            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
-            [args["projectId"].as_str()],
-            |row| row.get(0),
-        )?;
+        let root: String = tx.query_row("SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [args["projectId"].as_str()], |row| row.get(0))?;
         create_project_worktree(Path::new(&root), path, branch, base)?;
     }
-    submit_tx(
-        tx,
-        dir,
-        tool,
-        args,
-        &scopes,
-        "auto-accept-edits",
-        Some(&browser),
-        &mut ClaimedAttachments::default(),
-        None,
-        &|| true,
-    )
+    submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
+        &mut ClaimedAttachments::default(), None, &|| true)
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
     let settings = settings(dir)?;
     let (provider, executable) = driver(&settings, instance)?;
-    if matches!(provider, Provider::LocalAcp | Provider::OpenCode)
-        && executable.as_os_str().is_empty()
-    {
+    if matches!(provider, Provider::LocalAcp | Provider::OpenCode) && executable.as_os_str().is_empty() {
         // Registry and external OpenCode connections are resolved outside the project transaction.
         return Ok(());
     }
     crate::serve::provider_configuration::check_executable(
-        dir,
-        instance,
-        &settings["providerInstances"][instance],
-        provider,
-        executable,
+        dir, instance, &settings["providerInstances"][instance], provider, executable,
     )?;
     Ok(())
 }
 
-pub(crate) fn project_launch_receipt(
-    db: &Connection,
-    key: &str,
-    args: &Value,
-) -> Result<Option<Value>> {
+pub(crate) fn project_launch_receipt(db: &Connection, key: &str, args: &Value) -> Result<Option<Value>> {
     request_receipt(db, &browser_request_key(true, key)?, args)
 }
 
@@ -784,10 +579,7 @@ pub(crate) fn project_worktree_base(root: &Path) -> Result<String> {
 
 /// A worktree strategy that takes the whole project rather than named repositories.
 pub(crate) fn is_worktree_without_repositories(strategy: &Value) -> bool {
-    strategy["type"] == "worktree"
-        && strategy["repositories"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
+    strategy["type"] == "worktree" && strategy["repositories"].as_array().is_none_or(Vec::is_empty)
 }
 
 /// Node's `resolveWorkspaceStrategy`: a worktree strategy on a folder that is not a Git
@@ -797,24 +589,16 @@ pub(crate) fn resolve_workspace_strategy(strategy: &Value, workspace_root: &str)
         return strategy.clone();
     }
     let root = Path::new(workspace_root);
-    let plain = match checkpoint::git(root)
-        .env("LC_ALL", "C")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-    {
-        Ok(output) => {
-            !output.status.success()
-                && String::from_utf8_lossy(&output.stderr).contains("not a git repository")
-        }
+    let plain = match checkpoint::git(root).env("LC_ALL", "C").args(["rev-parse", "--git-dir"]).output() {
+        Ok(output) => !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("not a git repository"),
         // Preserve explicit isolation for a checkout even when Git is temporarily unavailable.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::canonicalize(root)
-            .is_ok_and(|root| {
-                root.is_dir()
-                    && root.ancestors().all(|parent| {
-                        fs::symlink_metadata(parent.join(".git"))
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    })
-            }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::canonicalize(root).is_ok_and(|root| root.is_dir() && root.ancestors().all(|parent| {
+                fs::symlink_metadata(parent.join(".git"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            }))
+        }
         Err(_) => false,
     };
     if plain {
@@ -840,17 +624,8 @@ fn create_project_worktree(root: &Path, path: &Path, branch: &str, base: &str) -
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "add",
-                "--no-track",
-                "-b",
-                branch,
-            ])
-            .arg(path)
-            .arg(base);
+            .args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-track", "-b", branch])
+            .arg(path).arg(base);
         let mut checkout = provider_run::Tree::new(&mut checkout)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(45);
         loop {
@@ -867,10 +642,7 @@ fn create_project_worktree(root: &Path, path: &Path, branch: &str, base: &str) -
         }
     }
     let common = |cwd: &Path| -> Result<PathBuf> {
-        Ok(fs::canonicalize(git_project_value(
-            cwd,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?)?)
+        Ok(fs::canonicalize(git_project_value(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?)?)
     };
     if common(root)? != common(path)?
         || git_project_value(path, &["symbolic-ref", "--short", "HEAD"])? != branch
@@ -891,9 +663,7 @@ fn valid_browser_id(id: &str) -> bool {
 /// Validates a selection's `options` (`[{id, value}]`, value a string or boolean). Values reach
 /// provider command lines, so strings are limited to plain identifiers.
 fn option_ident(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 fn model_options(selection: &Value) -> Result<Option<Value>> {
@@ -901,27 +671,19 @@ fn model_options(selection: &Value) -> Result<Option<Value>> {
     match selection.get("options") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(map)) if map.is_empty() => Ok(None),
-        Some(Value::Array(items))
-            if items.len() <= 16
-                && items.iter().all(|item| {
-                    item.as_object().is_some_and(|o| o.len() == 2)
-                        && item["id"].as_str().is_some_and(ident)
-                        && (item["value"].is_boolean() || item["value"].as_str().is_some_and(ident))
-                }) =>
-        {
-            Ok((!items.is_empty()).then(|| Value::Array(items.clone())))
-        }
+        Some(Value::Array(items)) if items.len() <= 16 && items.iter().all(|item| {
+            item.as_object().is_some_and(|o| o.len() == 2)
+                && item["id"].as_str().is_some_and(ident)
+                && (item["value"].is_boolean() || item["value"].as_str().is_some_and(ident))
+        }) => Ok((!items.is_empty()).then(|| Value::Array(items.clone()))),
         _ => Err("Invalid provider model options".into()),
     }
 }
 
 /// The string value of option `id`; stored selections may predate validation, so check again.
 pub(crate) fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
-    selection["options"]
-        .as_array()?
-        .iter()
-        .find(|item| item["id"] == id)?["value"]
-        .as_str()
+    selection["options"].as_array()?.iter()
+        .find(|item| item["id"] == id)?["value"].as_str()
         .filter(|value| option_ident(value) && !value.starts_with('-'))
 }
 
@@ -954,49 +716,26 @@ mod model_option_tests {
         assert_eq!(selection["options"], requested["options"]);
         assert_eq!(model_option(&selection, "reasoningEffort"), Some("low"));
         assert_eq!(model_option(&selection, "fastMode"), None);
-        update_follow_up_model(
-            &mut selection,
-            &json!({"instanceId":"codex","model":"m","options":[]}),
-        )
-        .unwrap();
+        update_follow_up_model(&mut selection, &json!({"instanceId":"codex","model":"m","options":[]})).unwrap();
         assert!(selection.get("options").is_none());
     }
 
     #[test]
     fn rejects_unsafe_options() {
-        for options in [
-            json!([{"id":"effort","value":"high\"; x"}]),
-            json!([{"id":"effort"}]),
-            json!("high"),
-            json!([{"id":"a b","value":"x"}]),
-        ] {
-            assert!(
-                model_options(&json!({"options":options})).is_err(),
-                "{options}"
-            );
+        for options in [json!([{"id":"effort","value":"high\"; x"}]), json!([{"id":"effort"}]),
+            json!("high"), json!([{"id":"a b","value":"x"}])] {
+            assert!(model_options(&json!({"options":options})).is_err(), "{options}");
         }
-        assert_eq!(
-            model_option(
-                &json!({"options":[{"id":"effort","value":"--x"}]}),
-                "effort"
-            ),
-            None
-        );
+        assert_eq!(model_option(&json!({"options":[{"id":"effort","value":"--x"}]}), "effort"), None);
     }
 }
 
 fn update_follow_up_model(selection: &mut Value, requested: &Value) -> Result<()> {
-    let instance = requested["instanceId"]
-        .as_str()
-        .filter(|value| valid_browser_id(value))
+    let instance = requested["instanceId"].as_str().filter(|value| valid_browser_id(value))
         .ok_or("Invalid provider instance")?;
     let options = model_options(requested)?;
-    let model = requested["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|model| {
-            !model.is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control)
-        })
+    let model = requested["model"].as_str().map(str::trim)
+        .filter(|model| !model.is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control))
         .ok_or("Invalid provider model")?;
     selection["model"] = model.into();
     selection["instanceId"] = instance.into();
@@ -1012,14 +751,8 @@ fn update_follow_up_model(selection: &mut Value, requested: &Value) -> Result<()
 }
 
 fn select_model(dir: &Path, input: &Value, authorized: impl Fn() -> bool) -> Result<Value> {
-    let thread = input["threadId"]
-        .as_str()
-        .filter(|id| valid_browser_id(id))
-        .ok_or("Invalid thread id")?;
-    let command = input["commandId"]
-        .as_str()
-        .filter(|id| valid_browser_id(id))
-        .ok_or("Invalid command id")?;
+    let thread = input["threadId"].as_str().filter(|id| valid_browser_id(id)).ok_or("Invalid thread id")?;
+    let command = input["commandId"].as_str().filter(|id| valid_browser_id(id)).ok_or("Invalid command id")?;
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !authorized() {
@@ -1047,16 +780,11 @@ fn command_result(db: &Connection, thread: &str) -> Result<Value> {
 }
 
 fn request_receipt(db: &Connection, key: &str, input: &Value) -> Result<Option<Value>> {
-    let row = db
-        .query_row(
-            "SELECT args,result FROM native_provider_receipts WHERE request_key=?1",
-            [key],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let Some((args, result)) = row else {
-        return Ok(None);
-    };
+    let row = db.query_row(
+        "SELECT args,result FROM native_provider_receipts WHERE request_key=?1",
+        [key], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?;
+    let Some((args, result)) = row else { return Ok(None) };
     if serde_json::from_str::<Value>(&args)? != *input {
         return Err("Client request id was reused with different arguments".into());
     }
@@ -1064,11 +792,7 @@ fn request_receipt(db: &Connection, key: &str, input: &Value) -> Result<Option<V
 }
 
 fn browser_request_key(launch: bool, command_id: &str) -> Result<String> {
-    let operation = if launch {
-        "browser.launch"
-    } else {
-        "browser.dispatch"
-    };
+    let operation = if launch { "browser.launch" } else { "browser.dispatch" };
     Ok(serde_json::to_string(&(operation, command_id))?)
 }
 
@@ -1097,16 +821,7 @@ fn submit_browser(
         }
         let mut prepare = || -> Result<PreparedSubmission> {
             let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let result = prepare_submission(
-                &read,
-                dir,
-                tool,
-                args,
-                &scopes,
-                ceiling,
-                Some(browser),
-                false,
-            )?;
+            let result = prepare_submission(&read, dir, tool, args, &scopes, ceiling, Some(browser), false)?;
             read.commit()?;
             Ok(result)
         };
@@ -1115,13 +830,7 @@ fn submit_browser(
             PreparedSubmission::New(plan) => plan.thread,
         };
         let existing = browser.agent.map_or(&[][..], |agent| agent.existing);
-        claimed = match ClaimedAttachments::stage(
-            dir,
-            &thread,
-            browser.message,
-            browser.attachments,
-            existing,
-        ) {
+        claimed = match ClaimedAttachments::stage(dir, &thread, browser.message, browser.attachments, existing) {
             Ok(claimed) => claimed,
             Err(error) => {
                 // A concurrent retry may have committed before the client removed its uploads.
@@ -1141,16 +850,8 @@ fn submit_browser(
     }
     let mut workspace = setup_script::Launch::default();
     let result = submit_tx(
-        &tx,
-        dir,
-        tool,
-        args,
-        &scopes,
-        ceiling,
-        Some(browser),
-        &mut claimed,
-        Some(&mut workspace),
-        &authorized,
+        &tx, dir, tool, args, &scopes, ceiling, Some(browser), &mut claimed,
+        Some(&mut workspace), &authorized,
     )?;
     tx.commit()?;
     workspace.keep(dir);
@@ -1180,14 +881,8 @@ enum PreparedSubmission {
 }
 
 fn prepare_submission(
-    db: &Connection,
-    dir: &Path,
-    tool: &str,
-    args: &Value,
-    scopes: &[String],
-    ceiling: &str,
-    browser: Option<&BrowserIds>,
-    refresh_limits: bool,
+    db: &Connection, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
+    browser: Option<&BrowserIds>, refresh_limits: bool,
 ) -> Result<PreparedSubmission> {
     if !scopes.iter().any(|s| s == "orchestration:operate") {
         return Err("Missing orchestration:operate permission".into());
@@ -1202,20 +897,18 @@ fn prepare_submission(
         if v.is_null() {
             continue;
         }
-        let supported = matches!(
-            k.as_str(),
-            "message" | "design" | "clientRequestId" | "environmentId" | "outputSchema"
-        ) || (launch
-            && matches!(
-                k.as_str(),
-                "projectId"
-                    | "title"
-                    | "modelSelection"
-                    | "routingTier"
-                    | "runtimeMode"
-                    | "interactionMode"
-                    | "workspaceStrategy"
-            ))
+        let supported = matches!(k.as_str(), "message" | "design" | "clientRequestId" | "environmentId" | "outputSchema")
+            || (launch
+                && matches!(
+                    k.as_str(),
+                    "projectId"
+                        | "title"
+                        | "modelSelection"
+                        | "routingTier"
+                        | "runtimeMode"
+                        | "interactionMode"
+                        | "workspaceStrategy"
+                ))
             || (!launch && matches!(k.as_str(), "threadId" | "mode" | "freshContext"));
         if !supported {
             return Err(format!("Standalone provider execution does not support {k}").into());
@@ -1239,35 +932,25 @@ fn prepare_submission(
     }
     let interaction = match args.get("interactionMode").filter(|value| !value.is_null()) {
         None => "default",
-        Some(value) => value
-            .as_str()
-            .filter(|mode| matches!(*mode, "default" | "plan"))
+        Some(value) => value.as_str().filter(|mode| matches!(*mode, "default" | "plan"))
             .ok_or("Unknown interaction mode")?,
     };
     let attachments = browser.map_or(&[][..], |browser| browser.attachments);
     let prompt = match args.get("message").filter(|v| !v.is_null()) {
         Some(v) => Some(
             v.as_str()
-                .filter(|s| {
-                    (!s.trim().is_empty() || !attachments.is_empty()) && s.chars().count() <= 120000
-                })
+                .filter(|s| (!s.trim().is_empty() || !attachments.is_empty()) && s.chars().count() <= 120000)
                 .ok_or("Invalid message")?,
         ),
         None if launch => None,
         None => return Err("Missing message".into()),
     };
     if !args["mode"].is_null()
-        && !matches!(
-            args["mode"].as_str(),
-            Some("auto" | "queue" | "steer" | "restart")
-        )
+        && !matches!(args["mode"].as_str(), Some("auto" | "queue" | "steer" | "restart"))
     {
         return Err("Send mode must be auto, queue, steer, or restart".into());
     }
-    if args
-        .get("freshContext")
-        .is_some_and(|value| !value.is_boolean())
-    {
+    if args.get("freshContext").is_some_and(|value| !value.is_boolean()) {
         return Err("freshContext must be a boolean".into());
     }
     if let Some(schema) = args.get("outputSchema") {
@@ -1319,30 +1002,20 @@ fn prepare_submission(
             return Err("Project workspace is unavailable".into());
         }
         let overrides = &settings["projectSettingsOverrides"][target];
-        let legacy_selection = project_selection
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?;
+        let legacy_selection = project_selection.map(|s| serde_json::from_str(&s)).transpose()?;
         let override_selection = overrides.get("defaultModelSelection");
         let project_default = if workflow {
-            override_selection.or(legacy_selection
-                .as_ref()
-                .filter(|_| settings["projectSettingsFolded"] != true))
+            override_selection.or(legacy_selection.as_ref().filter(|_| settings["projectSettingsFolded"] != true))
         } else {
             legacy_selection.as_ref().or(override_selection)
         };
-        let selected = args
-            .get("modelSelection")
-            .filter(|v| !v.is_null())
-            .or(project_default)
-            .or_else(|| settings.get("defaultModelSelection"))
+        let selected = args.get("modelSelection").filter(|v| !v.is_null())
+            .or(project_default).or_else(|| settings.get("defaultModelSelection"))
             .filter(|v| !v.is_null());
         if workflow && selected.is_none() {
-            return Err(
-                "This project has no default model. Give the workflow agent step a model.".into(),
-            );
+            return Err("This project has no default model. Give the workflow agent step a model.".into());
         }
-        let mut sel = selected
-            .cloned()
+        let mut sel = selected.cloned()
             .unwrap_or_else(|| json!({"instanceId":"codex","model":"gpt-6-astra"}));
         let instance = sel["instanceId"]
             .as_str()
@@ -1356,43 +1029,26 @@ fn prepare_submission(
                 sel = routed;
             }
         } else {
-            resolve_auto_selection(
-                &mut sel,
-                provider,
-                &instance,
-                prompt,
-                args["design"] == true,
-            );
+            resolve_auto_selection(&mut sel, provider, &instance, prompt, args["design"] == true);
         }
         if !valid_launch_model(&sel) || model_options(&sel).is_err() {
             return Err("Invalid or unsupported model selection".into());
         }
         let mode = match args["runtimeMode"].as_str() {
             Some(mode) => mode,
-            None => policy.default_mode(
-                overrides["defaultRuntimeMode"]
-                    .as_str()
-                    .or(settings["defaultRuntimeMode"].as_str())
-                    .unwrap_or("full-access"),
-            )?,
+            None => policy.default_mode(overrides["defaultRuntimeMode"].as_str()
+                .or(settings["defaultRuntimeMode"].as_str()).unwrap_or("full-access"))?,
         };
         policy.check_mode(mode)?;
         if rank(mode)? > rank(ceiling)? {
             return Err("Requested runtime mode exceeds the credential ceiling".into());
         }
-        let tid = browser
-            .and_then(|b| b.thread)
-            .map(str::to_owned)
-            .unwrap_or_else(id);
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1)",
-            [&tid],
-            |row| row.get(0),
-        )? {
+        let tid = browser.and_then(|b|b.thread).map(str::to_owned).unwrap_or_else(id);
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1)",
+            [&tid], |row| row.get(0))? {
             return Err(THREAD_ID_TAKEN.into());
         }
-        if args["modelSelection"].is_null()
-            && prompt.is_some()
+        if args["modelSelection"].is_null() && prompt.is_some()
             && let Some((fallback, fallback_provider)) =
                 quota_fallback(dir, &policy, overrides, &sel, provider, refresh_limits)?
         {
@@ -1400,18 +1056,9 @@ fn prepare_submission(
             provider = fallback_provider;
         }
         if interaction == "plan" && !matches!(provider, Provider::Codex | Provider::Claude) {
-            return Err(
-                "The selected provider does not support plan mode in the native server".into(),
-            );
+            return Err("The selected provider does not support plan mode in the native server".into());
         }
-        (
-            tid,
-            target.to_owned(),
-            Some(title.to_owned()),
-            sel,
-            mode.to_owned(),
-            provider.driver(),
-        )
+        (tid, target.to_owned(), Some(title.to_owned()), sel, mode.to_owned(), provider.driver())
     } else {
         let (project,raw,mode):(String,String,String)=db.query_row("SELECT t.project_id,t.payload_json,t.runtime_mode FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id WHERE t.thread_id=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL",[target],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         policy.check_mode(&mode)?;
@@ -1421,15 +1068,11 @@ fn prepare_submission(
         let mut selection = serde_json::from_str::<Value>(&raw)?["modelSelection"].clone();
         if let Some(requested) = browser.and_then(|browser| browser.model_selection) {
             update_follow_up_model(&mut selection, requested)?;
-        } else if let Some(queued_model) = db
-            .query_row(
-                "SELECT selection FROM native_provider_jobs
+        } else if let Some(queued_model) = db.query_row(
+            "SELECT selection FROM native_provider_jobs
              WHERE thread_id=?1 AND state='queued' ORDER BY rowid DESC LIMIT 1",
-                [target],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-        {
+            [target], |row| row.get::<_, String>(0),
+        ).optional()? {
             selection = serde_json::from_str::<Value>(&queued_model)?;
         }
         let instance = selection["instanceId"]
@@ -1437,13 +1080,7 @@ fn prepare_submission(
             .ok_or("Invalid saved model selection")?
             .to_owned();
         let (provider, _, _) = policy.driver(&instance)?;
-        resolve_auto_selection(
-            &mut selection,
-            provider,
-            &instance,
-            prompt,
-            args["design"] == true,
-        );
+        resolve_auto_selection(&mut selection, provider, &instance, prompt, args["design"] == true);
         (
             target.to_owned(),
             project,
@@ -1455,32 +1092,20 @@ fn prepare_submission(
     };
     if workflow
         && let Some(instance) = selection["instanceId"].as_str()
-        && settings["projectSettingsOverrides"][&project]["providerInstances"][instance]["enabled"]
-            == false
+        && settings["projectSettingsOverrides"][&project]["providerInstances"][instance]["enabled"] == false
     {
         return Err(format!("Provider {instance} is disabled for this project.").into());
     }
     let mut active = false;
     if let Some(text) = prompt {
         active=db.query_row("SELECT EXISTS(SELECT 1 FROM native_provider_jobs WHERE thread_id=?1 AND state IN ('queued','running'))",[&thread],|r|r.get(0))?;
-        if provider == "claudeAgent"
-            && attachments
-                .iter()
-                .any(|attachment| attachment["type"] == "image")
-        {
+        if provider == "claudeAgent" && attachments.iter().any(|attachment| attachment["type"] == "image") {
             provider_run::check_claude_image_budget(text, image_sizes(attachments))?;
         }
     }
     Ok(PreparedSubmission::New(SubmitPlan {
-        thread,
-        project,
-        title,
-        selection,
-        mode,
-        provider,
-        prompt: prompt.map(str::to_owned),
-        active,
-        request_key,
+        thread, project, title, selection, mode, provider, prompt: prompt.map(str::to_owned),
+        active, request_key,
     }))
 }
 
@@ -1507,25 +1132,16 @@ fn valid_launch_model(selection: &Value) -> bool {
 }
 
 fn quota_fallback(
-    dir: &Path,
-    policy: &ExecutionPolicy,
-    overrides: &Value,
-    preferred: &Value,
-    provider: Provider,
-    refresh_limits: bool,
+    dir: &Path, policy: &ExecutionPolicy, overrides: &Value, preferred: &Value,
+    provider: Provider, refresh_limits: bool,
 ) -> Result<Option<(Value, Provider)>> {
     let settings = &policy.settings;
-    let instance = preferred["instanceId"]
-        .as_str()
-        .ok_or("Missing provider instance")?;
+    let instance = preferred["instanceId"].as_str().ok_or("Missing provider instance")?;
 
     if provider != Provider::Codex {
-        let exhausted =
-            usage::instance_usage_percent(dir, instance, &settings["providerInstances"][instance])
-                .is_some_and(|(used, _)| used >= 98.0)
-                || crate::auto_router::cooldowns()
-                    .active_reason(instance)
-                    .is_some();
+        let exhausted = usage::instance_usage_percent(dir, instance, &settings["providerInstances"][instance])
+            .is_some_and(|(used, _)| used >= 98.0)
+            || crate::auto_router::cooldowns().active_reason(instance).is_some();
         if !exhausted {
             return Ok(None);
         }
@@ -1538,11 +1154,7 @@ fn quota_fallback(
             Some(instance),
             &std::collections::HashMap::new(),
         );
-        if let Some(candidate) = plan
-            .candidates
-            .into_iter()
-            .find(|c| c.instance_id != instance)
-        {
+        if let Some(candidate) = plan.candidates.into_iter().find(|c| c.instance_id != instance) {
             return Ok(Some((candidate.selection, candidate.provider)));
         }
         return Ok(None);
@@ -1561,9 +1173,7 @@ fn quota_fallback(
         None => format!("Provider {instance} has exhausted its quota"),
     };
     let error = describe(instance, &window);
-    let fallback = overrides
-        .get("fallbackModelSelection")
-        .unwrap_or(&settings["fallbackModelSelection"]);
+    let fallback = overrides.get("fallbackModelSelection").unwrap_or(&settings["fallbackModelSelection"]);
     let Some(fallback_id) = fallback["instanceId"].as_str() else {
         let plan = crate::auto_router::plan_for_settings(
             dir,
@@ -1574,44 +1184,27 @@ fn quota_fallback(
             Some(instance),
             &std::collections::HashMap::new(),
         );
-        if let Some(candidate) = plan
-            .candidates
-            .into_iter()
-            .find(|c| c.instance_id != instance)
-        {
+        if let Some(candidate) = plan.candidates.into_iter().find(|c| c.instance_id != instance) {
             return Ok(Some((candidate.selection, candidate.provider)));
         }
         return Err(error.into());
     };
     if overrides["providerInstances"][fallback_id]["enabled"] == false {
-        return Err(format!(
-            "{error}. Configured fallback {fallback_id} is disabled for this project."
-        )
-        .into());
+        return Err(format!("{error}. Configured fallback {fallback_id} is disabled for this project.").into());
     }
-    let fallback_provider = policy
-        .driver(fallback_id)
+    let fallback_provider = policy.driver(fallback_id)
         .ok()
         .filter(|(provider, executable, item)| {
             valid_launch_model(fallback)
                 && model_options(fallback).is_ok()
                 && crate::serve::provider_configuration::check_executable(
-                    dir,
-                    fallback_id,
-                    item,
-                    *provider,
-                    executable.clone(),
-                )
-                .is_ok()
+                    dir, fallback_id, item, *provider, executable.clone(),
+                ).is_ok()
         })
         .map(|(provider, _, _)| provider)
         .ok_or_else(|| format!("{error}. Configured fallback {fallback_id} is unavailable."))?;
     if fallback_provider == Provider::Codex
-        && let Some(blocked) = if fallback_id == instance {
-            Some(window)
-        } else {
-            exhausted(fallback_id)
-        }
+        && let Some(blocked) = if fallback_id == instance { Some(window) } else { exhausted(fallback_id) }
     {
         return Err(if fallback_id == instance {
             error.into()
@@ -1623,9 +1216,7 @@ fn quota_fallback(
 }
 
 fn image_sizes(attachments: &[Value]) -> impl Iterator<Item = u64> {
-    attachments
-        .iter()
-        .filter(|attachment| attachment["type"] == "image")
+    attachments.iter().filter(|attachment| attachment["type"] == "image")
         .map(|attachment| attachment["sizeBytes"].as_u64().unwrap_or(0))
 }
 
@@ -1633,47 +1224,26 @@ fn image_sizes(attachments: &[Value]) -> impl Iterator<Item = u64> {
 /// on a launch), bound to the stored attachments.
 fn message_context(browser: &BrowserIds, stored: &[Value]) -> Result<Option<Value>> {
     let input = browser.input;
-    input
-        .get("context")
-        .or_else(|| input["initialMessage"].get("context"))
+    input.get("context").or_else(|| input["initialMessage"].get("context"))
         .filter(|context| !context.is_null())
         .map(|sent| context::bind(sent, browser.attachments, stored))
         .transpose()
 }
 
 fn records(context: Option<&Value>) -> &[Value] {
-    context
-        .and_then(|context| context["records"].as_array())
-        .map_or(&[], Vec::as_slice)
+    context.and_then(|context| context["records"].as_array()).map_or(&[], Vec::as_slice)
 }
 
 fn submit_tx(
-    tx: &Transaction,
-    dir: &Path,
-    tool: &str,
-    args: &Value,
-    scopes: &[String],
-    ceiling: &str,
-    browser: Option<&BrowserIds>,
-    claimed: &mut ClaimedAttachments,
-    mut workspace: Option<&mut setup_script::Launch>,
-    authorized: &dyn Fn() -> bool,
+    tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
+    browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
+    mut workspace: Option<&mut setup_script::Launch>, authorized: &dyn Fn() -> bool,
 ) -> Result<Value> {
     let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser, false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
         PreparedSubmission::New(plan) => plan,
     };
-    let SubmitPlan {
-        thread: tid,
-        project,
-        title,
-        selection,
-        mode,
-        provider,
-        prompt,
-        active,
-        request_key,
-    } = plan;
+    let SubmitPlan { thread: tid, project, title, selection, mode, provider, prompt, active, request_key } = plan;
     let at = now();
     let mut setup = None;
     if let Some(title) = &title {
@@ -1686,43 +1256,22 @@ fn submit_tx(
         let no_strategy = Value::Null;
         let root: String = tx.query_row(
             "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
-            [&project],
-            |row| row.get(0),
+            [&project], |row| row.get(0),
         )?;
         let root = Path::new(&root);
-        let strategy = if workflow_workspace.is_some() {
-            &no_strategy
-        } else {
-            &args["workspaceStrategy"]
-        };
+        let strategy = if workflow_workspace.is_some() { &no_strategy } else { &args["workspaceStrategy"] };
         let existing = browser.and_then(|b| b.worktree);
         if existing.is_none() && strategy["type"] == "worktree" {
-            let launch = workspace
-                .as_deref_mut()
-                .ok_or("Missing project launch worktree")?;
+            let launch = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
             launch.checkout = Some(launch_worktree::Checkout::create(
-                tx,
-                dir,
-                &project,
-                root,
-                strategy,
-                browser.is_some_and(|b| b.scheduled.is_some()),
-                authorized,
+                tx, dir, &project, root, strategy,
+                browser.is_some_and(|b| b.scheduled.is_some()), authorized,
             )?);
         }
         // Node waits on the script only for a worktree its launch prepared or reused.
-        let observed = existing.is_some()
-            || workspace
-                .as_deref()
-                .is_some_and(|launch| launch.checkout.is_some());
-        let (worktree, branch) = existing
-            .or_else(|| {
-                workspace
-                    .as_deref()
-                    .and_then(|launch| launch.checkout.as_ref())
-                    .map(launch_worktree::Checkout::location)
-            })
-            .unzip();
+        let observed = existing.is_some() || workspace.as_deref().is_some_and(|launch| launch.checkout.is_some());
+        let (worktree, branch) = existing.or_else(|| workspace.as_deref().and_then(|launch| launch.checkout.as_ref())
+            .map(launch_worktree::Checkout::location)).unzip();
         let worktree = match strategy["worktreePath"].as_str() {
             Some(path) if strategy["type"] == "existing_worktree" && worktree.is_none() => {
                 let path = Path::new(path);
@@ -1732,15 +1281,9 @@ fn submit_tx(
             _ => worktree,
         };
         let branch = branch.or_else(|| strategy["branch"].as_str());
-        let current_branch = (branch.is_none() && workflow_workspace.is_none())
-            .then(|| {
-                git_project_value(
-                    worktree.unwrap_or(root),
-                    &["symbolic-ref", "--short", "HEAD"],
-                )
-                .ok()
-            })
-            .flatten();
+        let current_branch = (branch.is_none() && workflow_workspace.is_none()).then(|| {
+            git_project_value(worktree.unwrap_or(root), &["symbolic-ref", "--short", "HEAD"]).ok()
+        }).flatten();
         if !authorized() {
             return Err("Missing orchestration permission".into());
         }
@@ -1753,64 +1296,32 @@ fn submit_tx(
             setup = setup_script::plan(tx, dir, &project, &tid, path, observed)?;
         }
         let interaction = args["interactionMode"].as_str().unwrap_or("default");
-        projection::create_thread(
-            tx,
-            &tid,
-            &project,
-            title,
-            &selection,
-            provider,
-            &mode,
+        projection::create_thread(tx, &tid, &project, title, &selection, provider, &mode,
             interaction,
             browser.map_or("mcp", |b| b.source),
-            browser.and_then(|b| {
-                b.scheduled
-                    .map(|task| task.created_by)
-                    .or(b.workflow_origin.map(|_| "system"))
-            }),
-            worktree,
-            branch,
-            browser.and_then(|b| b.workflow_origin),
-            &at,
-        )?;
+            browser.and_then(|b| b.scheduled.map(|task| task.created_by).or(b.workflow_origin.map(|_| "system"))),
+            worktree, branch, browser.and_then(|b| b.workflow_origin), &at)?;
     }
     let env = fs::read_to_string(dir.join("environment-id"))?;
     let link = format!("https://app.t3.codes/threads/{}/{}", env.trim(), tid);
     let mut out = json!({"threadId":tid,"link":link,"runId":null,"status":null});
     if let Some(text) = prompt.as_deref() {
-        tx.execute(
-            "INSERT OR IGNORE INTO native_provider_threads(thread_id) VALUES (?1)",
-            [&tid],
-        )?;
+        tx.execute("INSERT OR IGNORE INTO native_provider_threads(thread_id) VALUES (?1)", [&tid])?;
         let status = if active || worker::is_load_gated() {
             "queued"
         } else {
             "preparing"
         };
         let rid = id();
-        let mid = browser
-            .and_then(|b| b.message)
-            .map(str::to_owned)
-            .unwrap_or_else(id);
+        let mid = browser.and_then(|b|b.message).map(str::to_owned).unwrap_or_else(id);
         claimed.publish()?;
-        if let Some(seed) = browser
-            .and_then(|b| b.title_seed)
-            .filter(|_| title.is_none())
-        {
+        if let Some(seed) = browser.and_then(|b| b.title_seed).filter(|_| title.is_none()) {
             projection::seed_title(tx, &tid, &rid, seed, &at)?;
         }
-        let context = browser
-            .map(|b| message_context(b, &claimed.metadata))
-            .transpose()?
-            .flatten();
+        let context = browser.map(|b| message_context(b, &claimed.metadata)).transpose()?.flatten();
         let prompt = context::provider_text(text, records(context.as_ref()));
-        if provider == "claudeAgent"
-            && image_sizes(&claimed.metadata).next().is_some()
-            && claimed
-                .metadata
-                .iter()
-                .any(|attachment| attachment["type"] == "file")
-        {
+        if provider == "claudeAgent" && image_sizes(&claimed.metadata).next().is_some()
+            && claimed.metadata.iter().any(|attachment| attachment["type"] == "file") {
             let (prompt, _) = provider_inputs(dir, &tid, prompt.clone(), &claimed.metadata, None)?;
             provider_run::check_claude_image_budget(&prompt, image_sizes(&claimed.metadata))?;
         }
@@ -1818,17 +1329,12 @@ fn submit_tx(
         let fresh = args["freshContext"] == true;
         let output_schema = args.get("outputSchema");
         let requested = args["mode"].as_str().unwrap_or("auto");
-        let send_mode = if fresh || output_schema.is_some() {
-            "queue"
-        } else {
-            requested
-        };
+        let send_mode = if fresh || output_schema.is_some() { "queue" } else { requested };
         let restart = send_mode == "restart";
         let steer = send_mode == "steer" || (browser.is_none() && send_mode == "auto");
         let target = if active && args["design"] != true && (restart || steer) {
             control::active_codex(tx, &tid)?.filter(|(_, current)| {
-                browser.is_none()
-                    || current == &selection
+                browser.is_none() || current == &selection
                     || (restart && current["instanceId"] == selection["instanceId"])
             })
         } else {
@@ -1852,31 +1358,12 @@ fn submit_tx(
             return Err("The requested run is no longer available for active delivery".into());
         }
         if let Some((target, current)) = delivery {
-            projection::message(
-                tx,
-                &tid,
-                &target,
-                &mid,
-                "user",
-                source,
-                text,
-                &claimed.metadata,
-                context.as_ref(),
-                None,
-                browser.and_then(|b| b.agent).map(|agent| agent.sender),
-                &at,
-            )?;
+            projection::message(tx, &tid, &target, &mid, "user", source, text,
+                &claimed.metadata, context.as_ref(), None, browser.and_then(|b|b.agent).map(|agent|agent.sender), &at)?;
             if restart {
-                let replacement = if browser.is_none() {
-                    &current
-                } else {
-                    &selection
-                };
-                tx.execute(
-                    "INSERT INTO native_provider_restarts(run_id,message_id,prompt,selection)
-                            VALUES (?1,?2,?3,?4)",
-                    params![target, mid, prompt, replacement.to_string()],
-                )?;
+                let replacement = if browser.is_none() { &current } else { &selection };
+                tx.execute("INSERT INTO native_provider_restarts(run_id,message_id,prompt,selection)
+                            VALUES (?1,?2,?3,?4)",params![target, mid, prompt, replacement.to_string()])?;
             } else {
                 control::enqueue_steer(tx, &tid, &target, &mid, &prompt, &at)?;
             }
@@ -1885,69 +1372,29 @@ fn submit_tx(
             out["messageId"] = mid.into();
             out["delivery"] = if restart { "restarted" } else { "steered" }.into();
         } else {
-            projection::create_run(
-                tx,
-                &tid,
-                &rid,
-                &mid,
-                &selection,
-                provider,
-                status,
-                fresh,
-                output_schema,
-                &at,
-            )?;
-            projection::message(
-                tx,
-                &tid,
-                &rid,
-                &mid,
-                "user",
-                browser.map_or("mcp", |b| b.source),
-                text,
-                &claimed.metadata,
-                context.as_ref(),
-                browser.and_then(|b| b.scheduled),
-                browser.and_then(|b| b.agent).map(|agent| agent.sender),
-                &at,
-            )?;
-            if title.is_some()
-                && browser.is_some_and(|browser| browser.input["generateTitle"] == true)
-            {
+            projection::create_run(tx, &tid, &rid, &mid, &selection, provider, status, fresh, output_schema, &at)?;
+            projection::message(tx,&tid,&rid,&mid,"user",browser.map_or("mcp",|b|b.source),text,&claimed.metadata,context.as_ref(),browser.and_then(|b|b.scheduled),browser.and_then(|b|b.agent).map(|agent|agent.sender),&at)?;
+            if title.is_some() && browser.is_some_and(|browser| browser.input["generateTitle"] == true) {
                 title::begin(tx, &tid, &rid, &at)?;
             }
             tx.execute("INSERT INTO native_provider_jobs(run_id,thread_id,project_id,selection,mode,prompt,state) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![rid,tid,project,selection.to_string(),mode,prompt])?;
             if let Some(setup) = setup.as_mut() {
                 setup.hold(tx, &rid)?;
             }
-            if browser
-                .and_then(|b| b.scheduled)
-                .is_some_and(|task| task.fresh_session)
-            {
-                tx.execute(
-                    "INSERT INTO native_provider_fresh_sessions(run_id) VALUES(?1)",
-                    [&rid],
-                )?;
+            if browser.and_then(|b| b.scheduled).is_some_and(|task| task.fresh_session) {
+                tx.execute("INSERT INTO native_provider_fresh_sessions(run_id) VALUES(?1)", [&rid])?;
             }
             if args["design"] == true && !text.trim_start().starts_with('/') {
-                let selected = crate::design::selection(dir, &project)?.ok_or(
-                    "Select a design system for this project before sending a design turn.",
-                )?;
-                tx.execute(
-                    "INSERT INTO native_provider_design(run_id,selection) VALUES (?1,?2)",
-                    params![rid, serde_json::to_string(&selected)?],
-                )?;
+                let selected = crate::design::selection(dir, &project)?
+                    .ok_or("Select a design system for this project before sending a design turn.")?;
+                tx.execute("INSERT INTO native_provider_design(run_id,selection) VALUES (?1,?2)",
+                    params![rid, serde_json::to_string(&selected)?])?;
             }
             out["runId"] = rid.into();
             out["status"] = status.into();
             if title.is_none() {
                 out["messageId"] = mid.into();
-                out["delivery"] = if status == "queued" {
-                    "queued"
-                } else {
-                    "started"
-                }
-                .into();
+                out["delivery"] = if status == "queued" { "queued" } else { "started" }.into();
             }
         }
     }
@@ -1962,8 +1409,7 @@ fn submit_tx(
         let sequence: i64 = tx.query_row(
             "SELECT max(sequence) FROM orchestration_events
              WHERE stream_id=?1 AND aggregate_kind='thread' AND application_event_version=2",
-            [&tid],
-            |row| row.get(0),
+            [&tid], |row| row.get(0),
         )?;
         out["sequence"] = sequence.into();
     }
@@ -2033,10 +1479,7 @@ mod tests {
             Some("Summarize this note"),
             false,
         );
-        assert_eq!(
-            explicit,
-            json!({"instanceId":"codex","model":"gpt-6.1-sol"})
-        );
+        assert_eq!(explicit, json!({"instanceId":"codex","model":"gpt-6.1-sol"}));
 
         let mut no_prompt = json!({"instanceId":"codex","model":"auto"});
         resolve_auto_selection(&mut no_prompt, Provider::Codex, "codex", None, false);

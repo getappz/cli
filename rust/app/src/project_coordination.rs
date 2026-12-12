@@ -7,11 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
-    io::Read,
-    path::Path,
-    process::ExitCode,
-    time::Duration,
+    ffi::OsString, io::Read, path::Path, process::ExitCode, time::Duration,
 };
 use uuid::Uuid;
 
@@ -331,10 +327,7 @@ fn decode(mut input: Value) -> Result<(String, Option<u64>, Operation)> {
         serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
     let read = matches!(
         operation,
-        Operation::Overview
-            | Operation::Inbox
-            | Operation::ReconcileLinked { .. }
-            | Operation::ReferenceLink { .. }
+        Operation::Overview | Operation::Inbox | Operation::ReconcileLinked { .. } | Operation::ReferenceLink { .. }
             | Operation::LinkedThread { .. }
     );
     let expected = match (read, expected) {
@@ -529,15 +522,10 @@ pub(crate) fn apply(
         Operation::ScheduleTask { .. } | Operation::CancelSchedule { .. }
     );
     match operation {
-        Operation::Overview
-        | Operation::Inbox
-        | Operation::Send { .. }
-        | Operation::ReferenceLink { .. } => {
+        Operation::Overview | Operation::Inbox | Operation::Send { .. } | Operation::ReferenceLink { .. } => {
             unreachable!()
         }
-        Operation::Launch { .. }
-        | Operation::ReconcileLinked { .. }
-        | Operation::LinkedThread { .. } => {
+        Operation::Launch { .. } | Operation::ReconcileLinked { .. } | Operation::LinkedThread { .. } => {
             return Err(StatusCode::BAD_REQUEST);
         }
         Operation::AuthorizeLinked {
@@ -608,16 +596,8 @@ pub(crate) fn apply(
                 .ok_or(StatusCode::NOT_FOUND)?;
             state.decisions.remove(index);
         }
-        Operation::ReviewTask {
-            task_id,
-            run_id,
-            outcome,
-            feedback,
-        } => {
-            let task = state
-                .tasks
-                .iter_mut()
-                .find(|task| task.id == task_id)
+        Operation::ReviewTask { task_id, run_id, outcome, feedback } => {
+            let task = state.tasks.iter_mut().find(|task| task.id == task_id)
                 .ok_or(StatusCode::NOT_FOUND)?;
             review::decide(main, &project, task, run_id, outcome, feedback)?;
             task.updated_at.clone_from(&now);
@@ -718,12 +698,7 @@ pub(crate) fn apply(
     Ok(output)
 }
 
-fn initial_read(
-    dir: &Path,
-    main: &Connection,
-    project: &str,
-    operation: Operation,
-) -> Result<Value> {
+fn initial_read(dir: &Path, main: &Connection, project: &str, operation: Operation) -> Result<Value> {
     match operation {
         Operation::Overview => dispatch::overview(dir, main, project, ProjectState::default()),
         Operation::Inbox => Ok(serde_json::json!({"revision": 0, "items": []})),
@@ -796,10 +771,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> ExitCode {
                     .map_err(|status| format!("Project coordination failed ({status}).").into())
             }
             Err(error) if error.is::<crate::serve::StateDirOwned>() => {
-                let scope = if is_summary(&request)
-                    || is_reference_link(&request)
-                    || linked::is_transcript(&request)
-                {
+                let scope = if is_summary(&request) || is_reference_link(&request) || linked::is_transcript(&request) {
                     "orchestration:read"
                 } else {
                     "orchestration:operate"

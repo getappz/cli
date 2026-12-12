@@ -201,11 +201,8 @@ pub(super) fn run(
                 Some("question.asked") if admitted && props["sessionID"] == session => {
                     let id = segment(&props["id"]).ok_or("Invalid OpenCode question request")?;
                     let asked = props["questions"].as_array().map_or(&[][..], Vec::as_slice);
-                    let questions: Vec<Value> = asked
-                        .iter()
-                        .enumerate()
-                        .map(|(index, question)| question_form(index, question))
-                        .collect();
+                    let questions: Vec<Value> =
+                        asked.iter().enumerate().map(|(index, question)| question_form(index, question)).collect();
                     let answers = crate::provider_jobs::interactive::ask_question(
                         turn.delivery_scope.as_ref(),
                         id,
@@ -221,24 +218,13 @@ pub(super) fn run(
                             let replies: Vec<Value> = questions
                                 .iter()
                                 .map(|question| {
-                                    let values =
-                                        answers.get(question["id"].as_str().unwrap_or_default());
+                                    let values = answers.get(question["id"].as_str().unwrap_or_default());
                                     // OpenCode takes only text answers; uploaded files have no slot.
-                                    json!(
-                                        values
-                                            .and_then(Value::as_array)
-                                            .into_iter()
-                                            .flatten()
-                                            .filter(|value| value.is_string())
-                                            .collect::<Vec<_>>()
-                                    )
+                                    json!(values.and_then(Value::as_array).into_iter().flatten()
+                                        .filter(|value| value.is_string()).collect::<Vec<_>>())
                                 })
                                 .collect();
-                            request(
-                                "POST",
-                                &format!("/question/{id}/reply"),
-                                Some(json!({"answers":replies})),
-                            )?;
+                            request("POST", &format!("/question/{id}/reply"), Some(json!({"answers":replies})))?;
                         }
                         None => {
                             request("POST", &format!("/question/{id}/reject"), None)?;
@@ -340,19 +326,14 @@ fn question_form(index: usize, question: &Value) -> Value {
         .filter(|prompt| !prompt.is_empty())
         .or_else(|| Some(header.clone()).filter(|header| !header.is_empty()))
         .unwrap_or_else(|| fallback.clone());
-    let options: Vec<Value> = question["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|option| {
-            let label = Some(text(&option["label"])).filter(|label| !label.is_empty());
-            let description = Some(text(&option["description"])).filter(|text| !text.is_empty());
-            json!({
-                "label": label.clone().unwrap_or_else(|| "Option".into()),
-                "description": description.or(label).unwrap_or_else(|| "Option".into()),
-            })
+    let options: Vec<Value> = question["options"].as_array().into_iter().flatten().map(|option| {
+        let label = Some(text(&option["label"])).filter(|label| !label.is_empty());
+        let description = Some(text(&option["description"])).filter(|text| !text.is_empty());
+        json!({
+            "label": label.clone().unwrap_or_else(|| "Option".into()),
+            "description": description.or(label).unwrap_or_else(|| "Option".into()),
         })
-        .collect();
+    }).collect();
     let mut form = json!({
         "id": if header.is_empty() { format!("question-{index}") } else { format!("question-{index}-{slug}") },
         "header": if header.is_empty() { fallback } else { header },
@@ -373,23 +354,14 @@ mod tests {
 
     #[test]
     fn questions_get_node_form_ids_and_fallbacks() {
-        let form = question_form(
-            0,
-            &json!({"header":"  Pick a DB!! ","question":"Which?",
-            "multiple":true,"options":[{"label":"Postgres","description":""}]}),
-        );
+        let form = question_form(0, &json!({"header":"  Pick a DB!! ","question":"Which?",
+            "multiple":true,"options":[{"label":"Postgres","description":""}]}));
         assert_eq!(form["id"], "question-0-pick-a-db-");
         assert_eq!(form["header"], "Pick a DB!!");
         assert_eq!(form["multiSelect"], true);
         assert!(form.get("allowCustomAnswer").is_none());
-        assert_eq!(
-            form["options"][0],
-            json!({"label":"Postgres","description":"Postgres"})
-        );
+        assert_eq!(form["options"][0], json!({"label":"Postgres","description":"Postgres"}));
         let blank = question_form(2, &json!({"header":"","question":"","options":[]}));
-        assert_eq!(
-            blank,
-            json!({"id":"question-2","header":"Question 3","question":"Question 3","options":[]})
-        );
+        assert_eq!(blank, json!({"id":"question-2","header":"Question 3","question":"Question 3","options":[]}));
     }
 }

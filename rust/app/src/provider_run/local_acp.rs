@@ -79,10 +79,7 @@ impl Options {
         client: &'static str,
         ask: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
     ) -> Self {
-        self.url_auth = Some(UrlConsent {
-            client,
-            ask: std::sync::Arc::new(ask),
-        });
+        self.url_auth = Some(UrlConsent { client, ask: std::sync::Arc::new(ask) });
         self
     }
 
@@ -119,9 +116,7 @@ fn answer(
     active: &dyn Fn() -> bool,
 ) -> Result<(), Failure> {
     match incoming {
-        Incoming::Request { id, method, params }
-            if crate::provider_status::is_elicitation(&method) =>
-        {
+        Incoming::Request { id, method, params } if crate::provider_status::is_elicitation(&method) => {
             let accepted = url_auth.is_some_and(|consent| (consent.ask)(&params, active));
             let action = if accepted { "accept" } else { "decline" };
             connection.respond(id, Ok(json!({"action":action})))
@@ -223,12 +218,7 @@ impl Agent {
         params: Value,
         active: &impl Fn() -> bool,
     ) -> Result<Value, Failure> {
-        let Self {
-            connection,
-            deadline,
-            url_auth,
-            ..
-        } = self;
+        let Self { connection, deadline, url_auth, .. } = self;
         let deadline = *deadline;
         // Node's probe deadline also ends a sign-in still waiting for the user.
         let waiting = || active() && Instant::now() < deadline;

@@ -7,10 +7,7 @@ fn dev_install(cwd: &std::path::Path, args: &[&str]) -> (bool, String) {
         .args(args)
         .output()
         .unwrap();
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 #[test]
@@ -18,10 +15,7 @@ fn dev_install_needs_a_checkout() {
     let outside = tempfile::tempdir().unwrap();
     let (ok, stderr) = dev_install(outside.path(), &["--dry-run"]);
     assert!(!ok);
-    assert!(
-        stderr.contains("Run t3 dev-install inside a Appz Studio checkout"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("Run t3 dev-install inside a Appz Studio checkout"), "{stderr}");
 }
 
 #[test]

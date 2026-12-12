@@ -24,21 +24,14 @@ pub(super) async fn run(dir: PathBuf) {
 fn sweep(dir: &Path) {
     remove_superseded_caches(dir);
     crate::connect_cli::relay::prune_replay_markers(dir);
-    prune_settle_logs(
-        &dir.join("logs").join("settle-scripts"),
-        SETTLE_LOG_KEEP,
-        LOG_MAX_AGE,
-    );
+    prune_settle_logs(&dir.join("logs").join("settle-scripts"), SETTLE_LOG_KEEP, LOG_MAX_AGE);
     prune_old_files(&dir.join("logs").join("terminals"), LOG_MAX_AGE);
     prune_legacy_v1_events(&dir.join("statev2.sqlite"));
 }
 
 fn remove_superseded_caches(dir: &Path) {
     let pairs = [
-        (
-            "usage-scan-cache-rust-v1.json.zst",
-            "usage-scan-cache-v18.json",
-        ),
+        ("usage-scan-cache-rust-v1.json.zst", "usage-scan-cache-v18.json"),
         (
             "usage-cursor-account-cache-rust-v1.json",
             "usage-cursor-account-cache-v2.json",
@@ -73,7 +66,9 @@ fn prune_settle_logs(dir: &Path, keep: usize, max_age: Duration) {
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
     for (index, (modified, path)) in files.into_iter().enumerate() {
-        let expired = now.duration_since(modified).is_ok_and(|age| age > max_age);
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > max_age);
         if index >= keep || expired {
             let _ = fs::remove_file(path);
         }
@@ -96,7 +91,10 @@ fn prune_old_files(dir: &Path, max_age: Duration) {
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > max_age)
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -145,11 +143,7 @@ mod tests {
         remove_superseded_caches(dir.path());
         assert!(legacy.is_file());
 
-        fs::write(
-            dir.path().join("usage-scan-cache-rust-v1.json.zst"),
-            b"rust",
-        )
-        .unwrap();
+        fs::write(dir.path().join("usage-scan-cache-rust-v1.json.zst"), b"rust").unwrap();
         remove_superseded_caches(dir.path());
         assert!(!legacy.exists());
     }

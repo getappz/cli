@@ -164,9 +164,7 @@ mod tests {
             .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE messages(id);")
             .unwrap();
         let worker = Checkpointer::start(&writer, &file).unwrap();
-        writer
-            .execute_batch("INSERT INTO messages VALUES(1)")
-            .unwrap();
+        writer.execute_batch("INSERT INTO messages VALUES(1)").unwrap();
         worker.notify();
         thread::sleep(IDLE * 5);
         let probe = Connection::open(&file).unwrap();

@@ -235,12 +235,7 @@ fn launch(
     active: &impl Fn() -> bool,
     consent: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
 ) -> Result<AcpAgent, Error> {
-    start_agent(
-        &prepare(dir, instance, operation, consent)?,
-        dir,
-        operation,
-        active,
-    )
+    start_agent(&prepare(dir, instance, operation, consent)?, dir, operation, active)
 }
 
 fn start_agent(
@@ -533,15 +528,7 @@ impl SignIn {
             ));
         }
         if method["type"] == "terminal" {
-            return self.terminal(
-                dir,
-                instance,
-                flow,
-                &prepared,
-                agent,
-                &method["id"],
-                &active,
-            );
+            return self.terminal(dir, instance, flow, &prepared, agent, &method["id"], &active);
         }
         // Credential methods use the secret-backed environment in the provider's settings, so
         // their ID is never sent to `authenticate`.
@@ -601,22 +588,14 @@ impl SignIn {
             .cloned()
             .unwrap_or_default();
         drop(agent);
-        let command = prepared
-            .2
-            .command(&prepared.0, &prepared.1, active)
-            .map_err(|_| {
-                (
-                    "start",
-                    "Could not prepare the selected ACP agent.".to_owned(),
-                )
-            })?;
-        let result = terminal::run(
-            &command,
-            &method,
-            &cwd(dir),
-            active,
-            |pty, output, offset| {
-                self.with_slot(instance, |slot| {
+        let command = prepared.2.command(&prepared.0, &prepared.1, active).map_err(|_| {
+            (
+                "start",
+                "Could not prepare the selected ACP agent.".to_owned(),
+            )
+        })?;
+        let result = terminal::run(&command, &method, &cwd(dir), active, |pty, output, offset| {
+            self.with_slot(instance, |slot| {
                 if !slot.current(flow) {
                     return;
                 }
@@ -627,8 +606,7 @@ impl SignIn {
                     "interaction":{"type":"terminal","id":"terminal","output":output,"outputOffset":offset},
                     "message":"Complete sign-in to continue."}));
             });
-            },
-        );
+        });
         self.with_slot(instance, |slot| slot.terminal = None);
         result?;
         let failed = "The provider could not create a session after terminal sign-in.";
@@ -641,11 +619,7 @@ impl SignIn {
             "message":"Checking provider sign-in."}),
         );
         agent
-            .call(
-                "session/new",
-                json!({"cwd":cwd(dir),"mcpServers":[]}),
-                active,
-            )
+            .call("session/new", json!({"cwd":cwd(dir),"mcpServers":[]}), active)
             .map_err(|failure| ("verify", failure_detail(failed, &failure)))?;
         Ok(())
     }

@@ -157,11 +157,7 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
             ))
         }
         "sourceControl.signInCancel" => Ok(Value::Null),
-        _ => Err(repo_error(
-            "github",
-            tag,
-            "Unsupported source control operation",
-        )),
+        _ => Err(repo_error("github", tag, "Unsupported source control operation")),
     }
 }
 
@@ -169,28 +165,17 @@ fn clone_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let provider = payload["provider"].as_str().unwrap_or("github");
     let dest = payload["destinationPath"].as_str().unwrap_or("").trim();
     if dest.is_empty() {
-        return Err(repo_error(
-            provider,
-            "cloneRepository",
-            "Missing destinationPath",
-        ));
+        return Err(repo_error(provider, "cloneRepository", "Missing destinationPath"));
     }
     let protocol = payload["protocol"].as_str().unwrap_or("auto");
-    let (remote_url, info) = if let Some(raw_url) = payload["remoteUrl"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let (remote_url, info) = if let Some(raw_url) =
+        payload["remoteUrl"].as_str().map(str::trim).filter(|s| !s.is_empty())
     {
         (raw_url.to_owned(), Value::Null)
     } else {
         let raw_repo = payload["repository"].as_str().unwrap_or("");
-        let (parsed_host, repo) = normalize_repo(raw_repo).ok_or_else(|| {
-            repo_error(
-                provider,
-                "cloneRepository",
-                "Missing repository or remoteUrl",
-            )
-        })?;
+        let (parsed_host, repo) = normalize_repo(raw_repo)
+            .ok_or_else(|| repo_error(provider, "cloneRepository", "Missing repository or remoteUrl"))?;
         let host = parsed_host.unwrap_or_else(|| "github.com".into());
         let info = lookup_github_repo(dir, &host, &repo)?;
         let clone_url = if protocol == "ssh" {
@@ -205,10 +190,7 @@ fn clone_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
         let _ = std::fs::create_dir_all(parent);
     }
     let (code, _, stderr) = super::git_vcs::git_cmd(
-        dest_path
-            .parent()
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| Path::new(".")),
+        dest_path.parent().filter(|p| p.is_dir()).unwrap_or_else(|| Path::new(".")),
         &["clone", &remote_url, dest],
     )
     .map_err(|e| repo_error(provider, "cloneRepository", &e))?;
@@ -236,15 +218,8 @@ fn publish_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let (parsed_host, repo) = normalize_repo(raw_repo)
         .ok_or_else(|| repo_error(provider, "publishRepository", "Invalid repository name"))?;
     let host = parsed_host.unwrap_or_else(|| "github.com".into());
-    let token = super::pull_requests::github_token(dir, &host).map_err(|e| {
-        repo_error(
-            provider,
-            "publishRepository",
-            e["requirement"]
-                .as_str()
-                .unwrap_or("Missing GitHub credential"),
-        )
-    })?;
+    let token = super::pull_requests::github_token(dir, &host)
+        .map_err(|e| repo_error(provider, "publishRepository", e["requirement"].as_str().unwrap_or("Missing GitHub credential")))?;
     let (owner, name) = repo.split_once('/').unwrap_or(("", &repo));
     let viewer = super::pull_requests::github_rest("GET", &host, &token, "/user", None)
         .ok()
@@ -262,15 +237,7 @@ fn publish_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
         &api_path,
         Some(json!({ "name": name, "private": visibility == "private" })),
     )
-    .map_err(|e| {
-        repo_error(
-            provider,
-            "publishRepository",
-            e["detail"]
-                .as_str()
-                .unwrap_or("Failed to create repository"),
-        )
-    })?;
+    .map_err(|e| repo_error(provider, "publishRepository", e["detail"].as_str().unwrap_or("Failed to create repository")))?;
 
     let full = created["full_name"].as_str().unwrap_or(&repo);
     let https_url = created["clone_url"]
@@ -281,11 +248,7 @@ fn publish_repository(dir: &Path, payload: &Value) -> Result<Value, Value> {
         .as_str()
         .unwrap_or(&format!("git@{host}:{full}.git"))
         .to_owned();
-    let remote_url = if protocol == "ssh" {
-        ssh_url.clone()
-    } else {
-        https_url.clone()
-    };
+    let remote_url = if protocol == "ssh" { ssh_url.clone() } else { https_url.clone() };
     let cwd = Path::new(cwd_str);
     let _ = super::git_vcs::git_cmd(cwd, &["remote", "add", remote_name, &remote_url]);
     let branch = super::git_vcs::git_cmd(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])

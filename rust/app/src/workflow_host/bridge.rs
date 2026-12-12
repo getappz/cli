@@ -40,27 +40,18 @@ impl Resolver for LocalModules {
         let json = match &attributes {
             None => false,
             Some(attributes) => {
-                let keys = attributes
-                    .keys()
-                    .collect::<rquickjs::Result<Vec<String>>>()?;
-                if keys.iter().any(|key| key != "type")
-                    || attributes.get_type()?.as_deref() != Some("json")
-                {
-                    return Err(refuse(
-                        "only the import attribute type: \"json\" is supported",
-                    ));
+                let keys = attributes.keys().collect::<rquickjs::Result<Vec<String>>>()?;
+                if keys.iter().any(|key| key != "type") || attributes.get_type()?.as_deref() != Some("json") {
+                    return Err(refuse("only the import attribute type: \"json\" is supported"));
                 }
                 true
             }
         };
-        let resolved = resolve(Path::new(importer), specifier, Mode::Import)
-            .map_err(|error| refuse(&error))?;
+        let resolved = resolve(Path::new(importer), specifier, Mode::Import).map_err(|error| refuse(&error))?;
         if !resolved.starts_with(&self.0) && !in_node_modules(&resolved) {
             return Err(Error::new_resolving(importer, specifier));
         }
-        let is_json = resolved
-            .extension()
-            .is_some_and(|extension| extension == "json");
+        let is_json = resolved.extension().is_some_and(|extension| extension == "json");
         if json != is_json {
             return Err(refuse(if is_json {
                 "a JSON module needs the import attribute type: \"json\""
@@ -118,53 +109,15 @@ enum Kind {
 }
 
 const BUILTINS: &[&str] = &[
-    "assert",
-    "async_hooks",
-    "buffer",
-    "child_process",
-    "cluster",
-    "console",
-    "constants",
-    "crypto",
-    "dgram",
-    "diagnostics_channel",
-    "dns",
-    "domain",
-    "events",
-    "fs",
-    "http",
-    "http2",
-    "https",
-    "inspector",
-    "module",
-    "net",
-    "os",
-    "path",
-    "perf_hooks",
-    "process",
-    "punycode",
-    "querystring",
-    "readline",
-    "repl",
-    "stream",
-    "string_decoder",
-    "sys",
-    "timers",
-    "tls",
-    "trace_events",
-    "tty",
-    "url",
-    "util",
-    "v8",
-    "vm",
-    "wasi",
-    "worker_threads",
-    "zlib",
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2",
+    "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode",
+    "querystring", "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls",
+    "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
 
 fn in_node_modules(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str() == "node_modules")
+    path.components().any(|part| part.as_os_str() == "node_modules")
 }
 
 /// Joins a `/`-separated specifier without leaving `.` or `..` in a verbatim Windows path.
@@ -184,8 +137,7 @@ fn join(base: &Path, relative: &str) -> PathBuf {
 
 pub(super) fn resolve(importer: &Path, specifier: &str, mode: Mode) -> Result<PathBuf, String> {
     let name = specifier.strip_prefix("node:").unwrap_or(specifier);
-    if specifier.starts_with("node:") || BUILTINS.contains(&name.split('/').next().unwrap_or(name))
-    {
+    if specifier.starts_with("node:") || BUILTINS.contains(&name.split('/').next().unwrap_or(name)) {
         return Err(format!(
             "the Node built-in module {specifier} is not available in the embedded workflow host"
         ));
@@ -261,10 +213,7 @@ fn package(base: &Path, specifier: &str, mode: Mode) -> Result<Option<PathBuf>, 
         return Err(format!("{specifier} is not a valid package name"));
     }
     for directory in base.ancestors() {
-        if directory
-            .file_name()
-            .is_some_and(|name| name == "node_modules")
-        {
+        if directory.file_name().is_some_and(|name| name == "node_modules") {
             continue;
         }
         let root = join(&directory.join("node_modules"), name);
@@ -278,11 +227,9 @@ fn package(base: &Path, specifier: &str, mode: Mode) -> Result<Option<PathBuf>, 
                 Mode::Require => &["node", "require", "default"],
             };
             let subpath = format!(".{rest}");
-            return exported(&root, &exports, &subpath, conditions)
-                .map(Some)
-                .ok_or_else(|| {
-                    format!("Package subpath '{subpath}' is not defined by \"exports\" in {name}")
-                });
+            return exported(&root, &exports, &subpath, conditions).map(Some).ok_or_else(|| {
+                format!("Package subpath '{subpath}' is not defined by \"exports\" in {name}")
+            });
         }
         if rest.is_empty() {
             return Ok(as_directory(&root));
@@ -301,9 +248,7 @@ fn exported(root: &Path, exports: &Value, subpath: &str, conditions: &[&str]) ->
         .as_object()
         .filter(|map| map.keys().next().is_some_and(|key| key.starts_with('.')))
     else {
-        return (subpath == ".")
-            .then(|| target(root, exports, "", conditions))
-            .flatten();
+        return (subpath == ".").then(|| target(root, exports, "", conditions)).flatten();
     };
     if let Some(value) = map.get(subpath) {
         return target(root, value, "", conditions);
@@ -318,11 +263,7 @@ fn exported(root: &Path, exports: &Value, subpath: &str, conditions: &[&str]) ->
             && subpath.ends_with(suffix)
             && best.is_none_or(|(_, _, length)| prefix.len() > length)
         {
-            best = Some((
-                &subpath[prefix.len()..subpath.len() - suffix.len()],
-                value,
-                prefix.len(),
-            ));
+            best = Some((&subpath[prefix.len()..subpath.len() - suffix.len()], value, prefix.len()));
         }
     }
     let (star, value, _) = best?;
@@ -343,9 +284,7 @@ fn target(root: &Path, value: &Value, star: &str, conditions: &[&str]) -> Option
             .find_map(|value| target(root, value, star, conditions)),
         Value::Object(map) => map
             .iter()
-            .find(|(condition, _)| {
-                *condition == "default" || conditions.contains(&condition.as_str())
-            })
+            .find(|(condition, _)| *condition == "default" || conditions.contains(&condition.as_str()))
             .and_then(|(_, value)| target(root, value, star, conditions)),
         _ => None,
     }
@@ -378,11 +317,7 @@ pub(super) fn read_disk(path: &Path) -> Option<String> {
 }
 
 fn read_source(path: &Path) -> Result<String, String> {
-    let pinned = PINNED.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|sources| sources.get(path).cloned())
-    });
+    let pinned = PINNED.with(|cell| cell.borrow().as_ref().and_then(|sources| sources.get(path).cloned()));
     let source = match pinned {
         Some(source) => source,
         None => fs::read_to_string(path).map_err(|error| error.to_string())?,
@@ -399,10 +334,7 @@ fn read_source(path: &Path) -> Result<String, String> {
 /// How Node reads a file: by extension, then by the nearest package.json `type`, then by
 /// whether the source only parses as a module.
 fn kind(path: &Path, source: &str) -> Result<Kind, String> {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or("");
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("");
     let typescript = matches!(extension, "ts" | "mts" | "cts");
     if typescript && in_node_modules(path) {
         return Err("TypeScript files under node_modules are not supported".into());
@@ -429,11 +361,7 @@ fn kind(path: &Path, source: &str) -> Result<Kind, String> {
 
 fn detect(source: &str, typescript: bool) -> Kind {
     let allocator = Allocator::default();
-    let module = if typescript {
-        SourceType::ts()
-    } else {
-        SourceType::mjs()
-    };
+    let module = if typescript { SourceType::ts() } else { SourceType::mjs() };
     let parsed = Parser::new(&allocator, source, module).parse();
     if parsed.module_record.has_module_syntax || !parsed.module_record.import_metas.is_empty() {
         return Kind::Esm;
@@ -470,28 +398,13 @@ fn commonjs_module(name: &str, source: &str, definition: bool) -> String {
     });
     let mut names = Vec::new();
     for found in ASSIGNED.captures_iter(source) {
-        names.extend(
-            found
-                .iter()
-                .skip(1)
-                .flatten()
-                .map(|name| name.as_str().to_owned()),
-        );
+        names.extend(found.iter().skip(1).flatten().map(|name| name.as_str().to_owned()));
     }
     for found in LITERAL.captures_iter(source) {
         for entry in found[1].split(',') {
-            let key = entry
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches("...");
+            let key = entry.split(':').next().unwrap_or("").trim().trim_start_matches("...");
             let key = key.trim_matches(['"', '\'']);
-            if !key.is_empty()
-                && key
-                    .chars()
-                    .all(|c| c == '_' || c == '$' || c.is_alphanumeric())
-            {
+            if !key.is_empty() && key.chars().all(|c| c == '_' || c == '$' || c.is_alphanumeric()) {
                 names.push(key.to_owned());
             }
         }
@@ -533,8 +446,7 @@ pub(super) fn install_commonjs(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                 .map_err(|error| Exception::throw_message(&ctx, &error))
         }),
     )?;
-    ctx.globals()
-        .set("workflowHostCompile", Func::from(compile))?;
+    ctx.globals().set("workflowHostCompile", Func::from(compile))?;
     Ok(())
 }
 
@@ -553,9 +465,7 @@ fn compile<'js>(ctx: Ctx<'js>, file: String) -> rquickjs::Result<rquickjs::Value
             options.strict = false;
             options.filename = Some(file.clone());
             ctx.eval_with_options(
-                format!(
-                    "(function (exports, require, module, __filename, __dirname) {{{code}\n}})"
-                ),
+                format!("(function (exports, require, module, __filename, __dirname) {{{code}\n}})"),
                 options,
             )
         }
@@ -700,58 +610,20 @@ mod tests {
         for name in ["esm.js", "cjs.js", "lib/one.js"] {
             write(&root, &format!("node_modules/dual/{name}"), "");
         }
-        write(
-            &root,
-            "node_modules/legacy/package.json",
-            r#"{"main":"lib/main"}"#,
-        );
+        write(&root, "node_modules/legacy/package.json", r#"{"main":"lib/main"}"#);
         write(&root, "node_modules/legacy/lib/main.js", "");
         write(&root, "node_modules/@scope/pkg/index.js", "");
-        let found = |specifier, mode| {
-            resolve(&importer, specifier, mode)
-                .map(|path| path.strip_prefix(&root).unwrap().to_owned())
-        };
-        assert_eq!(
-            found("dual", Mode::Import).unwrap(),
-            join(Path::new(""), "node_modules/dual/esm.js")
-        );
-        assert_eq!(
-            found("dual", Mode::Require).unwrap(),
-            join(Path::new(""), "node_modules/dual/cjs.js")
-        );
-        assert_eq!(
-            found("dual/parts/one", Mode::Import).unwrap(),
-            join(Path::new(""), "node_modules/dual/lib/one.js")
-        );
-        assert!(
-            found("dual/hidden", Mode::Import)
-                .unwrap_err()
-                .contains("not defined by \"exports\"")
-        );
+        let found = |specifier, mode| resolve(&importer, specifier, mode).map(|path| path.strip_prefix(&root).unwrap().to_owned());
+        assert_eq!(found("dual", Mode::Import).unwrap(), join(Path::new(""), "node_modules/dual/esm.js"));
+        assert_eq!(found("dual", Mode::Require).unwrap(), join(Path::new(""), "node_modules/dual/cjs.js"));
+        assert_eq!(found("dual/parts/one", Mode::Import).unwrap(), join(Path::new(""), "node_modules/dual/lib/one.js"));
+        assert!(found("dual/hidden", Mode::Import).unwrap_err().contains("not defined by \"exports\""));
         assert!(found("dual/esm.js", Mode::Import).is_err());
-        assert_eq!(
-            found("legacy", Mode::Import).unwrap(),
-            join(Path::new(""), "node_modules/legacy/lib/main.js")
-        );
-        assert_eq!(
-            found("@scope/pkg", Mode::Require).unwrap(),
-            join(Path::new(""), "node_modules/@scope/pkg/index.js")
-        );
-        assert!(
-            found("node:fs", Mode::Import)
-                .unwrap_err()
-                .contains("built-in")
-        );
-        assert!(
-            found("fs/promises", Mode::Require)
-                .unwrap_err()
-                .contains("built-in")
-        );
-        assert!(
-            found("missing", Mode::Import)
-                .unwrap_err()
-                .contains("Cannot find module")
-        );
+        assert_eq!(found("legacy", Mode::Import).unwrap(), join(Path::new(""), "node_modules/legacy/lib/main.js"));
+        assert_eq!(found("@scope/pkg", Mode::Require).unwrap(), join(Path::new(""), "node_modules/@scope/pkg/index.js"));
+        assert!(found("node:fs", Mode::Import).unwrap_err().contains("built-in"));
+        assert!(found("fs/promises", Mode::Require).unwrap_err().contains("built-in"));
+        assert!(found("missing", Mode::Import).unwrap_err().contains("Cannot find module"));
     }
 
     #[test]
@@ -762,11 +634,7 @@ mod tests {
         write(&root, "helper.js", "");
         write(&root, "lib/index.json", "{}");
         assert!(resolve(&importer, "./helper", Mode::Require).is_ok());
-        assert!(
-            resolve(&importer, "./lib", Mode::Require)
-                .unwrap()
-                .ends_with("index.json")
-        );
+        assert!(resolve(&importer, "./lib", Mode::Require).unwrap().ends_with("index.json"));
         assert!(resolve(&importer, "./helper", Mode::Import).is_err());
         assert!(resolve(&importer, "./helper.js", Mode::Import).is_ok());
     }

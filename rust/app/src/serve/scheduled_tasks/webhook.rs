@@ -1909,8 +1909,10 @@ async fn workflow_hook(
             "body": decode_body(&bytes),
         },
     });
-    let started =
-        tokio::task::spawn_blocking(move || authority.workflows.call(authority.dir(), call)).await;
+    let started = tokio::task::spawn_blocking(move || {
+        authority.workflows.call(authority.dir(), call)
+    })
+    .await;
     match started {
         Ok(Ok(Some(reply))) => workflow_hook_answer(&reply),
         // Workflows off, or none defined: a hook answers as one that is not there.

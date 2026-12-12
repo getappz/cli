@@ -9,10 +9,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Resolves when the launcher named in `T3CODE_LAUNCHER_PID` is gone; never without one.
 pub(crate) async fn lost() {
-    let Some(pid) = std::env::var(VARIABLE)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|pid| *pid > 1)
+    let Some(pid) = std::env::var(VARIABLE).ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|pid| *pid > 1)
     else {
         return std::future::pending().await;
     };
@@ -29,9 +26,7 @@ pub(crate) async fn lost() {
 #[cfg(windows)]
 async fn wait(pid: u32) {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
-    use windows_sys::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
     // A handle pins the launcher's identity, so a reused pid cannot pass for it.
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {

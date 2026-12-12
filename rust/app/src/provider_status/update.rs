@@ -38,12 +38,14 @@ pub(crate) struct Updater {
 impl Updater {
     /// The command a user could run instead (`updateCommand`).
     pub(crate) fn command(&self) -> String {
-        let executable = quote_word(&self.executable);
-        // Windows terminals default to PowerShell, where a quoted executable needs `&`.
-        let executable = if cfg!(windows) && executable != self.executable {
-            format!("& {executable}")
-        } else {
-            executable
+        let executable = match self.lock_key.as_str() {
+            // Node names these installers rather than the path it found.
+            "mise" => "mise".to_owned(),
+            _ => {
+                let executable = quote_word(&self.executable);
+                // Windows terminals default to PowerShell, where a quoted executable needs `&`.
+                if cfg!(windows) && executable != self.executable { format!("& {executable}") } else { executable }
+            }
         };
         std::iter::once(executable)
             .chain(self.args.iter().map(|arg| quote_word(arg)))
@@ -140,21 +142,7 @@ fn npm_prefix(resolved: &Path, real: &Path, package: &str) -> Option<String> {
 fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -> bool {
     let normalized = normalize(path);
     let value = |name: &str| super::environment_value(environment, name).filter(|value| !value.trim().is_empty());
-    let under = |root: Option<String>, segments: &[&str]| {
-        root.is_some_and(|root| {
-            let root = std::iter::once(normalize(&root).trim_end_matches('/').to_owned())
-                .chain(segments.iter().map(|segment| (*segment).to_owned()))
-                .collect::<Vec<_>>()
-                .join("/");
-            normalized.starts_with(&format!("{root}/")) && !normalized.starts_with(&format!("{root}/node/"))
-        })
-    };
-    let mise = (normalized.contains("/mise/installs/") && !normalized.contains("/mise/installs/node/"))
-        || normalized.contains("/mise/shims/")
-        || normalized.contains("/mise/command-wrappers/")
-        || under(value("MISE_DATA_DIR"), &["installs"])
-        || under(value("MISE_DATA_DIR"), &["shims"])
-        || under(value("MISE_INSTALLS_DIR"), &[]);
+    let mise = mise_path(&normalized, environment);
     let winget = driver == "claudeAgent"
         && regex::Regex::new(r"^[a-z]:/(?:users/[^/]+/appdata/local/microsoft|program files(?: \(x86\))?)/winget/(?:links|packages/anthropic\.claudecode_[^/]+)/claude\.exe$")
             .is_ok_and(|pattern| pattern.is_match(&normalized));
@@ -174,6 +162,132 @@ fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -
         || (normalized.contains("/pnpm/") && !pnpm_global(&normalized))
         || normalized.contains("/volta/tools/")
         || normalized.contains("/.volta/")
+}
+
+/// `isMiseCommandPath`, on a normalized path: npm globals under mise's own Node belong to npm.
+fn mise_path(normalized: &str, environment: &[(String, String)]) -> bool {
+    let dir = |name: &str, segments: &[&str]| {
+        super::environment_value(environment, name).filter(|value| !value.trim().is_empty()).map(|root| {
+            std::iter::once(normalize(&root).trim_end_matches('/').to_owned())
+                .chain(segments.iter().map(|segment| (*segment).to_owned()))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+    };
+    let under = |root: &Option<String>| root.as_ref().is_some_and(|root| normalized.starts_with(&format!("{root}/")));
+    let install_roots = [
+        dir("MISE_DATA_DIR", &["installs"]), dir("MISE_DATA_DIR", &["i"]), dir("MISE_SYSTEM_DATA_DIR", &["installs"]),
+        dir("MISE_INSTALLS_DIR", &[]), dir("MISE_INSTALL_STORE_DIR", &[]), dir("MISE_SYSTEM_INSTALLS_DIR", &[]),
+    ];
+    let other_roots = [dir("MISE_DATA_DIR", &["shims"]), dir("MISE_DATA_DIR", &["command-wrappers"]), dir("MISE_SYSTEM_DATA_DIR", &["shims"])];
+    (normalized.contains("/mise/installs/") && !normalized.contains("/mise/installs/node/"))
+        || normalized.contains("/mise/shims/")
+        || normalized.contains("/mise/command-wrappers/")
+        || install_roots.iter().any(|root| under(root) && !under(&root.as_ref().map(|root| format!("{root}/node"))))
+        || other_roots.iter().any(under)
+}
+
+/// `isMiseWrapperScript`: a small script that runs the tool through `mise x`.
+fn mise_wrapper(real: &Path) -> bool {
+    let mut script = String::new();
+    let small = fs::metadata(real).is_ok_and(|meta| meta.len() <= 16 * 1_024);
+    small
+        && fs::File::open(real).and_then(|file| file.take(16 * 1_024).read_to_string(&mut script)).is_ok()
+        && script.starts_with("#!")
+        && regex::Regex::new(r"\bmise\s+(?:x|exec)\b").is_ok_and(|pattern| pattern.is_match(&script))
+}
+
+/// The mise registry tool that installs each driver.
+fn mise_tool(driver: &str) -> Option<&'static str> {
+    match driver {
+        "claudeAgent" => Some("claude"),
+        "codex" => Some("codex"),
+        _ => None,
+    }
+}
+
+/// `mise ls --json --installed <tool>`'s installs, refusing any other tool's.
+fn mise_installs(listing: &str, tool: &str) -> Vec<Value> {
+    match serde_json::from_str(listing) {
+        Ok(Value::Array(installs)) => installs,
+        Ok(Value::Object(by_tool)) if by_tool.keys().all(|name| name == tool) => {
+            by_tool.get(tool).and_then(Value::as_array).cloned().unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `resolveMiseProviderMaintenance`: `None` when the executable does not look like mise's, else
+/// what mise can update. Upgrades need an active `latest` install of the driver's tool, launched
+/// through a shim or the `latest` link `mise upgrade` moves; a fixed version stays manual-only.
+/// Unlike Node, paths that do not look like mise's are not asked about.
+fn mise(driver: &str, resolved: &Path, real: &Path, environment: &[(String, String)]) -> Option<Option<Updater>> {
+    let real_text = real.display().to_string();
+    let shim = regex::Regex::new(r"(?:^|/)mise(?:\.exe)?$").is_ok_and(|pattern| pattern.is_match(&normalize(&real_text)));
+    let looks = shim
+        || [resolved, real].iter().any(|path| mise_path(&normalize(&path.display().to_string()), environment))
+        || mise_wrapper(real);
+    looks.then(|| mise_updater(driver, shim, resolved, real, environment))
+}
+
+fn mise_updater(driver: &str, shim: bool, resolved: &Path, real: &Path, environment: &[(String, String)]) -> Option<Updater> {
+    let tool = mise_tool(driver)?;
+    let resolved_text = normalize(&resolved.display().to_string());
+    let command_name = resolved_text.rsplit('/').next().unwrap_or_default();
+    let command_name = regex::Regex::new(r"\.(?:exe|cmd|bat|ps1)$").map_or(command_name.to_owned(), |pattern| pattern.replace(command_name, "").into_owned());
+    // A shim runs whatever mise resolves for its own name, which must be the driver's tool.
+    if shim && command_name != tool {
+        return None;
+    }
+    let canonical = |path: &str| fs::canonicalize(path).map(|path| super::dunce_path(&path)).unwrap_or_else(|_| path.to_owned());
+    let mise = version::tool(environment, "mise").or_else(|| shim.then(|| real.to_owned()))?;
+    let ask = |args: &[&str]| probe_with(&mise, environment, args, &[0], &[], PROBE_TIMEOUT);
+    let which = ask(&["which", tool]).map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()).map(|text| canonical(&text));
+    // Through a shim the server runs whatever mise resolves; otherwise the configured binary.
+    let binary = if shim { which.clone()? } else { real.display().to_string() };
+    let binary = normalize(&binary);
+    if which.as_deref().map(normalize).as_ref() != Some(&binary) {
+        return None;
+    }
+    let under = |path: &str, dir: &str| path.starts_with(&format!("{}/", normalize(dir).trim_end_matches('/')));
+    let install = mise_installs(&ask(&["ls", "--json", "--installed", tool])?, tool).into_iter().find(|install| {
+        install["install_path"].as_str().is_some_and(|path| under(&binary, &canonical(path)))
+            && install["active"] == true
+            && install["requested_version"] == "latest"
+    })?;
+    if !shim {
+        let path = install["install_path"].as_str()?.replace('\\', "/");
+        let tool_dir = path.trim_end_matches('/').rsplit_once('/')?.0.to_owned();
+        if ![canonical(&tool_dir), tool_dir].iter().any(|dir| under(&resolved_text, &format!("{dir}/latest"))) {
+            return None;
+        }
+    }
+    // `mise upgrade <short name>` skips a tool configured by its backend name, like `npm:<pkg>`.
+    let configured = ask(&["ls", "--json", "--installed"]).and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let name = configured
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|tools| {
+            tools.iter().find(|(_, installs)| {
+                installs.as_array().is_some_and(|installs| installs.iter().any(|candidate| candidate["install_path"] == install["install_path"]))
+            })
+        })
+        .map_or_else(|| tool.to_owned(), |(name, _)| name.clone());
+    Some(Updater {
+        executable: mise.display().to_string(),
+        args: vec!["upgrade".into(), name],
+        lock_key: "mise".into(),
+        // mise read its config from this environment, so the upgrade runs in it too.
+        environment: environment.to_vec(),
+        npm_prefix: None,
+    })
+}
+
+/// `mise latest <tool>`: settings such as `minimum_release_age` hold mise behind the registry.
+fn mise_latest(updater: &Updater, tool: &str) -> Option<String> {
+    let latest = probe_with(Path::new(&updater.executable), &updater.environment, &["latest", tool], &[0], &[], PROBE_TIMEOUT)?;
+    let latest = latest.trim();
+    (!latest.is_empty() && !latest.contains(char::is_whitespace)).then(|| latest.to_owned())
 }
 
 /// `isPnpmGlobalCommandPath`, on a normalized path.
@@ -206,6 +320,9 @@ fn volta_install(resolved: &Path, real: &Path, package: &str) -> bool {
 pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &[(String, String)]) -> Option<Updater> {
     let package = version::package(driver)?;
     let paths = [resolved.display().to_string(), real.display().to_string()];
+    if let Some(mise) = mise(driver, resolved, real, environment) {
+        return mise;
+    }
     let volta = volta_install(resolved, real, package);
     if paths.iter().any(|path| owned_elsewhere(driver, path, environment)) && !volta {
         return None;
@@ -290,18 +407,26 @@ pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, enviro
         }
         version::cached(&key, lookup)
     };
-    type Lookup = fn(&str, &[(String, String)]) -> Option<String>;
-    let installer: Option<Lookup> = match updater.lock_key.as_str() {
-        "bun-global" => Some(bun_global_latest),
-        "pnpm-global" => Some(pnpm_global_latest),
+    // Installers whose own answer is the only one (Node's `latestVersion: null`): their settings
+    // can hold them behind the registry.
+    let only: Option<Box<dyn FnOnce() -> Option<String> + '_>> = match (updater.lock_key.as_str(), mise_tool(driver)) {
+        ("mise", Some(tool)) => Some(Box::new(move || mise_latest(updater, tool))),
         _ => None,
     };
-    // `installerLatestVersionKey`; a missing installer answer falls through to the registry.
-    if let Some(installer) = installer {
-        let key = [updater.lock_key.as_str(), &updater.executable].into_iter().chain(updater.args.iter().map(String::as_str)).collect::<Vec<_>>().join("\0");
-        if let Some(found) = cache(key, Box::new(move || installer(package, environment))) {
-            return Some(found);
-        }
+    let installer: Option<Box<dyn FnOnce() -> Option<String> + '_>> = match updater.lock_key.as_str() {
+        "bun-global" => Some(Box::new(move || bun_global_latest(package, environment))),
+        "pnpm-global" => Some(Box::new(move || pnpm_global_latest(package, environment))),
+        _ => None,
+    };
+    // `installerLatestVersionKey`; a missing answer from the others falls through to the registry.
+    let key = [updater.lock_key.as_str(), &updater.executable].into_iter().chain(updater.args.iter().map(String::as_str)).collect::<Vec<_>>().join("\0");
+    if let Some(only) = only {
+        return cache(key, only);
+    }
+    if let Some(installer) = installer
+        && let Some(found) = cache(key, installer)
+    {
+        return Some(found);
     }
     let (key, lookup): (String, Box<dyn FnOnce() -> Option<String> + '_>) = match (&updater.npm_prefix, driver) {
         (Some(prefix), _) => (

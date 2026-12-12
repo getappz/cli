@@ -253,6 +253,61 @@ fn fake_probe(dir: &Path, delay_seconds: u32) -> PathBuf {
     path
 }
 
+/// A fake installer `name` in `dir`: `windows` is a batch body, `unix` a shell body.
+fn fake_tool(dir: &Path, name: &str, windows: &str, unix: &str) {
+    #[cfg(windows)]
+    fs::write(dir.join(format!("{name}.cmd")), format!("@echo off\r\n{}\r\n", windows.replace('\n', "\r\n"))).unwrap();
+    #[cfg(unix)]
+    {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+    let _ = (windows, unix);
+}
+
+fn slashed(path: &Path) -> String {
+    super::super::dunce_path(path).replace('\\', "/")
+}
+
+#[test]
+fn mise_latest_installs_upgrade_through_mise() {
+    let root = tempfile::tempdir().unwrap();
+    let root = PathBuf::from(super::super::dunce_path(&fs::canonicalize(root.path()).unwrap()));
+    let bin = root.join("bin");
+    let tool_dir = root.join("mise/installs/claude");
+    for dir in [&bin, &tool_dir.join("2.0.0/bin"), &tool_dir.join("latest/bin")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let real = tool_dir.join("2.0.0/bin/claude");
+    let linked = tool_dir.join("latest/bin/claude");
+    fs::write(&real, "").unwrap();
+    fs::write(&linked, "").unwrap();
+    let install = slashed(&tool_dir.join("2.0.0"));
+    let listing = format!(r#"[{{"install_path":"{install}","active":true,"requested_version":"latest"}}]"#);
+    let configured = format!(r#"{{"npm:@anthropic-ai/claude-code":[{{"install_path":"{install}"}}]}}"#);
+    let which = slashed(&real);
+    fake_tool(
+        &bin,
+        "mise",
+        &format!("if \"%1\"==\"which\" echo {which}& exit /b 0\nif \"%1\"==\"latest\" echo 2.5.0& exit /b 0\nif \"%4\"==\"claude\" (echo {listing}) else (echo {configured})"),
+        &format!("case \"$1 $4\" in\n'which '*) echo '{which}';;\n'latest '*) echo 2.5.0;;\n'ls claude') echo '{listing}';;\n*) echo '{configured}';;\nesac"),
+    );
+    let environment = [("PATH".to_owned(), bin.display().to_string())];
+    let mise = resolve("claudeAgent", &linked, &real, &environment).unwrap();
+    assert_eq!((mise.lock_key.as_str(), mise.args.as_slice()), ("mise", ["upgrade".to_owned(), "npm:@anthropic-ai/claude-code".into()].as_slice()));
+    assert_eq!(mise.command(), "mise upgrade npm:@anthropic-ai/claude-code");
+    assert_eq!(targeted(&mise, "1.2.3"), None);
+    let state = tempfile::tempdir().unwrap();
+    assert_eq!(latest(state.path(), "claudeAgent", Some(&mise), &environment, true).as_deref(), Some("2.5.0"));
+    // A fixed version's path keeps running the binary an upgrade prunes.
+    assert_eq!(resolve("claudeAgent", &real, &real, &environment), None);
+    // Without mise to ask, a mise install stays manual.
+    assert_eq!(resolve("claudeAgent", &linked, &real, &[("PATH".into(), root.join("none").display().to_string())]), None);
+}
+
 #[test]
 fn a_hung_probe_is_no_answer() {
     let dir = tempfile::tempdir().unwrap();

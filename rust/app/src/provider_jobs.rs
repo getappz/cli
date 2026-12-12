@@ -28,6 +28,8 @@ mod citations;
 mod context;
 mod create_threads;
 pub(crate) use create_threads::create_threads;
+mod thread_import;
+pub(crate) use thread_import::thread_import;
 mod edit;
 mod fork;
 pub(crate) mod guest_share;

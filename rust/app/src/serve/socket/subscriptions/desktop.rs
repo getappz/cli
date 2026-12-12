@@ -20,6 +20,7 @@ enum Kind {
     Device,
     Discovery(Vec<url::Url>),
     Preview,
+    HtmlPreviewTheme(String, Arc<crate::serve::html_preview_theme::Theme>),
     Terminal,
     TerminalOutput(&'static str),
 }
@@ -64,6 +65,10 @@ impl Kind {
             Self::Terminal => Some(json!({
                 "type":"snapshot", "terminals":authority.terminals.summaries(), "managerId":authority.terminals.id
             })),
+            Self::HtmlPreviewTheme(thread, theme) => {
+                authority.html_preview_themes.register(thread, theme);
+                Some(json!(true))
+            }
             Self::Preview | Self::TerminalOutput(_) => None,
         })
     }
@@ -106,6 +111,10 @@ impl Subscription {
                 };
                 Kind::Discovery(urls)
             }
+            "subscribeHtmlPreviewTheme" => Kind::HtmlPreviewTheme(
+                payload.get("threadId")?.as_str().map(str::trim).filter(|thread| !thread.is_empty())?.to_owned(),
+                Arc::new(crate::serve::html_preview_theme::Theme::parse(payload.get("theme")?)?),
+            ),
             "subscribePreviewEvents" => Kind::Preview,
             "subscribeTerminalMetadata" => Kind::Terminal,
             _ => return None,

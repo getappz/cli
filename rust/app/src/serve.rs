@@ -27,6 +27,7 @@ pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod activity;
+pub(crate) mod html_preview_theme;
 mod connect_activity;
 mod database_storage;
 mod desktop_providers;
@@ -490,6 +491,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
     let read = request.method() == Method::GET || request.method() == Method::HEAD;
     if read && path == "/.well-known/t3/environment" {
         let mut descriptor = ready.descriptor.clone();
+        descriptor["capabilities"]["htmlPreviewTheme"] = json!(true);
         descriptor["capabilities"]["agentActivityPublishing"] =
             activity_publishing(&ready.connect_dir).await.into();
         return Json(descriptor).into_response();
@@ -1023,6 +1025,7 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
     let proof = proof.to_owned();
     let outcome = tokio::task::spawn_blocking(move || {
         let require_approval = rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
+        descriptor["capabilities"]["htmlPreviewTheme"] = json!(true);
         descriptor["capabilities"]["agentActivityPublishing"] =
             relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some()).into();
         relay::signed_request(&dir, &descriptor, &proof, mint, require_approval).map_err(|_| ())

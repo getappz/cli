@@ -344,7 +344,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                     if principal.thread_id.is_none() {
                         return Err("Access denied.".into());
                     }
-                    return html_render::preview(&dir, &principal, &args)
+                    let theme = principal.thread_id.as_deref().and_then(|thread| authority.html_preview_themes.latest(thread));
+                    return html_render::preview(&dir, &principal, &args, theme.as_ref())
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 // Only a thread's agent can render, read-only runs included.

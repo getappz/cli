@@ -114,6 +114,7 @@ pub(super) fn preview(
     dir: &Path,
     principal: &McpPrincipal,
     args: &Value,
+    viewer: Option<&crate::serve::html_preview_theme::Theme>,
 ) -> Result<Value, Failure> {
     let width = match args.get("width") {
         Some(value) => value
@@ -124,7 +125,8 @@ pub(super) fn preview(
         None => 728,
     };
     let appearance = match args.get("appearance").map(Value::as_str) {
-        None | Some(Some("dark")) => "dark",
+        None => viewer.map_or("dark", |theme| theme.appearance),
+        Some(Some("dark")) => "dark",
         Some(Some("light")) => "light",
         _ => return Err(invalid("appearance")),
     };
@@ -138,8 +140,18 @@ pub(super) fn preview(
     } else {
         DARK_FRAGMENT
     };
-    let shot = html_browser::capture(&executable, &html, width, fragment.trim_end(), appearance)
-        .map_err(browser_error)?;
+    let fragment = fragment.trim_end();
+    let custom = viewer
+        .filter(|theme| theme.appearance == appearance)
+        .and_then(|theme| theme.apply(fragment));
+    let shot = html_browser::capture(
+        &executable,
+        &html,
+        width,
+        custom.as_deref().unwrap_or(fragment),
+        appearance,
+    )
+    .map_err(browser_error)?;
     let mut metadata = json!({
         "width":width, "contentHeight":shot.content_height, "capturedHeight":shot.captured_height,
         "consoleMessages":shot.console,

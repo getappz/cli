@@ -180,6 +180,16 @@ pub fn run(args: &[String]) {
                     }
                 });
             }
+            Some("thread/compact/start") => {
+                assert_eq!(params["threadId"], session);
+                if std::path::Path::new("reject-compaction").exists() {
+                    println!("{}", json!({"id":id,"error":{"code":-32603,"message":"fixture rejected compaction"}}));
+                    continue;
+                }
+                println!("{}", json!({"id":id,"result":{}}));
+                notification("turn/started", &session, json!({"turn":{"id":TURN}}));
+                notification("turn/completed", &session, json!({"turn":{"id":TURN,"status":"completed"}}));
+            }
             Some("thread/unsubscribe") => {
                 println!("{}", json!({"id":id,"result":{"status":"unsubscribed"}}));
                 notification("thread/closed", &session, json!({}));

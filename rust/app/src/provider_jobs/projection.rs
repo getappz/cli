@@ -126,7 +126,7 @@ pub(super) fn select_model(tx: &Transaction, tid: &str, selection: &Value, provi
     event(tx, tid, None, if old == instance { "thread.model-selection-updated" } else { "thread.provider-switched" }, &payload, at)
 }
 
-pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, at: &str) -> Result<()> {
+pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, summary: &str, at: &str) -> Result<()> {
     let ordinal: i64 = tx.query_row(
         "SELECT coalesce(max(ordinal),0)+1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1",
         [tid],
@@ -139,7 +139,7 @@ pub(super) fn compacted(tx: &Transaction, tid: &str, rid: &str, driver: &str, at
         "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
         "ordinal":ordinal,"status":"completed","title":null,"startedAt":at,"completedAt":at,"updatedAt":at,
         "type":"compaction","driver":driver,
-        "summary":"Started a fresh session with retained conversation history."
+        "summary":summary
     });
     tx.execute(
         "INSERT INTO orchestration_v2_projection_turn_items

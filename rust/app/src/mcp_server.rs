@@ -27,6 +27,8 @@ mod queue;
 mod search;
 mod threads;
 
+pub(crate) use search::client as client_thread_search;
+
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
     ("t3_thread_list", "List threads in a project."),

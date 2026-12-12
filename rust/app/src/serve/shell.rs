@@ -55,6 +55,22 @@ pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
     })
 }
 
+/// The active shell rows for `ids` in their order, with the snapshot sequence they were read at.
+pub(super) fn rows(dir: &Path, ids: &[String]) -> Result<(i64, Vec<Value>)> {
+    with_cached_reader(dir, |db| {
+        let tx = db.unchecked_transaction()?;
+        let sequence = snapshot_sequence(&tx)?;
+        let mut threads = if ids.is_empty() {
+            Vec::new()
+        } else {
+            read_threads(&tx, false, None, false, Some(&json!(ids).to_string()))?
+        };
+        threads.sort_by_key(|thread| ids.iter().position(|id| thread["id"] == *id));
+        tx.commit()?;
+        Ok((sequence, threads))
+    })
+}
+
 /// `getThreadTitles`, `getThreadLinkMetadata` and `getWorktreeThreadIds`.
 pub(super) fn lookup(dir: &Path, tag: &str, input: &Value) -> Result<Value> {
     with_cached_reader(dir, |db| {

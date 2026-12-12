@@ -155,6 +155,7 @@ try {
     pair.push("--scope", "providers:manage");
   }
   if (scenario === "database-storage") pair.push("--scope", "environment:maintain");
+  if (scenario === "server-checks") pair.push("--scope", "environment:maintain");
   const pairing = NodeChildProcess.execFileSync(
     binary ?? process.execPath,
     binary ? pair : [original, ...pair],
@@ -551,6 +552,7 @@ try {
       scheme: await check("traces", "ftp://127.0.0.1/"),
       signal: await check("events", `${modelOrigin}/ok`),
       requests,
+      commitDesktop: await outcome("server.commitDesktopUpdate", { requestId: "request-1" }),
     };
   } else if (scenario === "labs" || scenario === "settings-panels") {
     const patch =

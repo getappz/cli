@@ -131,7 +131,9 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" | "preview:operate" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" | "preview:operate" | "environment:maintain" => {
+            OPERATE_SCOPE
+        }
         "terminal:read" => "terminal:operate",
         _ => scope,
     };
@@ -268,6 +270,43 @@ fn workflow_cancel(authority: &auth::Authority, session: &str, id: &RpcId, paylo
         return exit(id, None);
     }
     match crate::mcp_server::workflow_cancel(authority.dir(), run, reason, Some(&authority.workflows)) {
+        Ok(()) => exit(id, Some(Value::Null)),
+        Err(message) => failure(id, json!({"_tag":"WorkflowRequestError","message":message})),
+    }
+}
+
+/// `workflows.answer` and `workflows.resume`, both handled by the workflow engine.
+fn workflow_act(authority: &auth::Authority, session: &str, id: &RpcId, request: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let payload = &request["payload"];
+    let Some(run) = payload["runId"].as_str() else {
+        return exit(id, None);
+    };
+    let call = if request["tag"] == "workflows.resume" {
+        json!({"action": "resume", "runId": run})
+    } else {
+        let (Some(name), Some(choice)) = (payload["name"].as_str(), payload["choice"].as_str()) else {
+            return exit(id, None);
+        };
+        let mut value = json!({"choice": choice});
+        match payload.get("reason") {
+            None => {}
+            Some(Value::String(reason)) => value["reason"] = reason.as_str().into(),
+            Some(_) => return exit(id, None),
+        }
+        json!({
+            "action": "answer", "runId": run, "name": name, "value": value,
+            "answeredBy": {"label": authority.client_session_label(session), "sessionId": session},
+        })
+    };
+    let result = authority.workflows.call(authority.dir(), call).and_then(|done| {
+        done.map(|_| ()).ok_or_else(|| {
+            "This server defines no workflows yet. Add a file to the workflows folder of its T3 home.".into()
+        })
+    });
+    match result {
         Ok(()) => exit(id, Some(Value::Null)),
         Err(message) => failure(id, json!({"_tag":"WorkflowRequestError","message":message})),
     }
@@ -775,7 +814,11 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some("server.updateServer" | "server.updateServerWithProgress")
+                    Some(
+                        "server.updateServer"
+                            | "server.updateServerWithProgress"
+                            | "server.commitDesktopUpdate"
+                    )
                 ) {
                     match update::Update::start(&authority, &sid, id, &input, updating.is_some())
                         .await
@@ -1416,6 +1459,17 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
+                    Some("workflows.answer" | "workflows.resume")
+                ) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let request = input.clone();
+                    tokio::task::spawn_blocking(move || workflow_act(&a, &session, &request_id, &request))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
+                } else if matches!(
+                    input["tag"].as_str(),
                     Some("workflows.get" | "workflows.about")
                 ) {
                     let a = authority.clone();
@@ -1647,6 +1701,29 @@ async fn process(
                         }
                         match super::source_control::handle(a.dir(), &tag, &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("mcpApps.")) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    let scope = if matches!(tag.as_str(), "mcpApps.callTool" | "mcpApps.updateModelContext") {
+                        OPERATE_SCOPE
+                    } else {
+                        READ_SCOPE
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::mcp_apps::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
                             Err(cause) => failure(&request_id, cause),
                         }
                     })

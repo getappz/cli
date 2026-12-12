@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod breakdown;
+
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 const READ_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -694,7 +696,7 @@ fn forget_reads(reference: Option<&Value>) {
             reference["number"].as_u64() != Some(*number) || !repository.eq_ignore_ascii_case(wanted)
         })
     };
-    for cache in [detail_cache(), activity_cache()] {
+    for cache in [detail_cache(), activity_cache(), breakdown::cache()] {
         if let Ok(mut held) = cache.lock() {
             held.retain(|key, _| kept(key));
         }
@@ -734,7 +736,7 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
             Ok(Value::Null)
         }
         "pullRequests.reportState" => Ok(Value::Null),
-        "pullRequests.changeBreakdown" => Ok(Value::Null),
+        "pullRequests.changeBreakdown" => breakdown::change_breakdown(dir, payload),
         "pullRequests.stack" => Ok(Value::Null),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
         "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),

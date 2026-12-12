@@ -75,7 +75,7 @@
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/orchestrator/handlers.ts",
     "rustSource": "rust/app/src/provider_jobs/create_threads.rs",
-    "evidence": "A Rust fixture covers creation, replay, inherited checkout and the parent timeline record. There is no paired comparison: Node keeps agent MCP sessions in memory. Linked environment targets, provider health constraints beyond disabled and unauthenticated, and a model-options catalog check are unavailable in Rust.",
+    "evidence": "create_threads_parity.mjs pairs creation, replay, partial failure, refusals, stored threads and the parent timeline record against Node through a fixture Codex (Windows run; only codex, pi, opencode and muse instances). Rust also queues the new turns on a loaded host, and answers an empty or oversized list with a coded error where Node's schema rejects it. Linked environment targets, provider health constraints beyond disabled and unauthenticated, and a model-options catalog check are unavailable in Rust.",
     "nodeDispatch": "Orchestrator toolkit create_threads -> OrchestratorMcpService",
     "rustDispatch": "mcp_server::handle -> provider_jobs::create_threads"
   },

@@ -388,6 +388,48 @@ pub(crate) fn tail(
         &format!("ORDER BY i.ordinal DESC,i.turn_item_id DESC LIMIT {limit}"),
     )?;
     rows.reverse();
+    mark_raw_turns(db, thread, &mut rows)?;
+    Ok(rows)
+}
+
+/// The visible rows with ordinals from `low` to `high`, oldest first, as `tail` returns them.
+pub(crate) fn between(db: &Connection, thread: &str, low: i64, high: i64) -> Result<Vec<Entry>> {
+    let mut rows = local(
+        db,
+        thread,
+        None,
+        false,
+        "AND i.ordinal BETWEEN ?5 AND ?6",
+        &[low.into(), high.into()],
+        "ORDER BY i.ordinal,i.turn_item_id",
+    )?;
+    mark_raw_turns(db, thread, &mut rows)?;
+    Ok(rows)
+}
+
+/// The first and last ordinals of the runs that have work rows among `entries`.
+pub(crate) fn work_run_extent(db: &Connection, entries: &[Entry]) -> Result<Option<(i64, i64)>> {
+    let runs: BTreeSet<_> = entries
+        .iter()
+        .filter(|entry| work_type(&entry.kind))
+        .filter_map(|entry| entry.run_id.as_deref())
+        .collect();
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    // One lookup per run keeps both ends on the run index, as Node does.
+    Ok(Some(db.query_row(
+        "SELECT MIN(run.low), MAX(run.high) FROM (SELECT
+           (SELECT MIN(ordinal) FROM orchestration_v2_projection_turn_items WHERE run_id=wanted.value) AS low,
+           (SELECT MAX(ordinal) FROM orchestration_v2_projection_turn_items WHERE run_id=wanted.value) AS high
+         FROM json_each(?1) AS wanted) AS run",
+        [serde_json::to_string(&runs)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?))
+}
+
+/// A window can start mid-run, so an earlier message of a run may sit outside it.
+fn mark_raw_turns(db: &Connection, thread: &str, rows: &mut [Entry]) -> Result<()> {
     let mut started = BTreeSet::new();
     for index in 0..rows.len() {
         let entry = &rows[index];
@@ -399,7 +441,6 @@ pub(crate) fn tail(
         }
         let first = started.insert(run.clone());
         if entry.kind == "notification" {
-            // The window can start mid-run, so an earlier message of the run may sit outside it.
             let raw_turn = first
                 && local(
                     db,
@@ -415,7 +456,7 @@ pub(crate) fn tail(
             rows[index].raw_turn = raw_turn;
         }
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// Whether any visible row before `before` starts a turn.

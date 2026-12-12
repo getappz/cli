@@ -167,8 +167,7 @@ fn assert_within(
     ))
 }
 
-/// `t3_thread_update`. Title regeneration is refused by the command itself, which does not serve
-/// it yet.
+/// `t3_thread_update`.
 pub(super) fn update(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result<Value, Failure> {
     let invalid = |message: &str| ("invalid_params", message.to_owned());
     let object = args

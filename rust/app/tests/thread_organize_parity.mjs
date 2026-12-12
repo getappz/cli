@@ -97,7 +97,19 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              [
+                "pair",
+                "--base-dir",
+                home,
+                "--scope",
+                read,
+                "--scope",
+                operate,
+                "--scope",
+                "settings:write",
+                "--scope",
+                "providers:manage",
+              ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
               .match(/^Token: (.+)$/m)[1]
@@ -1432,6 +1444,152 @@ for (const [name, native] of [
       NodeAssert.equal(renamed.structuredContent.title, "First line", JSON.stringify(renamed));
       NodeAssert.equal(row(state, "named").title, "First line");
       NodeAssert.equal(seen["rename above limit"].result.code, "runtime_mode_escalation_denied");
+    }),
+  );
+}
+
+// Stands in for Claude's title call: records the prompt and answers with the queued title.
+const titleCli = `use std::io::Read;
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("2.1.0 (Claude Code)");
+        return;
+    }
+    let mut prompt = String::new();
+    std::io::stdin().read_to_string(&mut prompt).unwrap();
+    std::fs::write(exe.with_extension("prompt"), prompt).unwrap();
+    let title = std::fs::read_to_string(exe.with_extension("reply")).unwrap();
+    println!(r#"{{"type":"result","subtype":"success","is_error":false,"structured_output":{{"title":"{title}","needsRefinement":false}}}}"#);
+}
+`;
+
+for (const [name, native] of [
+  ["node", undefined],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread title regeneration", () =>
+    withServer(native, async (session) => {
+      const { state, request } = session;
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const scratch = NodePath.dirname(state);
+      const fake = NodePath.join(scratch, "title-cli.exe");
+      const fixture = NodePath.join(scratch, "title-cli.rs");
+      await NodeFSP.writeFile(fixture, titleCli);
+      NodeChildProcess.execFileSync("rustc", ["--edition", "2021", fixture, "-o", fake]);
+      const answer = (title) => NodeFSP.writeFile(NodePath.join(scratch, "title-cli.reply"), title);
+
+      seedThread(state, "retitle", { title: "Old title" });
+      seedThread(state, "silent", { title: "Nothing yet" });
+      seedRun(state, "retitle", "completed");
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET title=json_extract(payload_json,'$.title')",
+        ).run();
+        const long = "Please fix the sidebar. " + "\u{1F600} more detail. ".repeat(400);
+        const quote =
+          "[Assistant quote](t3-citation://v1/e/t/m?text=quoted+words&start=0&end=1&prefix=&suffix=)";
+        for (const [index, role, text] of [
+          [1, "user", long],
+          [2, "assistant", "The sidebar flickers because of a stale key. " + quote],
+          [3, "user", "Also keep the scroll position"],
+        ]) {
+          const id = "retitle-message-" + index;
+          seedMessage(db, "retitle", "retitle-run", id, index, {
+            role,
+            text,
+            createdBy: role === "user" ? "user" : "agent",
+          });
+          db.prepare(
+            "UPDATE orchestration_v2_projection_messages SET role=? WHERE message_id=?",
+          ).run(role, id);
+        }
+      }
+      seedThread(state, "forked", {
+        title: "Old title",
+        forkedFrom: { type: "run", threadId: "retitle", runId: "retitle-run" },
+        createdAt: completedAt,
+      });
+
+      const settings = await dispatch(
+        session,
+        {
+          patch: {
+            textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
+            providerInstances: {
+              claudeAgent: { driver: "claudeAgent", config: { binaryPath: fake } },
+            },
+          },
+        },
+        "server.updateSettings",
+      );
+      NodeAssert.equal(settings._tag, "Success", JSON.stringify(settings));
+
+      const full = await client(request, await credential(state, "full-access"));
+      const payload = (threadId) => {
+        using db = open(state);
+        return JSON.parse(
+          db
+            .prepare(
+              "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?",
+            )
+            .get(threadId).payload_json,
+        );
+      };
+      // Node rebuilds the instance after the settings change, and refuses titles until it has.
+      seedThread(state, "warm");
+      {
+        using db = open(state);
+        seedMessage(db, "warm", null, "warm-message", 1, { createdBy: "user" });
+      }
+      await answer("Warm");
+      for (const deadline = Date.now() + 30_000; ;) {
+        const { commandId } = (
+          await full.call({ threadId: "warm", action: "regenerate_title" }, "t3_thread_update")
+        ).structuredContent;
+        while (payload("warm").lastTitleRegeneration?.requestId !== commandId) {
+          NodeAssert.ok(Date.now() < deadline, "the title provider never ran");
+          await NodeTimersPromises.setTimeout(100);
+        }
+        if (payload("warm").lastTitleRegeneration.status !== "failed") break;
+        await NodeTimersPromises.setTimeout(500);
+      }
+      for (const [label, threadId, reply] of [
+        ["renamed", "retitle", "Sidebar Flicker And Scroll"],
+        ["unchanged", "retitle", "Sidebar Flicker And Scroll"],
+        ["no messages", "silent", "Unused"],
+        ["fork", "forked", "  'Sidebar Fork'  "],
+      ]) {
+        await answer(reply);
+        await NodeFSP.rm(NodePath.join(scratch, "title-cli.prompt"), { force: true });
+        const result = await full.call(
+          { threadId, action: "regenerate_title" },
+          "t3_thread_update",
+        );
+        const content = result.structuredContent;
+        NodeAssert.ok(content?.commandId, JSON.stringify(result));
+        const deadline = Date.now() + 30_000;
+        let thread = payload(threadId);
+        while (thread.lastTitleRegeneration?.requestId !== content.commandId) {
+          NodeAssert.ok(Date.now() < deadline, label + ": no outcome " + JSON.stringify(thread));
+          await NodeTimersPromises.setTimeout(100);
+          thread = payload(threadId);
+        }
+        const { status, message = null } = thread.lastTitleRegeneration;
+        seen["title " + label] = {
+          answered: [content.title, content.titleRegeneration?.requestId === content.commandId],
+          outcome: [status, message, thread.title, thread.titleRegeneration ?? null],
+          prompt: await NodeFSP.readFile(NodePath.join(scratch, "title-cli.prompt"), "utf8").catch(
+            () => null,
+          ),
+        };
+      }
+      NodeAssert.equal(seen["title renamed"].outcome[0], "renamed");
+      NodeAssert.equal(seen["title unchanged"].outcome[0], "unchanged");
+      NodeAssert.equal(seen["title no messages"].outcome[0], "failed");
     }),
   );
 }

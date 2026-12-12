@@ -2,9 +2,13 @@
 //! The worktree rules are not served yet, so the capability stays unadvertised.
 
 mod checkpoint_refs;
+#[allow(dead_code)]
+mod leftovers;
 // Removal is not wired yet.
 #[allow(dead_code)]
 mod runtime_guards;
+#[allow(dead_code)]
+mod task_folder_removal;
 // Removal is not wired yet.
 #[allow(dead_code)]
 mod worktree_checks;

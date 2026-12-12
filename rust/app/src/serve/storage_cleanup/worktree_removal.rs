@@ -292,7 +292,7 @@ fn refuse<T>(message: impl std::fmt::Display) -> Result<T> {
 /// Node's `removeLinkedWorktree`: Git drops a worktree's metadata even when it fails partway, so
 /// mirror its refusals, delete without following links, and only then let Git drop the metadata.
 /// git-annex's symlinked `.git` is refused here; Node rewrites it first.
-fn remove_linked_worktree(worktree: &Path, force: bool) -> Result<()> {
+pub(super) fn remove_linked_worktree(worktree: &Path, force: bool) -> Result<()> {
     let worktree = &real(worktree)?;
     let shown = worktree.display();
     let git_file = worktree.join(".git");

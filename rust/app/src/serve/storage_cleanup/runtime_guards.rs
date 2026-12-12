@@ -1,7 +1,7 @@
 //! Node's runtime guards before a worktree is removed. Nothing here deletes anything.
 
 use super::worktree_checks::holds_any;
-use crate::provider_jobs::settlement::script::{is_pending, saved_settings};
+use crate::provider_jobs::settlement::script::is_pending;
 use crate::serve::{shell, terminal::Manager};
 use chrono::DateTime;
 use serde_json::Value;
@@ -60,7 +60,8 @@ fn check(
         }
     }
     let threads = shell::activity_rows(&tx, &live)?;
-    let settings = saved_settings(state)?;
+    // With the managed policy's keys: an administrator's hold on a limited thread counts.
+    let settings = super::worktree_rules::settings(state)?;
     let auto_resume = settings["autoResumeLimitedThreads"] == true;
     let snooze_limited = settings["snoozeLimitedThreads"] == true;
     if threads.len() != live.len()

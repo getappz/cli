@@ -75,6 +75,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
     ("list_thread_issues", "List the issues linked to a thread."),
+    ("link_issue", "Link an issue to a thread so T3 Code shows it beside the thread. Link every issue you work on or file."),
+    ("unlink_issue", "Remove an issue link from a thread. The issue itself is not changed."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
     ("t3_environment_read", "Read this server's identity and preferences."),
     ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
@@ -97,6 +99,12 @@ fn tool_schema(name: &str) -> Value {
         "t3_worktree_status" => {}
         "list_thread_issues" => {
             props = json!({"threadId":{"type":"string","description":"Thread to act on. Omit for this thread."}});
+        }
+        "link_issue" | "unlink_issue" => {
+            props = json!({"url":{"type":"string","description":"The issue's web URL. Preferred when you have it."},
+                "key":{"type":"string","description":"The issue's key in the project's tracker, such as its number."},
+                "projectId":{"type":"string","description":"Project whose tracker holds key. Defaults to this thread's project."},
+                "threadId":{"type":"string","description":"Thread to act on. Omit for this thread."}});
         }
         "t3_project_read" | "t3_project_delete" => {
             props = json!({"environmentId":string,"projectId":string});
@@ -549,6 +557,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_thread_transfer"
                         | "send_to_user"
                         | "list_thread_issues"
+                        | "link_issue"
+                        | "unlink_issue"
                         | "create_threads"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
@@ -658,6 +668,16 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         return Err(READ_ONLY_ATTACHMENT.into());
                     }
                     return pull_requests::call(&dir, &principal, &tool, &args);
+                }
+                if matches!(tool.as_str(), "link_issue" | "unlink_issue") {
+                    if !principal.scopes.iter().any(|s| s == "orchestration:operate") {
+                        return Err(READ_ONLY_ATTACHMENT.into());
+                    }
+                    let plan = crate::serve::scheduled_tasks::mcp::plan_caller(&dir, &principal.session_id)?;
+                    return crate::provider_jobs::issue_links::mcp_call(
+                        &dir, &tool, &args, &principal, plan, crate::serve::issues::read_metadata,
+                    )
+                    .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "list_thread_issues" {
                     return crate::provider_jobs::issue_links::thread_issues(&dir, principal.thread_id.as_deref(), &args)

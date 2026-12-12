@@ -357,6 +357,7 @@ mod tests {
         // The merge happens on the remote; the project's copy of `main` is behind.
         let old = git(&f.project, &["rev-parse", "origin/main"]);
         git(&f.tree, &["push", "-q", "origin", "HEAD:main"]);
+        git(&f.project, &["remote", "set-head", "origin", "main"]);
         git(
             &f.project,
             &["update-ref", "refs/remotes/origin/main", &old],

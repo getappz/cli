@@ -415,7 +415,7 @@ pub(super) mod tests {
 
     pub(in super::super) struct State {
         temp: tempfile::TempDir,
-        repo: PathBuf,
+        pub(in super::super) repo: PathBuf,
         pub(in super::super) roots: Vec<PathBuf>,
         pub(in super::super) tree: PathBuf,
     }
@@ -423,7 +423,9 @@ pub(super) mod tests {
     impl State {
         pub(in super::super) fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let base = real(temp.path()).unwrap();
+            // Sweeps look beside the state folder, which must stay inside the temp folder.
+            let base = real(temp.path()).unwrap().join("userdata");
+            fs::create_dir(&base).unwrap();
             let database = base.join("statev2.sqlite");
             drop(Connection::open(&database).unwrap());
             for id in 1..=400 {
@@ -473,7 +475,7 @@ pub(super) mod tests {
         }
 
         pub(in super::super) fn base(&self) -> PathBuf {
-            real(self.temp.path()).unwrap()
+            real(self.temp.path()).unwrap().join("userdata")
         }
 
         fn thread(&self, id: &str) {

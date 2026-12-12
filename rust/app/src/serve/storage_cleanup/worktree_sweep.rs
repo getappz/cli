@@ -677,4 +677,53 @@ mod tests {
         assert!(!state.tree.exists());
         assert_eq!(sweep(&state), []);
     }
+
+    #[test]
+    fn a_task_folder_goes_with_its_checkout_unless_that_has_changes() {
+        let state = state();
+        state.project();
+        let root = state.roots[0].join("folder");
+        let (tree, links) = (root.join("app"), root.join("links"));
+        std::fs::create_dir_all(&links).unwrap();
+        let moved = ["worktree", "move", state.tree.to_str().unwrap()];
+        run(
+            &state.repo,
+            &[&moved[..], &[tree.to_str().unwrap()]].concat(),
+        )
+        .unwrap();
+        let db = Connection::open(state.base().join("statev2.sqlite")).unwrap();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads
+             SET payload_json=json_set(payload_json,'$.worktreePath',?1)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+        let repositories = json!([{"worktreePath":tree,"repositoryPath":state.repo}]);
+        db.execute(
+            "INSERT INTO task_folders (root,real_root,project_id,project_root,anchor,
+               project_path,project_is_worktree,repositories_json,created_at)
+             VALUES (?1,?1,'p',?2,?2,?3,0,?4,'2026-12-10T00:00:00.000Z')",
+            [
+                root.to_str().unwrap(),
+                state.repo.to_str().unwrap(),
+                links.to_str().unwrap(),
+                &repositories.to_string(),
+            ],
+        )
+        .unwrap();
+        std::fs::write(tree.join("notes"), "x").unwrap();
+        let kept = sweep(&state);
+        assert!(
+            kept.contains(&one("kept", "Has uncommitted changes (1 file)")[0]),
+            "{kept:?}"
+        );
+        assert!(tree.join("notes").exists());
+        std::fs::remove_file(tree.join("notes")).unwrap();
+        let removed = sweep(&state);
+        assert!(
+            removed.iter().all(|(outcome, _)| outcome == "removed"),
+            "{removed:?}"
+        );
+        assert!(!root.exists(), "{removed:?}");
+    }
 }

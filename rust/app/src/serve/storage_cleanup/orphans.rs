@@ -279,10 +279,10 @@ mod tests {
         assert_eq!(
             found,
             [
+                (scratch.join("note"), UNUSED_SCRATCH),
                 (root.join("repo/plain"), NOT_GIT),
                 (root.join("repo/replay/1"), UNUSED),
                 (root.join("repo/unused"), UNUSED),
-                (scratch.join("note"), UNUSED_SCRATCH),
             ]
         );
     }

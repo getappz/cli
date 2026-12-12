@@ -1,5 +1,5 @@
-// Paired Node/Rust cases for subscribeVcsStatus and subscribeVcsBranch over a disposable
-// repository with a local bare remote. No provider runs.
+// Paired Node/Rust cases for subscribeVcsStatus, subscribeVcsBranch and vcs.refreshStatus over a
+// disposable repository with a local bare remote. No provider runs.
 //
 //   node rust/app/tests/vcs_status_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
@@ -55,7 +55,7 @@ async function seed() {
   git(project, "push", "-qu", "origin", "main");
 }
 
-async function withServer(native, run) {
+async function withServer(native, run, granted = scopes) {
   const reservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(reservation, "listening");
   const { port } = reservation.address();
@@ -123,7 +123,7 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, ...scopes.flatMap((scope) => ["--scope", scope])],
+              ["pair", "--base-dir", home, ...granted.flatMap((scope) => ["--scope", scope])],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
               .match(/^Token: (.+)$/m)[1]
@@ -364,29 +364,126 @@ async function scenario(client) {
   return answers;
 }
 
+/** `vcs.refreshStatus` alone, with no stream open, so only the call itself can fetch or pull. */
+async function refreshScenario(client) {
+  const answers = [];
+  const head = (cwd) =>
+    NodeChildProcess.execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const succeed = async (tag, payload) => {
+    const exit = await client.call(tag, payload);
+    NodeAssert.equal(exit._tag, "Success", tag + ": " + JSON.stringify(exit));
+    return exit.value;
+  };
+  await succeed("projects.mutate", {
+    type: "project.create",
+    commandId: "vcs-parity-project",
+    projectId: "vcs-parity-project",
+    title: "VCS parity",
+    workspaceRoot: project,
+  });
+  await succeed("server.updateSettings", { patch: { defaultAutoPull: true } });
+
+  const other = NodePath.join(workspace, "other");
+  git(workspace, "clone", "-q", "origin.git", other);
+  const push = (message) => {
+    git(other, "commit", "-qm", message, "--allow-empty");
+    git(other, "push", "-q", "origin", "main");
+  };
+  let pushedFrom = head(project);
+  const refresh = async (step, extra = {}) => {
+    const value = await succeed("vcs.refreshStatus", { cwd: project, ...extra });
+    answers.push({
+      step,
+      behind: value.behindCount,
+      ahead: value.aheadCount,
+      dirty: value.hasWorkingTreeChanges,
+      pulled: head(project) !== pushedFrom,
+    });
+    pushedFrom = head(project);
+  };
+
+  push("theirs");
+  await refresh("local only", { localOnly: true });
+  await NodeFSP.writeFile(NodePath.join(project, "draft.txt"), "x\n");
+  await refresh("fetch, dirty tree");
+  await NodeFSP.rm(NodePath.join(project, "draft.txt"));
+  await refresh("auto-pull");
+  NodeAssert.equal(head(project), head(other));
+  // Both servers leave a remote alone for 15 seconds after fetching it.
+  push("theirs again");
+  await refresh("just fetched");
+
+  // A diff Git refuses is counted again at once; untracked files too big to count are not.
+  git(project, "switch", "-qc", "feature");
+  await NodeFSP.writeFile(NodePath.join(project, "a.txt"), "one\ntwo\n");
+  git(project, "commit", "-qam", "second");
+  const blob = NodeChildProcess.execFileSync("git", ["rev-parse", "main:a.txt"], {
+    cwd: project,
+    encoding: "utf8",
+    windowsHide: true,
+  }).trim();
+  const object = NodePath.join(project, ".git", "objects", blob.slice(0, 2), blob.slice(2));
+  const totals = async (step) => {
+    const exit = await client.call("vcs.refreshStatus", { cwd: project });
+    answers.push({
+      step,
+      outcome: exit._tag,
+      insertions: exit.value?.branchChanges?.insertions ?? null,
+    });
+  };
+  await NodeFSP.rename(object, object + ".aside");
+  await totals("totals fail");
+  await NodeFSP.rename(object + ".aside", object);
+  await totals("diff counted again");
+  const big = NodePath.join(project, "big.bin");
+  await NodeFSP.writeFile(big, "");
+  await NodeFSP.truncate(big, 257 * 1024 * 1024);
+  await totals("untracked too big");
+  await NodeFSP.writeFile(big, "x\ny\n");
+  await totals("totals held back");
+  git(project, "commit", "-qm", "third", "--allow-empty");
+  await totals("held back after a commit");
+  await NodeFSP.writeFile(NodePath.join(project, "small.txt"), "z\n");
+  await totals("other untracked names");
+  return answers;
+}
+
 const results = {};
 for (const [label, native] of [
   ["node", null],
   ["rust", NodePath.resolve(binary)],
 ]) {
   if (selected && selected !== label) continue;
-  NodeTest.test(label + " VCS status streams", { timeout: 600_000 }, async () => {
-    await seed();
-    await withServer(native, async (context) => {
-      const client = await session(context);
-      try {
-        results[label] = await scenario(client);
-      } finally {
-        client.close();
-      }
+  for (const [name, play, granted] of [
+    ["VCS status streams", scenario],
+    ["vcs.refreshStatus", refreshScenario, [...scopes, "settings:write"]],
+  ]) {
+    NodeTest.test(label + " " + name, { timeout: 600_000 }, async () => {
+      await seed();
+      await withServer(
+        native,
+        async (context) => {
+          const client = await session(context);
+          try {
+            (results[label] ??= {})[name] = await play(client);
+          } finally {
+            client.close();
+          }
+        },
+        granted,
+      );
+      if (process.env.T3_PARITY_PRINT)
+        console.log(label, NodeUtil.inspect(results[label][name], { depth: 8, breakLength: 100 }));
     });
-    if (process.env.T3_PARITY_PRINT)
-      console.log(label, NodeUtil.inspect(results[label], { depth: 8, breakLength: 100 }));
-  });
+  }
 }
 
 if (!selected) {
-  NodeTest.test("Node and Rust streamed alike", () => {
+  NodeTest.test("Node and Rust answered alike", () => {
     NodeAssert.ok(results.node && results.rust, "both servers must have run");
     NodeAssert.deepEqual(results.rust, results.node);
   });

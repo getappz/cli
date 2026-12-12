@@ -333,7 +333,6 @@
       "device_list",
       "device_open",
       "device_screenshot",
-      "html_preview",
       "link_issue",
       "link_pull_request",
       "link_pull_requests",

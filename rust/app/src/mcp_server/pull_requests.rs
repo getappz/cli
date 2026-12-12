@@ -4,6 +4,7 @@ use crate::{
     serve::{
         auth::McpPrincipal, pull_request_ci, pull_request_create, pull_request_list,
         pull_request_merge, pull_request_read, pull_request_respond, pull_request_review,
+        pull_request_review_guide,
         pull_request_update,
     },
 };
@@ -64,6 +65,14 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
         "List PRs in this thread's repository, recently updated first.",
     ),
     (
+        "write_pull_request_guides",
+        "Write review guides for up to 20 PRs (the tour in the PR Guide tab). Returns once runs start. Each run takes minutes in a temporary checkout. A run for the same head is joined. Read with `read_pull_request_guide`. Fails while guides are off.",
+    ),
+    (
+        "read_pull_request_guide",
+        "Read a PR's stored review guide and run state. `guide` is null when none exists. Never starts a run.",
+    ),
+    (
         "pull_request_create",
         "Push this thread's branch, or `head` when you work in another worktree, then open its PR and link it, or return its open PR.",
     ),
@@ -74,6 +83,7 @@ pub(super) fn reads(name: &str) -> bool {
     matches!(
         name,
         "list_thread_pull_requests" | "ci_logs" | "pull_request_list" | "pull_request_read"
+            | "read_pull_request_guide"
     )
 }
 
@@ -109,6 +119,24 @@ pub(super) fn schema(name: &str) -> Value {
             "include":{"type":"array","items":{"type":"string","enum":["body","checks","threads","comments","diff"]},
                 "description":"threads: unresolved review threads."},
             "includeResolved":{"type":"boolean"},"cursor":text},"required":required});
+    }
+    if name == "read_pull_request_guide" || name == "write_pull_request_guides" {
+        let number = json!({"type":"integer","exclusiveMinimum":0,"description":"With `repository`, when no `url`."});
+        let target = json!({"url":text,
+            "repository":{"type":"string","minLength":1,"description":"With `number`, when no `url`."},
+            "number":number,
+            "host":{"type":"string","minLength":1,"description":"Default: this project's host."}});
+        let mut properties = json!({"environmentId":{"type":"string"}});
+        if name == "read_pull_request_guide" {
+            for (key, value) in target.as_object().into_iter().flatten() {
+                properties[key] = value.clone();
+            }
+        } else {
+            properties["pullRequests"] = json!({"type":"array","minItems":1,"maxItems":20,
+                "items":{"type":"object","properties":target}});
+            required.push("pullRequests");
+        }
+        return json!({"type":"object","properties":properties,"required":required});
     }
     if name == "pull_request_respond" {
         return json!({"type":"object","properties":{"environmentId":{"type":"string"},
@@ -197,6 +225,18 @@ fn valid(name: &str, args: &Value) -> bool {
         .all(|key| args.contains_key(key.as_str().unwrap_or_default()))
         && args.iter().all(|(key, value)| match key.as_str() {
             "number" => value.as_u64().is_some_and(|n| (1..(1 << 53)).contains(&n)),
+            "pullRequests" => value.as_array().is_some_and(|targets| {
+                (1..=20).contains(&targets.len())
+                    && targets.iter().all(|target| {
+                        target.as_object().is_some_and(|target| {
+                            target.iter().all(|(key, value)| match key.as_str() {
+                                "number" => value.is_null() || value.as_u64().is_some_and(|n| n > 0),
+                                "url" | "repository" | "host" => value.is_null() || filled(value),
+                                _ => true,
+                            })
+                        })
+                    })
+            }),
             "urls" => value
                 .as_array()
                 .is_some_and(|urls| !urls.is_empty() && urls.iter().all(filled)),
@@ -286,6 +326,10 @@ pub(super) fn call(
             "invalid_params",
             format!("Invalid arguments for {tool}"),
         )));
+    }
+    if tool.ends_with("_guide") || tool.ends_with("_guides") {
+        let failed = |message| refusal(("invalid_request", message));
+        return pull_request_review_guide::mcp_call(dir, principal, tool, &args).map_err(failed);
     }
     if tool == "pull_request_create" {
         let failed = |message| refusal(("invalid_request", message));

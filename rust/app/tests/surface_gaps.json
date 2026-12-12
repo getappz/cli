@@ -153,12 +153,12 @@
   {
     "surface": "rpc",
     "name": "pullRequests.generateReviewGuide",
-    "status": "absent",
+    "status": "partially-implemented",
     "nodeSource": "apps/server/src/ws.ts",
-    "nodeDispatch": "pullRequestsGenerateReviewGuide -> review guide generation handler",
-    "rustSource": "rust/app/src/serve/pull_requests.rs",
-    "rustDispatch": "socket.rs pullRequests.* catch-all -> pull_requests::handle default arm",
-    "evidence": "The Rust namespace handler is reachable but has no generateReviewGuide arm. No remote PR or provider call was made."
+    "nodeDispatch": "pullRequestsGenerateReviewGuide -> PullRequestReviewGuideService.generate",
+    "rustSource": "rust/app/src/serve/pull_request_review_guide.rs",
+    "rustDispatch": "pull_requests::handle -> pull_request_review_guide::generate -> provider_jobs::review_guide::run",
+    "evidence": "Rust only unit tests cover the checkout, patch parsing and normalization; the prompt was compared byte for byte with Node once. review_guide_parity.mjs pairs the two MCP tools up to the refusals. No run has reached GitHub or a provider. GitHub only; stack context and Claude launch-argument settings are not passed on."
   },
   {
     "surface": "cli",
@@ -375,7 +375,6 @@
       "pullRequests.invalidate",
       "pullRequests.linkedThreads",
       "pullRequests.listStats",
-      "pullRequests.reviewGuide",
       "pullRequests.subscribeLinkedThreadRefreshes",
       "pullRequests.subscribeRefreshes",
       "pullRequests.threadComments",

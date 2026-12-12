@@ -76,7 +76,7 @@ fn links_of(thread: &Value) -> Vec<Value> {
 }
 
 struct Change<'a> {
-    key: Key,
+    pub(crate) key: Key,
     /// `None` unlinks.
     link: Option<(&'a str, &'a str, Option<&'a str>)>,
 }
@@ -242,9 +242,9 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
 }
 
 /// The pull request a tool call names, resolved against the thread's project.
-struct Target {
-    key: Key,
-    url: String,
+pub(crate) struct Target {
+    pub(crate) key: Key,
+    pub(crate) url: String,
 }
 
 impl Target {
@@ -254,7 +254,7 @@ impl Target {
 }
 
 /// `resolveTarget`: a URL, or a repository and number on the named or the project's host.
-fn resolve(
+pub(crate) fn resolve(
     args: &Value,
     remote: Option<&forge_urls::Remote>,
 ) -> std::result::Result<Target, Refusal> {
@@ -536,7 +536,7 @@ pub(crate) fn linked_threads(dir: &Path, input: &Value) -> Result<Value> {
 }
 
 /// The caller's thread, and its project's remote unless the project is gone.
-fn caller_thread(
+pub(crate) fn caller_thread(
     dir: &Path,
     principal: &McpPrincipal,
 ) -> std::result::Result<(Value, Option<Option<forge_urls::Remote>>), String> {

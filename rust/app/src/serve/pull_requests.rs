@@ -742,7 +742,10 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         "pullRequests.stack" => stack::stack(dir, payload),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
         "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),
-        "pullRequests.reviewGuide" => Ok(Value::Null),
+        "pullRequests.reviewGuide" => super::pull_request_review_guide::get(dir, payload),
+        "pullRequests.generateReviewGuide" => {
+            super::pull_request_review_guide::generate(dir, payload).map(|(result, _)| result)
+        }
         "pullRequests.detail" => detail(dir, payload),
         "pullRequests.diffFileContents" => diff_file_contents(dir, payload),
         "pullRequests.threadComments" => thread_comments(dir, payload),

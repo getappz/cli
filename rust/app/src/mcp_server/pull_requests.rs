@@ -32,6 +32,14 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
         "List a thread's PRs, with last known state and stack order (bottom to top). Not an end-of-work check.",
     ),
     (
+        "watch_pull_request",
+        "Watch an open PR for this thread, linking it if needed. T3 wakes you on failed checks, passed required checks, new comments or reviews, conflicts, and once on merge or close unless you did it via CLI. Handle old comments first; only new ones wake you. After this call, end your turn. The watch stays on: do not call this again on a wake. A wake is not a merge decision. Check readiness yourself.",
+    ),
+    (
+        "unwatch_pull_request",
+        "Stop watching a PR for this thread. It stays linked.",
+    ),
+    (
         "ci_logs",
         "Read the tail of a PR's failing check logs, or one named check's.",
     ),
@@ -177,6 +185,10 @@ pub(super) fn schema(name: &str) -> Value {
             props["repository"] = json!({"type":"string","minLength":1,"description":"With `number`, when no `url`."});
             props["number"] = json!({"type":"integer","exclusiveMinimum":0,"description":"With `repository`, when no `url`."});
             props["host"] = json!({"type":"string","minLength":1,"description":"Default: this project's host."});
+            if name == "watch_pull_request" {
+                props["until"] = json!({"type":"string","enum":["checks","merged"],
+                    "description":"How long this thread stays working. Omit to keep the current value; a new watch starts at \"checks\". \"checks\": until checks finish, for a PR you hand to the user. \"merged\": until it merges, closes or is unwatched, when you act on it yourself, such as merging after approval."});
+            }
         }
     }
     json!({"type":"object","properties":props,"required":required})
@@ -229,6 +241,7 @@ fn valid(name: &str, args: &Value) -> bool {
                 Some("merge" | "squash" | "rebase" | "fast-forward")
             ),
             "expectedHeadSha" => filled(value),
+            "until" => matches!(value.as_str(), Some("checks" | "merged")),
             "comments" => value.as_array().is_some_and(|comments| {
                 let line = |value: &Value| value.as_u64().is_some_and(|n| n > 0);
                 comments.len() <= 50

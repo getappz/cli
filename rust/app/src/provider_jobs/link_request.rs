@@ -304,7 +304,7 @@ fn record(tx: &Transaction, dir: &Path, ask: &Value, outcome: &Value, wake: bool
 
 /// Queues `text` behind the thread's active run as a server notification, as Node's
 /// `message.dispatch` with `queue_after_active` and a `notification` does.
-fn queue_wake(
+pub(super) fn queue_wake(
     tx: &Transaction, dir: &Path, thread: &str, command: &str, message: &str, text: &str, notification: &Value,
 ) -> Result<()> {
     let args = json!({"threadId":thread,"message":text,"mode":"queue"});

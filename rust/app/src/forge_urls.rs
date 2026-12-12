@@ -238,6 +238,11 @@ fn parse_as(forge: Forge, url: &Url) -> Option<Link> {
 }
 
 pub(crate) fn parse_change_request_url(value: &str) -> Option<Link> {
+    parse_change_request_url_with_forge(value).map(|(_, link)| link)
+}
+
+/// The forge whose route the URL has, with what it names.
+pub(crate) fn parse_change_request_url_with_forge(value: &str) -> Option<(Forge, Link)> {
     let url = http_url(value)?;
     // GitHub and Forgejo accept the same routes on any hostname, so narrower forges claim first.
     [
@@ -251,7 +256,7 @@ pub(crate) fn parse_change_request_url(value: &str) -> Option<Link> {
         Forge::Bitbucket,
     ]
     .into_iter()
-    .find_map(|forge| parse_as(forge, &url))
+    .find_map(|forge| parse_as(forge, &url).map(|link| (forge, link)))
 }
 
 /// `normalizeThreadPullRequestKey`: one spelling for links that name the same pull request.

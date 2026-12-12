@@ -1,5 +1,7 @@
-//! Node's storageCleanup for its two file categories, browser artifacts and rotated logs.
+//! Node's storageCleanup: deleted threads' checkpoint refs, browser artifacts and rotated logs.
 //! The worktree rules are not served yet, so the capability stays unadvertised.
+
+mod checkpoint_refs;
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -47,6 +49,7 @@ fn timestamp() -> String {
 pub(super) fn sweep(dir: &Path, trigger: &str) -> Value {
     let _running = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
     let started = timestamp();
+    checkpoint_refs::clean(dir);
     let mut entries = Vec::new();
     for (kind, folder, key, label, singular) in [
         (

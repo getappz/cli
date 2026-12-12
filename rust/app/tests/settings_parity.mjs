@@ -1,11 +1,13 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
 
@@ -450,6 +452,50 @@ try {
       await NodeFSP.writeFile(file, "1234");
       await NodeFSP.utimes(file, modified, modified);
     }
+    // A deleted thread's checkpoint refs leave the repository; a live thread's stay.
+    const repository = NodePath.join(base, "repository");
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, { cwd: repository, encoding: "utf8" });
+    NodeChildProcess.execFileSync("git", ["init", "-q", repository]);
+    const identity = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+    git(...identity, "commit", "-q", "--allow-empty", "-m", "base");
+    const ref = (name) => Buffer.from(name).toString("base64url");
+    const scopeKey = NodeCrypto.createHash("sha256").update("scope:gone").digest("hex");
+    for (const name of [
+      `refs/t3/checkpoints/${ref("gone")}/turn/1`,
+      `refs/t3/orchestration-v2/checkpoints/${ref(scopeKey.slice(0, 32))}/ordinal/1`,
+      `refs/t3/checkpoints/${ref("live")}/turn/1`,
+    ])
+      git("update-ref", name, "HEAD");
+    const database = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"), {
+      timeout: 5000,
+    });
+    const insert = (table, values) => {
+      for (const column of database.prepare(`PRAGMA table_info(${table})`).all()) {
+        if (column.name in values || !column.notnull || column.dflt_value !== null) continue;
+        values[column.name] = /INT/i.test(column.type)
+          ? 0
+          : column.name.endsWith("_json")
+            ? "{}"
+            : "2026-01-01T00:00:00.000Z";
+      }
+      const names = Object.keys(values);
+      database
+        .prepare(`INSERT INTO ${table} (${names}) VALUES (${names.map(() => "?")})`)
+        .run(...Object.values(values));
+    };
+    const project_id = "fixture-project";
+    insert("projection_projects", { project_id, workspace_root: repository });
+    for (const [thread_id, deleted_at] of [
+      ["gone", "2026-01-01T00:00:00.000Z"],
+      ["live", null],
+    ])
+      insert("orchestration_v2_projection_threads", { thread_id, project_id, deleted_at });
+    insert("orchestration_v2_projection_checkpoint_scopes", {
+      scope_id: "scope:gone",
+      thread_id: "gone",
+    });
+    database.close();
     const run = await rpc("server.runStorageCleanup", {});
     NodeAssert.equal(run._tag, "Success", JSON.stringify(run));
     const latest = await reportWhen((report) => report?.trigger === "manual");
@@ -459,7 +505,9 @@ try {
       const stat = await NodeFSP.stat(NodePath.join(state, name)).catch(() => null);
       if (stat) remaining.push(name);
     }
-    result = { automatic: timeless(swept), manual: timeless(run.value), remaining };
+    const refs = git("for-each-ref", "--format=%(refname)", "refs/t3").trim().split("\n");
+    NodeAssert.deepEqual(refs, [`refs/t3/checkpoints/${ref("live")}/turn/1`]);
+    result = { automatic: timeless(swept), manual: timeless(run.value), remaining, refs };
   } else if (scenario === "triage") {
     const client = {
       label: "Parity",

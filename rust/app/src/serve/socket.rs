@@ -733,6 +733,8 @@ async fn process(
                     method @ ("filesystem.getMetadata"
                     | "projects.readFile"
                     | "workspace.listFolders"
+                    | "workspace.scanFolders"
+                    | "workspace.taskFolder"
                     | "server.getProviderRuntimeModeLimits"
                     | "server.discoverSourceControl"
                     | "server.upsertKeybinding"
@@ -741,7 +743,11 @@ async fn process(
                 {
                     let scope = if matches!(
                         method,
-                        "filesystem.getMetadata" | "projects.readFile" | "workspace.listFolders"
+                        "filesystem.getMetadata"
+                            | "projects.readFile"
+                            | "workspace.listFolders"
+                            | "workspace.scanFolders"
+                            | "workspace.taskFolder"
                     ) {
                         "filesystem:read"
                     } else if method.ends_with("Keybinding") {
@@ -765,6 +771,18 @@ async fn process(
                                     .ok()
                                     .and_then(|projection| crate::project_cli::workspace_folders(projection, &a.workspace_heads).ok())
                                     .ok_or_else(|| json!({"_tag":"WorkspaceFoldersError","operation":"list","detail":"Failed to read project folders."})),
+                                _ => Err(Value::Null),
+                            },
+                            "workspace.scanFolders" => match payload["workspaceRoot"].as_str() {
+                                Some(root) if !root.trim().is_empty() => crate::project_cli::scan_folders(root)
+                                    .map_err(|detail| json!({"_tag":"WorkspaceFoldersError","operation":"scan","detail":detail})),
+                                _ => Err(Value::Null),
+                            },
+                            "workspace.taskFolder" => match payload["worktreePath"].as_str().map(str::trim) {
+                                Some(path) if !path.is_empty() => a
+                                    .read_state(|db| crate::project_cli::task_folder(db, std::path::Path::new(path)))
+                                    .map(|found| json!({"taskFolder":found}))
+                                    .map_err(|_| json!({"_tag":"TaskFolderError","operation":"find","detail":"Failed to read the task folder."})),
                                 _ => Err(Value::Null),
                             },
                             "server.getProviderRuntimeModeLimits" => desktop_providers::runtime_mode_limits(a.dir(), &payload),

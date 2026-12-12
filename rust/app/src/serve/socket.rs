@@ -2130,6 +2130,13 @@ async fn process(
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
+                        // `localOnly` asks for what Git already holds.
+                        if tag == "vcs.refreshStatus" && payload["localOnly"] != true {
+                            subscriptions::refresh_upstream(
+                                payload["cwd"].as_str().unwrap_or_default(),
+                                &a,
+                            );
+                        }
                         let result = super::git_vcs::handle(&tag, &payload, &a.git_refs);
                         if needs_operate {
                             a.git_refs.invalidate();

@@ -686,7 +686,8 @@ pub(crate) fn fetch_github_pr_summary(repo: &str, host: &str, number: u64) -> Re
 
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     match tag {
-        "pullRequests.linkedThreads" => Ok(json!({ "threads": [] })),
+        "pullRequests.linkedThreads" => crate::provider_jobs::pull_request_links::linked_threads(dir, payload)
+            .map_err(|_| operation_error("linkedThreads", "Could not load linked threads.")),
         "pullRequests.invalidate" => Ok(Value::Null),
         "pullRequests.reportState" => Ok(Value::Null),
         "pullRequests.changeBreakdown" => Ok(Value::Null),

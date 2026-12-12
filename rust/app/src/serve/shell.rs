@@ -55,6 +55,76 @@ pub(super) fn family(dir: &Path, thread_id: &str) -> Result<Value> {
     })
 }
 
+/// `getThreadTitles`, `getThreadLinkMetadata` and `getWorktreeThreadIds`.
+pub(super) fn lookup(dir: &Path, tag: &str, input: &Value) -> Result<Value> {
+    with_cached_reader(dir, |db| {
+        if tag == "orchestration.getWorktreeThreadIds" {
+            return worktree_threads(db, input["worktreePath"].as_str().map_or("", str::trim));
+        }
+        let ids = &input["threadIds"];
+        if !ids
+            .as_array()
+            .is_some_and(|ids| ids.iter().all(Value::is_string))
+        {
+            return Err("Invalid thread identifiers".into());
+        }
+        let titles_only = tag == "orchestration.getThreadTitles";
+        let mut query = db.prepare_cached(
+            "SELECT thread_id,title,project_id FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = query.query([ids.to_string()])?;
+        let mut found = serde_json::Map::new();
+        while let Some(row) = rows.next()? {
+            let title: String = row.get(1)?;
+            let value = if titles_only {
+                json!(title)
+            } else {
+                json!({"title":title,"projectId":row.get::<_, Option<String>>(2)?})
+            };
+            found.insert(row.get(0)?, value);
+        }
+        Ok(found.into())
+    })
+}
+
+/// The unarchived threads on one checkout, matching paths as Node does.
+fn worktree_threads(db: &Connection, path: &str) -> Result<Value> {
+    if path.is_empty() {
+        return Err("Invalid worktree path".into());
+    }
+    let key = |path: &str| {
+        let path = path.trim();
+        crate::project_cli::windows_key(path).unwrap_or_else(|| {
+            let separators: &[char] = if path.starts_with('/') {
+                &['/']
+            } else {
+                &['/', '\\']
+            };
+            path.trim_end_matches(separators).to_owned()
+        })
+    };
+    let wanted = key(path);
+    // The first comparison is the one the worktree index covers; `key` settles the exact match.
+    let mut query = db.prepare_cached(
+        r"SELECT thread_id,json_extract(payload_json,'$.worktreePath')
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL AND archived_at IS NULL
+            AND CASE WHEN json_valid(payload_json)
+              THEN lower(rtrim(replace(trim(json_extract(payload_json, '$.worktreePath')), '\', '/'), '/'))
+            END = lower(rtrim(replace(trim(?1), '\', '/'), '/'))
+          ORDER BY updated_at ASC, thread_id ASC",
+    )?;
+    let mut rows = query.query([path])?;
+    let mut ids = Vec::<String>::new();
+    while let Some(row) = rows.next()? {
+        if key(&row.get::<_, String>(1)?) == wanted {
+            ids.push(row.get(0)?);
+        }
+    }
+    Ok(json!({"threadIds":ids}))
+}
+
 #[derive(Default)]
 pub(super) struct Feed {
     db: Option<Connection>,
@@ -241,7 +311,7 @@ fn read_threads(
                          ORDER BY 4) item)))
                 END AS pending_background_tasks,
                 -- Mirrors Node's isBackgroundWakeShellRun for the latest run.
-                ?3 AND EXISTS (
+                EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_messages wake
                   WHERE wake.message_id = json_extract(latest.payload_json, '$.userMessageId')
                     AND json_extract(wake.payload_json, '$.notification.source.kind')
@@ -254,7 +324,7 @@ fn read_threads(
                   WHERE steer.run_id = latest.run_id
                     AND json_extract(steer.payload_json, '$.createdBy') = 'user'
                 ) AS latest_background_wake,
-                ?3 AND EXISTS (
+                EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_turn_items stop_request
                   WHERE stop_request.thread_id = t.thread_id AND stop_request.run_id = latest.run_id
                     AND stop_request.type = 'run_interrupt_request' AND stop_request.status <> 'cancelled'
@@ -284,9 +354,9 @@ fn read_threads(
     let mut threads = Vec::new();
     while let Some(row) = rows.next()? {
         let mut value = thread(row)?;
+        value["latestRunBackgroundWake"] = json!(row.get::<_, bool>("latest_background_wake")?);
+        value["latestRunStopRequested"] = json!(row.get::<_, bool>("latest_stop_requested")?);
         if for_activity {
-            value["latestRunBackgroundWake"] = json!(row.get::<_, bool>("latest_background_wake")?);
-            value["latestRunStopRequested"] = json!(row.get::<_, bool>("latest_stop_requested")?);
             if let Some(tasks) = row.get::<_, Option<String>>("pending_background_tasks")? {
                 let tasks: Value = serde_json::from_str(&tasks)?;
                 value["pendingBackgroundTasks"] =
@@ -297,6 +367,11 @@ fn read_threads(
             let id: String = row.get("thread_id")?;
             value["visibleItemCount"] = json!(crate::thread_history::visible(db, &id)?.len());
         }
+        let blocked = match (value["id"].as_str(), value["activeRunId"].as_str()) {
+            (Some(id), Some(run)) => latest::blocked_on_thread_wait(db, id, run)?,
+            _ => false,
+        };
+        value["blockedOnThreadWait"] = blocked.into();
         if family_of.is_some() {
             let saved: Value = serde_json::from_str(&row.get::<_, String>("payload_json")?)?;
             value["latestUserAuthoredMessageAt"] =
@@ -306,13 +381,6 @@ fn read_threads(
                 .cloned()
                 .unwrap_or_else(|| json!([]));
             value["pendingGuestMessageCount"] = json!(0);
-            for field in [
-                "latestRunBackgroundWake",
-                "latestRunStopRequested",
-                "blockedOnThreadWait",
-            ] {
-                value[field] = json!(false);
-            }
             for field in [
                 "autoSettleDisabledAt",
                 "lastTitleRegeneration",
@@ -513,7 +581,8 @@ mod tests {
         assert_eq!(thread["latestRunStopRequested"], true);
         let plain = Feed::default().read(dir.path()).unwrap();
         assert!(plain["threads"][0].get("pendingBackgroundTasks").is_none());
-        assert!(plain["threads"][0].get("latestRunBackgroundWake").is_none());
+        assert_eq!(plain["threads"][0]["latestRunBackgroundWake"], true);
+        assert_eq!(plain["threads"][0]["latestRunStopRequested"], true);
     }
 
     #[test]

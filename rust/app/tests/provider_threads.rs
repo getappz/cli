@@ -284,6 +284,211 @@ export default T3.workflow("agent-restart", {
 }
 
 #[test]
+fn workflow_engine_recovers_crashes_after_a_wait_claim_and_inside_a_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    let definitions = home.join("workflows");
+    for path in [&bin, &project, &definitions] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(project.join("workspace"), "Workflow").unwrap();
+    for args in [
+        &["init"][..],
+        &["add", "workspace"],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Workspace"],
+    ] {
+        let output = Command::new("git").current_dir(&project).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({
+            "workflowsEnabled": true,
+            "providerInstances": {"codex": {"config": {"binaryPath": provider}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        definitions.join("crashes.ts"),
+        r#"
+const launch = (project: string, brief: string) => T3.agent("launch", {
+  project, brief, runtimeMode: "approval-required",
+  model: { instanceId: "codex", model: "fixture-model" },
+});
+const payload = Schema.Struct({ project: Schema.String });
+export default [
+  T3.workflow("crash-claim", { version: 1, payload, returns: Schema.String },
+    Effect.fn(function* ({ project }) {
+      return (yield* launch(project, "fixture first")).value;
+    })),
+  T3.workflow("crash-cancel", { version: 1, payload, returns: Schema.String, onEnd: () => Effect.void },
+    Effect.fn(function* ({ project }) {
+      return (yield* launch(project, "fixture design gate")).value;
+    })),
+];
+"#,
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let start = |exit_after: Option<&str>| {
+        server_with_command(home, {
+            let mut host = cli(home, &bin);
+            host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
+            if let Some(at) = exit_after {
+                host.env("T3CODE_TEST_WORKFLOW_EXIT_AFTER", at);
+            }
+            host
+        })
+    };
+    let crashed = |mut host: Server| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = host.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(86), "the server ended without the injected crash");
+                return;
+            }
+            assert!(Instant::now() < end, "the injected crash did not happen");
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let launch = |workflow: &str| {
+        let input = json!({"project": project}).to_string();
+        let out = command(
+            home,
+            &bin,
+            &["workflow", "start", workflow, "--key", workflow, "--input", &input, "--json"],
+        );
+        serde_json::from_str::<Value>(&out).unwrap()["run"]["runId"].as_str().unwrap().to_owned()
+    };
+    // Past the 30 s after which a claim's lost wake is redone, plus a 15 s sweep.
+    let until = |what: &str, check: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(90);
+        while !check() {
+            assert!(Instant::now() < end, "{what} did not settle");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let one = |sql: &str, run: &str| -> i64 {
+        db.query_row(sql, [run], |row| row.get(0)).unwrap()
+    };
+    let status = |run: &str| -> String {
+        db.query_row("SELECT status FROM workflow_runs WHERE run_id=?1", [run], |row| row.get(0))
+            .unwrap()
+    };
+    let jobs = |run: &str| {
+        one(
+            "SELECT count(*) FROM native_provider_jobs j
+             JOIN workflow_steps s ON s.thread_id = j.thread_id WHERE s.run_id = ?1",
+            run,
+        )
+    };
+
+    // The turn's result is claimed for its wait, and the server dies before the journal hears.
+    let host = start(Some("UPDATE workflow_waits SET signalled_at"));
+    let claimed = launch("crash-claim");
+    crashed(host);
+    let job: (String, Option<String>) = db
+        .query_row(
+            "SELECT j.state, j.error FROM native_provider_jobs j
+             JOIN workflow_steps s ON s.turn_id = j.run_id WHERE s.run_id = ?1",
+            [&claimed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(job.0, "completed", "{job:?}");
+    assert_eq!(status(&claimed), "waiting");
+    assert_eq!(
+        one(
+            "SELECT count(*) FROM workflow_waits WHERE run_id=?1 AND woke_json IS NOT NULL",
+            &claimed,
+        ),
+        1,
+    );
+    let host = start(None);
+    let dump = |run: &str| -> String {
+        let rows = |sql: &str| -> Vec<String> {
+            let mut statement = db.prepare(sql).unwrap();
+            statement
+                .query_map([run], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        format!(
+            "runs {:?}\nwaits {:?}\nsteps {:?}\nmessages {:?}",
+            rows("SELECT json_object('status',status,'detail',detail,'updated',updated_at) FROM workflow_runs WHERE run_id=?1"),
+            rows("SELECT json_object('name',name,'token',token,'signalled',signalled_at,'woke',woke_json) FROM workflow_waits WHERE run_id=?1"),
+            rows("SELECT json_object('name',name,'status',status,'kind',kind) FROM workflow_steps WHERE run_id=?1"),
+            rows("SELECT json_object('id',id,'tag',tag,'processed',processed,'entity',entity_id,'reply',last_reply_id) FROM cluster_messages WHERE ?1 IS NOT NULL ORDER BY id DESC LIMIT 12"),
+        )
+    };
+    let end = Instant::now() + Duration::from_secs(90);
+    while status(&claimed) != "completed" {
+        assert!(Instant::now() < end, "the claimed run did not settle\n{}", dump(&claimed));
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(jobs(&claimed), 1, "a turn was dispatched again after the crash");
+    drop(host);
+
+    // The run is recorded as cancelled, and the server dies before its turn is stopped.
+    let host = start(Some("pauses = 0, updated_at"));
+    let cancelled = launch("crash-cancel");
+    until("the gated turn", &mut || home.join("design-gate-ready").exists());
+    let _ = cli(home, &bin)
+        .args(["workflow", "cancel", &cancelled, "--json"])
+        .output()
+        .unwrap();
+    crashed(host);
+    fs::write(home.join("design-gate-open"), "").unwrap();
+    assert_eq!(status(&cancelled), "cancelled");
+    assert_eq!(
+        one(
+            "SELECT count(*) FROM workflow_steps WHERE run_id=?1 AND kind='agent' AND status='running'",
+            &cancelled,
+        ),
+        1,
+    );
+    let _host = start(None);
+    until("the cancel cleanup", &mut || {
+        one(
+            "SELECT count(*) FROM workflow_steps WHERE run_id=?1 AND status='running'",
+            &cancelled,
+        ) == 0
+            && one(
+                "SELECT count(*) FROM workflow_steps WHERE run_id=?1 AND name='onEnd' AND status='completed'",
+                &cancelled,
+            ) == 1
+    });
+    let turn: String = db
+        .query_row(
+            "SELECT turn_id FROM workflow_steps WHERE run_id=?1 AND kind='agent'",
+            [&cancelled],
+            |row| row.get(0),
+        )
+        .unwrap();
+    wait(&db, &turn, "interrupted");
+    assert_eq!(status(&cancelled), "cancelled");
+    assert_eq!(jobs(&cancelled), 1, "a turn was dispatched again after the crash");
+    assert_eq!(
+        one(
+            "SELECT attempts FROM workflow_steps WHERE run_id=?1 AND name='onEnd'",
+            &cancelled,
+        ),
+        1,
+    );
+}
+
+#[test]
 fn workflow_agents_launch_worktrees_like_project_threads() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -367,6 +572,10 @@ export default T3.workflow("launch-options", {
     let _host = server_with_command(home, {
         let mut host = cli(home, &bin);
         host.env("PATH", &path).env("T3CODE_WORKFLOWS", &definitions);
+        // Git refuses local-path submodule clones unless allowed; the server doesn't allow them itself.
+        host.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+            .env("GIT_CONFIG_VALUE_0", "always");
         host
     });
     let launch = |key: &str, workspace: Value, mode: &str| {
@@ -379,7 +588,7 @@ export default T3.workflow("launch-options", {
         serde_json::from_str::<Value>(&out).unwrap()["run"]["runId"].as_str().unwrap().to_owned()
     };
     let settle = |run: &str| -> String {
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let (status, detail): (String, Option<String>) = db
                 .query_row(
@@ -391,7 +600,21 @@ export default T3.workflow("launch-options", {
             if matches!(status.as_str(), "completed" | "paused" | "failed") {
                 return format!("{status}: {}", detail.unwrap_or_default());
             }
-            assert!(Instant::now() < end, "run {run} is still {status}");
+            if Instant::now() >= end {
+                let steps: Vec<String> = db
+                    .prepare(
+                        "SELECT json_object('step', s.name, 'status', s.status, 'thread', s.thread_id,
+                                'job', j.state, 'error', j.error)
+                         FROM workflow_steps s LEFT JOIN native_provider_jobs j ON j.run_id = s.turn_id
+                         WHERE s.run_id=?1",
+                    )
+                    .unwrap()
+                    .query_map([run], |row| row.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                panic!("run {run} is still {status}: {steps:?}");
+            }
             thread::sleep(Duration::from_millis(60));
         }
     };
@@ -434,11 +657,28 @@ export default T3.workflow("launch-options", {
     assert_eq!(after, before + 1);
     assert_eq!(thread_of(&repositories).2, "default");
 
-    // What neither launch prepares yet is refused before any turn.
-    fs::write(project.join(".gitmodules"), "").unwrap();
+    // Submodules are filled, recursively unless settings or t3.json say otherwise.
+    let library = home.join("library");
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("lib.txt"), "Library").unwrap();
+    git(&library, &["init", "-b", "main"]);
+    git(&library, &["add", "lib.txt"]);
+    git(&library, &["commit", "-m", "Library"]);
+    git(&project, &["-c", "protocol.file.allow=always", "submodule", "add", library.to_str().unwrap(), "lib"]);
+    git(&project, &["commit", "-m", "Submodule"]);
     let submodules = launch("submodules", json!({"type": "worktree", "baseRef": "main"}), "default");
-    assert!(settle(&submodules).contains("submodules require server workspace preparation"));
-    fs::remove_file(project.join(".gitmodules")).unwrap();
+    assert_eq!(settle(&submodules), "completed: ");
+    let filled = thread_of(&submodules).0;
+    assert_eq!(fs::read_to_string(Path::new(&filled).join("lib/lib.txt")).unwrap(), "Library");
+    let settings_path = home.join("userdata/settings.json");
+    let mut settings: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    settings["worktreeSubmodules"] = json!("none");
+    fs::write(&settings_path, settings.to_string()).unwrap();
+    let skipped = launch("no-submodules", json!({"type": "worktree", "baseRef": "main"}), "default");
+    assert_eq!(settle(&skipped), "completed: ");
+    let skipped = Path::new(&thread_of(&skipped).0).to_path_buf();
+    assert!(skipped.join("lib").is_dir());
+    assert!(!skipped.join("lib/lib.txt").exists());
     let missing = launch(
         "missing-origin-base",
         json!({"type": "worktree", "baseRef": "no-such-branch", "startFromOrigin": true}),
@@ -448,7 +688,7 @@ export default T3.workflow("launch-options", {
     let turns: i64 = db
         .query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(turns, 2);
+    assert_eq!(turns, 4);
 }
 
 #[test]
@@ -611,7 +851,7 @@ fn cli(home:&Path,bin:&Path)->Command{
 }
 fn cli_with_executable(home: &Path, bin: &Path, executable: &Path) -> Command {
     let mut cmd = Command::new(executable);
-    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
+    cmd.env("T3CODE_HOME",home).env("T3CODE_IGNORE_HOST_LOAD","1").env("npm_config_registry","http://127.0.0.1:9").env("HOME",home).env("USERPROFILE",home).env("PATH",bin).stdin(Stdio::null());
     cmd
 }
 fn command(home:&Path,bin:&Path,args:&[&str])->String{
@@ -1659,6 +1899,161 @@ fn scoped_socket(home: &Path, bin: &Path, scopes: &[&str])
 }
 
 #[test]
+fn worktree_launches_run_the_project_setup_script() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let project = home.join("project");
+    for path in [&bin, &project] {
+        fs::create_dir(path).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&project)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    fs::write(project.join("workspace"), "Setup").unwrap();
+    git(&["init", "-b", "main"]);
+    git(&["add", "workspace"]);
+    git(&["commit", "-m", "Workspace"]);
+    let provider = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    compiler::copy_fixture("provider", &provider);
+    command(home, &bin, &["project", "add", project.to_str().unwrap()]);
+    fs::write(
+        home.join("userdata/settings.json"),
+        json!({"providerInstances": {"codex": {"config": {"binaryPath": provider}}}}).to_string(),
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()),
+    )).unwrap();
+    let start = || server_with_command(home, {
+        let mut host = cli(home, &bin);
+        host.env("PATH", &path);
+        host
+    });
+    let mut host = Some(start());
+    let db = Connection::open(home.join("userdata/statev2.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let project_id: String =
+        db.query_row("SELECT project_id FROM projection_projects", [], |row| row.get(0)).unwrap();
+    let windows = cfg!(windows);
+    // Each script works in the new worktree and leaves files there to show how far it got.
+    let marks = |marks: &[&str], pause: u32, exit: u32| {
+        let mut steps = vec![];
+        for (index, mark) in marks.iter().enumerate() {
+            if index > 0 && pause > 0 {
+                steps.push(if windows { format!("Start-Sleep -Seconds {pause}") } else { format!("sleep {pause}") });
+            }
+            steps.push(if windows {
+                format!("Set-Content -LiteralPath {mark} -Value $env:T3CODE_PROJECT_ROOT")
+            } else {
+                format!("printf %s \"$T3CODE_PROJECT_ROOT\" > {mark}")
+            });
+        }
+        steps.push(format!("exit {exit}"));
+        steps.join(if windows { "; " } else { " && " })
+    };
+    let launch = |id: &str, command: String, hold: bool| -> (String, std::path::PathBuf) {
+        let mut script = json!({"id": "setup", "name": "Setup", "command": command, "icon": "configure",
+            "runOnWorktreeCreate": true});
+        if hold {
+            script["async"] = json!(false);
+        }
+        let mut rpc = scoped_rpc(home, &bin, &["orchestration:read", "orchestration:operate", "settings:write"]);
+        let saved = rpc("server.updateSettings", &json!({"patch": {
+            "projectSettingsOverrides": {&project_id: {"defaultProjectScripts": [script]}}
+        }}));
+        assert_eq!(saved["_tag"], "Success", "{}", saved["cause"]);
+        let launched = rpc("orchestration.launchThread", &json!({
+            "commandId": format!("{id}-launch"), "threadId": id, "projectId": project_id,
+            "title": "Setup thread", "modelSelection": {"instanceId": "codex", "model": "fixture-model"},
+            "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": format!("t3/{id}")},
+            "runtimeMode": "approval-required", "interactionMode": "default",
+            "initialMessage": {"messageId": format!("{id}-message"), "text": "fixture first", "attachments": []}
+        }));
+        assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
+        db.query_row(
+            "SELECT j.run_id, json_extract(t.payload_json,'$.worktreePath')
+             FROM native_provider_jobs j JOIN orchestration_v2_projection_threads t USING(thread_id)
+             WHERE j.thread_id=?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, std::path::PathBuf::from(row.get::<_, String>(1)?))),
+        )
+        .unwrap()
+    };
+    let appears = |path: &Path| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            assert!(Instant::now() < end, "{} never appeared", path.display());
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let held = |run: &str| -> bool {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM native_provider_setup_waits WHERE run_id=?1)", [run], |row| row.get(0))
+            .unwrap()
+    };
+    let job = |run: &str| -> (String, Option<String>) {
+        db.query_row("SELECT state, error FROM native_provider_jobs WHERE run_id=?1", [run], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+    };
+
+    // The default script doesn't hold the agent; it still runs in the worktree with the project root.
+    let (run, worktree) = launch("async-setup", marks(&["setup-ran"], 0, 0), false);
+    assert!(!held(&run));
+    wait(&db, &run, "completed");
+    appears(&worktree.join("setup-ran"));
+    assert_eq!(
+        fs::read_to_string(worktree.join("setup-ran")).unwrap().trim(),
+        project.to_str().unwrap()
+    );
+
+    // A script that isn't async holds the agent until it exits.
+    let (run, worktree) = launch("held-setup", marks(&["setup-started", "setup-done"], 3, 0), true);
+    appears(&worktree.join("setup-started"));
+    assert!(held(&run));
+    assert_eq!(job(&run).0, "queued");
+    wait(&db, &run, "completed");
+    assert!(worktree.join("setup-done").exists());
+    assert!(!held(&run));
+
+    // One that fails fails the launch, and no agent starts.
+    let (run, _) = launch("failed-setup", marks(&["setup-failed"], 0, 3), true);
+    wait(&db, &run, "failed");
+    assert_eq!(job(&run).1.as_deref(), Some("Setup script exited with 3."));
+    let status: String = db
+        .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+
+    // A server that stops while it holds a launch fails it on restart instead of starting the agent.
+    let (run, worktree) = launch("restarted-setup", marks(&["setup-started", "setup-done"], 4, 0), true);
+    appears(&worktree.join("setup-started"));
+    assert!(held(&run));
+    host.take();
+    host = Some(start());
+    wait(&db, &run, "failed");
+    assert!(job(&run).1.unwrap().starts_with("The server stopped before this thread's setup script finished"));
+    assert!(!held(&run));
+    let turns: i64 = db
+        .query_row("SELECT count(*) FROM orchestration_v2_projection_runs WHERE status='completed'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(turns, 2);
+    drop(host);
+    // The interrupted script may still be finishing; let it end before the temporary folder goes.
+    let end = Instant::now() + Duration::from_secs(10);
+    while !worktree.join("setup-done").exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -2140,7 +2535,7 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             ("sample.pdf", b"%PDF-1.7\n".as_slice(), "application/pdf", "inline"),
             ("sample.mp4", b"fixture video".as_slice(), "video/mp4", "inline"),
             ("sample.wav", b"fixture audio".as_slice(), "audio/wav", "inline"),
-            ("sample.html", b"<script>void 0</script>".as_slice(), "application/octet-stream", "attachment"),
+            ("sample.html", b"<script>void 0</script>".as_slice(), "text/html; charset=utf-8", "inline"),
             ("sample.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(), "application/octet-stream", "attachment"),
         ] {
             let upload = rpc("preview-upload", "attachments.createUploadUrl", &json!({
@@ -2157,6 +2552,13 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             assert_eq!(head.header("Content-Type"), Some(mime), "{name}");
             assert!(head.header("Content-Disposition").unwrap().starts_with(expected_disposition));
             assert_eq!(head.header("X-Content-Type-Options"), Some("nosniff"));
+            // A page may run scripts, but never in the server's own origin.
+            let policy = if name == "sample.html" {
+                "sandbox allow-scripts allow-forms allow-popups allow-downloads"
+            } else {
+                "sandbox"
+            };
+            assert_eq!(head.header("Content-Security-Policy"), Some(policy), "{name}");
             let partial = agent.get(&url).set("Range", "bytes=0-3").call().unwrap();
             assert_eq!(partial.status(), 206, "{name}");
             assert_eq!(partial.header("Content-Range").unwrap(), format!("bytes 0-3/{}", bytes.len()));

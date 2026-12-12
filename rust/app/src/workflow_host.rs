@@ -326,12 +326,25 @@ fn run(
             let globals = ctx.globals();
             let db = Rc::new(db);
             let transaction_db = db.clone();
+            #[cfg(debug_assertions)]
+            let armed = Cell::new(false);
+            // The interrupt deadline bounds the engine's own JavaScript. Time spent blocked in a
+            // host call (a busy database, a Git fetch for an agent's worktree) is given back.
+            let blocked = |deadline: &Rc<Cell<Instant>>, started: Instant| {
+                deadline.set(deadline.get() + started.elapsed());
+            };
+            let sql_deadline = deadline.clone();
             globals.set(
                 "workflowHostSql",
                 Func::from(
                     move |ctx: Ctx<'_>, sql: String, input: String, safe: bool| {
-                        sqlite(&db, &sql, &input, safe)
-                            .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
+                        let started = Instant::now();
+                        let result = sqlite(&db, &sql, &input, safe)
+                            .map_err(|error| Exception::throw_message(&ctx, &error.to_string()));
+                        blocked(&sql_deadline, started);
+                        #[cfg(debug_assertions)]
+                        exit_after(&db, &sql, &armed);
+                        result
                     },
                 ),
             )?;
@@ -340,13 +353,16 @@ fn run(
                 Func::from(move || !transaction_db.is_autocommit()),
             )?;
             let agent_dir = dir.to_owned();
+            let agent_deadline = deadline.clone();
             globals.set(
                 "workflowHostAgent",
                 Func::from(move |ctx: Ctx<'_>, action: String, input: String| {
+                    let started = Instant::now();
                     let result = (|| {
                         let input = serde_json::from_str(&input)?;
                         crate::provider_jobs::workflow::call(&agent_dir, &action, &input)
                     })();
+                    blocked(&agent_deadline, started);
                     result
                         .map(|value| value.to_string())
                         .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))
@@ -461,7 +477,13 @@ fn run(
                             finish(&ctx, &pending, deadline.get())
                         })()
                         .catch(&ctx)
-                        .map_err(|error| error.to_string())
+                        // Node answers with the error's message, without its name or stack.
+                        .map_err(|error| match &error {
+                            rquickjs::CaughtError::Exception(exception) => {
+                                exception.message().unwrap_or_else(|| error.to_string())
+                            }
+                            _ => error.to_string(),
+                        })
                     })
                     .and_then(|output| {
                         serde_json::from_str(&output).map_err(|error| error.to_string())
@@ -482,6 +504,28 @@ fn run(
         .catch(&ctx);
     });
     Ok(reload)
+}
+
+/// Debug builds only, for crash tests: once a statement containing
+/// `T3CODE_TEST_WORKFLOW_EXIT_AFTER` (whitespace collapsed) has changed rows and been committed,
+/// the server exits at once, without destructors or the engine's next write. A replay that
+/// changes nothing, such as a restart ending an ended run again, does not count.
+#[cfg(debug_assertions)]
+fn exit_after(db: &Connection, sql: &str, armed: &Cell<bool>) {
+    static AT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        std::env::var("T3CODE_TEST_WORKFLOW_EXIT_AFTER")
+            .ok()
+            .filter(|at| !at.is_empty())
+    });
+    let Some(at) = AT.as_deref() else { return };
+    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    if sql.contains(at) && db.changes() > 0 {
+        armed.set(true);
+    }
+    if armed.get() && db.is_autocommit() {
+        eprintln!("Workflow engine: exiting after {at:?} for a crash test");
+        std::process::exit(86);
+    }
 }
 
 fn check_journal(db: &Connection) -> Result<(), String> {

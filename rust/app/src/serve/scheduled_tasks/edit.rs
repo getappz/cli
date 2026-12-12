@@ -187,7 +187,13 @@ fn require_destination_thread(
 }
 
 /// Node's `upsert`.
-fn upsert(db: &mut Connection, input: &Upsert, now: DateTime<Utc>, zone: Tz, policy: &Policy) -> Result<Value> {
+fn upsert(
+    db: &mut Connection,
+    input: &Upsert,
+    now: DateTime<Utc>,
+    zone: Tz,
+    policy: &Policy,
+) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = upsert_tx(&tx, input, now, zone, policy)?;
     tx.commit()?;
@@ -546,7 +552,10 @@ pub(in crate::serve) fn call(
         }
         "scheduledTasks.getWebhookDelivery" => {
             let id = named(payload)?;
-            let delivery = payload["deliveryId"].as_str().map(str::trim).filter(|id| !id.is_empty())?;
+            let delivery = payload["deliveryId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?;
             let any = accept_any_outcome(payload)?;
             let result =
                 runner::open(dir).and_then(|db| webhook::get_delivery(&db, &id, delivery, any));
@@ -835,7 +844,11 @@ mod tests {
         let kept = saved(&mut db, fresh.clone(), at(Duration::zero()));
         assert_eq!(kept["threadMode"], "fresh_session");
         assert_eq!(kept["enabled"], true);
-        let paused = saved(&mut db, json!({"id":"scheduled-task:fresh","threadMode":"fresh_session","enabled":false}), at(Duration::zero()));
+        let paused = saved(
+            &mut db,
+            json!({"id":"scheduled-task:fresh","threadMode":"fresh_session","enabled":false}),
+            at(Duration::zero()),
+        );
         assert_eq!(paused["enabled"], false);
         let resumed = saved(&mut db, fresh, at(Duration::zero()));
         assert_eq!(resumed["enabled"], true);
@@ -1274,8 +1287,20 @@ mod tests {
         assert!(call("scheduledTasks.runNow", json!({"id": 3})).is_none());
         assert!(call("scheduledTasks.upsert", json!({"title": "x"})).is_none());
         assert!(call("scheduledTasks.rotateWebhookToken", json!({})).is_none());
-        assert!(call("scheduledTasks.listWebhookDeliveries", json!({"id": "x", "acceptAnyOutcome": "yes"})).is_none());
-        assert!(call("scheduledTasks.getWebhookDelivery", json!({"id": "x", "deliveryId": " "})).is_none());
+        assert!(
+            call(
+                "scheduledTasks.listWebhookDeliveries",
+                json!({"id": "x", "acceptAnyOutcome": "yes"})
+            )
+            .is_none()
+        );
+        assert!(
+            call(
+                "scheduledTasks.getWebhookDelivery",
+                json!({"id": "x", "deliveryId": " "})
+            )
+            .is_none()
+        );
         let missing = call(
             "scheduledTasks.setEnabled",
             json!({"id": " scheduled-task:none ", "enabled": true}),

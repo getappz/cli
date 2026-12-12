@@ -255,10 +255,18 @@ pub(super) fn native_source(
         return Ok(None);
     };
     // A recorded cursor remains exact if the source starts another turn after this read.
-    Ok(session.zip(cursor).map(|(session, cursor)| NativeSource {
-        session,
-        cursor: Some(cursor),
-    }).or_else(|| head.map(|session| NativeSource { session, cursor: None })))
+    Ok(session
+        .zip(cursor)
+        .map(|(session, cursor)| NativeSource {
+            session,
+            cursor: Some(cursor),
+        })
+        .or_else(|| {
+            head.map(|session| NativeSource {
+                session,
+                cursor: None,
+            })
+        }))
 }
 
 pub(super) fn consume_native(

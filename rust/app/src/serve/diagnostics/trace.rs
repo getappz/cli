@@ -42,9 +42,7 @@ pub(crate) fn to_rotated_trace_paths(trace_file_path: &Path, max_files: usize) -
 }
 
 fn non_empty<'a>(value: Option<&'a Cow<'a, str>>) -> Option<&'a str> {
-    value
-        .map(Cow::as_ref)
-        .filter(|s| !s.trim().is_empty())
+    value.map(Cow::as_ref).filter(|s| !s.trim().is_empty())
 }
 
 fn unix_nano_to_millis(value: Option<&str>) -> Option<i64> {
@@ -242,10 +240,7 @@ impl TraceAggregator {
         self.last_span_ms = Some(self.last_span_ms.map_or(ended_ms, |l| l.max(ended_ms)));
 
         let exit_tag = parsed.exit.as_ref().and_then(|e| non_empty(e.tag.as_ref()));
-        let status_code = parsed
-            .status
-            .as_ref()
-            .and_then(|s| s.code.as_deref());
+        let status_code = parsed.status.as_ref().and_then(|s| s.code.as_deref());
         let status_message = parsed
             .status
             .as_ref()
@@ -253,11 +248,7 @@ impl TraceAggregator {
 
         let is_failure = exit_tag == Some("Failure") || status_code == Some("2");
         let is_interrupted = exit_tag == Some("Interrupted")
-            || parsed
-                .attributes
-                .as_ref()
-                .and_then(|a| a.interrupted)
-                == Some(true)
+            || parsed.attributes.as_ref().and_then(|a| a.interrupted) == Some(true)
             || (status_code == Some("1") && status_message == Some("Interrupted"));
 
         if is_failure {
@@ -587,42 +578,57 @@ mod tests {
     #[test]
     fn aggregates_spans_failures_and_logs() {
         let mut agg = TraceAggregator::new(1_000);
-        agg.add_line(&json!({
-            "name": "rpc.ok",
-            "traceId": "t1",
-            "spanId": "s1",
-            "startTimeUnixNano": ns(1_000),
-            "endTimeUnixNano": ns(1_050),
-            "durationMs": 50.0,
-            "exit": { "_tag": "Success" },
-            "events": [{
-                "name": "Slow query",
-                "timeUnixNano": ns(1_020),
-                "attributes": { "effect.logLevel": "Warning" }
-            }]
-        }).to_string());
-        agg.add_line(&json!({
-            "name": "rpc.fail",
-            "traceId": "t2",
-            "spanId": "s2",
-            "startTimeUnixNano": ns(2_000),
-            "endTimeUnixNano": ns(3_500),
-            "durationMs": 1_500.0,
-            "exit": { "_tag": "Failure", "cause": "boom" },
-            "events": []
-        }).to_string());
-        agg.add_line(&json!({
-            "name": "subscribeResourceTelemetry",
-            "traceId": "t3",
-            "spanId": "s3",
-            "startTimeUnixNano": ns(1_000),
-            "endTimeUnixNano": ns(91_000),
-            "durationMs": 90_000.0,
-            "attributes": { "rpc.method": "subscribeResourceTelemetry" },
-            "exit": { "_tag": "Interrupted" }
-        }).to_string());
+        agg.add_line(
+            &json!({
+                "name": "rpc.ok",
+                "traceId": "t1",
+                "spanId": "s1",
+                "startTimeUnixNano": ns(1_000),
+                "endTimeUnixNano": ns(1_050),
+                "durationMs": 50.0,
+                "exit": { "_tag": "Success" },
+                "events": [{
+                    "name": "Slow query",
+                    "timeUnixNano": ns(1_020),
+                    "attributes": { "effect.logLevel": "Warning" }
+                }]
+            })
+            .to_string(),
+        );
+        agg.add_line(
+            &json!({
+                "name": "rpc.fail",
+                "traceId": "t2",
+                "spanId": "s2",
+                "startTimeUnixNano": ns(2_000),
+                "endTimeUnixNano": ns(3_500),
+                "durationMs": 1_500.0,
+                "exit": { "_tag": "Failure", "cause": "boom" },
+                "events": []
+            })
+            .to_string(),
+        );
+        agg.add_line(
+            &json!({
+                "name": "subscribeResourceTelemetry",
+                "traceId": "t3",
+                "spanId": "s3",
+                "startTimeUnixNano": ns(1_000),
+                "endTimeUnixNano": ns(91_000),
+                "durationMs": 90_000.0,
+                "attributes": { "rpc.method": "subscribeResourceTelemetry" },
+                "exit": { "_tag": "Interrupted" }
+            })
+            .to_string(),
+        );
 
-        let result = agg.finish(Path::new("/tmp/server.trace.ndjson"), &[], 100_000, false, None);
+        let result = agg.finish(
+            Path::new("/tmp/server.trace.ndjson"),
+            &[],
+            100_000,
+            false,
+            None,
+        );
         assert_eq!(result["recordCount"], 3);
         assert_eq!(result["failureCount"], 1);
         assert_eq!(result["interruptionCount"], 1);

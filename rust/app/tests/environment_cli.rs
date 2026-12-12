@@ -86,18 +86,59 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
     let own = a.credential(Some("orchestration:read"));
     for code in [own.clone(), format!(" {} ", own.to_ascii_lowercase())] {
         let refused = cli(&a.base)
-            .args(["environment", "link", &b.url, "--pairing-code", &code, "--access", "read-only"])
+            .args([
+                "environment",
+                "link",
+                &b.url,
+                "--pairing-code",
+                &code,
+                "--access",
+                "read-only",
+            ])
             .output()
             .unwrap();
         assert!(!refused.status.success());
         let message = String::from_utf8_lossy(&refused.stderr);
         assert!(message.contains("created on this environment"), "{message}");
     }
-    let peer_db=rusqlite::Connection::open(b.base.join("userdata/statev2.sqlite")).unwrap();
-    peer_db.execute("UPDATE auth_pairing_links SET proof_key_thumbprint='device-key' WHERE credential=?",[&read]).unwrap();
-    assert!(!cli(&a.base).args(["environment","link",&b.url,"--pairing-code",&read,"--access","read-only"]).output().unwrap().status.success());
-    assert!(peer_db.query_row("SELECT consumed_at IS NULL FROM auth_pairing_links WHERE credential=?",[&read],|r|r.get::<_,bool>(0)).unwrap());
-    peer_db.execute("UPDATE auth_pairing_links SET proof_key_thumbprint=NULL WHERE credential=?",[&read]).unwrap();
+    let peer_db = rusqlite::Connection::open(b.base.join("userdata/statev2.sqlite")).unwrap();
+    peer_db
+        .execute(
+            "UPDATE auth_pairing_links SET proof_key_thumbprint='device-key' WHERE credential=?",
+            [&read],
+        )
+        .unwrap();
+    assert!(
+        !cli(&a.base)
+            .args([
+                "environment",
+                "link",
+                &b.url,
+                "--pairing-code",
+                &read,
+                "--access",
+                "read-only"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        peer_db
+            .query_row(
+                "SELECT consumed_at IS NULL FROM auth_pairing_links WHERE credential=?",
+                [&read],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+    peer_db
+        .execute(
+            "UPDATE auth_pairing_links SET proof_key_thumbprint=NULL WHERE credential=?",
+            [&read],
+        )
+        .unwrap();
     let insufficient = cli(&a.base)
         .args([
             "environment",
@@ -131,7 +172,11 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
         .args(["environment", "list", "--json"])
         .output()
         .unwrap();
-    assert!(denied.status.success(), "{}", String::from_utf8_lossy(&denied.stderr));
+    assert!(
+        denied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
     let denied: Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(denied[0]["status"], "unreachable", "{denied}");
     assert_eq!(
@@ -180,7 +225,10 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
     let response = mcp(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})).unwrap();
     let renewed: String = peer_db.query_row(session, [], |r| r.get(0)).unwrap();
     assert!(renewed > soon, "{renewed}");
-    assert_eq!(response.header("t3-link-expires-at"), Some(renewed.as_str()));
+    assert_eq!(
+        response.header("t3-link-expires-at"),
+        Some(renewed.as_str())
+    );
     let tools = response.into_string().unwrap();
     assert!(tools.contains("t3_project_list"));
     assert!(!tools.contains("t3_thread_new"));
@@ -218,21 +266,63 @@ fn link_reach_and_revoke_between_two_standalone_servers() {
 }
 
 #[test]
-fn failed_pkce_verification_cannot_mint_or_replay_a_grant(){
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64,Engine};
-    use sha2::{Sha256,Digest};
-    let tmp=tempfile::tempdir().unwrap();let b=Host::start(tmp.path(),"target");let redirect="http://127.0.0.1/t3code-peer-link";let verifier="a".repeat(43);
-    let post=|endpoint:&str,v:Value|->Value{let r=ureq::post(&format!("{}{endpoint}",b.url)).set("Content-Type","application/json").send_bytes(&serde_json::to_vec(&v).unwrap()).unwrap();serde_json::from_str(&r.into_string().unwrap()).unwrap()};
-    let registration=post("/oauth/mcp/register",json!({"client_name":"Appz Studio · test","redirect_uris":[redirect],"software_id":"t3code-peer-link"}));
-    assert_eq!(registration["software_id"],"t3code-peer-link","{registration}");
-    let cid=registration["client_id"].as_str().unwrap();let resource=format!("{}/mcp",b.url);let pairing=b.credential(Some("orchestration:read"));
-    let approval=post("/oauth/mcp/decision",json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":B64.encode(Sha256::digest(verifier.as_bytes())),"code_challenge_method":"S256","state":"state","resource":resource},"decision":{"_tag":"pairing-code","access":"read-only","code":pairing}}));
-    let link=url::Url::parse(approval["redirectTo"].as_str().unwrap()).unwrap();let code=link.query_pairs().find(|(k,_)|k=="code").unwrap().1.to_string();
-    for supplied in [&"x".repeat(43),&verifier]{
-        let result=ureq::post(&format!("{}/oauth/mcp/token",b.url)).send_form(&[("grant_type","authorization_code"),("client_id",cid),("redirect_uri",redirect),("code",&code),("code_verifier",supplied),("resource",&resource)]);assert!(matches!(result,Err(ureq::Error::Status(400,_))));
+fn failed_pkce_verification_cannot_mint_or_replay_a_grant() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir().unwrap();
+    let b = Host::start(tmp.path(), "target");
+    let redirect = "http://127.0.0.1/t3code-peer-link";
+    let verifier = "a".repeat(43);
+    let post = |endpoint: &str, v: Value| -> Value {
+        let r = ureq::post(&format!("{}{endpoint}", b.url))
+            .set("Content-Type", "application/json")
+            .send_bytes(&serde_json::to_vec(&v).unwrap())
+            .unwrap();
+        serde_json::from_str(&r.into_string().unwrap()).unwrap()
+    };
+    let registration = post(
+        "/oauth/mcp/register",
+        json!({"client_name":"Appz Studio · test","redirect_uris":[redirect],"software_id":"t3code-peer-link"}),
+    );
+    assert_eq!(
+        registration["software_id"], "t3code-peer-link",
+        "{registration}"
+    );
+    let cid = registration["client_id"].as_str().unwrap();
+    let resource = format!("{}/mcp", b.url);
+    let pairing = b.credential(Some("orchestration:read"));
+    let approval = post(
+        "/oauth/mcp/decision",
+        json!({"authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":B64.encode(Sha256::digest(verifier.as_bytes())),"code_challenge_method":"S256","state":"state","resource":resource},"decision":{"_tag":"pairing-code","access":"read-only","code":pairing}}),
+    );
+    let link = url::Url::parse(approval["redirectTo"].as_str().unwrap()).unwrap();
+    let code = link
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .to_string();
+    for supplied in [&"x".repeat(43), &verifier] {
+        let result = ureq::post(&format!("{}/oauth/mcp/token", b.url)).send_form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", cid),
+            ("redirect_uri", redirect),
+            ("code", &code),
+            ("code_verifier", supplied),
+            ("resource", &resource),
+        ]);
+        assert!(matches!(result, Err(ureq::Error::Status(400, _))));
     }
-    let db=rusqlite::Connection::open(tmp.path().join("userdata/statev2.sqlite")).unwrap();
-    assert_eq!(db.query_row("SELECT count(*) FROM auth_sessions WHERE subject='mcp-client'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    let db = rusqlite::Connection::open(tmp.path().join("userdata/statev2.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM auth_sessions WHERE subject='mcp-client'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -243,11 +333,21 @@ fn linking_that_is_off_on_either_machine_explains_headless_setup() {
     let code = b.credential(Some("orchestration:read"));
     let refusal = || {
         let output = cli(&a.base)
-            .args(["environment", "link", &b.url, "--pairing-code", &code, "--access", "read-only"])
+            .args([
+                "environment",
+                "link",
+                &b.url,
+                "--pairing-code",
+                &code,
+                "--access",
+                "read-only",
+            ])
             .output()
             .unwrap();
         assert!(!output.status.success());
-        String::from_utf8_lossy(&output.stderr).trim_end().to_owned()
+        String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_owned()
     };
     let off = |host: &Host| {
         fs::write(
@@ -290,24 +390,35 @@ fn a_refused_pairing_code_reports_node_s_reason() {
     let challenge = B64.encode(Sha256::digest("a".repeat(43).as_bytes()));
     // Node answers 400 with its AuthMcpApprovalError, which the linking side shows.
     let decide = |code: &str, access: &str| -> (u16, Value) {
-        let reply = post("/oauth/mcp/decision", json!({
-            "authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":challenge,"code_challenge_method":"S256","state":"state","resource":format!("{}/mcp", b.url)},
-            "decision":{"_tag":"pairing-code","access":access,"code":code}
-        }));
+        let reply = post(
+            "/oauth/mcp/decision",
+            json!({
+                "authorization":{"response_type":"code","client_id":cid,"redirect_uri":redirect,"code_challenge":challenge,"code_challenge_method":"S256","state":"state","resource":format!("{}/mcp", b.url)},
+                "decision":{"_tag":"pairing-code","access":access,"code":code}
+            }),
+        );
         let reply = match reply {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
             Err(e) => panic!("{e}"),
         };
-        (reply.status(), serde_json::from_reader(reply.into_reader()).unwrap())
+        (
+            reply.status(),
+            serde_json::from_reader(reply.into_reader()).unwrap(),
+        )
     };
     let refused = |message: &str| {
-        (400, json!({"_tag":"AuthMcpApprovalError","message":message}))
+        (
+            400,
+            json!({"_tag":"AuthMcpApprovalError","message":message}),
+        )
     };
     let code = b.credential(Some("orchestration:read"));
     assert_eq!(
         decide(&code, "full-access"),
-        refused("That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes.")
+        refused(
+            "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes."
+        )
     );
     // The refused code was not spent, so a level it grants still approves, typed in groups.
     let grouped = format!("{}-{} {}", &code[..4], &code[4..8], &code[8..]).to_lowercase();

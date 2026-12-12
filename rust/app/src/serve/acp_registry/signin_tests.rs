@@ -158,7 +158,10 @@ fn agent_sign_in_authenticates_then_verifies_a_session() {
     assert_eq!(calls(&fixture.log), ["authenticate login", "session/new"]);
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
     assert!(changed.load(Ordering::SeqCst));
-    assert!(crate::provider_status::acp_auth_state::get(&fixture.state, "fake"));
+    assert!(crate::provider_status::acp_auth_state::get(
+        &fixture.state,
+        "fake"
+    ));
 }
 
 #[test]
@@ -285,7 +288,10 @@ fn logout_asks_the_agent_to_sign_out() {
         (Some("idle"), Some("Signed out."))
     );
     assert!(changed.load(Ordering::SeqCst));
-    assert!(!crate::provider_status::acp_auth_state::get(&fixture.state, "fake"));
+    assert!(!crate::provider_status::acp_auth_state::get(
+        &fixture.state,
+        "fake"
+    ));
     assert_eq!(calls(&fixture.log), ["logout"]);
 
     assert_eq!(

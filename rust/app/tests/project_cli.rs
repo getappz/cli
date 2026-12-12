@@ -69,7 +69,11 @@ fn live_project_calls_use_revocable_local_bearer() {
     );
     ok(run(base, &["add", path]));
     let id: String = db
-        .query_row("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL", [], |row| row.get(0))
+        .query_row(
+            "SELECT project_id FROM projection_projects WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let request = serde_json::json!({
         "operation": "instructions", "projectId": id, "expectedRevision": 0, "text": "Live project"
@@ -93,8 +97,14 @@ fn live_project_calls_use_revocable_local_bearer() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn().unwrap();
-        child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
@@ -107,29 +117,66 @@ fn live_project_calls_use_revocable_local_bearer() {
             "SELECT count(*) FROM auth_sessions WHERE subject='cli' AND revoked_at IS NOT NULL",
             [],
             |r| r.get::<_, i64>(0)
-        ).unwrap(),
+        )
+        .unwrap(),
         6,
     );
     let cli = |args: &[&str]| {
         let raw = ok(Command::new(env!("CARGO_BIN_EXE_appz-code"))
-            .args(args).current_dir(&workspace).env("T3CODE_HOME", base).output().unwrap());
+            .args(args)
+            .current_dir(&workspace)
+            .env("T3CODE_HOME", base)
+            .output()
+            .unwrap());
         serde_json::from_str::<serde_json::Value>(&raw).unwrap()
     };
-    fs::write(workspace.join("export.json"), include_str!(
-        "../../vendor/designflare/tests/fixtures/legacy/extraction-synthetic.sample.json"
-    )).unwrap();
-    let operate = cli(&["auth", "session", "issue", "--scope", "orchestration:operate", "--json"]);
+    fs::write(
+        workspace.join("export.json"),
+        include_str!(
+            "../../vendor/designflare/tests/fixtures/legacy/extraction-synthetic.sample.json"
+        ),
+    )
+    .unwrap();
+    let operate = cli(&[
+        "auth",
+        "session",
+        "issue",
+        "--scope",
+        "orchestration:operate",
+        "--json",
+    ]);
     let limited = ureq::post(&format!("http://127.0.0.1:{port}/api/projects/design"))
-        .set("Authorization", &format!("Bearer {}", operate["token"].as_str().unwrap()))
+        .set(
+            "Authorization",
+            &format!("Bearer {}", operate["token"].as_str().unwrap()),
+        )
         .set("Content-Type", "application/json")
-        .send_string(&serde_json::json!({"action":"import","projectId":id,"sourceFile":"export.json"}).to_string());
+        .send_string(
+            &serde_json::json!({"action":"import","projectId":id,"sourceFile":"export.json"})
+                .to_string(),
+        );
     assert!(matches!(limited, Err(ureq::Error::Status(403, _))));
     assert!(!workspace.join("DESIGN.md").exists());
     let imported = cli(&["design", "import", "export.json"]);
-    assert_eq!(cli(&["design","status"])["selection"], serde_json::Value::Null);
-    assert_eq!(cli(&["design","select","DESIGN.md","--tokens","design.tokens.json"])["selection"], imported);
-    assert_eq!(cli(&["design","status"])["selection"], imported);
-    assert_eq!(cli(&["design","clear"])["selection"], serde_json::Value::Null);
+    assert_eq!(
+        cli(&["design", "status"])["selection"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        cli(&[
+            "design",
+            "select",
+            "DESIGN.md",
+            "--tokens",
+            "design.tokens.json"
+        ])["selection"],
+        imported
+    );
+    assert_eq!(cli(&["design", "status"])["selection"], imported);
+    assert_eq!(
+        cli(&["design", "clear"])["selection"],
+        serde_json::Value::Null
+    );
 }
 #[test]
 fn force_records_thread_cancellations_and_cleanup_before_parent() {

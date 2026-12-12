@@ -86,8 +86,11 @@ impl RunningConnector<'_> {
         config["config"]["ingress"]
             .as_array()?
             .iter()
-            .find(|rule| rule["hostname"].as_str().is_some_and(|name| !name.is_empty()))?
-            ["service"]
+            .find(|rule| {
+                rule["hostname"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
+            })?["service"]
             .as_str()
             .map(str::to_owned)
     }

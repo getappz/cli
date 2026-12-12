@@ -142,7 +142,10 @@ impl SqliteWriter {
             Ok(())
         });
         self.sender
-            .send(QueuedTx { op, reply: reply_tx })
+            .send(QueuedTx {
+                op,
+                reply: reply_tx,
+            })
             .map_err(|_| "SQLite writer channel closed")?;
         reply_rx
             .recv()
@@ -244,8 +247,10 @@ mod tests {
         let path = dir.path().join("statev2.sqlite");
         {
             let db = Connection::open(&path).unwrap();
-            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);")
-                .unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);",
+            )
+            .unwrap();
         }
         let writer = SqliteWriter::for_dir(dir.path()).unwrap();
         let ok_count = Arc::new(AtomicUsize::new(0));
@@ -283,8 +288,10 @@ mod tests {
         let path = dir.path().join("statev2.sqlite");
         {
             let db = Connection::open(&path).unwrap();
-            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);")
-                .unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);",
+            )
+            .unwrap();
         }
         let mut db = open_writer(&path).unwrap();
         let (tx1, rx1) = mpsc::sync_channel(1);

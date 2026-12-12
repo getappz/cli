@@ -49,7 +49,10 @@ fn app_of(db: &Connection, thread: &str, item: &str) -> Result<Value, Value> {
         .map(|compact| compact["t3McpApp"].clone())
         .filter(|app| !app.is_null())
         .ok_or_else(not_an_app)?;
-    let (server, tool) = (app["server"].as_str().unwrap_or(""), app["tool"].as_str().unwrap_or(""));
+    let (server, tool) = (
+        app["server"].as_str().unwrap_or(""),
+        app["tool"].as_str().unwrap_or(""),
+    );
     let name = item["toolName"].as_str();
     (name == Some(&format!("{server}.{tool}")) || name == Some(&claude_tool_name(server, tool)))
         .then_some(app)
@@ -58,7 +61,13 @@ fn app_of(db: &Connection, thread: &str, item: &str) -> Result<Value, Value> {
 
 fn claude_name_part(name: &str) -> String {
     name.chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -114,7 +123,10 @@ fn model_context(payload: &Value) -> Result<String, &'static str> {
             _ => return Err("unsupported-content"),
         }
     }
-    if let Some(structured) = payload.get("structuredContent").filter(|value| !value.is_null()) {
+    if let Some(structured) = payload
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+    {
         texts.push(serde_json::to_string(structured).map_err(|_| "request-failed")?);
     }
     Ok(texts.join("\n"))
@@ -163,7 +175,8 @@ fn update_model_context(dir: &Path, db: &Connection, payload: &Value) -> Result<
 
 /// `Err(Value::Null)` is a payload that does not decode.
 pub(super) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
-    let db = super::shell::open(dir).map_err(|_| error(payload["threadId"].as_str().unwrap_or(""), "request-failed"))?;
+    let db = super::shell::open(dir)
+        .map_err(|_| error(payload["threadId"].as_str().unwrap_or(""), "request-failed"))?;
     match tag {
         "mcpApps.updateModelContext" => update_model_context(dir, &db, payload),
         "mcpApps.toolInfo" | "mcpApps.callTool" | "mcpApps.readResource" => {

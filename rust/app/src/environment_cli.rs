@@ -32,7 +32,11 @@ impl std::fmt::Display for LinkFailure {
 }
 impl std::error::Error for LinkFailure {}
 fn fail(reason: &'static str, message: impl Into<String>) -> Box<dyn std::error::Error> {
-    Box::new(LinkFailure { reason, message: message.into(), answered_as: None })
+    Box::new(LinkFailure {
+        reason,
+        message: message.into(),
+        answered_as: None,
+    })
 }
 const REDIRECT: &str = "http://127.0.0.1/t3code-peer-link";
 const OFF: &str = r#"Linked environments is off on this machine. Turn it on in Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in the T3 home (~/.t3 by default). Both linked machines need it on."#;
@@ -54,7 +58,10 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
         ) || (p.scopes.iter().any(|s| s == "orchestration:operate")
             && matches!(tool, "t3_thread_launch" | "t3_thread_send"))
             || (p.schedule_write
-            && matches!(tool, "schedule_task" | "delete_scheduled_task" | "run_scheduled_task_now")))
+                && matches!(
+                    tool,
+                    "schedule_task" | "delete_scheduled_task" | "run_scheduled_task_now"
+                )))
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()
 }
@@ -62,13 +69,19 @@ pub(super) fn enabled(dir: &Path) -> bool {
     let Ok(policy) = policy_cli::installed_policy() else {
         return false;
     };
-    let setting=policy.as_ref().and_then(|(_,p)|p.pointer("/settings/linkedEnvironmentsEnabled"));
-    let managed=setting.and_then(|v|v["value"].as_bool());
-    if setting.is_some_and(|v|v["locked"]==true){return managed.unwrap_or(false)}
+    let setting = policy
+        .as_ref()
+        .and_then(|(_, p)| p.pointer("/settings/linkedEnvironmentsEnabled"));
+    let managed = setting.and_then(|v| v["value"].as_bool());
+    if setting.is_some_and(|v| v["locked"] == true) {
+        return managed.unwrap_or(false);
+    }
     fs::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|s| crate::theme_cli::parse_settings(&s))
-        .and_then(|v|v["linkedEnvironmentsEnabled"].as_bool()).or(managed).unwrap_or(false)
+        .and_then(|v| v["linkedEnvironmentsEnabled"].as_bool())
+        .or(managed)
+        .unwrap_or(false)
 }
 /// Why linking is off, when it is a managed policy that keeps it so.
 fn policy_denial(dir: &Path) -> Result<Option<String>> {
@@ -103,11 +116,18 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 fn loopback(h: &str) -> bool {
     let h = h.trim_matches(['[', ']']);
-    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    h == "localhost"
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 fn origin(s: &str) -> Result<String> {
     // Never the address as given: it may hold a username, password or query.
-    let not_http = || fail("unreachable", "That address is not an http or https address.");
+    let not_http = || {
+        fail(
+            "unreachable",
+            "That address is not an http or https address.",
+        )
+    };
     let u = Url::parse(s).map_err(|_| not_http())?;
     if !matches!(u.scheme(), "http" | "https") {
         return Err(not_http());
@@ -119,9 +139,12 @@ fn origin(s: &str) -> Result<String> {
             .is_ok_and(|v| v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
     let origin = u.origin().ascii_serialization();
     if u.scheme() == "http" && !(local || tail) {
-        return Err(fail("unreachable", format!(
-            "{origin} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address."
-        )));
+        return Err(fail(
+            "unreachable",
+            format!(
+                "{origin} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address."
+            ),
+        ));
     }
     Ok(origin)
 }
@@ -164,7 +187,10 @@ fn probe_within(addr: &str, within: Duration) -> Result<Value> {
     let addr = origin(addr)?;
     let deadline = std::time::Instant::now() + within;
     let timed_out = || {
-        fail("unreachable", format!("{addr} did not answer within {} seconds.", within.as_secs()))
+        fail(
+            "unreachable",
+            format!("{addr} did not answer within {} seconds.", within.as_secs()),
+        )
     };
     let mut retried = false;
     loop {
@@ -181,10 +207,17 @@ fn probe_within(addr: &str, within: Duration) -> Result<Value> {
         let transport = match reply {
             Err(ureq::Error::Transport(t)) => t,
             reply => {
-                let not_t3 = || fail("not_a_t3_environment", format!(
-                    "{addr} answered, but not as a T3 Code environment this version understands."
-                ));
-                let Ok(reply) = reply else { return Err(not_t3()) };
+                let not_t3 = || {
+                    fail(
+                        "not_a_t3_environment",
+                        format!(
+                            "{addr} answered, but not as a T3 Code environment this version understands."
+                        ),
+                    )
+                };
+                let Ok(reply) = reply else {
+                    return Err(not_t3());
+                };
                 if reply.status() != 200 {
                     return Err(not_t3());
                 }
@@ -205,10 +238,13 @@ fn probe_within(addr: &str, within: Duration) -> Result<Value> {
             return Err(if code.is_none() && left.is_zero() {
                 timed_out()
             } else {
-                fail("unreachable", match code {
-                    Some(code) => format!("{addr} did not answer ({code})."),
-                    None => format!("{addr} did not answer."),
-                })
+                fail(
+                    "unreachable",
+                    match code {
+                        Some(code) => format!("{addr} did not answer ({code})."),
+                        None => format!("{addr} did not answer."),
+                    },
+                )
             });
         }
         retried = true;
@@ -223,77 +259,122 @@ fn probe(addr: &str) -> Result<Value> {
 /// Only stored, unexpired links can receive a schedule request. Confirm the peer's
 /// identity before the credential leaves this server.
 pub(crate) fn remote_schedule(
-    dir: &Path, id: &str, tool: &str, args: &Value, mode: &str, plan: bool,
+    dir: &Path,
+    id: &str,
+    tool: &str,
+    args: &Value,
+    mode: &str,
+    plan: bool,
 ) -> std::result::Result<Value, String> {
     let list = || -> Result<Value> {
         if !enabled(dir) {
             return Err(OFF.into());
         }
         let db = Connection::open_with_flags(
-            dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            dir.join("statev2.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let (secret, urls, access): (String, String, String) = db.query_row(
-            "SELECT secret_name,urls_json,access FROM peer_environment_links
+        let (secret, urls, access): (String, String, String) = db
+            .query_row(
+                "SELECT secret_name,urls_json,access FROM peer_environment_links
              WHERE environment_id=?1 AND fenced=1 AND expires_at>?2",
-            params![id, iso(current_ms())?], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?.ok_or("No active link to that environment.")?;
+                params![id, iso(current_ms())?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or("No active link to that environment.")?;
         if tool != "list_scheduled_tasks" && access != "full-access" {
-            return Err("Changing scheduled tasks in a linked environment requires a full-access link.".into());
+            return Err(
+                "Changing scheduled tasks in a linked environment requires a full-access link."
+                    .into(),
+            );
         }
         let urls: Vec<String> = serde_json::from_str(&urls)?;
-        let primary = urls.first().ok_or("The link has no address.").and_then(|url| {
-            origin(url).map_err(|_| "The link has no valid address.")
-        })?;
-        let target = urls.iter().filter_map(|url| origin(url).ok())
+        let primary = urls
+            .first()
+            .ok_or("The link has no address.")
+            .and_then(|url| origin(url).map_err(|_| "The link has no valid address."))?;
+        let target = urls
+            .iter()
+            .filter_map(|url| origin(url).ok())
             .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-            .find(|url| probe(url).is_ok_and(|v| {
-                v["environmentId"] == id && v["capabilities"]["linkFence"] == true
-                    && v["capabilities"]["mcpModeLimitHeader"] == true
-            }))
+            .find(|url| {
+                probe(url).is_ok_and(|v| {
+                    v["environmentId"] == id
+                        && v["capabilities"]["linkFence"] == true
+                        && v["capabilities"]["mcpModeLimitHeader"] == true
+                })
+            })
             .ok_or("The linked environment could not be reached.")?;
         let token = fs::read_to_string(secret_file(dir, &secret)?)?;
         let transport = agent();
         let version = "2025-06-18";
-        let mode = if mode == "read-only" { "approval-required" } else { mode };
+        let mode = if mode == "read-only" {
+            "approval-required"
+        } else {
+            mode
+        };
         let limit = format!("{mode}/{}", if plan { "plan" } else { "default" });
         let send = |message: Value, session: Option<&str>| {
-            let mut request = transport.post(&format!("{target}/mcp"))
+            let mut request = transport
+                .post(&format!("{target}/mcp"))
                 .set("Authorization", &format!("Bearer {}", token.trim()))
                 .set("Content-Type", "application/json")
                 .set("Accept", "application/json, text/event-stream")
                 .set("t3-mode-limit", &limit);
             if let Some(session) = session {
-                request = request.set("mcp-session-id", session).set("mcp-protocol-version", version);
+                request = request
+                    .set("mcp-session-id", session)
+                    .set("mcp-protocol-version", version);
             }
-            request.send_bytes(message.to_string().as_bytes()).map_err(|error| match error {
-                ureq::Error::Status(status, _) => format!("The peer refused the MCP request (HTTP {status})."),
-                _ => "The peer stopped answering.".into(),
-            })
+            request
+                .send_bytes(message.to_string().as_bytes())
+                .map_err(|error| match error {
+                    ureq::Error::Status(status, _) => {
+                        format!("The peer refused the MCP request (HTTP {status}).")
+                    }
+                    _ => "The peer stopped answering.".into(),
+                })
         };
-        let initialized = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"T3 Code","version":env!("CARGO_PKG_VERSION")}
-        }}), None)?;
+        let initialized = send(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"T3 Code","version":env!("CARGO_PKG_VERSION")}
+            }}),
+            None,
+        )?;
         if initialized.status() != 200 {
             return Err("The peer did not initialize MCP.".into());
         }
         let session = initialized.header("mcp-session-id").map(str::to_owned);
-        let notified = send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}), session.as_deref())?;
+        let notified = send(
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            session.as_deref(),
+        )?;
         if notified.status() != 202 {
             return Err("The peer did not accept the MCP session.".into());
         }
-        let response = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":tool,"arguments":args
-        }}), session.as_deref())?;
+        let response = send(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":tool,"arguments":args
+            }}),
+            session.as_deref(),
+        )?;
         if response.status() != 200 {
             return Err("The peer did not answer the schedule request.".into());
         }
         let event_stream = response.content_type() == "text/event-stream";
         let mut bytes = String::new();
-        response.into_reader().take(1024 * 1024).read_to_string(&mut bytes)?;
+        response
+            .into_reader()
+            .take(1024 * 1024)
+            .read_to_string(&mut bytes)?;
         let reply: Value = if event_stream {
-            bytes.lines().filter_map(|line| line.strip_prefix("data: "))
+            bytes
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
                 .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-                .find(|message| message["id"] == 2).ok_or("The peer returned no tool result.")?
+                .find(|message| message["id"] == 2)
+                .ok_or("The peer returned no tool result.")?
         } else {
             serde_json::from_str(&bytes)?
         };
@@ -302,13 +383,18 @@ pub(crate) fn remote_schedule(
             return Err("The peer returned an invalid schedule reply.".into());
         }
         if result["isError"] == true {
-            return Err(result["content"][0]["text"].as_str()
-                .unwrap_or("The linked environment refused the schedule request.").to_owned().into());
+            return Err(result["content"][0]["text"]
+                .as_str()
+                .unwrap_or("The linked environment refused the schedule request.")
+                .to_owned()
+                .into());
         }
         let data = &result["structuredContent"];
         let valid = match tool {
             "list_scheduled_tasks" => data["tasks"].is_array(),
-            "run_scheduled_task_now" => data["taskId"] == args["taskId"] && data["taskId"].is_string(),
+            "run_scheduled_task_now" => {
+                data["taskId"] == args["taskId"] && data["taskId"].is_string()
+            }
             _ => data["scheduledTaskId"].is_string(),
         };
         if !valid {
@@ -352,18 +438,31 @@ fn signin_call(
     reply: std::result::Result<ureq::Response, ureq::Error>,
     refusal: impl FnOnce(&Value) -> Option<String>,
 ) -> Result<Value> {
-    let incompatible = || fail("incompatible", format!(
-        "{addr} answered in a shape this version does not understand. Update both environments."
-    ));
+    let incompatible = || {
+        fail(
+            "incompatible",
+            format!(
+                "{addr} answered in a shape this version does not understand. Update both environments."
+            ),
+        )
+    };
     let (ok, reply) = match reply {
         Ok(reply) if reply.status() < 300 => (true, reply),
         Ok(reply) => (false, reply),
         Err(ureq::Error::Status(_, reply)) => (false, reply),
         Err(ureq::Error::Transport(_)) => {
-            return Err(fail("unreachable", format!("{addr} stopped answering while linking.")));
+            return Err(fail(
+                "unreachable",
+                format!("{addr} stopped answering while linking."),
+            ));
         }
     };
-    let stopped = || fail("unreachable", format!("{addr} stopped answering while linking."));
+    let stopped = || {
+        fail(
+            "unreachable",
+            format!("{addr} stopped answering while linking."),
+        )
+    };
     let status = reply.status();
     let body = serde_json::from_reader::<_, Value>(reply.into_reader().take(1024 * 1024));
     if ok {
@@ -371,13 +470,18 @@ fn signin_call(
     }
     // Node's client reads only the declared refusal; any other error answer is a failed
     // request, not a shape it misread.
-    let why = body.ok().filter(|_| status == 400).and_then(|body| refusal(&body));
+    let why = body
+        .ok()
+        .filter(|_| status == 400)
+        .and_then(|body| refusal(&body));
     // The peer's text can reach a terminal.
     let clean = |s: String| s.chars().filter(|c| printable(*c)).collect::<String>();
     Err(why.map_or_else(stopped, |why| fail("pairing_rejected", clean(why))))
 }
 fn oauth_error(body: &Value, errors: &[&str]) -> Option<String> {
-    errors.contains(&body["error"].as_str()?).then(|| body["error_description"].as_str().map(str::to_owned))?
+    errors
+        .contains(&body["error"].as_str()?)
+        .then(|| body["error_description"].as_str().map(str::to_owned))?
 }
 fn register(addr: &str, name: &str) -> Result<Value> {
     let request = json!({"client_name":format!("Appz Studio · {name}"),"redirect_uris":[REDIRECT],"software_id":"t3code-peer-link"});
@@ -391,9 +495,14 @@ fn register(addr: &str, name: &str) -> Result<Value> {
     })
 }
 fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String, i64)> {
-    let incompatible = || fail("incompatible", format!(
-        "{addr} answered in a shape this version does not understand. Update both environments."
-    ));
+    let incompatible = || {
+        fail(
+            "incompatible",
+            format!(
+                "{addr} answered in a shape this version does not understand. Update both environments."
+            ),
+        )
+    };
     let reg = register(addr, name)?;
     let cid = field(&reg, "client_id").map_err(|_| incompatible())?;
     let verifier = random(32)?;
@@ -418,7 +527,10 @@ fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String,
     let mut target = redirect.clone();
     target.set_query(None);
     if target.as_str() != REDIRECT {
-        return Err(fail("incompatible", "The peer's callback address did not match."));
+        return Err(fail(
+            "incompatible",
+            "The peer's callback address did not match.",
+        ));
     }
     let query = |k: &str| {
         let mut values = redirect
@@ -430,9 +542,12 @@ fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String,
     };
     let code = query("code").filter(|_| query("state").as_deref() == Some(&state));
     let Some(code) = code else {
-        return Err(fail("pairing_rejected", query("error_description").unwrap_or_else(|| {
-            "The peer did not approve the link. Check the pairing code and try again.".into()
-        })));
+        return Err(fail(
+            "pairing_rejected",
+            query("error_description").unwrap_or_else(|| {
+                "The peer did not approve the link. Check the pairing code and try again.".into()
+            }),
+        ));
     };
     let token = signin_call(
         addr,
@@ -447,15 +562,25 @@ fn login(addr: &str, name: &str, approval: &str, level: &str) -> Result<(String,
                 ("resource", &resource),
             ]),
         |body| {
-            oauth_error(body, &["invalid_request", "invalid_client", "invalid_grant", "unsupported_grant_type"])
-                .map(|why| format!("The peer refused the sign-in: {why}"))
+            oauth_error(
+                body,
+                &[
+                    "invalid_request",
+                    "invalid_client",
+                    "invalid_grant",
+                    "unsupported_grant_type",
+                ],
+            )
+            .map(|why| format!("The peer refused the sign-in: {why}"))
         },
     )?;
     if token["token_type"] != "Bearer" {
         return Err(fail("incompatible", "Unsupported peer token."));
     }
     Ok((
-        field(&token, "access_token").map_err(|_| incompatible())?.to_string(),
+        field(&token, "access_token")
+            .map_err(|_| incompatible())?
+            .to_string(),
         token["expires_in"]
             .as_i64()
             .filter(|v| *v > 0)
@@ -486,7 +611,11 @@ pub(crate) fn project_environments(db: &Connection) -> rusqlite::Result<Vec<Valu
          WHERE fenced=1 AND expires_at>?1 ORDER BY label,environment_id",
     )?;
     let rows = stmt.query_map([now], |row| {
-        Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     let mut environments = Vec::new();
     for row in rows {
@@ -499,48 +628,72 @@ pub(crate) fn project_environments(db: &Connection) -> rusqlite::Result<Vec<Valu
 }
 
 impl ProjectPeer {
-    pub(crate) fn resolve(dir: &Path, id: &str) -> std::result::Result<Self, axum::http::StatusCode> {
+    pub(crate) fn resolve(
+        dir: &Path,
+        id: &str,
+    ) -> std::result::Result<Self, axum::http::StatusCode> {
         use axum::http::StatusCode as Status;
         if !enabled(dir) {
             return Err(Status::FORBIDDEN);
         }
-        let db = Connection::open_with_flags(dir.join("statev2.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let db = Connection::open_with_flags(
+            dir.join("statev2.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
         let now = iso(current_ms()).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        let (secret, urls, level): (String, String, String) = db.query_row(
-            "SELECT secret_name,urls_json,access FROM peer_environment_links
+        let (secret, urls, level): (String, String, String) = db
+            .query_row(
+                "SELECT secret_name,urls_json,access FROM peer_environment_links
              WHERE environment_id=?1 AND fenced=1 AND expires_at>?2",
-            params![id, now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional().map_err(|_| Status::INTERNAL_SERVER_ERROR)?.ok_or(Status::NOT_FOUND)?;
+                params![id, now],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+            .ok_or(Status::NOT_FOUND)?;
         if !access(&level).is_some_and(|scopes| scopes.contains(&"orchestration:operate")) {
             return Err(Status::FORBIDDEN);
         }
         let token = secret_file(dir, &secret)
             .and_then(|path| Ok(fs::read_to_string(path)?))
             .map_err(|_| Status::FORBIDDEN)?;
-        let urls: Vec<String> = serde_json::from_str(&urls).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        let primary = urls.first().and_then(|url| origin(url).ok()).ok_or(Status::BAD_GATEWAY)?;
-        let origin = urls.iter().filter_map(|url| origin(url).ok())
+        let urls: Vec<String> =
+            serde_json::from_str(&urls).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let primary = urls
+            .first()
+            .and_then(|url| origin(url).ok())
+            .ok_or(Status::BAD_GATEWAY)?;
+        let origin = urls
+            .iter()
+            .filter_map(|url| origin(url).ok())
             .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-            .find(|url| probe(url).is_ok_and(|v| {
-                v["environmentId"] == id && v["capabilities"]["linkedProjectDispatch"] == true
-            }))
+            .find(|url| {
+                probe(url).is_ok_and(|v| {
+                    v["environmentId"] == id && v["capabilities"]["linkedProjectDispatch"] == true
+                })
+            })
             .ok_or(Status::BAD_GATEWAY)?;
         Ok(Self { origin, token })
     }
 
-    pub(crate) fn project_request(&self, body: &impl serde::Serialize) -> std::result::Result<Value, axum::http::StatusCode> {
+    pub(crate) fn project_request(
+        &self,
+        body: &impl serde::Serialize,
+    ) -> std::result::Result<Value, axum::http::StatusCode> {
         use axum::http::StatusCode as Status;
         let path = crate::project_coordination::linked::PATH;
         let body = serde_json::to_vec(body).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        let reply = agent().post(&format!("{}{path}", self.origin))
+        let reply = agent()
+            .post(&format!("{}{path}", self.origin))
             .timeout(Duration::from_secs(45))
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Content-Type", "application/json")
             .send_bytes(&body);
         match reply {
             Ok(reply) if reply.status() == 200 => {
-                serde_json::from_reader(reply.into_reader().take(64 * 1024)).map_err(|_| Status::BAD_GATEWAY)
+                serde_json::from_reader(reply.into_reader().take(64 * 1024))
+                    .map_err(|_| Status::BAD_GATEWAY)
             }
             Err(ureq::Error::Status(401 | 403, _)) => Err(Status::FORBIDDEN),
             Err(ureq::Error::Status(code @ (400 | 404 | 409 | 422 | 503), _)) => {
@@ -584,15 +737,19 @@ fn answering_as(urls: &[String], id: &str, name: &str) -> Result<(Value, Vec<Str
     for url in urls {
         let checked = origin(url).and_then(|origin| {
             if Url::parse(&origin)?.host_str().is_some_and(loopback) {
-                return Err(fail("unreachable", format!("{origin} is this machine, not {name}.")));
+                return Err(fail(
+                    "unreachable",
+                    format!("{origin} is this machine, not {name}."),
+                ));
             }
             let peer = probe(&origin)?;
             if peer["environmentId"] != id {
                 let label = peer["label"].as_str().unwrap_or_default().to_owned();
                 answered_as.get_or_insert(label.clone());
-                return Err(fail("unreachable", format!(
-                    "{origin} answered as another environment, {label}."
-                )));
+                return Err(fail(
+                    "unreachable",
+                    format!("{origin} answered as another environment, {label}."),
+                ));
             }
             Ok((origin, peer))
         });
@@ -604,7 +761,10 @@ fn answering_as(urls: &[String], id: &str, name: &str) -> Result<(Value, Vec<Str
     let Some((_, peer)) = matching.first() else {
         return Err(Box::new(LinkFailure {
             reason: "unreachable",
-            message: format!("This environment could not reach {name}: {}", failures.join(" ")),
+            message: format!(
+                "This environment could not reach {name}: {}",
+                failures.join(" ")
+            ),
             answered_as,
         }));
     };
@@ -638,7 +798,10 @@ fn link(
         None => {
             // Kept as given, as Node does: only addresses checked against a picked
             // environment are deduplicated.
-            let urls = addresses.iter().map(|raw| origin(raw)).collect::<Result<Vec<_>>>()?;
+            let urls = addresses
+                .iter()
+                .map(|raw| origin(raw))
+                .collect::<Result<Vec<_>>>()?;
             let primary = urls.first().ok_or("Missing peer address.")?;
             (probe(primary)?, urls)
         }
@@ -654,12 +817,17 @@ fn link(
         }
         // Anything can answer as a linked machine, so an address alone renews its link
         // only where the link already reaches it, and never moves it.
-        let at = current["urls"].as_array().is_some_and(|u| u.iter().any(|u| u == primary));
+        let at = current["urls"]
+            .as_array()
+            .is_some_and(|u| u.iter().any(|u| u == primary));
         if expected.is_none() && !at {
             let label = current["label"].as_str().unwrap_or_default();
-            return Err(fail("pairing_rejected", format!(
-                "{primary} answers as {label}, which is already linked at another address. If {label} moved, forget that link first."
-            )));
+            return Err(fail(
+                "pairing_rejected",
+                format!(
+                    "{primary} answers as {label}, which is already linked at another address. If {label} moved, forget that link first."
+                ),
+            ));
         }
     }
     if id == crate::environment_id::load(&dir.join("environment-id"))? {
@@ -668,9 +836,12 @@ fn link(
     if peer["capabilities"]["linkFence"] != true
         || peer["capabilities"]["mcpModeLimitHeader"] != true
     {
-        return Err(fail("incompatible", format!(
-            "{name} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again."
-        )));
+        return Err(fail(
+            "incompatible",
+            format!(
+                "{name} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again."
+            ),
+        ));
     }
     // A code issued here, even a used or expired one, must not reach the peer.
     let pasted = approval.trim().replace([' ', '-'], "").to_ascii_uppercase();
@@ -679,9 +850,12 @@ fn link(
         [pasted],
         |r| r.get(0),
     )? {
-        return Err(fail("pairing_rejected", format!(
-            "That pairing code was created on this environment, not on the {name} at {primary}. Create the link there and paste its code here."
-        )));
+        return Err(fail(
+            "pairing_rejected",
+            format!(
+                "That pairing code was created on this environment, not on the {name} at {primary}. Create the link there and paste its code here."
+            ),
+        ));
     }
     let (token, exp) = login(primary, &label(), approval, level)?;
     let exp = iso(exp)?;
@@ -777,7 +951,10 @@ fn links(db: &Connection, dir: &Path) -> Result<Vec<Value>> {
                 })
             })
             .collect();
-        checks.into_iter().map(|c| c.join().expect("link check")).collect()
+        checks
+            .into_iter()
+            .map(|c| c.join().expect("link check"))
+            .collect()
     });
     // A peer's label follows its machine name, so the link takes the one it answers with.
     for link in &mut output {
@@ -951,7 +1128,8 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
                     let display = origin(addr).unwrap_or_else(|_| format!("line {}", i + 1));
                     match link(&mut db, &dir, &[addr.to_string()], code, level, true, None) {
                         Ok((l, kept)) => {
-                            let (id, name) = (&l["environmentId"], l["label"].as_str().unwrap_or_default());
+                            let (id, name) =
+                                (&l["environmentId"], l["label"].as_str().unwrap_or_default());
                             let id = id.as_str().unwrap_or_default();
                             counts.0 += 1;
                             if kept {

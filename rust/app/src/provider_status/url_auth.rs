@@ -15,7 +15,11 @@ use std::{
 };
 
 const TTL: Duration = Duration::from_secs(10 * 60);
-const METHODS: [&str; 3] = ["elicitation/create", "session/elicitation", "_session/elicitation"];
+const METHODS: [&str; 3] = [
+    "elicitation/create",
+    "session/elicitation",
+    "_session/elicitation",
+];
 
 struct Pending {
     id: u64,
@@ -54,10 +58,14 @@ pub(crate) fn action(params: &Value) -> Option<Value> {
 
 /// Shows `action` on `instance` and waits for the user: false when declined, replaced, expired
 /// or no longer `active`.
-pub(crate) fn request(dir: &Path, instance: &str, mut action: Value, active: &dyn Fn() -> bool) -> bool {
-    let format = |at: chrono::DateTime<chrono::Utc>| {
-        at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    };
+pub(crate) fn request(
+    dir: &Path,
+    instance: &str,
+    mut action: Value,
+    active: &dyn Fn() -> bool,
+) -> bool {
+    let format =
+        |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let now = chrono::Utc::now();
     action["createdAt"] = format(now).into();
     action["expiresAt"] = format(now + chrono::Duration::from_std(TTL).unwrap_or_default()).into();
@@ -65,7 +73,15 @@ pub(crate) fn request(dir: &Path, instance: &str, mut action: Value, active: &dy
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let key = (dir.to_owned(), instance.to_owned());
     let expires = Instant::now() + TTL;
-    let previous = pending().insert(key.clone(), Pending { id, action, expires, consent });
+    let previous = pending().insert(
+        key.clone(),
+        Pending {
+            id,
+            action,
+            expires,
+            consent,
+        },
+    );
     if let Some(previous) = previous {
         let _ = previous.consent.try_send(false);
     }
@@ -92,9 +108,10 @@ pub(crate) fn request(dir: &Path, instance: &str, mut action: Value, active: &dy
 
 /// `server.acceptAcpRegistryUrlAuth`: whether the named pending request was accepted.
 pub(crate) fn accept(dir: &Path, payload: &Value) -> Result<Value, Value> {
-    let (Some(instance), Some(elicitation)) =
-        (payload["instanceId"].as_str(), payload["elicitationId"].as_str())
-    else {
+    let (Some(instance), Some(elicitation)) = (
+        payload["instanceId"].as_str(),
+        payload["elicitationId"].as_str(),
+    ) else {
         return Err(Value::Null);
     };
     let map = pending();
@@ -125,16 +142,22 @@ mod tests {
         let params = json!({"mode":"url","elicitationId":"e1","url":"https://login.test/x",
             "message":" Sign in "});
         let action = action(&params).unwrap();
-        assert_eq!(action, json!({"elicitationId":"e1","url":"https://login.test/x","message":"Sign in"}));
+        assert_eq!(
+            action,
+            json!({"elicitationId":"e1","url":"https://login.test/x","message":"Sign in"})
+        );
         assert!(super::action(&json!({"mode":"form"})).is_none());
-        assert!(super::action(&json!({"mode":"url","elicitationId":"e","url":"file:///x"})).is_none());
+        assert!(
+            super::action(&json!({"mode":"url","elicitationId":"e","url":"file:///x"})).is_none()
+        );
 
         let waiting = std::thread::spawn(move || request(dir, "fake", action, &|| true));
         while current(dir, "fake").is_none() {
             std::thread::yield_now();
         }
         assert_eq!(current(dir, "fake").unwrap()["url"], "https://login.test/x");
-        let answer = |id: &str| accept(dir, &json!({"instanceId":"fake","elicitationId":id})).unwrap();
+        let answer =
+            |id: &str| accept(dir, &json!({"instanceId":"fake","elicitationId":id})).unwrap();
         assert_eq!(answer("other"), json!({"accepted":false}));
         assert_eq!(answer("e1"), json!({"accepted":true}));
         assert!(waiting.join().unwrap());
@@ -145,7 +168,8 @@ mod tests {
     #[test]
     fn a_newer_request_declines_the_one_before_it() {
         let dir = Path::new("url-auth-replace-test");
-        let action = |id: &str| json!({"elicitationId":id,"url":"https://login.test/","message":""});
+        let action =
+            |id: &str| json!({"elicitationId":id,"url":"https://login.test/","message":""});
         let first = std::thread::spawn(move || request(dir, "fake", action("a"), &|| true));
         while current(dir, "fake").is_none() {
             std::thread::yield_now();

@@ -36,7 +36,11 @@ fn ready(main: &Connection, project: &str, task: &Task, has_jobs: bool) -> Resul
     } else {
         None
     };
-    Ok(run.filter(|run| task.worker_review.as_ref().is_none_or(|review| review.run_id != *run)))
+    Ok(run.filter(|run| {
+        task.worker_review
+            .as_ref()
+            .is_none_or(|review| review.run_id != *run)
+    }))
 }
 
 pub(super) fn output(main: &Connection, thread: &str, run: &str) -> Result<Option<String>> {
@@ -50,7 +54,12 @@ pub(super) fn output(main: &Connection, thread: &str, run: &str) -> Result<Optio
     Ok(output.map(|text| dispatch::bounded(&text, OUTPUT_BYTES).to_owned()))
 }
 
-pub(super) fn inbox(dir: &Path, main: &Connection, project: &str, state: &ProjectState) -> Result<Value> {
+pub(super) fn inbox(
+    dir: &Path,
+    main: &Connection,
+    project: &str,
+    state: &ProjectState,
+) -> Result<Value> {
     let has_jobs = dispatch::has_jobs(main)?;
     let environment = std::fs::read_to_string(dir.join("environment-id")).unwrap_or_default();
     let mut items = Vec::new();
@@ -58,9 +67,12 @@ pub(super) fn inbox(dir: &Path, main: &Connection, project: &str, state: &Projec
         let Some(run) = ready(main, project, task, has_jobs)? else {
             continue;
         };
-        let mut item = json!({"taskId": task.id, "text": task.text, "runId": run, "pullRequests": []});
+        let mut item =
+            json!({"taskId": task.id, "text": task.text, "runId": run, "pullRequests": []});
         if let Some(worker) = &task.linked_worker {
-            let result = worker.completed().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let result = worker
+                .completed()
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
             let mut evidence = json!({});
             worker.show(&mut evidence)?;
             for field in ["threadId", "threadLink", "pendingReview"] {
@@ -71,10 +83,16 @@ pub(super) fn inbox(dir: &Path, main: &Connection, project: &str, state: &Projec
             }
             item["output"] = json!(result.output);
         } else {
-            let thread = task.thread_id.as_deref().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let thread = task
+                .thread_id
+                .as_deref()
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
             item["threadId"] = json!(thread);
             if !environment.trim().is_empty() {
-                item["threadLink"] = json!(format!("https://app.t3.codes/threads/{}/{thread}", environment.trim()));
+                item["threadLink"] = json!(format!(
+                    "https://app.t3.codes/threads/{}/{thread}",
+                    environment.trim()
+                ));
             }
             item["output"] = json!(output(main, thread, &run)?);
             snapshot(main, thread)?.show(&mut item)?;

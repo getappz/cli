@@ -213,7 +213,12 @@ impl Loaded {
 /// Runs the engine, and starts it again when a definition file or a file it imports changes,
 /// as Node's `WorkflowRuntime` does. A set that does not start leaves the last one that did
 /// running from the sources it was loaded from, until the files change again.
-fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc::Receiver<Request>) {
+fn serve(
+    dir: &Path,
+    mut root: PathBuf,
+    mut files: Vec<PathBuf>,
+    requests: &mpsc::Receiver<Request>,
+) {
     let mut good: Option<(PathBuf, Loaded)> = None;
     let mut pinned: Option<Sources> = None;
     // The files a set that did not start was read from, which the restored set is watched by.
@@ -250,7 +255,13 @@ fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc
         match outcome {
             Ok(false) => return,
             Ok(true) if !restoring => {
-                good = Some((root.clone(), Loaded { files: files.clone(), sources: read }));
+                good = Some((
+                    root.clone(),
+                    Loaded {
+                        files: files.clone(),
+                        sources: read,
+                    },
+                ));
             }
             Ok(true) => {}
             Err(error) => {
@@ -266,7 +277,10 @@ fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc
                                 sources.insert(path.clone(), source);
                             }
                         }
-                        failed = Some(Loaded { files: files.clone(), sources });
+                        failed = Some(Loaded {
+                            files: files.clone(),
+                            sources,
+                        });
                         root = good_root.clone();
                         files = loaded.files.clone();
                         pinned = Some(loaded.sources.clone());

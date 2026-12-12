@@ -90,7 +90,11 @@ impl Status {
 
     /// The manifest's current models that the installed CLI is too old to list, given `models`.
     pub(crate) fn update_required(&self, models: &Value) -> Vec<Value> {
-        if self.listing.as_ref().is_some_and(|listing| listing.subscription.is_some()) {
+        if self
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.subscription.is_some())
+        {
             return Vec::new();
         }
         codex_models::update_required(self.version.as_deref(), models)
@@ -104,16 +108,15 @@ impl Status {
         let mut slash_commands = codex_models::slash_commands();
         let models = match &listing.subscription {
             Some(catalog) => {
-                slash_commands.as_array_mut().unwrap().retain(|command| command["name"] != "feedback");
+                slash_commands
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|command| command["name"] != "feedback");
                 catalog.listed(&native)
             }
             None => native,
         };
-        Some((
-            models.into(),
-            listing.skills.clone().into(),
-            slash_commands,
-        ))
+        Some((models.into(), listing.skills.clone().into(), slash_commands))
     }
 
     /// `makePendingCodexProvider`: what an instance reports until a probe has answered.
@@ -459,14 +462,22 @@ fn chatgpt_models(
 /// Starts `codex app-server` as `binary`, with Node's identity and environment, and asks it who
 /// is signed in, then for its config, usage plan, skills and models. A timed-out optional request
 /// only costs the data it carried; a skills or models request Codex refuses fails the probe.
-fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String], managed: bool) -> Result<Probe, Failure> {
+fn ask(
+    binary: &Path,
+    environment: &[(String, String)],
+    launch_args: &[String],
+    managed: bool,
+) -> Result<Probe, Failure> {
     let mut command = Command::new(provider_run::binary(binary).map_err(|_| Failure::Spawn)?);
     crate::codex_managed::apply_environment(&mut command, environment, launch_args);
     // The CLI and desktop apps share Codex's model cache; the originator keeps ours apart.
     if environment_value(environment, "CODEX_INTERNAL_ORIGINATOR_OVERRIDE").is_none() {
         command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Appz Studio");
     }
-    command.env("MISE_OFFLINE", "1").arg("app-server").args(launch_args);
+    command
+        .env("MISE_OFFLINE", "1")
+        .arg("app-server")
+        .args(launch_args);
     let client = json!({"clientInfo":{"name":"Appz Studio","title":"Appz Studio","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true}});
     let timeout = timeout(PROBE_TIMEOUT_MS);
@@ -584,7 +595,11 @@ fn ask(binary: &Path, environment: &[(String, String)], launch_args: &[String], 
 }
 
 /// Probes one configured Codex instance.
-pub(super) fn probe(binary: &str, environment: &[(String, String)], launch_args: &[String]) -> Status {
+pub(super) fn probe(
+    binary: &str,
+    environment: &[(String, String)],
+    launch_args: &[String],
+) -> Status {
     let home = environment_value(environment, "CODEX_HOME");
     status(
         binary,
@@ -607,7 +622,12 @@ pub(super) fn probe_managed(
     };
     let (_, version) = match codex_managed::installed(dir) {
         Ok(installed) => installed,
-        Err(error) => return Status { listing: Some(empty_listing()), ..Status::new(false, "error", error) },
+        Err(error) => {
+            return Status {
+                listing: Some(empty_listing()),
+                ..Status::new(false, "error", error)
+            };
+        }
     };
     let unavailable = |message: String| Status {
         version: Some(version.clone()),
@@ -624,11 +644,16 @@ pub(super) fn probe_managed(
         Ok(launch) => launch,
         Err(error) => return unavailable(error),
     };
-    let outcome = ask(&launch.executable, &launch.environment, &launch.launch_args, true)
-        .map_err(|error| match error {
-            Failure::Other(_) => Failure::Other("Could not query managed Codex".into()),
-            error => error,
-        });
+    let outcome = ask(
+        &launch.executable,
+        &launch.environment,
+        &launch.launch_args,
+        true,
+    )
+    .map_err(|error| match error {
+        Failure::Other(_) => Failure::Other("Could not query managed Codex".into()),
+        error => error,
+    });
     let catalog = (launch.profile == profile)
         .then(|| codex_managed::access_token(dir, id, &profile).ok())
         .flatten()
@@ -642,11 +667,16 @@ pub(super) fn probe_managed(
     let mut status = match catalog {
         Some(catalog) => {
             let mut status = status("codex", None, outcome, || None);
-            status.listing.get_or_insert_with(Listing::default).subscription = Some(catalog);
+            status
+                .listing
+                .get_or_insert_with(Listing::default)
+                .subscription = Some(catalog);
             status
         }
         None => {
-            let mut status = unavailable("Could not check Codex right now. Retry, or reconnect in provider settings.".into());
+            let mut status = unavailable(
+                "Could not check Codex right now. Retry, or reconnect in provider settings.".into(),
+            );
             status.auth = auth;
             return status;
         }

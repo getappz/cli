@@ -9,8 +9,8 @@ use serde::Serialize;
 mod legacy_copy;
 pub(crate) use legacy_copy::replace_stale;
 mod pull_requests;
-pub(crate) use pull_requests::links as legacy_pull_request_links;
 pub(crate) use pull_requests::canonical_repository_key;
+pub(crate) use pull_requests::links as legacy_pull_request_links;
 mod search;
 pub(crate) use search::message_search_condition;
 pub(crate) use search::rebuild as rebuild_message_search;
@@ -152,7 +152,9 @@ fn migration_95_flags_large_payloads_without_journaling_them_all_at_once() {
     )
     .unwrap();
     let (_, _, batch) = *BATCHES.iter().find(|entry| entry.0 == 95).unwrap();
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
     unsafe { rusqlite::ffi::sqlite3_memory_highwater(1) };
     execute_steps(&tx, 95, batch).unwrap();
     let peak = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) };

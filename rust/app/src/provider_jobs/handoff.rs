@@ -333,7 +333,8 @@ pub(super) fn bootstrap_context(db: &Connection, thread: &str, run: &str) -> Res
     )?;
     let metadata: Value = serde_json::from_str(&raw)?;
     let fork = &metadata["forkedFrom"];
-    if !has_importable_history && !rewound
+    if !has_importable_history
+        && !rewound
         && fork.is_null()
         && metadata["historyOrigin"] != "v1_import"
         && metadata["lineage"]["sideChat"] != true

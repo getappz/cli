@@ -2,8 +2,8 @@
 //! Offsets are UTF-16 units, as in Node.
 
 use super::palette::{
-    alphanumeric, combining_accent, exact_query, find, fold_in_place, has_cjk_word,
-    mark_class, marks_continue_word, space, symbol, unit, units, unwrap_query, word_start,
+    alphanumeric, combining_accent, exact_query, find, fold_in_place, has_cjk_word, mark_class,
+    marks_continue_word, space, symbol, unit, units, unwrap_query, word_start,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -444,8 +444,8 @@ impl Matcher {
             }
             positions.push(found.at);
         }
-        let together = find_phrase(&original, &straight(&plain), &self.phrase, self.exact)
-            .or_else(|| {
+        let together =
+            find_phrase(&original, &straight(&plain), &self.phrase, self.exact).or_else(|| {
                 (self.non_ascii || non_ascii_text).then(|| {
                     find_phrase(
                         &original,
@@ -512,9 +512,7 @@ fn attached(text: &[u16], at: usize) -> bool {
     char::decode_utf16(text[at..text.len().min(at + 2)].iter().copied())
         .next()
         .and_then(Result::ok)
-        .is_some_and(|c| {
-            mark_class(c) || matches!(c, '\u{1f3fb}'..='\u{1f3ff}' | '\u{200d}')
-        })
+        .is_some_and(|c| mark_class(c) || matches!(c, '\u{1f3fb}'..='\u{1f3ff}' | '\u{200d}'))
 }
 
 /// Up to 240 characters starting a few words before the match, cut between graphemes.
@@ -528,8 +526,7 @@ pub(super) fn snippet(value: &str, match_start: usize) -> String {
     {
         start = at + 1;
     }
-    while start < match_start
-        && ((0xdc00..0xe000).contains(&text[start]) || attached(&text, start))
+    while start < match_start && ((0xdc00..0xe000).contains(&text[start]) || attached(&text, start))
     {
         start += 1;
     }
@@ -604,16 +601,25 @@ mod tests {
     fn grades_and_cuts_like_node() {
         let grade = |query: &str, text: &str| Matcher::new(query).grade(text);
         assert_eq!(grade("fts", "drafts only").map(|m| m.offset), None);
-        assert_eq!(grade("cafe open", "Café open").map(|m| m.quality), Some(1.25));
+        assert_eq!(
+            grade("cafe open", "Café open").map(|m| m.quality),
+            Some(1.25)
+        );
         assert_eq!(grade("mode", "a model").map(|m| m.quality), Some(PREFIX));
         assert!(grade("cafe", "7cafe52bb8").is_none());
         assert!(grade("\"alpha beta\"", "beta alpha").is_none());
         // The cut moves past the first space before the match, else keeps 24 units of lead.
-        assert_eq!(snippet(&format!("{} needle", "x".repeat(30)), 31), "…needle");
+        assert_eq!(
+            snippet(&format!("{} needle", "x".repeat(30)), 31),
+            "…needle"
+        );
         assert_eq!(
             snippet(&format!("{}needle", "x".repeat(30)), 30),
             format!("…{}needle", "x".repeat(24))
         );
-        assert_eq!(link_text("see [the docs](https://a.test/x) now"), "see the docs now");
+        assert_eq!(
+            link_text("see [the docs](https://a.test/x) now"),
+            "see the docs now"
+        );
     }
 }

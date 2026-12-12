@@ -27,7 +27,12 @@ fn active_runtime_lease_blocks_pruning_and_removal() {
     assert!(!root.join("0.167.0").exists());
     assert!(root.join("0.166.0").exists());
     assert!(root.join("0.168.0").exists());
-    assert!(manager.remove(&dir, || true).unwrap_err().contains("custom path"));
+    assert!(
+        manager
+            .remove(&dir, || true)
+            .unwrap_err()
+            .contains("custom path")
+    );
     fs::remove_file(dir.join("settings.json")).unwrap();
     assert!(manager.remove(&dir, || false).is_err());
     assert!(root.exists());
@@ -47,7 +52,11 @@ fn pooled_executable_lease_blocks_removal() {
     drop(lease(&dir).unwrap());
     let pooled = executable_lease(&executable).unwrap();
     assert!(pooled.is_some());
-    assert!(executable_lease(&home.path().join("bin").join("codex")).unwrap().is_none());
+    assert!(
+        executable_lease(&home.path().join("bin").join("codex"))
+            .unwrap()
+            .is_none()
+    );
     let manager = Manager::default();
     assert_eq!(manager.remove(&dir, || true), Err(RUNTIME_IN_USE));
     drop(pooled);
@@ -87,7 +96,10 @@ fn removal_waits_out_a_child_that_inherited_a_dropped_lease() {
     let child = thread::spawn(move || command.status().unwrap());
     thread::sleep(Duration::from_millis(100));
     drop(pooled);
-    assert_eq!(Manager::default().remove(&dir, || true).unwrap()["canRemove"], false);
+    assert_eq!(
+        Manager::default().remove(&dir, || true).unwrap()["canRemove"],
+        false
+    );
     assert!(!root.exists());
     assert!(child.join().unwrap().success());
 }

@@ -1,7 +1,5 @@
 use super::{Provider, json, provider_run, resolve, settings};
-use crate::provider_status::{
-    self, AntigravityStatus, ClaudeStatus, FxStatus, KiroStatus, Status,
-};
+use crate::provider_status::{self, AntigravityStatus, ClaudeStatus, FxStatus, KiroStatus, Status};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -58,8 +56,11 @@ fn listed<'a>(dir: &Path, settings: &'a Value) -> Vec<(&'a str, Provider, PathBu
             let item = &settings["providerInstances"][instance];
             if provider == Provider::Antigravity && !item["config"]["apiKey"].is_object() {
                 crate::serve::provider_configuration::antigravity_config(
-                    dir, instance, item["config"].clone(),
-                ).ok()?;
+                    dir,
+                    instance,
+                    item["config"].clone(),
+                )
+                .ok()?;
             }
             let enabled = !super::disabled(item, provider);
             Some((instance, provider, executable, enabled))
@@ -252,7 +253,11 @@ fn with_ultracode_toggle(mut capabilities: Value) -> Value {
 
 /// Node's `providerModelsFromSettings`: a custom name renames a built-in model, and other custom
 /// slugs follow the built-ins with `fallback` as their options.
-pub(crate) fn with_custom_models(mut models: Vec<Value>, custom: &Value, fallback: &Value) -> Vec<Value> {
+pub(crate) fn with_custom_models(
+    mut models: Vec<Value>,
+    custom: &Value,
+    fallback: &Value,
+) -> Vec<Value> {
     let mut seen = BTreeSet::new();
     let mut extra = Vec::new();
     for raw in custom.as_array().into_iter().flatten() {
@@ -291,13 +296,24 @@ pub(crate) fn with_custom_models(mut models: Vec<Value>, custom: &Value, fallbac
 /// Node's continuation group: instances sharing a provider home can resume each other's sessions.
 /// Configured launch environments use an instance-specific group.
 fn continuation_key(provider: Provider, instance: &str, item: &Value) -> Option<String> {
-    if item.get("environment").is_some() || item["config"]["homePath"].as_str().is_some_and(|home| !home.is_empty()) {
+    if item.get("environment").is_some()
+        || item["config"]["homePath"]
+            .as_str()
+            .is_some_and(|home| !home.is_empty())
+    {
         return Some(format!("{}:instance:{instance}", provider.driver()));
     }
     let home = env::home_dir()?;
     Some(match provider {
         // Kiro keeps its sessions per instance (`kiro:instance:<id>`).
-        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => {
+        Provider::Kiro
+        | Provider::Fx
+        | Provider::Antigravity
+        | Provider::LocalAcp
+        | Provider::Cursor
+        | Provider::OpenCode
+        | Provider::Pi
+        | Provider::Muse => {
             format!("{}:instance:{instance}", provider.driver())
         }
         Provider::Codex => format!(
@@ -473,7 +489,12 @@ mod tests {
             "3 invalid":{"driver":"codex","config":{"binaryPath":exe}},
             "withEnv":{"driver":"codex","environment":[{"name":"EXTRA","value":"value"}]}
         }});
-        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-07T00:00:00.000Z");
+        let providers = from_settings(
+            Path::new("catalog-test"),
+            &settings,
+            &[],
+            "2026-12-07T00:00:00.000Z",
+        );
         // An instance is listed disabled or not runnable, to say so.
         let ids: Vec<_> = providers
             .iter()
@@ -481,9 +502,19 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["claudeAgent", "claudeOff", "codex", "codexMissing", "custom", "withEnv"]
+            [
+                "claudeAgent",
+                "claudeOff",
+                "codex",
+                "codexMissing",
+                "custom",
+                "withEnv"
+            ]
         );
-        assert_eq!(providers[5]["continuation"]["groupKey"], "codex:instance:withEnv");
+        assert_eq!(
+            providers[5]["continuation"]["groupKey"],
+            "codex:instance:withEnv"
+        );
         // Claude says the same, and a missing binary is the probe's to report.
         assert_eq!(providers[1]["status"], "disabled");
         assert_eq!(
@@ -531,8 +562,16 @@ mod tests {
             "fxOff":{"driver":"fx","config":{"binaryPath":exe}},
             "fxArgs":{"driver":"fx","enabled":true,"config":{"binaryPath":exe,"launchArgs":"--x"}}
         }});
-        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
-        let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
+        let providers = from_settings(
+            Path::new("catalog-test"),
+            &settings,
+            &[],
+            "2026-12-08T00:00:00.000Z",
+        );
+        let ids: Vec<_> = providers
+            .iter()
+            .map(|p| p["instanceId"].as_str().unwrap())
+            .collect();
         // Provider-specific options Rust cannot run keep an instance out of the list.
         assert_eq!(ids, ["claudeAgent", "codex", "fx", "fxOff"]);
         let fx = &providers[2];
@@ -541,15 +580,26 @@ mod tests {
         assert_eq!(fx["status"], "warning");
         assert_eq!(fx["message"], "Checking fx CLI availability...");
         assert_eq!(fx["showInteractionModeToggle"], false);
-        assert_eq!(fx["supportedRuntimeModes"], json!(["approval-required", "auto"]));
+        assert_eq!(
+            fx["supportedRuntimeModes"],
+            json!(["approval-required", "auto"])
+        );
         assert_eq!(fx["supportsTextGeneration"], false);
         assert!(fx.get("reportsContextWindow").is_none());
         assert_eq!(fx["continuation"]["groupKey"], "fx:instance:fx");
-        let slugs: Vec<_> = fx["models"].as_array().unwrap().iter().map(|m| m["slug"].as_str().unwrap()).collect();
+        let slugs: Vec<_> = fx["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
         assert_eq!(slugs, ["default", "mine"]);
         // fx is off unless enabled.
         assert_eq!(providers[3]["status"], "disabled");
-        assert_eq!(providers[3]["message"], "fx is disabled in Appz Studio settings.");
+        assert_eq!(
+            providers[3]["message"],
+            "fx is disabled in Appz Studio settings."
+        );
     }
 
     #[test]
@@ -564,8 +614,16 @@ mod tests {
                 "config":{"authMethod":"gemini-api-key","apiKey":crate::provider_status::ANTIGRAVITY_SECRET_REDACTED}},
             "agOther":{"driver":"antigravity","enabled":true,"config":{"launchArgs":"--x"}}
         }});
-        let providers = from_settings(Path::new("catalog-test"), &settings, &[], "2026-12-08T00:00:00.000Z");
-        let ids: Vec<_> = providers.iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
+        let providers = from_settings(
+            Path::new("catalog-test"),
+            &settings,
+            &[],
+            "2026-12-08T00:00:00.000Z",
+        );
+        let ids: Vec<_> = providers
+            .iter()
+            .map(|p| p["instanceId"].as_str().unwrap())
+            .collect();
         // A key in the secret store, and options Rust cannot run, keep an instance out.
         assert_eq!(ids, ["ag", "agKey", "agOff", "claudeAgent", "codex"]);
         let ag = &providers[0];
@@ -573,12 +631,21 @@ mod tests {
         assert_eq!(ag["displayName"], "Antigravity");
         assert_eq!(ag["status"], "warning");
         assert_eq!(ag["message"], "Checking Antigravity availability.");
-        assert_eq!(ag["auth"], json!({"status":"unknown","type":"oauth-business"}));
-        assert_eq!(ag["supportedRuntimeModes"], json!(["approval-required", "auto-accept-edits", "full-access"]));
+        assert_eq!(
+            ag["auth"],
+            json!({"status":"unknown","type":"oauth-business"})
+        );
+        assert_eq!(
+            ag["supportedRuntimeModes"],
+            json!(["approval-required", "auto-accept-edits", "full-access"])
+        );
         assert_eq!(ag["models"], json!([]));
         assert_eq!(ag["continuation"]["groupKey"], "antigravity:instance:ag");
         assert_eq!(providers[2]["status"], "disabled");
-        assert_eq!(providers[2]["message"], "Antigravity is disabled in Appz Studio settings.");
+        assert_eq!(
+            providers[2]["message"],
+            "Antigravity is disabled in Appz Studio settings."
+        );
     }
 
     #[test]

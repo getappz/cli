@@ -1,6 +1,12 @@
 //! Node's `launcherWatch.ts`: a server started by an app stops when that app is gone, so an
 //! orphaned server never keeps the T3 home's ownership lock from the app's next launch.
-use std::{fs, path::Path, process::{Child, Command, Stdio}, thread, time::{Duration, Instant}};
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 fn sleeper() -> Child {
     let mut command = if cfg!(windows) {
@@ -12,15 +18,36 @@ fn sleeper() -> Child {
         sleep.arg("120");
         sleep
     };
-    command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 fn serve(home: &Path, launcher: Option<u32>) -> Child {
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port().to_string();
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
     let mut command = Command::new(env!("CARGO_BIN_EXE_appz-code"));
-    command.env("T3CODE_HOME", home).env("HOME", home).env("USERPROFILE", home)
-        .args(["serve", "--host", "127.0.0.1", "--port", &port, "--no-browser"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    command
+        .env("T3CODE_HOME", home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--no-browser",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     if let Some(pid) = launcher {
         command.env("T3CODE_LAUNCHER_PID", pid.to_string());
     }
@@ -35,7 +62,10 @@ fn ready(home: &Path, server: &mut Child) {
         {
             return;
         }
-        assert!(Instant::now() < end && server.try_wait().unwrap().is_none(), "server did not start");
+        assert!(
+            Instant::now() < end && server.try_wait().unwrap().is_none(),
+            "server did not start"
+        );
         thread::sleep(Duration::from_millis(50));
     }
 }
@@ -57,7 +87,10 @@ fn server_stops_when_its_launcher_is_gone_and_frees_the_home() {
     let mut launcher = sleeper();
     let mut server = serve(temp.path(), Some(launcher.id()));
     ready(temp.path(), &mut server);
-    assert!(!exits_within(&mut server, Duration::from_secs(3)), "server stopped while its launcher lives");
+    assert!(
+        !exits_within(&mut server, Duration::from_secs(3)),
+        "server stopped while its launcher lives"
+    );
     launcher.kill().unwrap();
     launcher.wait().unwrap();
     let stopped = exits_within(&mut server, Duration::from_secs(15));
@@ -65,7 +98,10 @@ fn server_stops_when_its_launcher_is_gone_and_frees_the_home() {
         let _ = server.kill();
     }
     assert!(stopped, "server outlived its launcher");
-    assert!(!temp.path().join("userdata/server-runtime.json").exists(), "the stopped server unpublished itself");
+    assert!(
+        !temp.path().join("userdata/server-runtime.json").exists(),
+        "the stopped server unpublished itself"
+    );
     let mut next = serve(temp.path(), None);
     ready(temp.path(), &mut next);
     let _ = next.kill();
@@ -97,5 +133,8 @@ fn server_started_for_a_launcher_that_is_already_gone_stops() {
     assert!(stopped, "server ran without its launcher");
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut server.stderr.take().unwrap(), &mut stderr).unwrap();
-    assert!(stderr.contains("launcher"), "stopped for another reason: {stderr}");
+    assert!(
+        stderr.contains("launcher"),
+        "stopped for another reason: {stderr}"
+    );
 }

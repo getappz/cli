@@ -1,5 +1,5 @@
 //! Resolve official ACP Registry distributions, then use the shared ACP client.
-use super::super::{self as provider_run, Turn};
+use super::super as provider_run;
 use regex::Regex;
 use serde_json::Value;
 use std::{fs::File, io::Read, path::Path, process::Command, sync::LazyLock, time::Duration};
@@ -62,7 +62,8 @@ static PINNED_PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) fn command(
     base: &Path,
     config: &Value,
-    turn: &Turn,
+    executable: &Path,
+    environment: &[(String, String)],
     active: &impl Fn() -> bool,
 ) -> Result<Command, String> {
     let index = match File::open(index_cache(base)) {
@@ -79,15 +80,7 @@ pub(super) fn command(
         }
         Err(_) => Err("Could not open the cached ACP Registry index".into()),
     }?;
-    resolve(
-        base,
-        config,
-        &index,
-        &turn.executable,
-        &turn.environment,
-        active,
-    )
-    .map(|(_, command)| command)
+    resolve(base, config, &index, executable, environment, active).map(|(_, command)| command)
 }
 
 pub(crate) fn read_index(reader: impl Read) -> Result<Value, String> {

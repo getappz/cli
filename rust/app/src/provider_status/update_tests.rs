@@ -41,6 +41,7 @@ fn other_installers_and_unknown_paths_stay_manual() {
         ("codex", "/home/u/.bun/install/global/node_modules/@openai/codex/bin/codex.js"),
         ("codex", "/home/u/projects/pnpm/node_modules/@openai/codex/bin/codex.js"),
         ("codex", "/home/u/.volta/tools/image/packages/@openai/codex/lib/node_modules/@openai/codex/bin/codex.js"),
+        ("codex", "/home/u/.volta/bin/codex"),
         ("codex", "/nix/store/abc-codex/bin/codex"),
         ("claudeAgent", "C:/Users/u/AppData/Local/Microsoft/WinGet/Links/claude.exe"),
         ("claudeAgent", "/usr/bin/claude"),
@@ -192,7 +193,71 @@ fn an_updatable_install_offers_the_action() {
     let updater = resolved("codex", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js");
     apply_to_advisory(&mut advisory, updater.as_ref());
     assert_eq!(advisory["canUpdate"], true);
-    assert_eq!(advisory["canInstallVersion"], false);
+    assert_eq!(advisory["canInstallVersion"], true);
     assert_eq!(advisory["message"], "Install the update now or review provider settings.");
     assert_eq!(advisory["updateCommand"], "npm install -g --prefix /usr/local --allow-scripts=@openai/codex @openai/codex@latest");
+    // Native updaters cannot name a release.
+    let mut native = advisory.clone();
+    apply_to_advisory(&mut native, resolved("claudeAgent", "/home/u/.local/share/claude/versions/2.1.0").as_ref());
+    assert_eq!(native["canInstallVersion"], false);
+}
+
+#[test]
+fn package_manager_installs_can_name_a_release() {
+    let npm = resolved("codex", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js").unwrap();
+    assert_eq!(targeted(&npm, "1.2.3").unwrap().args.last().unwrap(), "@openai/codex@1.2.3");
+    assert_eq!(targeted(&npm, "1.2.3-beta.1"), None);
+    let yarn = resolved("codex", "/home/u/.config/yarn/global/node_modules/@openai/codex/bin/codex.js").unwrap();
+    assert_eq!((yarn.executable.as_str(), yarn.lock_key.as_str()), ("yarn", "yarn-global"));
+    assert_eq!(targeted(&yarn, "1.2.3").unwrap().args, ["global", "add", "@openai/codex@1.2.3"]);
+    assert_eq!(targeted(&resolved("claudeAgent", "/home/u/.local/share/claude/versions/2.1.0").unwrap(), "1.2.3"), None);
+}
+
+#[test]
+fn volta_installs_update_through_volta_once_its_image_proves_them() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("codex");
+    fs::write(&shim, "#!/bin/bash\nvolta run \"$(basename $0)\" \"$@\"\n").unwrap();
+    // Without the package image the shim proves nothing.
+    assert_eq!(resolve("codex", &shim, &shim, &[]), None);
+    fs::create_dir_all(home.path().join("tools/image/packages/@openai/codex")).unwrap();
+    let volta = resolve("codex", &shim, &shim, &[]).unwrap();
+    assert_eq!((volta.executable.as_str(), volta.lock_key.as_str()), ("volta", "volta"));
+    assert_eq!(volta.args, ["install", "@openai/codex@latest"]);
+    // POSIX shims link to `volta-shim`.
+    let linked = resolve("codex", &shim, &home.path().join("bin/volta-shim"), &[]).unwrap();
+    assert_eq!(linked.lock_key, "volta");
+    fs::write(&shim, "#!/bin/sh\nexec codex\n").unwrap();
+    assert_eq!(resolve("codex", &shim, &shim, &[]), None);
+}
+
+/// A fake package manager that answers once `delay` has passed.
+fn fake_probe(dir: &Path, delay_seconds: u32) -> PathBuf {
+    #[cfg(windows)]
+    let path = {
+        let path = dir.join("slow.cmd");
+        fs::write(&path, format!("@echo off\r\nping -n {} 127.0.0.1 >nul\r\necho 9.9.9\r\n", delay_seconds + 1)).unwrap();
+        path
+    };
+    #[cfg(unix)]
+    let path = {
+        let path = dir.join("slow");
+        fs::write(&path, format!("#!/bin/sh\nsleep {delay_seconds}\necho 9.9.9\n")).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    };
+    path
+}
+
+#[test]
+fn a_hung_probe_is_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(probe_with(&fake_probe(dir.path(), 0), &[], &["--version"], &[0], &[], PROBE_TIMEOUT).as_deref().map(str::trim), Some("9.9.9"));
+    let started = std::time::Instant::now();
+    assert_eq!(probe_with(&fake_probe(dir.path(), 30), &[], &["--version"], &[0], &[], Duration::from_millis(300)), None);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 }

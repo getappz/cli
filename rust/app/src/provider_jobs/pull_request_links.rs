@@ -10,7 +10,7 @@ pub(super) const COMMANDS: [&str; 2] = ["thread.pull-request.link", "thread.pull
 const SOURCES: [&str; 5] = ["manual", "created", "agent", "stack", "stack-dismissed"];
 const DISMISSED: &str = "stack-dismissed";
 const PAGE_SIZE: usize = 50;
-const CHILD_REPORT_NEXT: &str =
+pub(crate) const CHILD_REPORT_NEXT: &str =
     "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>.";
 
 /// A refusal with the code Node's tool reports.
@@ -576,6 +576,42 @@ fn no_project(repository: &str) -> String {
     format!(
         "No project in this environment is a checkout of {repository}, so its pull requests cannot be read here. Add one with t3_project_create."
     )
+}
+
+/// The caller's thread and its project's workspace root.
+pub(crate) fn thread_and_root(
+    dir: &Path,
+    principal: &McpPrincipal,
+) -> std::result::Result<(Value, String), String> {
+    let (thread, _) = caller_thread(dir, principal)?;
+    let root = open(dir)
+        .and_then(|db| {
+            Ok(db.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",
+                [thread["projectId"].as_str().unwrap_or_default()],
+                |row| row.get(0),
+            )?)
+        })
+        .map_err(|_| "Could not read this thread's project.")?;
+    Ok((thread, root))
+}
+
+/// Links the pull request the caller just opened or found to its thread.
+pub(crate) fn link_opened(
+    dir: &Path,
+    principal: &McpPrincipal,
+    url: &str,
+    source: &str,
+) -> std::result::Result<(), String> {
+    let (_, remote) = caller_thread(dir, principal)?;
+    let target = resolve(&json!({"url":url}), remote.flatten().as_ref()).map_err(|(_, why)| why)?;
+    let thread_id = principal.thread_id.as_deref().unwrap_or_default();
+    let input = json!({"type":COMMANDS[0],"commandId":format!("server:mcp-pr:{thread_id}:{}", id()),
+        "threadId":thread_id,"host":target.key.host,"repository":target.key.repository,
+        "number":target.key.number,"url":target.url,"source":source});
+    dispatch(dir, &input, || true)
+        .map(|_| ())
+        .map_err(|_| "Could not link the pull request.".to_owned())
 }
 
 /// The host and `owner/name` of the repository the caller's thread works in.

@@ -129,6 +129,8 @@ fn generate(
     let instance = selection["instanceId"]
         .as_str()
         .ok_or("Missing title provider")?;
+    // Text generation waits for an update of the instance's installation, as in Node.
+    let _running = crate::provider_status::update::enter(instance);
     let model = selection["model"].as_str().ok_or("Missing title model")?;
     let effort = model_option(selection, "reasoningEffort").unwrap_or("low");
     let instructions = overrides["threadTitleInstructions"]

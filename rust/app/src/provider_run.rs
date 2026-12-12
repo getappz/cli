@@ -109,6 +109,9 @@ pub(crate) struct Turn {
     pub skill_state_dir: Option<PathBuf>,
     /// What an Antigravity turn needs besides the rest: its instance and settings.
     pub antigravity: Option<AntigravityLaunch>,
+    /// The instance whose installation a provider update must not replace while this turn
+    /// starts its CLI.
+    pub instance: Option<String>,
 }
 /// The instance an Antigravity turn runs for: its state folder, id and settings, and the
 /// thread's model options (its thinking level).
@@ -861,6 +864,11 @@ fn run_with_transport(
         json!({"provider.driver": driver, "provider.model": turn.model, "provider.runtimeMode": turn.runtime_mode}),
         None,
     );
+    // Node gates every session open; a Codex turn reuses its pooled app-server, so it only
+    // waits for an update of its installation to finish.
+    if turn.provider == Provider::Codex {
+        drop(turn.instance.as_deref().map(crate::provider_status::update::enter));
+    }
     let result = match codex {
         Some((pool, instance, thread_id, ordinal)) if turn.provider == Provider::Codex => {
             codex_turn::run(pool, (instance, thread_id, ordinal), turn, active, force_stopped, response, steer, emit)
@@ -911,7 +919,10 @@ fn run_turn(
     let epoch_seconds = || SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs());
     let started_at = epoch_seconds();
     let claude_request_at = SystemTime::now();
+    // As Node's Claude adapter, starting the CLI waits for an update of its installation.
+    let starting = turn.instance.as_deref().map(crate::provider_status::update::enter);
     let mut tree = Tree::new(&mut cmd).map_err(|e| format!("Could not start provider: {e}"))?;
+    drop(starting);
     let mut stdin = tree.child.stdin.take().unwrap();
     let stdout = tree.child.stdout.take().unwrap();
     let mut stderr = tree.child.stderr.take().unwrap();
@@ -1136,7 +1147,7 @@ mod tests {
                 effort: None, service_tier: None, runtime_mode: mode.into(), plan: false,
                 prompt: "question".into(), resume: None, fork_session: false, resume_cursor: None,
                 images: Vec::new(), preview_thread_id: None, delivery_scope: None, preview: None,
-                skill_state_dir: None, antigravity: None, cursor: None,
+                skill_state_dir: None, antigravity: None, instance: None, cursor: None,
             };
             let first = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
             assert_eq!(first.text, "answer", "{provider:?}");
@@ -1277,7 +1288,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
-            antigravity: None,
+            antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
             images: Vec::new(),
@@ -1372,7 +1383,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
-            antigravity: None,
+            antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
             images: Vec::new(),
@@ -1495,7 +1506,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
-            antigravity: None,
+            antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
             images: Vec::new(),

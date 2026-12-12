@@ -26,11 +26,13 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
+mod agent_sessions;
 mod activity;
 pub(crate) mod html_preview_theme;
 mod connect_activity;
 mod database_storage;
 mod desktop_providers;
+pub(crate) mod layout_commands;
 mod workspace_entries;
 pub(crate) mod workspace_files;
 mod workspace_search;
@@ -42,10 +44,12 @@ pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
 mod limit_sources;
+mod link_thread;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
 mod npm_release;
 mod otlp_check;
+mod triage;
 pub(crate) mod preview;
 pub(crate) mod pull_request_ci;
 pub(crate) mod pull_request_inbox;
@@ -58,17 +62,22 @@ pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
+pub(crate) mod managed_projects;
 mod mcp_apps;
+pub(crate) mod project_clones;
 mod source_control;
+pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
+mod storage_cleanup;
 mod socket;
 mod terminal;
 mod thread_detail;
+mod thread_find;
 pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
 pub(crate) mod usage;
 mod workflow_script;
@@ -510,6 +519,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
             return scheduled_tasks::hook(authority, request).await;
         }
+        if request.method() == Method::GET && link_thread::serves(path) {
+            return link_thread::handle(authority.clone(), request).await;
+        }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
         if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
@@ -584,7 +596,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             let expires = principal.link_expires_at.take();
             let mut response =
-                crate::mcp_server::handle(authority.clone(), principal, request).await;
+                crate::mcp_server::handle(authority.clone(), principal, ready.descriptor.clone(), request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }
@@ -1159,6 +1171,10 @@ async fn run(config: Config) -> Result<()> {
     if crate::ownership::legacy_server_running(&dir) {
         return Err(StateDirOwned(dir).into());
     }
+    // Settings' Reclaim stopped the last server; repair while nothing has the database open.
+    if trial.is_none() {
+        database_storage::run_requested_reclaim(&dir);
+    }
     let host = config.host.trim_start_matches('[').trim_end_matches(']');
     let host = match host.trim_end_matches('.') {
         name if name.eq_ignore_ascii_case("localhost") => "127.0.0.1",
@@ -1251,9 +1267,10 @@ async fn run(config: Config) -> Result<()> {
     } else {
         format!("t3_session_{}_{}", address.port(), &hash[..12])
     };
-    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
+    let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
+    descriptor["capabilities"]["linkThreadStream"] = true.into();
     let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();
@@ -1263,6 +1280,7 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["threadForceStop"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
+        descriptor["capabilities"]["triage"] = true.into();
         descriptor["capabilities"]["databaseStorage"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
@@ -1351,9 +1369,10 @@ async fn run(config: Config) -> Result<()> {
         codex: provider_workers.as_ref().map(|workers| workers.codex.clone()),
         preview,
     };
+    shared.set(ready).map_err(|_| "Server ready twice")?;
+    // Clients take the runtime file as the sign that requests are served.
     tmp.persist(&state)?;
     let _published = Published(state);
-    shared.set(ready).map_err(|_| "Server ready twice")?;
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
         if allow_http.send(accepted).is_err() {
@@ -1406,6 +1425,7 @@ async fn run(config: Config) -> Result<()> {
         () = database_storage::run(dir.clone()), if local_pairing => Ok(()),
         () = terminal::Manager::reap(authority.as_ref()) => Ok(()),
         () = connect_activity::run(&dir, &id) => Ok(()),
+        () = storage_cleanup::run(dir.clone()), if local_pairing => Ok(()),
         () = async {
             match crate::legacy_history::import_pending_transcripts(&dir).await {
                 Ok(0) => {}

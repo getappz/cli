@@ -172,7 +172,7 @@ pub(super) fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-fn canonical_root(path: PathBuf) -> PathBuf {
+pub(super) fn canonical_root(path: PathBuf) -> PathBuf {
     muse::canonical_root(std::path::absolute(&path).unwrap_or(path))
 }
 
@@ -193,7 +193,7 @@ pub(super) fn instance_environment(instance: &Value, key: &str) -> Option<String
     }
 }
 
-fn enabled(instance: &Value) -> bool {
+pub(super) fn enabled(instance: &Value) -> bool {
     instance["enabled"] != false
         && instance["config"]["enabled"] != false
         && (!matches!(

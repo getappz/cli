@@ -62,7 +62,7 @@ fn first_stack(stacks: &Value) -> Value {
     })
 }
 
-pub(super) fn stack(dir: &Path, payload: &Value) -> Result<Value, Value> {
+pub(crate) fn stack(dir: &Path, payload: &Value) -> Result<Value, Value> {
     let project = require_project(dir, payload)?;
     let number = payload["number"].as_u64().unwrap_or(0);
     let token = github_token(dir, &project.host)?;

@@ -31,14 +31,13 @@ pub(super) fn git_cmd_input(
     git_cmd_env(cwd, args, input, None)
 }
 
-/// `git` with its own deadline, for a fetch or checkout that may run for minutes.
-pub(super) fn git_cmd_within(
+/// `git` with its own deadline, for a commit, fetch or checkout that may run for minutes.
+pub(super) fn git_cmd_timeout(
     cwd: &Path,
     args: &[&str],
-    input: Option<&[u8]>,
     timeout: Duration,
 ) -> std::result::Result<(i32, String, String), String> {
-    git_cmd_run(cwd, args, input, None, timeout)
+    git_run(cwd, args, None, None, timeout)
 }
 
 /// `index` replaces the repository's index for this command.
@@ -48,10 +47,10 @@ pub(super) fn git_cmd_env(
     input: Option<&[u8]>,
     index: Option<&Path>,
 ) -> std::result::Result<(i32, String, String), String> {
-    git_cmd_run(cwd, args, input, index, GIT_CMD_TIMEOUT)
+    git_run(cwd, args, input, index, GIT_CMD_TIMEOUT)
 }
 
-fn git_cmd_run(
+fn git_run(
     cwd: &Path,
     args: &[&str],
     input: Option<&[u8]>,

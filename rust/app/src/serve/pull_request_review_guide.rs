@@ -274,7 +274,7 @@ fn write(
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    match git_vcs::git_cmd_within(cwd, args, None, FETCH_TIMEOUT)? {
+    match git_vcs::git_cmd_timeout(cwd, args, FETCH_TIMEOUT)? {
         (0, out, _) => Ok(out),
         (_, _, error) => Err(error.trim().to_owned()),
     }

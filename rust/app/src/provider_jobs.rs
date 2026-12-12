@@ -23,6 +23,7 @@ pub(crate) mod catalog;
 mod control;
 pub(crate) mod interactive;
 mod checkpoint;
+pub(crate) mod checkpoint_diff;
 mod citations;
 mod context;
 mod edit;

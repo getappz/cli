@@ -304,23 +304,24 @@ function seedThread(state, threadId, thread = {}) {
   ).run(threadId, threadId, seededAt, seededAt, payload.archivedAt, JSON.stringify(payload));
 }
 
-function seedRun(state, threadId, status, runId = threadId + "-run") {
+function seedRun(state, threadId, status, runId = threadId + "-run", ordinal = 1) {
   using db = open(state);
   const done = status === "completed" ? completedAt : null;
   db.prepare(
     `INSERT INTO orchestration_v2_projection_runs
       (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
-      VALUES (?,?,1,'codex','codex',?,?,?,?)`,
+      VALUES (?,?,?,'codex','codex',?,?,?,?)`,
   ).run(
     runId,
     threadId,
+    ordinal,
     status,
     seededAt,
     done,
     JSON.stringify({
       id: runId,
       threadId,
-      ordinal: 1,
+      ordinal,
       providerInstanceId: "codex",
       modelSelection: { instanceId: "codex", model: "gpt-5.4" },
       providerThreadId: null,
@@ -1590,6 +1591,146 @@ for (const [name, native] of [
       NodeAssert.equal(seen["title renamed"].outcome[0], "renamed");
       NodeAssert.equal(seen["title unchanged"].outcome[0], "unchanged");
       NodeAssert.equal(seen["title no messages"].outcome[0], "failed");
+    }),
+  );
+}
+
+// Stored checkpoint rows and refs, as both servers write them; the baseline uses Node's ref name.
+async function seedCheckpoints(state, threadId, repository) {
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: repository,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const scope = "scope:" + threadId;
+  const key = NodeCrypto.createHash("sha256").update(scope).digest("hex").slice(0, 32);
+  const prefix =
+    "refs/t3/orchestration-v2/checkpoints/" + Buffer.from(key).toString("base64url") + "/ordinal/";
+  git("init", "--quiet");
+  git("config", "core.autocrlf", "false");
+  const snapshot = async (ordinal, files) => {
+    for (const [name, content] of Object.entries(files)) {
+      await NodeFSP.writeFile(NodePath.join(repository, name), content);
+    }
+    git("add", "-A");
+    const commit = git(
+      "-c",
+      "user.name=Parity",
+      "-c",
+      "user.email=parity@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit-tree",
+      git("write-tree"),
+      "-m",
+      "checkpoint",
+    );
+    git("update-ref", prefix + ordinal, commit);
+  };
+  await snapshot(0, { marker: "zero\n", spaced: "a b\n" });
+  await snapshot(1, { marker: "one\n", spaced: "a  b\n" });
+  await snapshot(2, { added: "two\n" });
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_checkpoint_scopes
+      (scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
+      VALUES (?,?,'node','root_run',0,1,?,?)`,
+  ).run(
+    scope,
+    threadId,
+    seededAt,
+    JSON.stringify({
+      id: scope,
+      threadId,
+      runId: null,
+      nodeId: "node",
+      parentScopeId: null,
+      providerThreadId: null,
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: repository,
+      createdAt: seededAt,
+    }),
+  );
+  for (const ordinal of [1, 2]) {
+    const runId = threadId + "-run-" + ordinal;
+    const id = "checkpoint:" + runId;
+    seedRun(state, threadId, "completed", runId, ordinal);
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_checkpoints
+        (checkpoint_id,thread_id,scope_id,run_id,node_id,parent_checkpoint_id,ordinal_within_scope,
+         app_run_ordinal,status,captured_at,payload_json)
+        VALUES (?,?,?,?,'node',NULL,?,?,'ready',?,?)`,
+    ).run(
+      id,
+      threadId,
+      scope,
+      runId,
+      ordinal,
+      ordinal,
+      completedAt,
+      JSON.stringify({
+        id,
+        threadId,
+        scopeId: scope,
+        runId,
+        nodeId: "node",
+        parentCheckpointId: null,
+        ordinalWithinScope: ordinal,
+        appRunOrdinal: ordinal,
+        ref: prefix + ordinal,
+        status: "ready",
+        files: [],
+        capturedAt: completedAt,
+      }),
+    );
+  }
+}
+
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " checkpoint diffs", (test) =>
+    withServer(native, async (context) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const repository = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-diff-"));
+      test.after(() => NodeFSP.rm(repository, { recursive: true, force: true, maxRetries: 4 }));
+      seedThread(context.state, "diffed");
+      await seedCheckpoints(context.state, "diffed", repository);
+      const turn = "orchestration.getTurnDiff";
+      const full = "orchestration.getFullThreadDiff";
+      const range = (fromTurnCount, toTurnCount, extra = {}) => ({
+        threadId: "diffed",
+        fromTurnCount,
+        toTurnCount,
+        ...extra,
+      });
+      for (const [label, tag, payload] of [
+        ["first turn", turn, range(0, 1)],
+        ["second turn", turn, range(1, 2)],
+        ["both turns", turn, range(0, 2)],
+        ["no turns", turn, range(1, 1)],
+        ["whitespace kept", turn, range(0, 1, { ignoreWhitespace: false })],
+        ["past the last turn", turn, range(0, 5)],
+        ["unknown thread", turn, { ...range(0, 1), threadId: "absent" }],
+        ["full thread", full, { threadId: "diffed", toTurnCount: 2 }],
+        ["full thread at zero", full, { threadId: "diffed", toTurnCount: 0 }],
+      ]) {
+        const exit = await dispatch(context, payload, tag);
+        const error = exit.cause?.[0]?.error;
+        seen["diff " + label] =
+          exit._tag === "Success"
+            ? { value: exit.value }
+            : { error: [error?._tag, error?.message] };
+      }
+      NodeAssert.match(seen["diff first turn"].value.diff, /-zero\n\+one\n/);
+      NodeAssert.match(seen["diff full thread"].value.diff, /\+two\n/);
+      NodeAssert.ok(seen["diff past the last turn"].error);
     }),
   );
 }

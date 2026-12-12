@@ -433,6 +433,9 @@ fn run_turn(
     completed: &std::sync::mpsc::Sender<idle_compaction::Timer>,
 ) {
     const MAX_FAILOVERS: usize = 2;
+    if let Err(error) = checkpoint::capture_baseline(dir, rid) {
+        eprintln!("Could not capture checkpoint baseline for {rid}: {error}");
+    }
     let mut result = execute(dir, rid, tid, stop, preview, codex);
     for _ in 0..MAX_FAILOVERS {
         let Err(ref err) = result else { break };

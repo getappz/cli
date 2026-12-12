@@ -380,8 +380,7 @@
       "pullRequests.subscribeRefreshes",
       "pullRequests.threadComments",
       "subscribeDeviceState",
-      "subscribeTerminalMetadata",
-      "subscribeWorktreeSetup"
+      "subscribeTerminalMetadata"
     ]
   },
   {

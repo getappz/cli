@@ -14,6 +14,7 @@ fn run(home: &Path, args: &[&str], input: Option<Value>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_appz-code"));
     cmd.args(args)
         .env("T3CODE_HOME", home)
+        .env("T3CODE_IGNORE_HOST_LOAD", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -51,6 +52,7 @@ impl OwnedServer {
         let mut server = Self(
             Command::new(env!("CARGO_BIN_EXE_appz-code"))
                 .env("T3CODE_HOME", root)
+                .env("T3CODE_IGNORE_HOST_LOAD", "1")
                 .env("T3CODE_TAURI_OWNER_PIPE", "1")
                 .args([
                     "serve",
@@ -562,6 +564,7 @@ fn persists_project_context_and_rejects_stale_or_cross_project_links() {
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_appz-code"))
             .env("T3CODE_HOME", root)
+            .env("T3CODE_IGNORE_HOST_LOAD", "1")
             .args([
                 "serve",
                 "--no-browser",

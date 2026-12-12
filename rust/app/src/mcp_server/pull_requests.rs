@@ -2,8 +2,9 @@
 use crate::{
     provider_jobs::pull_request_links,
     serve::{
-        auth::McpPrincipal, pull_request_ci, pull_request_list, pull_request_merge,
-        pull_request_read, pull_request_respond, pull_request_review, pull_request_update,
+        auth::McpPrincipal, pull_request_ci, pull_request_create, pull_request_list,
+        pull_request_merge, pull_request_read, pull_request_respond, pull_request_review,
+        pull_request_update,
     },
 };
 use serde_json::{Value, json};
@@ -62,6 +63,10 @@ pub(super) const TOOLS: &[(&str, &str)] = &[
         "pull_request_list",
         "List PRs in this thread's repository, recently updated first.",
     ),
+    (
+        "pull_request_create",
+        "Push this thread's branch, or `head` when you work in another worktree, then open its PR and link it, or return its open PR.",
+    ),
 ];
 
 /// Whether the tool changes nothing, so read access is enough.
@@ -89,6 +94,13 @@ pub(super) fn schema(name: &str) -> Value {
             "query":{"type":"string","minLength":1,"maxLength":200},
             "limit":{"type":"integer","minimum":1,"maximum":100},
             "cursor":text},"required":required});
+    }
+    if name == "pull_request_create" {
+        return json!({"type":"object","properties":{"environmentId":{"type":"string"},
+            "head":text,"title":text,"body":{"type":"string"},"base":text,"draft":{"type":"boolean"},
+            "private":{"type":"boolean","description":"Visible to writers only; the branch never reaches origin. Fails on a host without private PRs."},
+            "labels":{"type":"array","items":text,"minItems":1,"maxItems":25}},
+            "required":["title","body"]});
     }
     if name == "pull_request_read" {
         return json!({"type":"object","properties":{"environmentId":{"type":"string"},
@@ -201,8 +213,11 @@ fn valid(name: &str, args: &Value) -> bool {
                     )
                 })
             }),
-            "includeResolved" | "resolved" | "ready" | "auto" | "stack" => value.is_boolean(),
-            "body" if matches!(name, "pull_request_update" | "pull_request_review") => {
+            "includeResolved" | "resolved" | "ready" | "auto" | "stack" | "draft" | "private" => {
+                value.is_boolean()
+            }
+            "head" | "base" => filled(value),
+            "body" if matches!(name, "pull_request_update" | "pull_request_review" | "pull_request_create") => {
                 value.is_string()
             }
             "verdict" => matches!(
@@ -226,7 +241,7 @@ fn valid(name: &str, args: &Value) -> bool {
                     })
             }),
             "reviewThreadId" | "body" | "title" => filled(value),
-            "addLabels" | "removeLabels" | "requestReviewers" => value
+            "labels" | "addLabels" | "removeLabels" | "requestReviewers" => value
                 .as_array()
                 .is_some_and(|names| (1..=25).contains(&names.len()) && names.iter().all(filled)),
             "state" if name == "pull_request_update" => {
@@ -271,6 +286,10 @@ pub(super) fn call(
             "invalid_params",
             format!("Invalid arguments for {tool}"),
         )));
+    }
+    if tool == "pull_request_create" {
+        let failed = |message| refusal(("invalid_request", message));
+        return pull_request_create::call(dir, &args, principal).map_err(failed);
     }
     if tool == "pull_request_list" {
         let failed = |message| refusal(("invalid_request", message));

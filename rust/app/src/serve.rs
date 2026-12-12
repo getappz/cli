@@ -61,6 +61,7 @@ pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
+pub(crate) use pull_requests::create as pull_request_create;
 pub(crate) mod managed_projects;
 mod mcp_apps;
 pub(crate) mod project_clones;

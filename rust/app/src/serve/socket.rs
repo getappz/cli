@@ -465,6 +465,7 @@ fn git_action(
             },
         );
         authority.git_refs.invalidate();
+        super::git_pr::forget(payload["cwd"].as_str().unwrap_or_default());
         subscriptions::repository_changed();
         match result {
             Ok(()) => exit(id, Some(Value::Null)),
@@ -2132,6 +2133,7 @@ async fn process(
                         let result = super::git_vcs::handle(&tag, &payload, &a.git_refs);
                         if needs_operate {
                             a.git_refs.invalidate();
+                            super::git_pr::forget(payload["cwd"].as_str().unwrap_or_default());
                         }
                         if needs_operate || tag.starts_with("vcs.refresh") {
                             subscriptions::repository_changed();

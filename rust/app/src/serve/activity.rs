@@ -14,6 +14,8 @@ struct Lease {
     foreground: bool,
     low_power: bool,
     provider_status: bool,
+    /// The folders whose status this client is looking at.
+    vcs_status: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +57,26 @@ impl Activity {
                     && lease.provider_status
                     && (performance || lease.foreground)
                     && !(pause_low_power && lease.low_power)
+            })
+    }
+
+    /// Whether a client that may cost this host work is showing `cwd`'s status.
+    pub(super) fn watches_status(
+        &self,
+        cwd: &str,
+        performance: bool,
+        pause_low_power: bool,
+    ) -> bool {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|lease| {
+                lease.expires > now
+                    && (performance || lease.foreground)
+                    && !(pause_low_power && lease.low_power)
+                    && lease.vcs_status.iter().any(|watched| watched == cwd)
             })
     }
 }
@@ -108,6 +130,12 @@ impl Connection<'_> {
             provider_status: report.scopes.iter().any(|scope| {
                 scope["type"] == "provider-status" && scope.get("instanceId").is_none()
             }),
+            vcs_status: report
+                .scopes
+                .iter()
+                .filter(|scope| scope["type"] == "vcs-status")
+                .filter_map(|scope| scope["cwd"].as_str().map(str::to_owned))
+                .collect(),
         };
         let mut leases = self.activity.0.lock().unwrap_or_else(|e| e.into_inner());
         leases.retain(|l| l.expires > now && !(l.socket == self.id && l.client == client));
@@ -150,5 +178,22 @@ mod tests {
         assert!(activity.poll_providers(true, false));
         drop(right);
         assert!(!activity.poll_providers(true, false));
+    }
+
+    #[test]
+    fn status_is_watched_only_by_a_client_showing_that_folder() {
+        let activity = Activity::default();
+        let socket = activity.connect();
+        let mut report = json!({"clientId":"web","clientKind":"web","visible":true,"focused":true,"recentlyInteracted":false,"observedAt":"2026-12-09T00:00:00Z","scopes":[{"type":"vcs-status","cwd":"/repo"}]});
+        assert!(!activity.watches_status("/repo", true, false));
+        socket.report(&report).unwrap();
+        assert!(activity.watches_status("/repo", false, true));
+        assert!(!activity.watches_status("/other", false, true));
+        report["visible"] = false.into();
+        report["lowPowerMode"] = "true".into();
+        socket.report(&report).unwrap();
+        assert!(!activity.watches_status("/repo", false, false));
+        assert!(activity.watches_status("/repo", true, false));
+        assert!(!activity.watches_status("/repo", true, true));
     }
 }

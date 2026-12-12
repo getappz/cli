@@ -207,7 +207,7 @@ pub(super) async fn update(
             .then(|| common_dir(&watch.cwd))
             .flatten();
         if let Some(common) = &polled {
-            crate::serve::git_fetch::tick(common, &watch.cwd, authority.dir());
+            crate::serve::git_fetch::tick(common, &watch.cwd, authority);
         }
         if watch.waiting_for_ack {
             continue;

@@ -1669,6 +1669,8 @@ async fn process(
                             | "orchestration.getThreadLinkMetadata"
                             | "orchestration.getWorktreeThreadIds"
                             | "orchestration.getOlderSettledThreads"
+                            | "orchestration.getTurnDiff"
+                            | "orchestration.getFullThreadDiff"
                     )
                 ) {
                     let a = authority.clone();
@@ -1700,6 +1702,14 @@ async fn process(
                                     "Failed to load the thread family",
                                 )
                             }
+                            "orchestration.getTurnDiff" => (
+                                crate::provider_jobs::checkpoint_diff::read(a.dir(), &payload, false),
+                                "Failed to load turn diff",
+                            ),
+                            "orchestration.getFullThreadDiff" => (
+                                crate::provider_jobs::checkpoint_diff::read(a.dir(), &payload, true),
+                                "Failed to load full thread diff",
+                            ),
                             "orchestration.getOlderSettledThreads" => (
                                 shell::older_settled(a.dir(), &payload),
                                 "Failed to load older settled threads",
@@ -1725,7 +1735,13 @@ async fn process(
                             Err(_) => failure(
                                 &request_id,
                                 json!({
-                                    "_tag":"OrchestrationV2GetShellSnapshotError",
+                                    "_tag":match tag.as_str() {
+                                        "orchestration.getTurnDiff" => "OrchestrationGetTurnDiffError",
+                                        "orchestration.getFullThreadDiff" => {
+                                            "OrchestrationGetFullThreadDiffError"
+                                        }
+                                        _ => "OrchestrationV2GetShellSnapshotError",
+                                    },
                                     "message":message
                                 }),
                             ),

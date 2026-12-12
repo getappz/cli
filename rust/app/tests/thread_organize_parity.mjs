@@ -14,6 +14,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeTest from "node:test";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 
 const [binary, selected] = process.argv.slice(2);
 NodeAssert.ok(
@@ -96,7 +97,19 @@ async function withServer(native, run) {
         credential: native
           ? NodeChildProcess.execFileSync(
               native,
-              ["pair", "--base-dir", home, "--scope", read, "--scope", operate],
+              [
+                "pair",
+                "--base-dir",
+                home,
+                "--scope",
+                read,
+                "--scope",
+                operate,
+                "--scope",
+                "settings:write",
+                "--scope",
+                "providers:manage",
+              ],
               { cwd: root, env, encoding: "utf8", timeout: 30_000, windowsHide: true },
             )
               .match(/^Token: (.+)$/m)[1]
@@ -207,7 +220,8 @@ async function client(request, token) {
   });
   return {
     tools: async () => (await mcp(request, token, "tools/list", {}, sessionId)).tools,
-    call: (args) => mcp(request, token, "tools/call", { name: tool, arguments: args }, sessionId),
+    call: (args, name = tool) =>
+      mcp(request, token, "tools/call", { name, arguments: args }, sessionId),
   };
 }
 
@@ -290,23 +304,24 @@ function seedThread(state, threadId, thread = {}) {
   ).run(threadId, threadId, seededAt, seededAt, payload.archivedAt, JSON.stringify(payload));
 }
 
-function seedRun(state, threadId, status, runId = threadId + "-run") {
+function seedRun(state, threadId, status, runId = threadId + "-run", ordinal = 1) {
   using db = open(state);
   const done = status === "completed" ? completedAt : null;
   db.prepare(
     `INSERT INTO orchestration_v2_projection_runs
       (run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
-      VALUES (?,?,1,'codex','codex',?,?,?,?)`,
+      VALUES (?,?,?,'codex','codex',?,?,?,?)`,
   ).run(
     runId,
     threadId,
+    ordinal,
     status,
     seededAt,
     done,
     JSON.stringify({
       id: runId,
       threadId,
-      ordinal: 1,
+      ordinal,
       providerInstanceId: "codex",
       modelSelection: { instanceId: "codex", model: "gpt-5.4" },
       providerThreadId: null,
@@ -1284,12 +1299,688 @@ for (const [name, native] of [
   );
 }
 
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " pending questions", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const questions = [
+        {
+          id: "color",
+          header: "Color",
+          question: "Which color?",
+          options: [{ label: "Red", description: "Warm" }],
+          multiSelect: false,
+        },
+      ];
+      for (const [id, runtimeMode] of [
+        ["asking", "full-access"],
+        ["answered", "full-access"],
+        ["quiet", "full-access"],
+      ]) {
+        seedThread(state, id, { runtimeMode });
+        seedRun(state, id, "completed");
+      }
+      for (const id of ["asking", "answered"]) {
+        seedQuestion(state, id, { type: "message" });
+        using db = open(state);
+        db.prepare(
+          `INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+            VALUES (?,?,?,?,1,'user_input_request','waiting',?,?)`,
+        ).run(
+          id + "-item",
+          id,
+          id + "-run",
+          id + "-node",
+          seededAt,
+          JSON.stringify({
+            id: id + "-item",
+            threadId: id,
+            runId: id + "-run",
+            nodeId: id + "-node",
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "user_input_request",
+            status: "waiting",
+            title: null,
+            startedAt: seededAt,
+            completedAt: null,
+            updatedAt: seededAt,
+            requestId: id + "-request",
+            questions,
+          }),
+        );
+      }
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved', payload_json=json_set(payload_json,'$.status','resolved') WHERE thread_id='answered'",
+        ).run();
+      }
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === "t3_pending_request"),
+        "t3_pending_request must be listed",
+      );
+      const answers = { color: "Red" };
+      for (const [label, args, who = full] of [
+        ["list", { action: "list", threadId: "asking" }],
+        ["list answered", { action: "list", threadId: "answered" }],
+        ["list quiet", { action: "list", threadId: "quiet" }],
+        ["list unknown thread", { action: "list", threadId: "nope" }],
+        ["list without thread", { action: "list" }],
+        ["list read-only", { action: "list", threadId: "asking" }, readOnly],
+        ["read", { action: "read", threadId: "asking", requestId: "asking-request" }],
+        ["read without id", { action: "read", threadId: "asking" }],
+        ["read unknown", { action: "read", threadId: "asking", requestId: "nope" }],
+        ["read answered", { action: "read", threadId: "answered", requestId: "answered-request" }],
+        [
+          "respond without answers",
+          { action: "respond", threadId: "asking", requestId: "asking-request" },
+        ],
+        [
+          "respond answered",
+          { action: "respond", threadId: "answered", requestId: "answered-request", answers },
+        ],
+        [
+          "respond above limits",
+          { action: "respond", threadId: "asking", requestId: "asking-request", answers },
+          low,
+        ],
+        [
+          "respond read-only",
+          { action: "respond", threadId: "asking", requestId: "asking-request", answers },
+          readOnly,
+        ],
+      ]) {
+        seen["pending " + label] = outcome(await who.call(args, "t3_pending_request"));
+      }
+      NodeAssert.deepEqual(seen["pending read"], { requestId: "asking-request", questions });
+      NodeAssert.deepEqual(seen["pending list"], { requestIds: ["asking-request"] });
+
+      if (native) {
+        // Only a live provider turn takes an answer here, and Node needs a real one for that.
+        {
+          using db = open(state);
+          db.prepare(
+            "UPDATE orchestration_v2_projection_runs SET status='running' WHERE run_id='asking-run'",
+          ).run();
+          db.prepare(`INSERT INTO native_provider_jobs
+            (run_id,thread_id,project_id,selection,mode,prompt,state)
+            VALUES ('asking-run','asking','organize-project','{}','full-access','','running')`).run();
+          db.prepare(
+            "UPDATE orchestration_v2_projection_runtime_requests SET payload_json=json_set(payload_json,'$.responseCapability',json(?),'$.nativeRequestRef',json(?)) WHERE thread_id='asking'",
+          ).run(
+            JSON.stringify({ type: "live", providerSessionId: "session" }),
+            JSON.stringify({ driver: "codex", nativeId: "native", strength: "strong" }),
+          );
+        }
+        const sent = await full.call(
+          { action: "respond", threadId: "asking", requestId: "asking-request", answers },
+          "t3_pending_request",
+        );
+        NodeAssert.ok(sent.structuredContent?.sequence >= 0, JSON.stringify(sent));
+        NodeAssert.equal(requestState(state, "asking")[0], "resolved");
+      }
+    }),
+  );
+  NodeTest.test(name + " thread configure", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      for (const id of ["model", "other", "running"]) seedThread(state, id);
+      seedRun(state, "running", "running");
+      await seedSession(state, "running");
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === "t3_thread_configure"),
+        "t3_thread_configure must be listed",
+      );
+      const picked = (thread) => {
+        const stored = row(state, thread);
+        return [stored.modelSelection, stored.providerInstanceId];
+      };
+      const step = async (label, args, thread = "model", who = full) => {
+        seen["configure " + label] = {
+          result: outcome(await who.call(args, "t3_thread_configure")),
+          thread: picked(thread),
+        };
+      };
+      const codex = { instanceId: "codex", model: "gpt-5.5" };
+      const claude = { instanceId: "claudeAgent", model: "claude-sonnet-5" };
+      const set = (modelSelection, threadId = "model") => ({ threadId, modelSelection });
+      await step("read without target", {});
+      await step("read unknown", { threadId: "nope" });
+      await step("read", { threadId: "model" });
+      await step("read as limited", { threadId: "model" }, "model", low);
+      await step("read only client reads", { threadId: "model" }, "model", readOnly);
+      await step("read only client sets", set(codex), "model", readOnly);
+      await step("above limit", set(codex), "model", low);
+      await step("set unknown", set(codex, "nope"));
+      await step("set model", set(codex));
+      await step("set model again", set(codex));
+      await step("switch provider", set(claude));
+      await step("read switched", { threadId: "model" });
+      await step("switch busy", set(claude, "running"), "running");
+      NodeAssert.equal(seen["configure set model"].result.ok, "sequence");
+      NodeAssert.equal(seen["configure switch busy"].result.code, "invalid_request");
+
+      seen["send outside a thread"] = {
+        listed: (await full.tools()).some((listed) => listed.name === "send_to_user"),
+        result: outcome(await full.call({ message: "hi" }, "send_to_user")),
+      };
+
+      if (!native) return;
+      // Node binds a thread caller through its provider registry, so only Rust is driven here.
+      const agent = await client(request, await credential(state, "full-access", "other"));
+      {
+        using db = open(state);
+        db.prepare("UPDATE native_provider_jobs SET selection=? WHERE run_id='other'").run(
+          JSON.stringify({ instanceId: "codex", model: "gpt-5.4" }),
+        );
+      }
+      const listed = (await agent.tools()).find((entry) => entry.name === "send_to_user");
+      NodeAssert.deepEqual(listed._meta, { "anthropic/alwaysLoad": true });
+      NodeAssert.deepEqual(listed.inputSchema.required, ["message"]);
+      const message = "**Draft**\n\n```sh\nls\n```";
+      const sent = await agent.call({ message }, "send_to_user");
+      NodeAssert.deepEqual(sent.structuredContent, {
+        sentMessage: message,
+        message: "Shown to the user. Don't repeat it.",
+      });
+      for (const bad of [{}, { message: "" }, { message: "x".repeat(4001) }]) {
+        NodeAssert.ok((await agent.call(bad, "send_to_user")).rpcError, JSON.stringify(bad));
+      }
+      const own = await agent.call({}, "t3_thread_configure");
+      NodeAssert.equal(own.structuredContent.threadId, "other", JSON.stringify(own));
+      const mode = { id: "_t3/session-mode", value: "yolo" };
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET runtime_mode='approval-required' WHERE thread_id='other'",
+        ).run();
+      }
+      const refused = await agent.call(
+        { modelSelection: { ...codex, options: [mode] } },
+        "t3_thread_configure",
+      );
+      NodeAssert.equal(outcome(refused).code, "runtime_mode_escalation_denied");
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='other'",
+        ).run(seededAt);
+      }
+      const gone = await agent.call({ modelSelection: codex }, "t3_thread_configure");
+      NodeAssert.equal(outcome(gone).code, "parent_not_active");
+      const unsent = await agent.call({ message: "late" }, "send_to_user");
+      NodeAssert.equal(outcome(unsent).code, "parent_not_active");
+    }),
+  );
+}
+
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread rename", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      seedThread(state, "named");
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === "t3_thread_update"),
+        "t3_thread_update must be listed",
+      );
+      const step = async (label, args, who = full) => {
+        const result = await who.call(args, "t3_thread_update");
+        const stored = row(state, "named");
+        seen["rename " + label] = {
+          result: outcome(result),
+          title: [stored.title, result.structuredContent?.title ?? null],
+        };
+        return result;
+      };
+      const rename = (title, extra = {}) => ({
+        threadId: "named",
+        action: "rename",
+        title,
+        ...extra,
+      });
+      await step("without target", { action: "rename", title: "Nope" });
+      await step("unknown thread", rename("Nope", { threadId: "nope" }));
+      await step("read only client", rename("Nope"), readOnly);
+      await step("above limit", rename("Nope"), low);
+      await step("first line", rename("  First line \n second ", { clientRequestId: "a b/1" }));
+      const renamed = await step(
+        "retry",
+        rename("  First line \n second ", { clientRequestId: "a b/1" }),
+      );
+      NodeAssert.equal(renamed.structuredContent.title, "First line", JSON.stringify(renamed));
+      NodeAssert.equal(row(state, "named").title, "First line");
+      NodeAssert.equal(seen["rename above limit"].result.code, "runtime_mode_escalation_denied");
+    }),
+  );
+}
+
+// Stands in for Claude's title call: records the prompt and answers with the queued title.
+const titleCli = `use std::io::Read;
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("2.1.0 (Claude Code)");
+        return;
+    }
+    let mut prompt = String::new();
+    std::io::stdin().read_to_string(&mut prompt).unwrap();
+    std::fs::write(exe.with_extension("prompt"), prompt).unwrap();
+    let title = std::fs::read_to_string(exe.with_extension("reply")).unwrap();
+    println!(r#"{{"type":"result","subtype":"success","is_error":false,"structured_output":{{"title":"{title}","needsRefinement":false}}}}"#);
+}
+`;
+
+for (const [name, native] of [
+  ["node", undefined],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread title regeneration", () =>
+    withServer(native, async (session) => {
+      const { state, request } = session;
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const scratch = NodePath.dirname(state);
+      const fake = NodePath.join(scratch, "title-cli.exe");
+      const fixture = NodePath.join(scratch, "title-cli.rs");
+      await NodeFSP.writeFile(fixture, titleCli);
+      NodeChildProcess.execFileSync("rustc", ["--edition", "2021", fixture, "-o", fake]);
+      const answer = (title) => NodeFSP.writeFile(NodePath.join(scratch, "title-cli.reply"), title);
+
+      seedThread(state, "retitle", { title: "Old title" });
+      seedThread(state, "silent", { title: "Nothing yet" });
+      seedRun(state, "retitle", "completed");
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET title=json_extract(payload_json,'$.title')",
+        ).run();
+        const long = "Please fix the sidebar. " + "\u{1F600} more detail. ".repeat(400);
+        const quote =
+          "[Assistant quote](t3-citation://v1/e/t/m?text=quoted+words&start=0&end=1&prefix=&suffix=)";
+        for (const [index, role, text] of [
+          [1, "user", long],
+          [2, "assistant", "The sidebar flickers because of a stale key. " + quote],
+          [3, "user", "Also keep the scroll position"],
+        ]) {
+          const id = "retitle-message-" + index;
+          seedMessage(db, "retitle", "retitle-run", id, index, {
+            role,
+            text,
+            createdBy: role === "user" ? "user" : "agent",
+          });
+          db.prepare(
+            "UPDATE orchestration_v2_projection_messages SET role=? WHERE message_id=?",
+          ).run(role, id);
+        }
+      }
+      seedThread(state, "forked", {
+        title: "Old title",
+        forkedFrom: { type: "run", threadId: "retitle", runId: "retitle-run" },
+        createdAt: completedAt,
+      });
+
+      const settings = await dispatch(
+        session,
+        {
+          patch: {
+            textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
+            providerInstances: {
+              claudeAgent: { driver: "claudeAgent", config: { binaryPath: fake } },
+            },
+          },
+        },
+        "server.updateSettings",
+      );
+      NodeAssert.equal(settings._tag, "Success", JSON.stringify(settings));
+
+      const full = await client(request, await credential(state, "full-access"));
+      const payload = (threadId) => {
+        using db = open(state);
+        return JSON.parse(
+          db
+            .prepare(
+              "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?",
+            )
+            .get(threadId).payload_json,
+        );
+      };
+      // Node rebuilds the instance after the settings change, and refuses titles until it has.
+      seedThread(state, "warm");
+      {
+        using db = open(state);
+        seedMessage(db, "warm", null, "warm-message", 1, { createdBy: "user" });
+      }
+      await answer("Warm");
+      for (const deadline = Date.now() + 30_000; ;) {
+        const { commandId } = (
+          await full.call({ threadId: "warm", action: "regenerate_title" }, "t3_thread_update")
+        ).structuredContent;
+        while (payload("warm").lastTitleRegeneration?.requestId !== commandId) {
+          NodeAssert.ok(Date.now() < deadline, "the title provider never ran");
+          await NodeTimersPromises.setTimeout(100);
+        }
+        if (payload("warm").lastTitleRegeneration.status !== "failed") break;
+        await NodeTimersPromises.setTimeout(500);
+      }
+      for (const [label, threadId, reply] of [
+        ["renamed", "retitle", "Sidebar Flicker And Scroll"],
+        ["unchanged", "retitle", "Sidebar Flicker And Scroll"],
+        ["no messages", "silent", "Unused"],
+        ["fork", "forked", "  'Sidebar Fork'  "],
+      ]) {
+        await answer(reply);
+        await NodeFSP.rm(NodePath.join(scratch, "title-cli.prompt"), { force: true });
+        const result = await full.call(
+          { threadId, action: "regenerate_title" },
+          "t3_thread_update",
+        );
+        const content = result.structuredContent;
+        NodeAssert.ok(content?.commandId, JSON.stringify(result));
+        const deadline = Date.now() + 30_000;
+        let thread = payload(threadId);
+        while (thread.lastTitleRegeneration?.requestId !== content.commandId) {
+          NodeAssert.ok(Date.now() < deadline, label + ": no outcome " + JSON.stringify(thread));
+          await NodeTimersPromises.setTimeout(100);
+          thread = payload(threadId);
+        }
+        const { status, message = null } = thread.lastTitleRegeneration;
+        seen["title " + label] = {
+          answered: [content.title, content.titleRegeneration?.requestId === content.commandId],
+          outcome: [status, message, thread.title, thread.titleRegeneration ?? null],
+          prompt: await NodeFSP.readFile(NodePath.join(scratch, "title-cli.prompt"), "utf8").catch(
+            () => null,
+          ),
+        };
+      }
+      NodeAssert.equal(seen["title renamed"].outcome[0], "renamed");
+      NodeAssert.equal(seen["title unchanged"].outcome[0], "unchanged");
+      NodeAssert.equal(seen["title no messages"].outcome[0], "failed");
+    }),
+  );
+}
+
+// Stored checkpoint rows and refs, as both servers write them; the baseline uses Node's ref name.
+async function seedCheckpoints(state, threadId, repository) {
+  const git = (...args) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: repository,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const scope = "scope:" + threadId;
+  const key = NodeCrypto.createHash("sha256").update(scope).digest("hex").slice(0, 32);
+  const prefix =
+    "refs/t3/orchestration-v2/checkpoints/" + Buffer.from(key).toString("base64url") + "/ordinal/";
+  git("init", "--quiet");
+  git("config", "core.autocrlf", "false");
+  const snapshot = async (ordinal, files) => {
+    for (const [name, content] of Object.entries(files)) {
+      await NodeFSP.writeFile(NodePath.join(repository, name), content);
+    }
+    git("add", "-A");
+    const commit = git(
+      "-c",
+      "user.name=Parity",
+      "-c",
+      "user.email=parity@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit-tree",
+      git("write-tree"),
+      "-m",
+      "checkpoint",
+    );
+    git("update-ref", prefix + ordinal, commit);
+  };
+  await snapshot(0, { marker: "zero\n", spaced: "a b\n" });
+  await snapshot(1, { marker: "one\n", spaced: "a  b\n" });
+  await snapshot(2, { added: "two\n" });
+  using db = open(state);
+  db.prepare(
+    `INSERT INTO orchestration_v2_projection_checkpoint_scopes
+      (scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
+      VALUES (?,?,'node','root_run',0,1,?,?)`,
+  ).run(
+    scope,
+    threadId,
+    seededAt,
+    JSON.stringify({
+      id: scope,
+      threadId,
+      runId: null,
+      nodeId: "node",
+      parentScopeId: null,
+      providerThreadId: null,
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: repository,
+      createdAt: seededAt,
+    }),
+  );
+  for (const ordinal of [1, 2]) {
+    const runId = threadId + "-run-" + ordinal;
+    const id = "checkpoint:" + runId;
+    seedRun(state, threadId, "completed", runId, ordinal);
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_checkpoints
+        (checkpoint_id,thread_id,scope_id,run_id,node_id,parent_checkpoint_id,ordinal_within_scope,
+         app_run_ordinal,status,captured_at,payload_json)
+        VALUES (?,?,?,?,'node',NULL,?,?,'ready',?,?)`,
+    ).run(
+      id,
+      threadId,
+      scope,
+      runId,
+      ordinal,
+      ordinal,
+      completedAt,
+      JSON.stringify({
+        id,
+        threadId,
+        scopeId: scope,
+        runId,
+        nodeId: "node",
+        parentCheckpointId: null,
+        ordinalWithinScope: ordinal,
+        appRunOrdinal: ordinal,
+        ref: prefix + ordinal,
+        status: "ready",
+        files: [],
+        capturedAt: completedAt,
+      }),
+    );
+  }
+}
+
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " checkpoint diffs", (test) =>
+    withServer(native, async (context) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const repository = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-diff-"));
+      test.after(() => NodeFSP.rm(repository, { recursive: true, force: true, maxRetries: 4 }));
+      seedThread(context.state, "diffed");
+      await seedCheckpoints(context.state, "diffed", repository);
+      const turn = "orchestration.getTurnDiff";
+      const full = "orchestration.getFullThreadDiff";
+      const range = (fromTurnCount, toTurnCount, extra = {}) => ({
+        threadId: "diffed",
+        fromTurnCount,
+        toTurnCount,
+        ...extra,
+      });
+      for (const [label, tag, payload] of [
+        ["first turn", turn, range(0, 1)],
+        ["second turn", turn, range(1, 2)],
+        ["both turns", turn, range(0, 2)],
+        ["no turns", turn, range(1, 1)],
+        ["whitespace kept", turn, range(0, 1, { ignoreWhitespace: false })],
+        ["past the last turn", turn, range(0, 5)],
+        ["unknown thread", turn, { ...range(0, 1), threadId: "absent" }],
+        ["full thread", full, { threadId: "diffed", toTurnCount: 2 }],
+        ["full thread at zero", full, { threadId: "diffed", toTurnCount: 0 }],
+      ]) {
+        const exit = await dispatch(context, payload, tag);
+        const error = exit.cause?.[0]?.error;
+        seen["diff " + label] =
+          exit._tag === "Success"
+            ? { value: exit.value }
+            : { error: [error?._tag, error?.message] };
+      }
+      NodeAssert.match(seen["diff first turn"].value.diff, /-zero\n\+one\n/);
+      NodeAssert.match(seen["diff full thread"].value.diff, /\+two\n/);
+      NodeAssert.ok(seen["diff past the last turn"].error);
+    }),
+  );
+}
+
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " trimmed shell", () =>
+    withServer(native, async (context) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      const settled = (minute) => ({
+        settledOverride: "settled",
+        settledAt: `2026-01-01T00:${String(minute).padStart(2, "0")}:00.000Z`,
+      });
+      const child = (id, parent, root = parent) => ({
+        lineage: { rootThreadId: root, parentThreadId: parent, relationshipToParent: "subagent" },
+      });
+      for (let minute = 1; minute <= 27; minute++) {
+        seedThread(context.state, "settled-" + minute, settled(minute));
+      }
+      seedThread(context.state, "pinned", { ...settled(0), pinnedAt: seededAt });
+      seedThread(context.state, "snoozed", {
+        ...settled(0),
+        snoozedUntil: "2099-01-01T00:00:00.000Z",
+      });
+      seedThread(context.state, "running-old", settled(0));
+      seedRun(context.state, "running-old", "running");
+      seedThread(context.state, "above-side-chat", settled(0));
+      seedThread(context.state, "side", {
+        lineage: {
+          rootThreadId: "above-side-chat",
+          parentThreadId: "above-side-chat",
+          relationshipToParent: "fork",
+          sideChat: true,
+        },
+      });
+      seedThread(context.state, "open");
+      seedThread(context.state, "idle-child", child("idle-child", "open"));
+      seedThread(context.state, "live-child", child("live-child", "open"));
+      seedRun(context.state, "live-child", "running");
+      seedThread(context.state, "middle-child", child("middle-child", "open"));
+      seedThread(context.state, "leaf-child", child("leaf-child", "middle-child", "open"));
+
+      const view = (snapshot) => ({
+        threads: snapshot.threads.map((thread) => thread.id).sort(),
+        olderSettled: snapshot.olderSettled && {
+          before: snapshot.olderSettled.before,
+          counts: snapshot.olderSettled.counts,
+        },
+      });
+      for (const [label, omitIdleSubagents, omitOlderSettled] of [
+        ["whole", false, false],
+        ["no idle children", true, false],
+        ["no older settled", false, true],
+        ["trimmed", true, true],
+      ]) {
+        const query = new URLSearchParams({
+          ...(omitIdleSubagents ? { omitIdleSubagents: "1" } : {}),
+          ...(omitOlderSettled ? { omitOlderSettled: "1" } : {}),
+        });
+        const response = await context.request("/api/orchestration/shell?" + query, {
+          headers: { cookie: context.cookie, "x-t3-orchestration-protocol": "2" },
+        });
+        NodeAssert.equal(response.status, 200);
+        seen["shell " + label] = view(await response.json());
+        const item = await firstItem(context, "orchestration.subscribeShell", {
+          omitIdleSubagents,
+          omitOlderSettled,
+        });
+        NodeAssert.deepEqual(view(item.snapshot), seen["shell " + label], label);
+      }
+      const trimmed = seen["shell trimmed"];
+      NodeAssert.ok(!trimmed.threads.includes("idle-child"));
+      NodeAssert.ok(!trimmed.threads.includes("settled-1"));
+      NodeAssert.ok(trimmed.threads.includes("above-side-chat"));
+      const environment = await (await context.request("/.well-known/t3/environment")).json();
+      seen["shell capabilities"] = [
+        environment.capabilities.shellThreadFamilies,
+        environment.capabilities.shellOlderSettled,
+      ];
+    }),
+  );
+}
+
+async function firstItem({ origin, request, cookie }, tag, payload) {
+  const ticketResponse = await request("/api/auth/websocket-ticket/rpc", {
+    method: "POST",
+    headers: { cookie },
+  });
+  const { ticket } = await ticketResponse.json();
+  const socket = new WebSocket(
+    origin.replace("http:", "ws:") +
+      "/ws?orchestrationProtocol=2&wsTicket=" +
+      encodeURIComponent(ticket),
+  );
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    await NodeEvents.once(socket, "open", { signal });
+    const messages = NodeEvents.on(socket, "message", { signal });
+    socket.send(JSON.stringify({ _tag: "Request", id: "1", tag, headers: [], payload }));
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame._tag === "Chunk") return frame.values[0];
+      if (frame._tag === "Exit") throw new Error(JSON.stringify(frame.exit));
+    }
+  } finally {
+    socket.close();
+  }
+}
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");
   NodeAssert.ok(node && rust, "both servers must have run");
   const differences = Object.keys(node)
-    .filter((label) => JSON.stringify(node[label]) !== JSON.stringify(rust[label]))
+    .filter((label) => !NodeUtil.isDeepStrictEqual(node[label], rust[label]))
     .map((label) => ({ label, node: node[label], rust: rust[label] }));
   NodeAssert.deepEqual(differences, []);
 });

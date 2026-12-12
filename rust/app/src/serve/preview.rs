@@ -42,7 +42,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "preview_act",
-        "Click in a Preview tab at viewport coordinates x and y, or use a css= locator.",
+        "Act on a Preview tab: click, type, press, hover, select or scroll. Target with a css= locator, or x and y for click and hover. type inserts text at once, without key events; clear:true replaces the field. select takes values, by value or label. press takes one key and modifiers. scroll takes deltaX or deltaY.",
     ),
     (
         "preview_snapshot",
@@ -342,6 +342,7 @@ impl Preview {
         }
         let value = tokio::time::timeout(BUDGET, async {
             match tool {
+                "preview_act" if args["action"] != "click" => return page::act(cdp, args).await,
                 "preview_status" => return status(id, cdp, shown).await,
                 "preview_resize" => return page::resize(cdp, id, args).await,
                 "preview_set_appearance" => return page::set_appearance(cdp, id, args).await,
@@ -522,9 +523,13 @@ fn schema(tool: &str) -> Value {
             vec!["tabId", "url"],
         ),
         "preview_act" => (
-            json!({"tabId":tab,"action":{"const":"click"},
+            json!({"tabId":tab,"action":{"enum":["click","type","press","hover","select","scroll"]},
             "x":{"type":"number"},"y":{"type":"number"},"locator":string,"selector":string,
-            "button":{"enum":["left","middle","right"]},"clickCount":{"type":"integer","minimum":1,"maximum":3}}),
+            "button":{"enum":["left","middle","right"]},"clickCount":{"type":"integer","minimum":1,"maximum":3},
+            "text":string,"clear":boolean,"key":string,
+            "modifiers":{"type":"array","items":{"enum":["Alt","Control","Meta","Shift"]}},
+            "values":{"type":"array","items":{"type":"string"},"maxItems":100},
+            "deltaX":{"type":"number"},"deltaY":{"type":"number"},"timeoutMs":{"type":"integer"}}),
             vec!["tabId", "action"],
         ),
         "preview_snapshot" => (
@@ -559,6 +564,24 @@ fn schema(tool: &str) -> Value {
 mod tests {
     use super::*;
 
+    fn headless_state() -> Arc<Preview> {
+        Arc::new(Preview {
+            url: "http://127.0.0.1/mcp".into(),
+            // Only `save:true` writes here.
+            artifacts: PathBuf::new(),
+            relay: None,
+            obscura: obscura_client::configured_executable(),
+            headless_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            runs: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
+        })
+    }
+
+    fn request(name: &str, arguments: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+    }
+
     #[tokio::test]
     #[ignore = "needs T3_OBSCURA_EXE and T3_OBSCURA_ALLOW_PRIVATE_NETWORK=1"]
     async fn headless_tabs_run_page_tools() {
@@ -573,25 +596,12 @@ mod tests {
             )
             .into_future(),
         );
-        let artifacts = tempfile::tempdir().unwrap();
-        let state = Arc::new(Preview {
-            url: "http://127.0.0.1/mcp".into(),
-            artifacts: artifacts.path().into(),
-            relay: None,
-            obscura: obscura_client::configured_executable(),
-            headless_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            runs: Mutex::default(),
-            runtime: tokio::runtime::Handle::current(),
-        });
+        let state = headless_state();
         let credential = state.authorize();
         let run = state.run(&credential.token).unwrap();
         let tool = async |name: &str, arguments: Value| {
             state
-                .call(
-                    &run,
-                    &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-                        "params":{"name":name,"arguments":arguments}}),
-                )
+                .call(&run, &request(name, arguments))
                 .await
                 .map(|(value, _)| value)
                 .map_err(|error| error.to_string())
@@ -693,6 +703,129 @@ mod tests {
             .unwrap();
         assert_eq!(eval(dark).await.unwrap(), json!({"value":true}));
         assert_eq!(eval("innerWidth").await.unwrap(), json!({"value":500}));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs T3_OBSCURA_EXE and T3_OBSCURA_ALLOW_PRIVATE_NETWORK=1"]
+    async fn headless_tabs_type_press_hover_select_and_scroll() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let page = r#"<title>Form</title><form action="/sent"><input id=who value=old>
+            <label id=day>Day<input type=date></label><input id=off disabled></form>
+            <textarea id=note></textarea><div contenteditable id=rich>old</div>
+            <select id=pick><option value=a>Apple</option><option value=b>Banana</option></select>
+            <div id=over style="width:80px;height:30px" onmouseover="this.textContent='over'">no</div>
+            <div id=box style="height:40px;overflow:auto"><div style="height:400px"></div></div>
+            <div style="height:3000px"></div>
+            <script>window.log=[];for(const t of ['keydown','input','change'])
+            document.addEventListener(t,e=>log.push(t+':'+(e.key??'')+(e.ctrlKey?'+ctrl':'')),true)</script>"#;
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/sent",
+                        axum::routing::get(async || axum::response::Html("<title>Sent</title>")),
+                    )
+                    .fallback(move || async move { axum::response::Html(page) }),
+            )
+            .into_future(),
+        );
+        let state = headless_state();
+        let credential = state.authorize();
+        let run = state.run(&credential.token).unwrap();
+        let tool = async |name: &str, arguments: Value| {
+            state
+                .call(&run, &request(name, arguments))
+                .await
+                .map(|(value, _)| value)
+                .map_err(|error| error.to_string())
+        };
+        let opened = tool("preview_open", json!({"url":url,"open":false}))
+            .await
+            .unwrap();
+        let id = opened["tabId"].as_str().unwrap().to_owned();
+        let act = async |mut arguments: Value| {
+            arguments["tabId"] = json!(id);
+            tool("preview_act", arguments).await
+        };
+        let read = async |expression: &str| {
+            tool(
+                "preview_evaluate",
+                json!({"tabId":id,"expression":expression}),
+            )
+            .await
+            .unwrap()["value"]
+                .clone()
+        };
+
+        act(json!({"action":"type","locator":"css=#who","text":" more"}))
+            .await
+            .unwrap();
+        assert!(read("who.value").await.as_str().unwrap().contains("more"));
+        assert!(read("who.value").await.as_str().unwrap().contains("old"));
+        act(json!({"action":"type","locator":"css=#who","text":"Ada","clear":true}))
+            .await
+            .unwrap();
+        assert_eq!(read("document.querySelector('#who').value").await, "Ada");
+        act(json!({"action":"type","locator":"css=#note","text":"one\ntwo"}))
+            .await
+            .unwrap();
+        // No locator types into the focused field.
+        act(json!({"action":"type","text":"!"})).await.unwrap();
+        assert_eq!(read("note.value").await, "one\ntwo!");
+        act(json!({"action":"type","locator":"css=#day","text":"2026-01-31","clear":true}))
+            .await
+            .unwrap();
+        assert_eq!(read("day.querySelector('input').value").await, "2026-01-31");
+        // Obscura drops text sent to `contenteditable`, so refusing it loses nothing.
+        for target in ["css=#off", "css=#rich"] {
+            assert_eq!(
+                act(json!({"action":"type","locator":target,"text":"x"}))
+                    .await
+                    .unwrap_err(),
+                "The target is not an enabled text field, so no text was typed."
+            );
+        }
+
+        assert_eq!(
+            act(json!({"action":"select","locator":"css=#pick","values":["Banana"]}))
+                .await
+                .unwrap(),
+            json!({"selected":["b"]})
+        );
+        assert_eq!(read("pick.value").await, "b");
+        assert_eq!(
+            act(json!({"action":"select","locator":"css=#pick","values":["Cherry"]}))
+                .await
+                .unwrap_err(),
+            "No option has that value or label."
+        );
+
+        act(json!({"action":"hover","locator":"css=#over"}))
+            .await
+            .unwrap();
+        assert_eq!(read("over.textContent").await, "over");
+        act(json!({"action":"scroll","deltaY":200})).await.unwrap();
+        assert_eq!(read("scrollY").await, 200);
+        act(json!({"action":"scroll","locator":"css=#box","deltaY":30}))
+            .await
+            .unwrap();
+        assert_eq!(read("box.scrollTop").await, 30);
+
+        read("log.length = 0").await;
+        act(json!({"action":"press","key":"a","modifiers":["Control"]}))
+            .await
+            .unwrap();
+        assert_eq!(read("log.join(' ')").await, "keydown:a+ctrl");
+        read("document.querySelector('#who').focus()").await;
+        act(json!({"action":"press","key":"Enter"})).await.unwrap();
+        tool(
+            "preview_wait_for",
+            json!({"tabId":id,"urlIncludes":"/sent"}),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

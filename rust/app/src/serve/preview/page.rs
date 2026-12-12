@@ -2,9 +2,15 @@
 
 use super::{Result, engine};
 use chromiumoxide::cdp::{
-    browser_protocol::emulation::{
-        ClearDeviceMetricsOverrideParams, MediaFeature, SetDeviceMetricsOverrideParams,
-        SetEmulatedMediaParams,
+    browser_protocol::{
+        emulation::{
+            ClearDeviceMetricsOverrideParams, MediaFeature, SetDeviceMetricsOverrideParams,
+            SetEmulatedMediaParams,
+        },
+        input::{
+            DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams,
+            DispatchMouseEventType, InsertTextParams,
+        },
     },
     js_protocol::runtime::EvaluateParams,
 };
@@ -105,19 +111,7 @@ pub(super) async fn wait_for(cdp: &mut Cdp, id: &str, args: &Value) -> Result<Va
             .map(Some)
             .ok_or_else(|| format!("{key} must be a non-empty string.")),
     };
-    let css = match (condition("locator")?, condition("selector")?) {
-        (Some(_), Some(_)) => return Err("Provide at most one of selector or locator.".into()),
-        (locator, selector) => match locator.or(selector) {
-            None => None,
-            Some(value) => Some(
-                value
-                    .trim()
-                    .strip_prefix("css=")
-                    .filter(|css| !css.trim().is_empty() && !css.contains(">>"))
-                    .ok_or("Only css= locators are supported.")?,
-            ),
-        },
-    };
+    let css = css_locator(args)?;
     let text = condition("text")?;
     let url = condition("urlIncludes")?.map(str::trim);
     if css.is_none() && text.is_none() && url.is_none() {
@@ -244,6 +238,236 @@ pub(super) async fn set_appearance(cdp: &mut Cdp, id: &str, args: &Value) -> Res
     let request = SetEmulatedMediaParams::builder().features(features).build();
     engine::execute(cdp, request).await?;
     Ok(json!({"tabId":id,"colorScheme":args["colorScheme"]}))
+}
+
+/// `preview_act` beyond click, which the engine handles.
+pub(super) async fn act(cdp: &mut Cdp, args: &Value) -> Result<Value> {
+    let action = args["action"].as_str().unwrap_or("");
+    let fields: &[&str] = match action {
+        "type" => &["text", "clear", "locator", "selector", "timeoutMs"],
+        "press" => &["key", "modifiers"],
+        "hover" => &["locator", "selector", "x", "y", "timeoutMs"],
+        "select" => &["values", "locator", "selector", "timeoutMs"],
+        "scroll" => &["deltaX", "deltaY", "locator", "selector"],
+        _ => return Err("action must be click, type, press, hover, select or scroll.".into()),
+    };
+    only(args, &[&["tabId", "action"], fields].concat())?;
+    match action {
+        "type" => type_text(cdp, args).await,
+        "press" => press(cdp, args).await,
+        "hover" => hover(cdp, args).await,
+        "select" => select(cdp, args).await,
+        _ => scroll(cdp, args).await,
+    }
+}
+
+async fn type_text(cdp: &mut Cdp, args: &Value) -> Result<Value> {
+    let text = args["text"].as_str().ok_or("type requires text.")?;
+    let clear = match args.get("clear") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("clear must be a boolean.")?,
+    };
+    // Node's `focusTextTarget`: an enabled, focused text field, so input is not lost or sent to
+    // the previous field.
+    let script = format!(
+        r#"((css, clear, text) => {{
+            const changed = (e, ...names) =>
+                names.forEach(name => e.dispatchEvent(new Event(name, {{ bubbles: true }})));
+            let e = document.activeElement;
+            if (css !== null) {{
+                const all = document.querySelectorAll(css);
+                if (all.length !== 1) return 'missing';
+                e = all[0].closest('label')?.control ?? all[0];
+            }} else {{
+                while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
+                if (['IFRAME','FRAME','FENCEDFRAME','OBJECT','EMBED'].includes(e?.tagName)) return 'refused';
+            }}
+            if (!e || e.disabled || e.readOnly) return 'refused';
+            // Pickers and sliders take a value such as 2026-01-31 only whole.
+            if (clear && e.tagName === 'INPUT'
+                && ['color','date','datetime-local','month','range','time','week'].includes(e.type)) {{
+                e.value = text;
+                changed(e, 'input', 'change');
+                return 'filled';
+            }}
+            const control = e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT'
+                && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(e.type));
+            if (!control && !e.isContentEditable) return 'refused';
+            e.focus();
+            const active = e.getRootNode().activeElement;
+            if (!active || (active !== e && !e.contains(active))) return 'refused';
+            if (clear) {{
+                if (control) e.value = ''; else e.textContent = '';
+                changed(e, 'input');
+            }}
+            return 'focused';
+        }})({}, {clear}, {})"#,
+        json!(css_locator(args)?),
+        json!(text),
+    );
+    match engine::evaluate(cdp, script).await?.as_str() {
+        Some("filled") => {}
+        Some("focused") => {
+            if !text.is_empty() {
+                engine::execute(cdp, InsertTextParams::new(text)).await?;
+            }
+        }
+        Some("missing") => return Err("The CSS locator did not resolve to one element.".into()),
+        _ => return Err("The target is not an enabled text field, so no text was typed.".into()),
+    }
+    Ok(json!({}))
+}
+
+async fn press(cdp: &mut Cdp, args: &Value) -> Result<Value> {
+    let key = args["key"].as_str().ok_or("press requires key.")?;
+    let mut modifiers = 0;
+    if let Some(value) = args.get("modifiers") {
+        for name in value.as_array().ok_or("modifiers must be an array.")? {
+            modifiers |= match name.as_str() {
+                Some("Alt") => 1,
+                Some("Control") => 2,
+                Some("Meta") => 4,
+                Some("Shift") => 8,
+                _ => return Err("modifiers are Alt, Control, Meta or Shift.".into()),
+            };
+        }
+    }
+    let mut characters = key.chars();
+    let (code, number, text) = match key {
+        "Enter" => (key.to_owned(), 13, Some("\r")),
+        "Tab" => (key.to_owned(), 9, None),
+        "Escape" => (key.to_owned(), 27, None),
+        "Backspace" => (key.to_owned(), 8, None),
+        "Delete" => (key.to_owned(), 46, None),
+        "PageUp" => (key.to_owned(), 33, None),
+        "PageDown" => (key.to_owned(), 34, None),
+        "End" => (key.to_owned(), 35, None),
+        "Home" => (key.to_owned(), 36, None),
+        "ArrowLeft" => (key.to_owned(), 37, None),
+        "ArrowUp" => (key.to_owned(), 38, None),
+        "ArrowRight" => (key.to_owned(), 39, None),
+        "ArrowDown" => (key.to_owned(), 40, None),
+        " " => ("Space".to_owned(), 32, Some(key)),
+        _ => match (characters.next(), characters.next()) {
+            (Some(one), None) if one.is_ascii_alphabetic() => (
+                format!("Key{}", one.to_ascii_uppercase()),
+                i64::from(u32::from(one.to_ascii_uppercase())),
+                Some(key),
+            ),
+            (Some(one), None) if one.is_ascii_digit() => {
+                (format!("Digit{one}"), i64::from(u32::from(one)), Some(key))
+            }
+            (Some(_), None) => (String::new(), 0, Some(key)),
+            _ => return Err("Unsupported key.".into()),
+        },
+    };
+    for kind in [DispatchKeyEventType::KeyDown, DispatchKeyEventType::KeyUp] {
+        let down = kind == DispatchKeyEventType::KeyDown;
+        let mut event = DispatchKeyEventParams::new(kind);
+        event.key = Some(key.to_owned());
+        event.code = (!code.is_empty()).then(|| code.clone());
+        event.windows_virtual_key_code = (number != 0).then_some(number);
+        event.modifiers = Some(modifiers);
+        // A shortcut types nothing.
+        event.text = text
+            .filter(|_| down && modifiers & 7 == 0)
+            .map(str::to_owned);
+        engine::execute(cdp, event).await?;
+    }
+    Ok(json!({}))
+}
+
+async fn hover(cdp: &mut Cdp, args: &Value) -> Result<Value> {
+    css_locator(args)?;
+    let (x, y) = engine::point(cdp, args).await?;
+    let event = DispatchMouseEventParams::new(DispatchMouseEventType::MouseMoved, x, y);
+    engine::execute(cdp, event).await?;
+    Ok(json!({}))
+}
+
+async fn select(cdp: &mut Cdp, args: &Value) -> Result<Value> {
+    let css = css_locator(args)?.ok_or("select requires a css= locator.")?;
+    let values = args["values"]
+        .as_array()
+        .filter(|values| values.len() <= 100 && values.iter().all(Value::is_string))
+        .ok_or("select requires values, a list of up to 100 strings.")?;
+    let script = format!(
+        r#"((css, values) => {{
+            const all = document.querySelectorAll(css);
+            if (all.length !== 1) return 'missing';
+            const e = all[0];
+            if (e.tagName !== 'SELECT' || e.disabled) return 'refused';
+            const options = Array.from(e.options);
+            const wanted = values.map(v => options.find(o => o.value === v)
+                ?? options.find(o => o.label.trim() === v.trim()));
+            if (wanted.includes(undefined)) return 'unknown';
+            const chosen = e.multiple ? wanted : wanted.slice(0, 1);
+            options.forEach(o => {{ o.selected = chosen.includes(o); }});
+            if (!chosen.length) e.selectedIndex = -1;
+            ['input', 'change'].forEach(name => e.dispatchEvent(new Event(name, {{ bubbles: true }})));
+            return chosen.map(o => o.value);
+        }})({}, {})"#,
+        json!(css),
+        json!(values),
+    );
+    match engine::evaluate(cdp, script).await? {
+        Value::Array(selected) => Ok(json!({"selected":selected})),
+        value => Err(match value.as_str() {
+            Some("missing") => "The CSS locator did not resolve to one element.",
+            Some("unknown") => "No option has that value or label.",
+            _ => {
+                "This element is not an enabled <select>. Click a custom dropdown, then its option."
+            }
+        }
+        .into()),
+    }
+}
+
+async fn scroll(cdp: &mut Cdp, args: &Value) -> Result<Value> {
+    let delta = |key: &str| match args.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .map(Some)
+            .ok_or("deltaX and deltaY must be numbers."),
+    };
+    let (x, y) = (delta("deltaX")?, delta("deltaY")?);
+    if x.is_none() && y.is_none() {
+        return Err("Provide deltaX or deltaY.".into());
+    }
+    let script = format!(
+        r#"((css, x, y) => {{
+            if (css === null) {{ scrollBy(x, y); return true; }}
+            const all = document.querySelectorAll(css);
+            if (all.length !== 1) return false;
+            all[0].scrollBy(x, y);
+            return true;
+        }})({}, {}, {})"#,
+        json!(css_locator(args)?),
+        x.unwrap_or(0.0),
+        y.unwrap_or(0.0),
+    );
+    if engine::evaluate(cdp, script).await? != true {
+        return Err("The CSS locator did not resolve to one element.".into());
+    }
+    Ok(json!({}))
+}
+
+/// The CSS of a `locator` or `selector` argument.
+fn css_locator(args: &Value) -> Result<Option<&str>> {
+    let value = match (args.get("locator"), args.get("selector")) {
+        (Some(_), Some(_)) => return Err("Provide at most one of selector or locator.".into()),
+        (locator, selector) => match locator.or(selector) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+    };
+    value
+        .as_str()
+        .and_then(|value| value.trim().strip_prefix("css="))
+        .filter(|css| !css.trim().is_empty() && !css.contains(">>") && css.len() <= 2048)
+        .map(Some)
+        .ok_or_else(|| "Only css= locators are supported.".into())
 }
 
 fn only(args: &Value, allowed: &[&str]) -> Result<()> {

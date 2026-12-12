@@ -143,8 +143,8 @@ pub(crate) fn mcp_call(
         .as_str()
         .or_else(|| thread["projectId"].as_str())
         .unwrap_or_default();
-    let target = issues::resolve(&db, args, project)?;
-    let identity_json = json!({"projectId":target.project_id,"tracker":issues::TRACKER,
+    let target = issues::resolve(dir, &db, args, project)?;
+    let identity_json = json!({"projectId":target.project_id,"tracker":target.tracker,
         "host":target.host,"scope":target.scope,"key":target.key});
     let wanted = identity(&identity_json);
     let existing = thread["issues"]

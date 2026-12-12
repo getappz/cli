@@ -1,10 +1,12 @@
-//! Node's `issue/IssueService.ts` for GitHub: which repositories a project's issues come from,
-//! which project reads a given issue, and the reads on it. No other tracker is served here.
+//! Node's `issue/IssueService.ts` for GitHub and Linear: which repositories and teams a project's
+//! issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 
+pub(crate) mod linear;
 mod list;
 pub(crate) mod mcp;
 pub(crate) mod rpc;
@@ -18,19 +20,24 @@ pub(crate) type Refusal = (&'static str, String);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Binding {
+    pub tracker: &'static str,
     pub host: String,
-    /// Lower case `owner/repo`, as Node's repository identity spells it.
+    /// Lower case `owner/repo`, as Node's repository identity spells it, or a Linear team key.
     pub scope: String,
+    /// The standalone tracker account the scope is read with; `None` for the first.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Target {
+    pub tracker: &'static str,
     pub project_id: String,
     pub host: String,
     pub scope: String,
     pub key: String,
     /// The URL the caller handed over, when it named the issue that way.
     pub url: Option<String>,
+    pub account: Option<String>,
 }
 
 /// What a thread link records about the issue.
@@ -70,8 +77,10 @@ fn binding(remote: &str) -> Option<Binding> {
     }
     let (_, repository) = super::pull_requests::parse_github_remote(remote)?;
     Some(Binding {
+        tracker: TRACKER,
         host: parsed.host,
         scope: repository.to_lowercase(),
+        account: None,
     })
 }
 
@@ -85,7 +94,41 @@ fn bindings(upstream: Option<&str>, origin: Option<&str>) -> Vec<Binding> {
     std::iter::once(primary).chain(fork).collect()
 }
 
-fn project_bindings(root: &str) -> Vec<Binding> {
+/// The Linear teams each project is bound to in settings. A binding to a tracker this server has
+/// no adapter for is listed in settings and reads nothing.
+fn bound(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<Binding>>> {
+    let mut statement = db.prepare(
+        "SELECT project_id,account_id,scope,additional_scopes FROM issue_tracker_bindings
+         WHERE tracker=?1",
+    )?;
+    let rows = statement.query_map([linear::TRACKER], |row| {
+        let additional: Vec<String> =
+            serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+        let account: Option<String> = row.get(1)?;
+        let scopes = std::iter::once(row.get::<_, String>(2)?).chain(additional);
+        let teams = scopes.map(|scope| Binding {
+            tracker: linear::TRACKER,
+            host: linear::HOST.to_owned(),
+            scope,
+            account: account.clone(),
+        });
+        Ok((row.get::<_, String>(0)?, teams.collect()))
+    })?;
+    rows.collect()
+}
+
+/// The tracker bound in settings leads, as the one the user chose for the project.
+fn project_bindings(
+    bound: &HashMap<String, Vec<Binding>>,
+    project: &str,
+    root: &str,
+) -> Vec<Binding> {
+    let mut all = bound.get(project).cloned().unwrap_or_default();
+    all.extend(git_bindings(root));
+    all
+}
+
+fn git_bindings(root: &str) -> Vec<Binding> {
     let root = Path::new(root);
     bindings(
         super::git_vcs::remote_url(root, "upstream").as_deref(),
@@ -102,8 +145,14 @@ fn projects(db: &Connection) -> rusqlite::Result<Vec<(String, Vec<Binding>)>> {
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
-    rows.map(|row| row.map(|(id, root)| (id, project_bindings(&root))))
-        .collect()
+    let bound = bound(db)?;
+    rows.map(|row| {
+        row.map(|(id, root)| {
+            let all = project_bindings(&bound, &id, &root);
+            (id, all)
+        })
+    })
+    .collect()
 }
 
 /// `https://host/owner/repo/issues/7`, as host, scope and number.
@@ -153,19 +202,69 @@ fn resolve_url(
         }
     };
     Ok(Target {
+        tracker: TRACKER,
         project_id: project_id.clone(),
         host,
         scope,
         key: number.to_string(),
         url: Some(url.to_owned()),
+        account: None,
     })
 }
 
-/// The reference `url`, or `key` within `project_id`'s repository, names.
-pub(crate) fn resolve(db: &Connection, args: &Value, project_id: &str) -> Result<Target, Refusal> {
+/// The bindings of one live project, or none for a project that is gone.
+fn bindings_of(db: &Connection, project: &str) -> rusqlite::Result<Vec<Binding>> {
+    let root: Option<String> = db
+        .query_row(
+            "SELECT workspace_root FROM projection_projects
+             WHERE project_id=?1 AND deleted_at IS NULL",
+            [project],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(root) = root else {
+        return Ok(Vec::new());
+    };
+    Ok(project_bindings(&bound(db)?, project, &root))
+}
+
+/// The one a key's team prefix names, else the project's default.
+fn for_key(bindings: Vec<Binding>, key: &str) -> Option<Binding> {
+    let key = key.to_lowercase();
+    let named = bindings
+        .iter()
+        .position(|b| key.starts_with(&format!("{}-", b.scope.to_lowercase())));
+    bindings.into_iter().nth(named.unwrap_or(0))
+}
+
+/// The reference `url`, or `key` within `project_id`'s tracker, names.
+pub(crate) fn resolve(
+    dir: &Path,
+    db: &Connection,
+    args: &Value,
+    project_id: &str,
+) -> Result<Target, Refusal> {
     let failed = |_| operation("Could not read this environment's projects.");
     if let Some(url) = args["url"].as_str() {
-        return resolve_url(url, &projects(db).map_err(failed)?, project_id);
+        let projects = projects(db).map_err(failed)?;
+        if linear::parse_url(url).is_none() {
+            return resolve_url(url, &projects, project_id);
+        }
+        let lenders: Vec<linear::Lender> = projects
+            .iter()
+            .flat_map(|(id, all)| {
+                all.iter()
+                    .filter(|b| b.tracker == linear::TRACKER)
+                    .map(|b| linear::Lender {
+                        project_id: id.clone(),
+                        scope: b.scope.clone(),
+                        account: b.account.clone(),
+                    })
+            })
+            .collect();
+        return linear::resolve_url(url, &lenders, project_id, &|account, key| {
+            linear::detail(&linear::api(dir, account), key)
+        });
     }
     let key = args["key"].as_str().ok_or_else(|| {
         (
@@ -174,34 +273,43 @@ pub(crate) fn resolve(db: &Connection, args: &Value, project_id: &str) -> Result
                 .to_owned(),
         )
     })?;
-    let binding = db
-        .query_row(
-            "SELECT workspace_root FROM projection_projects
-             WHERE project_id=?1 AND deleted_at IS NULL",
-            [project_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(failed)?
-        .and_then(|root| project_bindings(&root).into_iter().next())
-        .ok_or_else(|| {
+    let binding =
+        for_key(bindings_of(db, project_id).map_err(failed)?, key.trim()).ok_or_else(|| {
             (
                 "IssueProjectNotFoundError",
                 format!("Project {project_id} was not found or has no issue tracker."),
             )
         })?;
     Ok(Target {
+        tracker: binding.tracker,
         project_id: project_id.to_owned(),
         host: binding.host,
         scope: binding.scope,
         key: key.trim().to_owned(),
         url: None,
+        account: binding.account,
     })
 }
 
 /// Reading the issue proves it exists and names it for the thread's row.
 pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Refusal> {
     let missing = || operation(format!("Issue {} was not found.", target.key));
+    if target.tracker == linear::TRACKER {
+        let api = linear::api(dir, target.account.as_deref());
+        let issue = linear::detail(&api, &target.key).map_err(|error| {
+            if error.reason == "unauthenticated" {
+                ("IssueUnavailableError", error.detail)
+            } else {
+                operation(error.detail)
+            }
+        })?;
+        let text = |key: &str| issue[key].as_str().unwrap_or_default().to_owned();
+        return Ok(Metadata {
+            display_key: text("displayKey"),
+            title: text("title"),
+            url: text("url"),
+        });
+    }
     let number = valid_number(&target.key).ok_or_else(missing)?;
     if !valid_scope(&target.scope) {
         return Err(operation(
@@ -252,8 +360,10 @@ mod tests {
 
     fn at(host: &str, scope: &str) -> Binding {
         Binding {
+            tracker: TRACKER,
             host: host.into(),
             scope: scope.into(),
+            account: None,
         }
     }
 

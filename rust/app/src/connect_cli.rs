@@ -279,7 +279,7 @@ fn require_allowed() -> Result<()> {
     Ok(())
 }
 
-struct Secrets(PathBuf);
+pub(crate) struct Secrets(PathBuf);
 
 #[derive(serde::Serialize)]
 pub(crate) struct SetupStatus {
@@ -303,7 +303,7 @@ pub(crate) fn setup_status(state_dir: &Path) -> io::Result<Option<SetupStatus>> 
 }
 
 impl Secrets {
-    fn open(state_dir: &Path) -> io::Result<Self> {
+    pub(crate) fn open(state_dir: &Path) -> io::Result<Self> {
         let dir = state_dir.join("secrets");
         fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -316,17 +316,17 @@ impl Secrets {
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(format!("{name}.bin"))
     }
-    fn get(&self, name: &str) -> io::Result<Option<String>> {
+    pub(crate) fn get(&self, name: &str) -> io::Result<Option<String>> {
         match fs::read(self.path(name)) {
             Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
-    fn set(&self, name: &str, value: &[u8]) -> io::Result<()> {
+    pub(crate) fn set(&self, name: &str, value: &[u8]) -> io::Result<()> {
         crate::theme_cli::atomic(&self.path(name), value)
     }
-    fn remove(&self, name: &str) -> io::Result<()> {
+    pub(crate) fn remove(&self, name: &str) -> io::Result<()> {
         match fs::remove_file(self.path(name)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

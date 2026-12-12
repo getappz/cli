@@ -262,6 +262,19 @@ mod tests {
     }
 
     #[test]
+    fn launches_with_a_create_command_are_refused_with_the_reason() {
+        let (dir, root) = state(&layout(SHOWN));
+        let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        let refusal = |asked| guard_create(&db, "p1", root.path(), asked).unwrap_err();
+        assert!(refusal(Asked::Permitted).ends_with("which nobody has approved as it is written now. Review and approve it in the web or desktop app, under Worktree layout in the project's settings or when starting a worktree thread there."));
+        assert!(refusal(Asked::RequestNotPermitted).ends_with("which this request is not permitted to run."));
+        approve(dir.path(), &json!({"projectId":"p1","approvals":[{"kind":"create","command":SHOWN}]})).unwrap();
+        assert!(refusal(Asked::Permitted).contains("which this server cannot run yet"));
+        fs::write(root.path().join("t3.json"), "{}").unwrap();
+        assert!(guard_create(&db, "p1", root.path(), Asked::AgentBelowFullAccess).is_ok());
+    }
+
+    #[test]
     fn approving_what_was_not_shown_approves_nothing_and_null_withdraws() {
         let (dir, _root) = state(&layout(SHOWN));
         let unseen = approve(

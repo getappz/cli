@@ -552,7 +552,7 @@ pub(crate) fn project_submission(
         create_project_worktree(Path::new(&root), path, branch, base)?;
     }
     submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
-        &mut ClaimedAttachments::default(), None, &|| true)
+        &mut ClaimedAttachments::default(), None, None, &|| true)
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {

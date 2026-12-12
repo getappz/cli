@@ -3,17 +3,14 @@
 //
 //   node rust/app/tests/create_threads_parity.mjs <Rust binary> [node|rust]
 import * as NodeAssert from "node:assert/strict";
-import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeReadline from "node:readline";
-import * as NodeSqlite from "node:sqlite";
 import * as NodeTest from "node:test";
 import * as NodeUtil from "node:util";
 
-import { buildFixtureCodex, overHttp, waitFor, withServer } from "./fixtures/paired_server.mjs";
+import { withParent } from "./fixtures/paired_parent.mjs";
+import { buildFixtureCodex, waitFor } from "./fixtures/paired_server.mjs";
 
 const [binary, selected] = process.argv.slice(2);
 NodeAssert.ok(binary, "Usage: node create_threads_parity.mjs <Rust binary> [node|rust]");
@@ -24,136 +21,19 @@ NodeTest.after(() =>
   NodeFSP.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
 );
 
-async function dispatch({ origin, cookie }, tag, payload) {
-  const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
-    method: "POST",
-    headers: { cookie },
-  });
-  NodeAssert.equal(ticketResponse.status, 200);
-  const { ticket } = await ticketResponse.json();
-  const socket = new WebSocket(
-    origin.replace("http:", "ws:") +
-      "/ws?orchestrationProtocol=2&wsTicket=" +
-      encodeURIComponent(ticket),
-  );
-  const signal = AbortSignal.timeout(30_000);
-  try {
-    await NodeEvents.once(socket, "open", { signal });
-    const messages = NodeEvents.on(socket, "message", { signal });
-    socket.send(JSON.stringify({ _tag: "Request", id: "1", tag, headers: [], payload }));
-    for await (const [event] of messages) {
-      const frame = JSON.parse(event.data);
-      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
-      if (frame._tag === "Exit" && frame.requestId === "1") {
-        NodeAssert.equal(frame.exit._tag, "Success", JSON.stringify(frame.exit));
-        return;
-      }
-    }
-  } finally {
-    socket.close();
-  }
-}
-
-/** The stdio bridge Rust gives a provider. */
-function overStdio({ command, args }, env, children) {
-  const child = NodeChildProcess.spawn(command, args, {
-    env,
-    stdio: ["pipe", "pipe", "inherit"],
-    windowsHide: true,
-  });
-  children.push(child);
-  const lines = NodeReadline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  return async (method, params) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n");
-    const { value } = await lines.next();
-    NodeAssert.ok(value, "The MCP bridge closed");
-    return JSON.parse(value);
-  };
-}
-
-async function mcpClient(post) {
-  await post("initialize", {
-    protocolVersion: "2025-06-18",
-    capabilities: {},
-    clientInfo: { name: "create threads parity", version: "1" },
-  });
-  return {
-    tools: async () => (await post("tools/list", {})).result.tools,
-    create: async (args) => {
-      const data = await post("tools/call", { name: "create_threads", arguments: args });
-      return data.error ? { isError: true, rpcError: data.error } : data.result;
-    },
-  };
-}
-
-/** Starts one server with one running parent thread and runs `run` as that thread. */
-async function withParent(native, run) {
-  const settings = (home) => ({
-    providerInstances: {
-      codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
-      off: { driver: "codex", enabled: false, config: { binaryPath: codex } },
-      // Each names a CLI that is not there.
-      ...Object.fromEntries(
-        ["pi", "opencode", "muse"].map((driver) => [
-          "no-" + driver,
-          { driver, enabled: true, config: { binaryPath: NodePath.join(home, "no-" + driver) } },
-        ]),
-      ),
-    },
-  });
-  await withServer(native, { scratch, settings }, async (server) => {
-    const { origin, state, env, mcpFile, cli, logs } = server;
-    const children = [];
-    try {
-      const credential = cli(
-        "pair",
-        "--scope",
-        "orchestration:read",
-        "--scope",
-        "orchestration:operate",
-      )
-        .match(/^Token: (.+)$/m)[1]
-        .trim();
-      const browser = await fetch(origin + "/api/auth/browser-session", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ credential }),
-      });
-      NodeAssert.equal(browser.status, 200);
-      await browser.body.cancel();
-      using db = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"), {
-        readOnly: true,
-      });
-      db.exec("PRAGMA busy_timeout=5000");
-      const { project_id: projectId } = db
-        .prepare("SELECT project_id FROM projection_projects")
-        .get();
-      await dispatch(
-        { origin, cookie: browser.headers.getSetCookie()[0].split(";", 1)[0] },
-        "orchestration.launchThread",
-        {
-          commandId: "parent",
-          threadId: "parent",
-          projectId,
-          title: "Parent",
-          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-          runtimeMode: "auto-accept-edits",
-          interactionMode: "default",
-          workspaceStrategy: { type: "root" },
-          initialMessage: { text: "hold", attachments: [] },
-        },
-      );
-      const mcp = await waitFor(
-        () => NodeFSP.readFile(mcpFile, "utf8").then(JSON.parse, () => undefined),
-        () => "The provider was not opened\n" + logs(),
-      );
-      const post = mcp.url ? overHttp(mcp) : overStdio(mcp, env, children);
-      await run({ agent: await mcpClient(post), db });
-    } finally {
-      for (const bridge of children) bridge.kill();
-    }
-  });
-}
+const settings = (home) => ({
+  providerInstances: {
+    codex: { driver: "codex", enabled: true, config: { binaryPath: codex } },
+    off: { driver: "codex", enabled: false, config: { binaryPath: codex } },
+    // Each names a CLI that is not there.
+    ...Object.fromEntries(
+      ["pi", "opencode", "muse"].map((driver) => [
+        "no-" + driver,
+        { driver, enabled: true, config: { binaryPath: NodePath.join(home, "no-" + driver) } },
+      ]),
+    ),
+  },
+});
 
 function failure(result) {
   const text = result.content?.[0]?.text ?? "";
@@ -184,7 +64,7 @@ async function cases({ agent, db }) {
       { prompt: "x".repeat(100), target: { driverKind: "codex", model: "gpt-5.4" } },
     ],
   };
-  const first = await agent.create(args);
+  const first = await agent.call("create_threads", args);
   // A prompted thread's run status at return depends on timing; the replay reads it once settled.
   seen.created = outcome(first).map((thread) =>
     thread.ran ? { ...thread, status: undefined } : thread,
@@ -196,7 +76,7 @@ async function cases({ agent, db }) {
     () => started.get().count === 2,
     () => "The prompted threads did not start",
   );
-  const replay = await agent.create(args);
+  const replay = await agent.call("create_threads", args);
   seen.replayed = outcome(replay);
   const ids = (result) => result.structuredContent?.threads.map(({ threadId }) => threadId);
   seen["replay kept ids"] = NodeUtil.isDeepStrictEqual(ids(first), ids(replay));
@@ -213,21 +93,23 @@ async function cases({ agent, db }) {
     "unknown option": { options: { nope: "1" } },
     "bad option value": { options: { reasoningEffort: "nope" } },
   })) {
-    seen[label] = outcome(await agent.create({ threads: [{ target }] }));
+    seen[label] = outcome(await agent.call("create_threads", { threads: [{ target }] }));
   }
   seen["broader runtime"] = outcome(
-    await agent.create({ threads: [{ runtimeMode: "full-access" }] }),
+    await agent.call("create_threads", { threads: [{ runtimeMode: "full-access" }] }),
   );
   // Node's schema refuses these before the tool runs, so only the refusal compares.
   for (const [label, count] of [
     ["no threads", 0],
     ["too many threads", 21],
   ]) {
-    const result = await agent.create({ threads: Array.from({ length: count }, () => ({})) });
+    const result = await agent.call("create_threads", {
+      threads: Array.from({ length: count }, () => ({})),
+    });
     seen[label] = Boolean(result.isError);
   }
   seen["partial failure"] = outcome(
-    await agent.create({
+    await agent.call("create_threads", {
       clientRequestId: "two",
       threads: [{ title: "Kept" }, { runtimeMode: "full-access" }],
     }),
@@ -274,7 +156,7 @@ for (const [name, native] of [
 ]) {
   if (selected && selected !== name) continue;
   NodeTest.test(name + " create_threads", { timeout: 600_000 }, () =>
-    withParent(native, async (parent) => {
+    withParent(native, { scratch, settings }, async (parent) => {
       const seen = await cases(parent);
       outcomes.set(name, seen);
       NodeAssert.equal(seen.listed, true);

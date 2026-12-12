@@ -947,13 +947,16 @@ pub(crate) struct Lender {
     pub account: Option<String>,
 }
 
+/// Reads one issue's detail with a saved account.
+pub(crate) type Read<'a> = dyn Fn(Option<&str>, &str) -> Result<Value, Failure> + 'a;
+
 /// Node's `resolveUrl` for Linear. Team keys repeat across workspaces and each account reaches
 /// one, so the accounts are tried in order and the issue's own URL must name the link's workspace.
 pub(crate) fn resolve_url(
     url: &str,
     lenders: &[Lender],
     preferred: &str,
-    read: &dyn Fn(Option<&str>, &str) -> Result<Value, Failure>,
+    read: &Read,
 ) -> Result<Target, Refusal> {
     let refused = |detail: String| -> Refusal { ("IssueOperationError", detail) };
     let (workspace, team, key) =

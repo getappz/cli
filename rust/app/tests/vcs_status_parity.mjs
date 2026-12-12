@@ -314,10 +314,7 @@ async function scenario(client) {
   // A reserved name, so neither server can reach the host it recognises.
   git(project, "remote", "set-url", "origin", "https://gitlab.invalid:8443/group/project.git");
   await client.call("vcs.refreshStatus", { cwd: project });
-  await record(
-    "forge remote",
-    () => held(status).local?.sourceControlProvider?.kind === "gitlab",
-  );
+  await record("forge remote", () => held(status).local?.sourceControlProvider?.kind === "gitlab");
 
   git(project, "checkout", "-q", "--detach");
   await record("detached head", () => held(status).local?.refName === null);

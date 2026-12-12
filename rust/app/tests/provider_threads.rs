@@ -1860,6 +1860,82 @@ fn threads_in_one_project_run_their_turns_concurrently(){
     for rid in &runs{wait(&db,rid,"completed");}
 }
 
+#[test]
+fn workflow_definitions_are_read_checked_saved_and_deleted_over_rpc() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let definitions = home.join("workflows");
+    for path in [&bin, &definitions, &home.join("userdata")] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(home.join("userdata/settings.json"), json!({"workflowsEnabled": true}).to_string()).unwrap();
+    let workflow = |name: &str| format!(
+        "export default T3.workflow(\"{name}\", {{ version: 1, payload: Schema.Struct({{}}), returns: Schema.Number }}, Effect.fn(function* () {{ return 1; }}));\n"
+    );
+    fs::write(definitions.join("first.ts"), workflow("first")).unwrap();
+    fs::write(definitions.join("Bad Name.ts"), workflow("ignored")).unwrap();
+    let mut host = cli(home, &bin);
+    host.env("T3CODE_WORKFLOWS", &definitions);
+    let _server = server_with_command(home, host);
+    let mut ws = scoped_socket(home, &bin, &["filesystem:read", "terminal:operate"]);
+    // A save answers once the engine has taken it: a check and a boot, slow in a debug build.
+    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    }
+    let mut next = 0;
+    let mut call = |tag: &str, input: Value| {
+        next += 1;
+        let request = json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]});
+        ws.send(tungstenite::Message::Text(request.to_string().into())).unwrap();
+        let response: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        let exit = response["exit"].clone();
+        assert_eq!(exit["_tag"], "Success", "{tag}: {exit}");
+        exit["value"].clone()
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    let read = loop {
+        let read = call("workflows.getDefinition", json!({}));
+        if read["files"][0]["workflows"] == json!(["first@1"]) {
+            break read;
+        }
+        assert!(Instant::now() < end, "definitions did not load: {read}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(read["single"], false);
+    assert_eq!(read["files"].as_array().unwrap().len(), 1);
+    assert_eq!(read["files"][0]["name"], "first.ts");
+    assert_eq!(read["files"][0]["source"], workflow("first"));
+    assert_eq!(read["problems"][0]["file"], "Bad Name.ts");
+    assert!(read["problem"].as_str().unwrap().starts_with("Bad Name.ts: It is not loaded."));
+
+    let refused = call("workflows.saveDefinition", json!({"name": "../x.ts", "source": ""}));
+    assert_eq!(refused["changed"], false);
+    assert!(refused["problems"][0]["message"].as_str().unwrap().starts_with("Name the file"));
+    let broken = call("workflows.saveDefinition", json!({"name": "second.ts", "source": "export default nope(;"}));
+    assert_eq!((broken["changed"].clone(), broken["problems"][0]["file"].clone()), (json!(false), json!("second.ts")), "{broken}");
+    let clash = call("workflows.saveDefinition", json!({"name": "second.ts", "source": workflow("first")}));
+    assert_eq!(clash["changed"], false);
+    assert_eq!(
+        clash["problems"][0]["message"],
+        "first@1 is defined twice, in first.ts and second.ts. A workflow's name and version name one body."
+    );
+    assert!(!definitions.join("second.ts").exists());
+    assert!(fs::read_dir(&definitions).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with('.')));
+
+    let saved = call("workflows.saveDefinition", json!({"name": "second.ts", "source": workflow("second")}));
+    assert_eq!(saved, json!({"changed": true, "problems": []}));
+    let read = call("workflows.getDefinition", json!({}));
+    assert_eq!(read["files"][1]["workflows"], json!(["second@1"]), "{read}");
+    let removed = call("workflows.deleteDefinition", json!({"name": "second.ts"}));
+    assert_eq!(removed, json!({"changed": true, "problems": []}));
+    assert!(!definitions.join("second.ts").exists());
+
+    let mut reader = scoped_rpc(home, &bin, &["orchestration:read"]);
+    let denied = reader("workflows.saveDefinition", &json!({"name": "third.ts", "source": ""}));
+    assert_eq!(denied["_tag"], "Failure");
+}
+
 fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
     scoped_rpc(home, bin, &[scope])
 }

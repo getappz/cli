@@ -2062,9 +2062,10 @@ fn worktree_launches_run_the_project_setup_script() {
         )
         .unwrap()
     };
+    // Set-Content creates the file before it writes, so wait for content, not existence.
     let appears = |path: &Path| {
         let end = Instant::now() + Duration::from_secs(30);
-        while !path.exists() {
+        while fs::read_to_string(path).map_or(true, |text| text.trim().is_empty()) {
             assert!(Instant::now() < end, "{} never appeared", path.display());
             thread::sleep(Duration::from_millis(50));
         }

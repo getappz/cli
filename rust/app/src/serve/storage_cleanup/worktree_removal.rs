@@ -272,7 +272,7 @@ fn remove_scratch(
     }
     // A repository deleted with the folder is gone for good.
     if folder.join(".git").try_exists()? {
-        return Ok(Some("contains a nested repository".into()));
+        return Ok(Some("contains a nested Git repository".into()));
     }
     if let Some(reason) = nested_repository(folder)? {
         return Ok(Some(reason.into()));
@@ -320,7 +320,7 @@ pub(super) fn remove_linked_worktree(worktree: &Path, force: bool) -> Result<()>
     }
     // Git counts the file's existence as a lock; only a confirmed absence passes.
     if admin.join("locked").try_exists()? {
-        return refuse("cannot remove a locked working tree");
+        return refuse("cannot remove a locked working tree;");
     }
     if !force {
         // Bound like Git's own check, so `core.worktree` cannot point it elsewhere.

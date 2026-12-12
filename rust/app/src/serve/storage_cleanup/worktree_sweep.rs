@@ -207,7 +207,12 @@ pub(super) fn worktrees(
             Err(error) => ("failed", error.to_string()),
         };
         entry["outcome"] = outcome.into();
-        entry["reason"] = sentence(&reason).into();
+        // Node reports a failure's text as the error gave it.
+        entry["reason"] = if outcome == "failed" {
+            reason.into()
+        } else {
+            sentence(&reason).into()
+        };
         sweep.entries.push(entry);
     }
 

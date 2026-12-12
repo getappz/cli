@@ -8,6 +8,8 @@ on:
       - "rust/**"
       - ".cargo/**"
       - ".github/workflows/rust-port.yml"
+      # Read by a Rust test that checks its copy of the T3 tool names.
+      - "packages/shared/src/t3McpToolPresentation.ts"
   push:
     branches: [migration/t3-cli-rust]
     paths: *paths
@@ -36,6 +38,7 @@ jobs:
           sparse-checkout: |
             .cargo
             .github
+            packages/shared/src
             rust
 
       - uses: ./.github/actions/drop-checkout-credentials

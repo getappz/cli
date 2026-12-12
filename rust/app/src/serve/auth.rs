@@ -1047,6 +1047,22 @@ impl Authority {
                     .is_some_and(|grants| grants.iter().any(|g| g == scope))
             })
     }
+    /// Node's `clientSessionLabel`: the session's label, or its browser and system.
+    pub(crate) fn client_session_label(&self, id: &str) -> String {
+        let row = db(&self.path).ok().and_then(|db| {
+            db.query_row(
+                "SELECT client_label, client_browser, client_os FROM auth_sessions WHERE session_id = ?1",
+                [id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            )
+            .ok()
+        });
+        let (label, browser, os) = row.unwrap_or_default();
+        label.unwrap_or_else(|| {
+            let parts = [browser, os].into_iter().flatten().collect::<Vec<_>>();
+            if parts.is_empty() { "T3 Code client".into() } else { parts.join(" on ") }
+        })
+    }
     fn active_client(&self, id: &str) -> Result<Value> {
         self.active(id, None)
             .or_else(|_| self.active_bearer(id, None))

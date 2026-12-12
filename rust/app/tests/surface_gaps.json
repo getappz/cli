@@ -309,7 +309,6 @@
       "server.manageVault",
       "server.prepareAcpRegistryAgent",
       "server.prepareTriage",
-      "server.reclaimDatabaseSpace",
       "server.runStorageCleanup",
       "server.searchAcpRegistry",
       "server.setAcpRegistryProvider",

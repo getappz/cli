@@ -1156,6 +1156,10 @@ async fn run(config: Config) -> Result<()> {
     if crate::ownership::legacy_server_running(&dir) {
         return Err(StateDirOwned(dir).into());
     }
+    // Settings' Reclaim stopped the last server; repair while nothing has the database open.
+    if trial.is_none() {
+        database_storage::run_requested_reclaim(&dir);
+    }
     let host = config.host.trim_start_matches('[').trim_end_matches(']');
     let host = match host.trim_end_matches('.') {
         name if name.eq_ignore_ascii_case("localhost") => "127.0.0.1",

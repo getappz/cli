@@ -96,6 +96,8 @@ try {
     T3CODE_NATIVE_SERVICE_LAUNCHER: "1",
   };
   delete env.VITE_DEV_SERVER_URL;
+  // As run by hand: nothing would start the server again after a reclaim stopped it.
+  if (scenario === "database-storage") delete env.T3CODE_NATIVE_SERVICE_LAUNCHER;
   await NodeFSP.mkdir(NodePath.join(base, "userdata"));
   if (scenario === "server-checks") await installFakeNpm(env);
   if (scenario === "corrupt-file") await NodeFSP.writeFile(settingsPath, "[]\n");
@@ -152,6 +154,7 @@ try {
   ) {
     pair.push("--scope", "providers:manage");
   }
+  if (scenario === "database-storage") pair.push("--scope", "environment:maintain");
   if (scenario === "server-checks") pair.push("--scope", "environment:maintain");
   const pairing = NodeChildProcess.execFileSync(
     binary ?? process.execPath,
@@ -237,7 +240,10 @@ try {
       compactCommand: _command,
       ...rest
     } = status;
-    result = { keys: Object.keys(status).sort(), ...rest };
+    const refused = await rpc("server.reclaimDatabaseSpace", {});
+    const { reason, ...error } = refused.cause[0].error;
+    NodeAssert.match(reason, /^Stop .+ on this machine, then run: .+ doctor /);
+    result = { keys: Object.keys(status).sort(), ...rest, refused: error };
   } else if (scenario === "defaults") {
     result = await read();
   } else if (scenario === "config-settings") {

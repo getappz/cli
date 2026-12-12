@@ -7,7 +7,7 @@ use super::{
 use crate::forge_urls::{self, Forge};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -325,9 +325,116 @@ pub(super) fn list(dir: &Path, payload: &Value) -> Result<Value, Value> {
     Ok(result)
 }
 
+/// The pull requests of one repository, with the projects that asked for each.
+struct Batch {
+    host: String,
+    repository: String,
+    wanted: Vec<(u64, BTreeSet<String>)>,
+}
+
+fn stats_query(wanted: &[(u64, BTreeSet<String>)]) -> String {
+    let fields: Vec<String> = wanted
+        .iter()
+        .map(|(number, _)| {
+            format!("p{number}: pullRequest(number: {number}) {{ additions deletions }}")
+        })
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {} }} }}",
+        fields.join(" ")
+    )
+}
+
+fn read_stats(dir: &Path, batch: &Batch) -> Vec<Value> {
+    let Some((owner, name)) = batch.repository.split_once('/') else {
+        return Vec::new();
+    };
+    let Ok(data) = github_token(dir, &batch.host).and_then(|token| {
+        let variables = json!({"owner":owner,"name":name});
+        github_graphql(&batch.host, &token, &stats_query(&batch.wanted), variables)
+    }) else {
+        return Vec::new();
+    };
+    batch
+        .wanted
+        .iter()
+        .flat_map(|(number, projects)| {
+            let found = &data["repository"][format!("p{number}")];
+            projects
+                .iter()
+                .filter(|_| found["additions"].is_u64())
+                .map(|project| {
+                    json!({"projectId":project,"host":batch.host,"repository":batch.repository,
+                        "number":number,"additions":found["additions"],
+                        "deletions":found["deletions"]})
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `pullRequests.listStats`: the line counts the listing leaves out, read in batches. A ref is
+/// read only when its project checks out that repository.
+pub(super) fn stats(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let mut tracked: HashMap<&str, Vec<Repository>> = HashMap::new();
+    let mut wanted: BTreeMap<(String, String), BTreeMap<u64, BTreeSet<String>>> = BTreeMap::new();
+    for item in payload["refs"].as_array().into_iter().flatten() {
+        let (Some(project), Some(repository), Some(number)) = (
+            item["projectId"].as_str(),
+            item["repository"].as_str(),
+            item["number"].as_u64(),
+        ) else {
+            continue;
+        };
+        if !tracked.contains_key(project) {
+            let held = repositories(dir, &json!({"projectId":project}))?;
+            tracked.insert(project, held);
+        }
+        let host = item["host"].as_str().map(str::trim);
+        let Some(found) = tracked[project].iter().find(|held| {
+            held.browsable
+                && held.repository.eq_ignore_ascii_case(repository.trim())
+                && host.is_none_or(|host| held.host.eq_ignore_ascii_case(host))
+        }) else {
+            continue;
+        };
+        wanted
+            .entry((found.host.clone(), found.repository.clone()))
+            .or_default()
+            .entry(number)
+            .or_default()
+            .insert(project.to_owned());
+    }
+    let batches: Vec<Batch> = wanted
+        .into_iter()
+        .flat_map(|((host, repository), numbers)| {
+            let numbers: Vec<_> = numbers.into_iter().collect();
+            numbers
+                .chunks(50)
+                .map(|chunk| Batch {
+                    host: host.clone(),
+                    repository: repository.clone(),
+                    wanted: chunk.to_vec(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let stats = in_parallel(&batches, |batch| read_stats(dir, batch)).concat();
+    Ok(json!({ "stats": stats }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_for_each_pull_request_under_its_own_alias() {
+        let wanted = vec![(4, BTreeSet::new()), (9, BTreeSet::new())];
+        assert_eq!(
+            stats_query(&wanted),
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { p4: pullRequest(number: 4) { additions deletions } p9: pullRequest(number: 9) { additions deletions } } }"
+        );
+    }
 
     #[test]
     fn maps_a_node_to_the_contract() {

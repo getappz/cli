@@ -22,7 +22,10 @@ fn store(items: &[(&str, &str, &str, &str)], threads: &[(&str, &str)]) -> tempfi
     for (thread, lineage) in threads {
         db.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES(?1,?2)",
-            params![thread, json!({"lineage": serde_json::from_str::<Value>(lineage).unwrap()}).to_string()],
+            params![
+                thread,
+                json!({"lineage": serde_json::from_str::<Value>(lineage).unwrap()}).to_string()
+            ],
         )
         .unwrap();
     }
@@ -48,23 +51,61 @@ fn update(dir: &Path, payload: Value) -> Result<Value, Value> {
 fn model_context_is_stored_for_the_forked_conversation_and_replaced_or_cleared() {
     let dir = store(
         &[("item", "root", "demo.chart", APP)],
-        &[("root", r#"{"relationshipToParent":null,"parentThreadId":null}"#), ("fork", r#"{"relationshipToParent":"fork","parentThreadId":"root"}"#)],
+        &[
+            (
+                "root",
+                r#"{"relationshipToParent":null,"parentThreadId":null}"#,
+            ),
+            (
+                "fork",
+                r#"{"relationshipToParent":"fork","parentThreadId":"root"}"#,
+            ),
+        ],
     );
-    let set = |content: Value| update(dir.path(), json!({"threadId":"root","itemId":"item","conversationThreadId":"fork","content":content,"structuredContent":{"b":1,"a":[2]}}));
+    let set = |content: Value| {
+        update(
+            dir.path(),
+            json!({"threadId":"root","itemId":"item","conversationThreadId":"fork","content":content,"structuredContent":{"b":1,"a":[2]}}),
+        )
+    };
     assert_eq!(set(json!([{"type":"text","text":"hi"}])), Ok(Value::Null));
-    assert_eq!(contexts(dir.path()), [("fork".into(), "item".into(), "hi\n{\"b\":1,\"a\":[2]}".into())]);
+    assert_eq!(
+        contexts(dir.path()),
+        [(
+            "fork".into(),
+            "item".into(),
+            "hi\n{\"b\":1,\"a\":[2]}".into()
+        )]
+    );
     set(json!([{"type":"text","text":"again"}])).unwrap();
     assert_eq!(contexts(dir.path()).len(), 1);
     assert_eq!(contexts(dir.path())[0].2, "again\n{\"b\":1,\"a\":[2]}");
-    update(dir.path(), json!({"threadId":"root","itemId":"item","conversationThreadId":"fork"})).unwrap();
+    update(
+        dir.path(),
+        json!({"threadId":"root","itemId":"item","conversationThreadId":"fork"}),
+    )
+    .unwrap();
     assert!(contexts(dir.path()).is_empty());
 }
 
 #[test]
 fn model_context_rejects_what_node_rejects() {
     let dir = store(
-        &[("item", "root", "demo.chart", APP), ("plain", "root", "demo.chart", r#"{"result":{}}"#), ("renamed", "root", "other.chart", APP)],
-        &[("root", r#"{"relationshipToParent":null,"parentThreadId":null}"#), ("side", r#"{"relationshipToParent":"subagent","parentThreadId":"root"}"#)],
+        &[
+            ("item", "root", "demo.chart", APP),
+            ("plain", "root", "demo.chart", r#"{"result":{}}"#),
+            ("renamed", "root", "other.chart", APP),
+        ],
+        &[
+            (
+                "root",
+                r#"{"relationshipToParent":null,"parentThreadId":null}"#,
+            ),
+            (
+                "side",
+                r#"{"relationshipToParent":"subagent","parentThreadId":"root"}"#,
+            ),
+        ],
     );
     let reason = |payload: Value| update(dir.path(), payload).unwrap_err()["reason"].clone();
     let base = |item: &str, conversation: &str| json!({"threadId":"root","itemId":item,"conversationThreadId":conversation});
@@ -83,10 +124,31 @@ fn model_context_rejects_what_node_rejects() {
 
 #[test]
 fn the_other_requests_resolve_the_app_then_report_a_stopped_session() {
-    let dir = store(&[("item", "root", "mcp__demo__chart", APP), ("plain", "root", "demo.chart", r#"{}"#)], &[]);
-    for tag in ["mcpApps.toolInfo", "mcpApps.callTool", "mcpApps.readResource"] {
-        let call = |item: &str| handle(dir.path(), tag, &json!({"threadId":"root","itemId":item,"name":"x","uri":"ui://x"})).unwrap_err();
-        assert_eq!(call("item"), json!({"_tag":"McpAppRequestError","threadId":"root","reason":"session-stopped"}), "{tag}");
+    let dir = store(
+        &[
+            ("item", "root", "mcp__demo__chart", APP),
+            ("plain", "root", "demo.chart", r#"{}"#),
+        ],
+        &[],
+    );
+    for tag in [
+        "mcpApps.toolInfo",
+        "mcpApps.callTool",
+        "mcpApps.readResource",
+    ] {
+        let call = |item: &str| {
+            handle(
+                dir.path(),
+                tag,
+                &json!({"threadId":"root","itemId":item,"name":"x","uri":"ui://x"}),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            call("item"),
+            json!({"_tag":"McpAppRequestError","threadId":"root","reason":"session-stopped"}),
+            "{tag}"
+        );
         assert_eq!(call("plain")["reason"], "not-an-app", "{tag}");
     }
 }
@@ -94,5 +156,8 @@ fn the_other_requests_resolve_the_app_then_report_a_stopped_session() {
 #[test]
 fn claude_names_match_the_shared_helper() {
     assert_eq!(claude_tool_name("demo", "chart.v2"), "mcp__demo__chart_v2");
-    assert_eq!(claude_tool_name("claude.ai My  App", "t"), "mcp__claude_ai_My_App__t");
+    assert_eq!(
+        claude_tool_name("claude.ai My  App", "t"),
+        "mcp__claude_ai_My_App__t"
+    );
 }

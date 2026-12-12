@@ -1106,10 +1106,7 @@ fn read_git_identities(directories: &[PathBuf]) -> HashMap<PathBuf, GitIdentity>
             .then(|| git_dir.parent().map(Path::to_path_buf))
             .flatten();
             let git_dir = worktree_git_dirs.remove(&directory).unwrap_or(git_dir);
-            identities.insert(
-                directory,
-                GitIdentity::Worktree { main, git, git_dir },
-            );
+            identities.insert(directory, GitIdentity::Worktree { main, git, git_dir });
         } else {
             identities.insert(directory, GitIdentity::Repository(git));
         }

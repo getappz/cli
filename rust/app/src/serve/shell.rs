@@ -571,7 +571,9 @@ mod tests {
         ))
         .unwrap();
         drop(db);
-        let snapshot = Feed::default().read_with_activity(dir.path(), true).unwrap();
+        let snapshot = Feed::default()
+            .read_with_activity(dir.path(), true)
+            .unwrap();
         let thread = &snapshot["threads"][0];
         assert_eq!(
             thread["pendingBackgroundTasks"],

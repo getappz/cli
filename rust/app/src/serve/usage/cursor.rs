@@ -65,11 +65,9 @@ mod tests {
                 request.push(line.trim_end().to_owned());
             }
             assert_eq!(request[0], format!("POST {CURRENT_PERIOD_ROUTE} HTTP/1.1"));
-            assert!(
-                request
-                    .iter()
-                    .any(|line| line.eq_ignore_ascii_case(&format!("Authorization: Bearer {fixture_token}")))
-            );
+            assert!(request.iter().any(|line| {
+                line.eq_ignore_ascii_case(&format!("Authorization: Bearer {fixture_token}"))
+            }));
             assert!(
                 request
                     .iter()

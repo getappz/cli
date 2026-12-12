@@ -478,13 +478,6 @@ fn fold_claude_fields(mut fields: ClaudeFields, record: &Record) -> ClaudeFields
     fields
 }
 
-#[cfg(test)]
-fn claude_fields(records: &[Record]) -> ClaudeFields {
-    records
-        .iter()
-        .fold(ClaudeFields::default(), fold_claude_fields)
-}
-
 fn derive_title(source: Source, text: &str) -> Option<String> {
     static CODEX_PREAMBLE: OnceLock<fancy_regex::Regex> = OnceLock::new();
     static WAKE: OnceLock<regex::Regex> = OnceLock::new();
@@ -670,7 +663,8 @@ fn canonical_codex_response_users(records: &[Record]) -> HashSet<usize> {
             && role == Some("user")
             && let Some(payload) = payload
         {
-            let turn_id = codex_turn_id(payload.internal_chat_message_metadata_passthrough.as_ref());
+            let turn_id =
+                codex_turn_id(payload.internal_chat_message_metadata_passthrough.as_ref());
             let text = block_text(payload.content.as_deref().unwrap_or(&[]));
             if let Some(turn_id) = turn_id
                 && !text.is_empty()
@@ -885,26 +879,6 @@ pub(super) fn parse_records(
         messages: retained,
         omitted,
     })
-}
-
-/// Node's `parseAgentSessionTranscript`: a whole transcript read into memory.
-#[cfg(test)]
-pub(super) fn parse_transcript(meta: &Meta, contents: &str) -> Option<Thread> {
-    let trimmed = contents.strip_suffix('\n').unwrap_or(contents);
-    let lines: Vec<&str> = trimmed.split('\n').take(MAX_IMPORT_RECORDS + 1).collect();
-    if lines.len() > MAX_IMPORT_RECORDS {
-        return None;
-    }
-    let records: Vec<Record> = lines.into_iter().filter_map(decode_line).collect();
-    let claude = if meta.source == Source::Claude {
-        claude_fields(&records)
-    } else {
-        ClaudeFields::default()
-    };
-    match parse_records(meta, &records, &claude, 0) {
-        Parsed::Thread(thread) => Some(thread),
-        _ => None,
-    }
 }
 
 fn extract_decoded_cwd(record: &Record) -> Option<String> {

@@ -142,15 +142,20 @@ impl TelemetryState {
             }
             let first_seen_ms = prev.map_or(now_ms, |p| p.first_seen_ms);
             let delta_cpu = prev.map_or(0, |p| raw.cpu_time_ms.saturating_sub(p.prev_cpu_time_ms));
-            let delta_io_r = prev.map_or(0, |p| raw.io_read_bytes.saturating_sub(p.prev_io_read_bytes));
-            let delta_io_w = prev.map_or(0, |p| raw.io_write_bytes.saturating_sub(p.prev_io_write_bytes));
+            let delta_io_r = prev.map_or(0, |p| {
+                raw.io_read_bytes.saturating_sub(p.prev_io_read_bytes)
+            });
+            let delta_io_w = prev.map_or(0, |p| {
+                raw.io_write_bytes.saturating_sub(p.prev_io_write_bytes)
+            });
             let cpu_percent = if prev.is_some() {
                 (delta_cpu as f64 / elapsed_ms) * 100.0
             } else {
                 0.0
             };
-            let peak_resident_bytes = prev
-                .map_or(raw.resident_bytes, |p| p.peak_resident_bytes.max(raw.resident_bytes));
+            let peak_resident_bytes = prev.map_or(raw.resident_bytes, |p| {
+                p.peak_resident_bytes.max(raw.resident_bytes)
+            });
             let run_time_ms = if raw.start_time_ms > 0 && now_ms > 0 {
                 (now_ms as u64).saturating_sub(raw.start_time_ms)
             } else {
@@ -280,11 +285,7 @@ fn latest_or_capture(max_age_ms: i64) -> Arc<CapturedSample> {
     capture_now()
 }
 
-fn aggregate_json(
-    entries: &[&ProcessEntry],
-    process_starts: u64,
-    process_exits: u64,
-) -> Value {
+fn aggregate_json(entries: &[&ProcessEntry], process_starts: u64, process_exits: u64) -> Value {
     let mut cpu_pct = 0.0;
     let mut cpu_ms = 0u64;
     let mut rss = 0u64;
@@ -476,7 +477,10 @@ pub(crate) fn read_process_diagnostics() -> Value {
 }
 
 pub(crate) fn signal_process(input: &Value) -> Value {
-    let pid = input["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+    let pid = input["pid"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
     let start_time_ms = input["startTimeMs"].as_u64().unwrap_or(0);
     let signal = input["signal"].as_str().unwrap_or("");
 
@@ -863,7 +867,8 @@ mod tests {
         assert_eq!(snap["health"]["native"]["status"], "healthy");
 
         let t1 = Instant::now();
-        let hist = read_resource_telemetry_history(&json!({ "windowMs": 60_000, "bucketMs": 15_000 }));
+        let hist =
+            read_resource_telemetry_history(&json!({ "windowMs": 60_000, "bucketMs": 15_000 }));
         let hist_us = t1.elapsed().as_micros();
         assert!(hist["retainedSampleCount"].as_u64().unwrap() >= 1);
 

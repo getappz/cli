@@ -13,9 +13,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use super::transcript::{
-    Identity, Meta, Parsed, Prefix, Record, Thread, ThreadMessage, codex_history_base,
-    is_compressed, parse_codex_thread_names, parse_records, path_identity, read_transcript,
-    MAX_IMPORTED_TRANSCRIPT_BYTES,
+    Identity, MAX_IMPORTED_TRANSCRIPT_BYTES, Meta, Parsed, Prefix, Record, Thread, ThreadMessage,
+    codex_history_base, is_compressed, parse_codex_thread_names, parse_records, path_identity,
+    read_transcript,
 };
 use super::{
     Host, Paths, Project, Raw, Source, collect_candidates, comparison_key, directory_identity,
@@ -556,7 +556,11 @@ fn runtime_mode(dir: &Path, project_id: &str) -> String {
     let ceiling = crate::policy_cli::installed_policy()
         .ok()
         .flatten()
-        .and_then(|(_, document)| document["limits"]["maxRuntimeMode"].as_str().map(str::to_owned));
+        .and_then(|(_, document)| {
+            document["limits"]["maxRuntimeMode"]
+                .as_str()
+                .map(str::to_owned)
+        });
     let Some(ceiling) = ceiling else {
         return "full-access".to_owned();
     };
@@ -600,7 +604,11 @@ fn completed_sources(db: &rusqlite::Connection, project_id: &str) -> rusqlite::R
 }
 
 fn valid_stored_source(source: &Value) -> bool {
-    let text = |key: &str| source[key].as_str().is_some_and(|text| !text.trim().is_empty());
+    let text = |key: &str| {
+        source[key]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    };
     let number_or_null = |key: &str| source[key].is_null() || source[key].is_number();
     matches!(
         source["provider"].as_str(),
@@ -615,12 +623,17 @@ fn valid_stored_source(source: &Value) -> bool {
         && number_or_null("birthtimeMs")
 }
 
-pub(super) fn import(
+pub(in crate::serve) fn import(
     dir: &Path,
     host: &Host,
     payload: &Value,
 ) -> std::result::Result<Value, Value> {
-    let trimmed = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty());
+    fn trimmed(value: &Value) -> Option<&str> {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
     let project_id = trimmed(&payload["projectId"]).ok_or(Value::Null)?;
     let expected_root = match payload.get("expectedWorkspaceRoot") {
         None | Some(Value::Null) => None,
@@ -656,8 +669,12 @@ pub(super) fn import(
     let writer = SqliteWriter::for_dir(dir).map_err(scan_error)?;
     let mut imported_thread_ids: HashSet<String> = HashSet::new();
     let (mut imported, mut skipped) = (0u64, 0u64);
-    recent_threads(dir, host, &workspace_root, &completed, &mut |outcome| {
-        match outcome {
+    recent_threads(
+        dir,
+        host,
+        &workspace_root,
+        &completed,
+        &mut |outcome| match outcome {
             Outcome::Skipped => skipped += 1,
             Outcome::AlreadyImported(source) => {
                 imported_thread_ids.insert(source.thread_id());
@@ -700,8 +717,8 @@ pub(super) fn import(
                     }
                 }
             }
-        }
-    });
+        },
+    );
     Ok(json!({"importedCount":imported,"skippedCount":skipped}))
 }
 
@@ -865,15 +882,14 @@ fn turn_item_row(
     Ok(())
 }
 
-fn truncated_notice(
-    tx: &Transaction,
-    fresh: &Fresh,
-    at: &str,
-    omitted: usize,
-) -> Result<()> {
+fn truncated_notice(tx: &Transaction, fresh: &Fresh, at: &str, omitted: usize) -> Result<()> {
     let thread_id = fresh.thread_id;
     let item_id = truncated_item_id(thread_id);
-    let noun = if omitted == 1 { "message was" } else { "messages were" };
+    let noun = if omitted == 1 {
+        "message was"
+    } else {
+        "messages were"
+    };
     let mut item = json!({
         "id":item_id,"threadId":thread_id,"runId":null,"nodeId":null,"providerThreadId":null,
         "providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":0,
@@ -919,7 +935,9 @@ fn write_message(
     event(
         tx,
         thread_id,
-        &fresh.event_id(format!("{IMPORT_EVENT_PREFIX}:message:{thread_id}:{index:06}")),
+        &fresh.event_id(format!(
+            "{IMPORT_EVENT_PREFIX}:message:{thread_id}:{index:06}"
+        )),
         "message.updated",
         at,
         &payload,
@@ -1154,12 +1172,10 @@ fn persist_runtime(tx: &Transaction, job: &Job) -> Result<()> {
         Source::Claude => json!({"threadId":thread_id,"resume":thread.session_id}),
         Source::Codex => json!({"threadId":thread.session_id}),
     };
-    let cwd = job
-        .worktree
-        .as_ref()
-        .map_or_else(|| job.workspace_root.clone(), |worktree| {
-            worktree.path.to_string_lossy().into_owned()
-        });
+    let cwd = job.worktree.as_ref().map_or_else(
+        || job.workspace_root.clone(),
+        |worktree| worktree.path.to_string_lossy().into_owned(),
+    );
     tx.execute(
         "INSERT INTO provider_session_runtime(thread_id,provider_name,provider_instance_id,adapter_key,runtime_mode,status,last_seen_at,resume_cursor_json,runtime_payload_json)
          VALUES (?1,?2,?3,?2,?4,'stopped',?5,?6,
@@ -1232,4 +1248,141 @@ fn record_transcript(tx: &Transaction, thread_id: &str, source: &str) -> Result<
         params![thread_id, source],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn lines(records: &[Value]) -> String {
+        records.iter().map(|record| format!("{record}\n")).collect()
+    }
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        host: Host,
+        state: PathBuf,
+        repo: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let base = crate::serve::usage::canonical_root(root.path().to_path_buf());
+        let host = Host {
+            home: base.join("home"),
+            temp: base.join("tmp"),
+            base: base.join("t3"),
+        };
+        let state = host.base.join("userdata");
+        fs::create_dir_all(&state).unwrap();
+        crate::migrations::startup::standalone(&state.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let repo = base.join("code").join("repo");
+        write(
+            &repo.join(".git").join("config"),
+            "[core]\n\tbare = false\n",
+        );
+        let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+             VALUES('project','Repo',?1,'[]','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z','[]')",
+            [repo.to_string_lossy()],
+        )
+        .unwrap();
+        Fixture {
+            _root: root,
+            host,
+            state,
+            repo,
+        }
+    }
+
+    fn thread_titles(state: &Path) -> Vec<String> {
+        let db = crate::serve::shell::open(state).unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT title FROM orchestration_v2_projection_threads
+                 WHERE project_id = 'project' AND deleted_at IS NULL ORDER BY title",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn imports_recent_claude_and_codex_sessions_once() {
+        let Fixture {
+            host, state, repo, ..
+        } = &fixture();
+        let session = "5f0c6a52-8d1e-4f7a-9b3c-2e4d6f8a0b1c";
+        write(
+            &host
+                .home
+                .join(".claude")
+                .join("projects")
+                .join("-repo")
+                .join(format!("{session}.jsonl")),
+            &lines(&[
+                json!({"type":"user","cwd":repo,"sessionId":session,
+                    "message":{"role":"user","content":"Fix the project"}}),
+                json!({"type":"assistant","sessionId":session,
+                    "message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}),
+            ]),
+        );
+        let rollout = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        write(
+            &host
+                .home
+                .join(".codex")
+                .join("sessions")
+                .join("2026")
+                .join("12")
+                .join("01")
+                .join(format!("rollout-2026-12-01T00-00-00-{rollout}.jsonl")),
+            &lines(&[
+                json!({"type":"session_meta","payload":{"id":rollout,"cwd":repo}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Write the docs"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"Written"}]}}),
+            ]),
+        );
+
+        let payload = json!({"projectId":"project","expectedWorkspaceRoot":repo});
+        let first = import(state, host, &payload).unwrap();
+        assert_eq!(first, json!({"importedCount":2,"skippedCount":0}));
+        assert_eq!(thread_titles(state), ["Fix the project", "Write the docs"]);
+
+        let again = import(state, host, &payload).unwrap();
+        assert_eq!(again, json!({"importedCount":0,"skippedCount":0}));
+        assert_eq!(thread_titles(state).len(), 2);
+    }
+
+    #[test]
+    fn rejects_a_missing_or_moved_project() {
+        let Fixture { host, state, .. } = &fixture();
+        assert_eq!(
+            import(state, host, &json!({"projectId":"other"})).unwrap_err(),
+            json!({"_tag":"AgentSessionImportProjectNotFoundError","projectId":"other"})
+        );
+        assert_eq!(
+            import(
+                state,
+                host,
+                &json!({"projectId":"project","expectedWorkspaceRoot":"/elsewhere"})
+            )
+            .unwrap_err(),
+            json!({"_tag":"AgentSessionImportProjectChangedError","projectId":"project"})
+        );
+        assert_eq!(
+            import(state, host, &json!({"projectId":" "})),
+            Err(Value::Null)
+        );
+    }
 }

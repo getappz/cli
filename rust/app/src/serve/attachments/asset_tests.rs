@@ -172,7 +172,11 @@ async fn inline_html_attachments_run_only_in_a_sandbox() {
     let sid = session["sessionId"].as_str().unwrap();
     let id = "thread-00000000-0000-4000-8000-000000000000-html";
     fs::create_dir_all(state.path().join("attachments")).unwrap();
-    fs::write(state.path().join(format!("attachments/{id}.html")), "<p>hi</p>").unwrap();
+    fs::write(
+        state.path().join(format!("attachments/{id}.html")),
+        "<p>hi</p>",
+    )
+    .unwrap();
 
     for (disposition, kind, policy) in [
         (

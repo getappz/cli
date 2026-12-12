@@ -191,18 +191,29 @@ fn stored_env(row: &Value) -> bool {
 pub(crate) fn public_option(driver: &str, key: &str, value: &Value) -> bool {
     match key {
         "enabled" => value.is_boolean(),
-        "launchArgs" => matches!(driver, "codex" | "claudeAgent" | "pi")
-            && literal(value).is_some(),
+        "launchArgs" => {
+            matches!(driver, "codex" | "claudeAgent" | "pi") && literal(value).is_some()
+        }
         "shadowHomePath" => driver == "codex" && literal(value).is_some(),
         "setupMode" => driver == "codex" && matches!(value.as_str(), Some("managed" | "existing")),
-        "autoCompactWindow" => driver == "claudeAgent" && value.as_str().is_some_and(|text| {
-            let text = text.trim();
-            text.is_empty() || text == "1000000" || (text.len() == 6
-                && !text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit()))
-        }),
-        "idleCompaction" => driver == "claudeAgent" && matches!(
-            value.as_str(), Some("default" | "onReturn" | "beforeCacheExpires" | "off"),
-        ),
+        "autoCompactWindow" => {
+            driver == "claudeAgent"
+                && value.as_str().is_some_and(|text| {
+                    let text = text.trim();
+                    text.is_empty()
+                        || text == "1000000"
+                        || (text.len() == 6
+                            && !text.starts_with('0')
+                            && text.bytes().all(|byte| byte.is_ascii_digit()))
+                })
+        }
+        "idleCompaction" => {
+            driver == "claudeAgent"
+                && matches!(
+                    value.as_str(),
+                    Some("default" | "onReturn" | "beforeCacheExpires" | "off"),
+                )
+        }
         "binaryPath" => literal(value).is_some(),
         "apiEndpoint" => driver == "cursor" && literal(value).is_some(),
         "customModels" => value.as_array().is_some_and(|items| {
@@ -435,15 +446,30 @@ pub(crate) fn environment(
     }
     match driver {
         "codex" if !managed_codex => {
-            if let Some(shadow) = config["shadowHomePath"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                let shadow = codex_shadow_home::materialize(&codex_home(&environment), &expand_home_path(shadow))?;
+            if let Some(shadow) = config["shadowHomePath"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let shadow = codex_shadow_home::materialize(
+                    &codex_home(&environment),
+                    &expand_home_path(shadow),
+                )?;
                 environment.retain(|(name, _)| name != "CODEX_HOME");
                 environment.push(("CODEX_HOME".into(), shadow));
             }
         }
         "claudeAgent" => {
-            if let Some(window) = config["autoCompactWindow"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if !public_option("claudeAgent", "autoCompactWindow", &config["autoCompactWindow"]) {
+            if let Some(window) = config["autoCompactWindow"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !public_option(
+                    "claudeAgent",
+                    "autoCompactWindow",
+                    &config["autoCompactWindow"],
+                ) {
                     return Err("Invalid Claude auto-compaction window".into());
                 }
                 let key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
@@ -457,23 +483,38 @@ pub(crate) fn environment(
 }
 
 fn codex_home(environment: &[(String, String)]) -> String {
-    let home = environment.iter().rev().find(|(name, _)| name == "CODEX_HOME")
+    let home = environment
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "CODEX_HOME")
         .map(|(_, value)| value.clone())
         .or_else(|| std::env::var("CODEX_HOME").ok())
         .filter(|home| !home.trim().is_empty());
     expand_home_path(home.as_deref().unwrap_or("~/.codex"))
 }
 
-pub(crate) fn managed_codex_home(
-    dir: &Path, id: &str, instance: &Value,
-) -> Result<String, String> {
+pub(crate) fn managed_codex_home(dir: &Path, id: &str, instance: &Value) -> Result<String, String> {
     let config = &instance["config"];
-    let configured_home = config["homePath"].as_str().map(str::trim).filter(|path| !path.is_empty());
+    let configured_home = config["homePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
     let shared = expand_home_path(configured_home.unwrap_or("~/.codex"));
-    let shadow = config["shadowHomePath"].as_str().map(str::trim)
-        .filter(|path| !path.is_empty()).map(expand_home_path)
-        .or_else(|| (id != "codex").then(|| dir.join("providers").join("codex").join(id)
-            .join("shadow").to_string_lossy().into_owned()));
+    let shadow = config["shadowHomePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(expand_home_path)
+        .or_else(|| {
+            (id != "codex").then(|| {
+                dir.join("providers")
+                    .join("codex")
+                    .join(id)
+                    .join("shadow")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
     if let Some(shadow) = shadow {
         return codex_shadow_home::materialize(&shared, &shadow);
     }
@@ -503,12 +544,16 @@ pub(crate) fn path_environment(
     id: &str,
     instance: &Value,
 ) -> Result<Option<(String, String)>, String> {
-    rows(&instance["environment"]).filter_map(|row| {
-        let name = name(&row["name"])?;
-        (name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH")))
-            .then_some((row, name))
-    }).last()
-        .map(|(row, name)| environment_value(dir, id, row, name).map(|value| ("PATH".into(), value)))
+    rows(&instance["environment"])
+        .filter_map(|row| {
+            let name = name(&row["name"])?;
+            (name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH")))
+                .then_some((row, name))
+        })
+        .last()
+        .map(|(row, name)| {
+            environment_value(dir, id, row, name).map(|value| ("PATH".into(), value))
+        })
         .transpose()
 }
 
@@ -521,15 +566,20 @@ pub(crate) fn check_executable(
 ) -> Result<(), String> {
     if provider == crate::provider_run::Provider::Codex && crate::codex_managed::managed(instance) {
         crate::codex_managed::installed(dir)?;
-        return crate::codex_managed::auth(dir, id).map(drop).map_err(str::to_owned);
+        return crate::codex_managed::auth(dir, id)
+            .map(drop)
+            .map_err(str::to_owned);
     }
     let environment = path_environment(dir, id, instance)?;
     match provider {
         crate::provider_run::Provider::Antigravity => {
             let base = dir.parent().unwrap_or(dir);
             crate::provider_status::antigravity_executable(
-                base, &executable.to_string_lossy(), environment.as_slice(),
-            ).map(drop)
+                base,
+                &executable.to_string_lossy(),
+                environment.as_slice(),
+            )
+            .map(drop)
         }
         _ => crate::provider_run::check_executable(provider, executable, environment.as_slice()),
     }

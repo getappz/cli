@@ -279,7 +279,6 @@
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
-      "projects.createFromThread",
       "provider.mcpSignIn.complete",
       "provider.mcpSignIn.start",
       "provider.uploadFeedback",
@@ -457,13 +456,13 @@
   {
     "surface": "rpc",
     "name": "projects.ensureScratch",
-    "relatedNames": ["projects.createNew"],
+    "relatedNames": ["projects.createNew", "projects.createFromThread"],
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/project/ManagedProjectFolders.ts",
     "nodeDispatch": "ensureScratchProject and createNamedProject",
     "rustSource": "rust/app/src/serve/managed_projects.rs",
     "rustDispatch": "socket.rs -> managed_projects::handle",
-    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. A thread in the scratch project runs in the scratch folder itself: the per-thread folder is made at thread launch, which Rust does not do yet."
+    "evidence": "managed_projects_parity.mjs pairs the records, files and commits with Node, on Windows. A thread in the scratch project runs in the scratch folder itself: the per-thread folder is made at thread launch, which Rust does not do yet, so createFromThread only promotes folders Node's launches made. The fixture seeds those threads."
   },
   {
     "surface": "rpc",

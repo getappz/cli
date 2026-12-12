@@ -1793,8 +1793,11 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
-                } else if let Some(tag @ ("projects.ensureScratch" | "projects.createNew")) =
-                    input["tag"].as_str()
+                } else if let Some(
+                    tag @ ("projects.ensureScratch"
+                    | "projects.createNew"
+                    | "projects.createFromThread"),
+                ) = input["tag"].as_str()
                 {
                     let a = authority.clone();
                     let session = sid.clone();

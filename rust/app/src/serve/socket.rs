@@ -1938,8 +1938,16 @@ async fn process(
                             | "sourceControl.publishRepository"
                             | "sourceControl.star"
                     );
+                    let signs_in = matches!(
+                        tag.as_str(),
+                        "sourceControl.signInStart"
+                            | "sourceControl.signInWait"
+                            | "sourceControl.signInCancel"
+                    );
                     tokio::task::spawn_blocking(move || {
-                        let scope = if needs_operate {
+                        let scope = if signs_in {
+                            "settings:write"
+                        } else if needs_operate {
                             OPERATE_SCOPE
                         } else {
                             READ_SCOPE

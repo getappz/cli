@@ -401,9 +401,6 @@
       "pullRequests.subscribeLinkedThreadRefreshes",
       "pullRequests.subscribeRefreshes",
       "pullRequests.threadComments",
-      "sourceControl.signInCancel",
-      "sourceControl.signInStart",
-      "sourceControl.signInWait",
       "subscribeDeviceState",
       "subscribeTerminalMetadata",
       "subscribeWorktreeSetup"
@@ -506,5 +503,20 @@
     "rustSource": "rust/app/src/serve/project_clones.rs",
     "rustDispatch": "socket.rs -> project_clones::handle; desktop.rs -> project_clones::list",
     "evidence": "project_clone_parity.mjs pairs replies and snapshots with Node over a local remote, on Windows. Repository lookup is GitHub only, asset URLs do not report a pending checkout, and no remote host, LFS download or protocol fallback was run."
+  },
+  {
+    "surface": "rpc",
+    "name": "sourceControl.signInStart",
+    "relatedNames": [
+      "sourceControl.appAccess",
+      "sourceControl.signInCancel",
+      "sourceControl.signInWait"
+    ],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/sourceControl/SourceControlSignIn.ts",
+    "nodeDispatch": "SourceControlSignIn handlers behind the github_app_client_id flag",
+    "rustSource": "rust/app/src/serve/source_control.rs",
+    "rustDispatch": "socket.rs -> source_control::handle",
+    "evidence": "source_control_sign_in_parity.mjs pairs these calls with Node on a server with no GitHub app client ID, which is Node's default. The enabled device flow (start, wait, cancel against a live app) is not implemented and was not run."
   }
 ]

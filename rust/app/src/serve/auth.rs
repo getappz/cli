@@ -892,6 +892,9 @@ impl Authority {
         let id = payload["projectId"].as_str().unwrap_or_default();
         super::save_project_settings(self.dir(), id, settings)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if payload["type"] == "project.delete" {
+            super::project_clones::discard(self.dir(), id);
+        }
         Ok(project)
     }
     pub fn authorize_read(&self, token: &str) -> std::result::Result<(), StatusCode> {

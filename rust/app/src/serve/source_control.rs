@@ -93,6 +93,12 @@ fn lookup_github_repo(dir: &Path, host: &str, repo: &str) -> Result<Value, Value
     }
 }
 
+/// The clone URLs of a GitHub repository named as `owner/name` or by URL.
+pub(super) fn lookup(dir: &Path, repository: &str) -> Option<Value> {
+    let (host, name) = normalize_repo(repository)?;
+    lookup_github_repo(dir, host.as_deref().unwrap_or("github.com"), &name).ok()
+}
+
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
     match tag {
         "sourceControl.lookupRepository" => {

@@ -280,9 +280,6 @@
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",
-      "projectClone.cancel",
-      "projectClone.retry",
-      "projectClone.start",
       "projects.createFromThread",
       "provider.mcpSignIn.complete",
       "provider.mcpSignIn.start",
@@ -408,7 +405,6 @@
       "sourceControl.signInStart",
       "sourceControl.signInWait",
       "subscribeDeviceState",
-      "subscribeProjectClones",
       "subscribeTerminalMetadata",
       "subscribeWorktreeSetup"
     ]
@@ -499,5 +495,16 @@
     "rustSource": "rust/app/src/project_cli/folders.rs",
     "rustDispatch": "socket.rs -> project_cli::scan_folders and project_cli::task_folder",
     "evidence": "workspace_folders_parity.mjs pairs both calls with Node over a disposable folder tree, on Windows. Symlinks, macOS and Linux were not run."
+  },
+  {
+    "surface": "rpc",
+    "name": "projectClone.start",
+    "relatedNames": ["projectClone.cancel", "projectClone.retry", "subscribeProjectClones"],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/project/ProjectCloneTracker.ts",
+    "nodeDispatch": "ProjectCloneTracker and SourceControlRepositoryService.cloneRepository",
+    "rustSource": "rust/app/src/serve/project_clones.rs",
+    "rustDispatch": "socket.rs -> project_clones::handle; desktop.rs -> project_clones::list",
+    "evidence": "project_clone_parity.mjs pairs replies and snapshots with Node over a local remote, on Windows. Repository lookup is GitHub only, asset URLs do not report a pending checkout, and no remote host, LFS download or protocol fallback was run."
   }
 ]

@@ -31,6 +31,8 @@ pub(crate) struct Subject<'a> {
     pub base_commit: &'a str,
     pub settled_review: &'a str,
     pub instructions: &'a str,
+    /// Bottom first; empty unless the change is stacked.
+    pub stack: &'a [Value],
 }
 
 /// `value`, cut to `units` UTF-16 units as `limitSection` does.
@@ -39,6 +41,34 @@ fn limit(value: &str, units: usize) -> String {
         (head, true) => format!("{head}\n\n[truncated]"),
         (all, false) => all.to_owned(),
     }
+}
+
+/// `reviewGuideStack`: the other layers, as context for a change that is one of several.
+fn stack(number: u64, layers: &[Value]) -> Vec<String> {
+    if layers.len() < 2 {
+        return Vec::new();
+    }
+    let mut lines = vec![String::new(), "This change is one layer of a stack, listed bottom first:".to_owned()];
+    lines.extend(layers.iter().enumerate().map(|(index, layer)| {
+        let own = layer["number"] == number;
+        let title = match layer["title"].as_str().unwrap_or_default().trim() {
+            "" => "(untitled)",
+            title => title,
+        };
+        let state = match layer["state"].as_str() {
+            Some("open") | None => String::new(),
+            Some(state) => format!(", {state}"),
+        };
+        let head = match layer["headSha"].as_str() {
+            _ if own => String::new(),
+            Some(sha) => format!(", head {sha}"),
+            None => ", head not available".to_owned(),
+        };
+        let role = if own { " (this change)" } else { "" };
+        format!("{}. #{}{role}: {title}{state}{head}", index + 1, layer["number"])
+    }));
+    lines.extend([String::new(), prompt::STACK_RULES.to_owned()]);
+    lines
 }
 
 pub(crate) fn prompt(subject: &Subject) -> String {
@@ -62,6 +92,7 @@ pub(crate) fn prompt(subject: &Subject) -> String {
         or(subject.settled_review, "(nothing)"),
         "</settled_review>".into(),
     ]);
+    lines.extend(stack(subject.number, subject.stack));
     if !subject.instructions.trim().is_empty() {
         lines.extend([
             String::new(),
@@ -521,6 +552,26 @@ mod tests {
         assert_eq!(
             claude_settings(&launch, root.path()).unwrap(),
             json!({"env":{"A":"1","B":"2"},"permissions":{"deny":["Edit","Read(x)"]},"disableAllHooks":true})
+        );
+    }
+
+    #[test]
+    fn a_stack_of_one_adds_nothing_and_a_taller_one_lists_its_layers() {
+        let layers = [
+            json!({"number":1,"title":" Lower ","state":"merged","headSha":"abc"}),
+            json!({"number":2,"title":null,"state":"open","headSha":"def"}),
+            json!({"number":3,"title":"Upper","state":"open","headSha":null}),
+        ];
+        assert!(stack(1, &layers[..1]).is_empty());
+        assert_eq!(
+            stack(2, &layers)[..5],
+            [
+                "",
+                "This change is one layer of a stack, listed bottom first:",
+                "1. #1: Lower, merged, head abc",
+                "2. #2 (this change): (untitled)",
+                "3. #3: Upper, head not available",
+            ]
         );
     }
 }

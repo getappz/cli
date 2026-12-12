@@ -1,4 +1,4 @@
-//! Generated from `buildReviewGuidePrompt` in textGenerationPrompts.ts; edit them together.
+//! Generated from `buildReviewGuidePrompt` and `reviewGuideStack` in textGenerationPrompts.ts; edit them together.
 #[rustfmt::skip]
 pub(super) fn opening(number: u64, base_branch: &str, base: &str) -> Vec<String> {
     let range = format!("{base}...HEAD");
@@ -27,3 +27,5 @@ pub(super) fn opening(number: u64, base_branch: &str, base: &str) -> Vec<String>
         "".into(),
     ]
 }
+
+pub(super) const STACK_RULES: &str = "The stack is reviewed one layer at a time and this guide covers only this layer. The other layers are context: where this layer uses something a lower layer introduced, or adds something nothing uses until a higher layer, a note or summary may say so in a phrase, naming the layer as #number (\"added in #12\", \"wired into the UI in #15\"). Read another layer only to check such a seam, with git diff <this head> <that head> or git show <that head>:<path>. Never excerpt another layer's code, never list its files, and never judge it.";

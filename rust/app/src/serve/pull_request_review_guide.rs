@@ -221,7 +221,9 @@ fn write(
         .as_str()
         .unwrap_or_default();
 
-    let checkout = Checkout::new(dir, subject, remote, detail, head, claim)?;
+    // A guide without its stack is still a guide.
+    let stack = pull_requests::handle(dir, "pullRequests.stack", &subject.reference()).unwrap_or_default();
+    let checkout = Checkout::new(dir, subject, remote, detail, head, claim, &stack)?;
     let base_branch = detail["baseBranch"].as_str().unwrap_or_default();
     let prompt = review_guide::prompt(&review_guide::Subject {
         number: subject.number,
@@ -231,6 +233,7 @@ fn write(
         base_commit: &checkout.base_commit,
         settled_review: &change::settled_review(&activity),
         instructions,
+        stack: &checkout.stack,
     });
     let answer = review_guide::run(
         dir,
@@ -277,11 +280,65 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// The commit a host reported as a pull request's head, fetched when this checkout lacks it.
+fn fetch_head(root: &Path, remote: &str, number: u64, reported: &str, branch: &str) -> Result<String, String> {
+    let fetch = |reference: &str| git(root, &["fetch", "--quiet", "--no-tags", "--", remote, reference]);
+    let resolve = |revision: &str| {
+        git(root, &["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
+            .map(|out| out.trim().to_owned())
+    };
+    let sha = reported.to_ascii_lowercase();
+    if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("The host reported a head for #{number} that is not a commit hash."));
+    }
+    // rev-parse prefers same-named branches and tags over short hashes.
+    let resolve_head = || {
+        let commit = resolve(&sha)?;
+        if commit.starts_with(&sha) {
+            Ok(commit)
+        } else {
+            Err(format!("{sha} names {commit} here, a branch or tag rather than the commit."))
+        }
+    };
+    let fetched = |reference: &str| fetch(reference).and_then(|_| resolve_head());
+    let branch_ref = format!("refs/heads/{branch}");
+    let mut failures = Vec::new();
+    let mut found = None;
+    for source in 0..4 {
+        let (name, result) = match source {
+            0 => ("local objects".to_owned(), resolve_head()),
+            1 if sha.len() == 40 || sha.len() == 64 => ("the commit".to_owned(), fetched(&sha)),
+            2 => (
+                format!("branch {branch}"),
+                git(root, &["check-ref-format", &branch_ref]).and_then(|_| fetched(&branch_ref)),
+            ),
+            3 => {
+                let reference = format!("refs/pull/{number}/head");
+                let result = fetched(&reference);
+                (reference, result)
+            }
+            _ => continue,
+        };
+        match result {
+            Ok(commit) => {
+                found = Some(commit);
+                break;
+            }
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+    found.ok_or_else(|| {
+        format!("Could not find head {sha} of #{number}. {}", failures.join(" "))
+    })
+}
+
 /// The pull request's head checked out beside the project, removed when dropped.
 struct Checkout {
     root: PathBuf,
     path: PathBuf,
     base_commit: String,
+    /// The stack's layers, bottom first, with each head as this checkout knows it.
+    stack: Vec<Value>,
     _directory: tempfile::TempDir,
 }
 
@@ -311,6 +368,7 @@ impl Checkout {
         detail: &Value,
         head: &str,
         run: &str,
+        stack: &Value,
     ) -> Result<Self, String> {
         let root = &subject.root;
         let fetch = |reference: &str| git(root, &["fetch", "--quiet", "--no-tags", "--", remote, reference]);
@@ -328,51 +386,31 @@ impl Checkout {
         fetch(&format!("+refs/heads/{base}:{}", base_ref.1))?;
         let base_tip = resolve(&base_ref.1)?;
 
-        let number = subject.number;
-        let sha = head.to_ascii_lowercase();
-        if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("The host reported a head for #{number} that is not a commit hash."));
-        }
-        // rev-parse prefers same-named branches and tags over short hashes.
-        let resolve_head = || {
-            let commit = resolve(&sha)?;
-            if commit.starts_with(&sha) {
-                Ok(commit)
-            } else {
-                Err(format!("{sha} names {commit} here, a branch or tag rather than the commit."))
-            }
-        };
-        let fetched = |reference: &str| fetch(reference).and_then(|_| resolve_head());
         let branch = detail["headBranch"].as_str().unwrap_or_default();
-        let branch_ref = format!("refs/heads/{branch}");
-        let mut failures = Vec::new();
-        let mut found = None;
-        for source in 0..4 {
-            let (name, result) = match source {
-                0 => ("local objects".to_owned(), resolve_head()),
-                1 if sha.len() == 40 || sha.len() == 64 => ("the commit".to_owned(), fetched(&sha)),
-                2 => (
-                    format!("branch {branch}"),
-                    git(root, &["check-ref-format", &branch_ref]).and_then(|_| fetched(&branch_ref)),
-                ),
-                3 => {
-                    let reference = format!("refs/pull/{number}/head");
-                    let result = fetched(&reference);
-                    (reference, result)
-                }
-                _ => continue,
-            };
-            match result {
-                Ok(commit) => {
-                    found = Some(commit);
-                    break;
-                }
-                Err(error) => failures.push(format!("{name}: {error}")),
-            }
-        }
-        let commit = found.ok_or_else(|| {
-            format!("Could not find head {sha} of #{number}. {}", failures.join(" "))
-        })?;
+        let commit = fetch_head(root, remote, subject.number, head, branch)?;
+        let stack = stack["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|layer| {
+                let number = layer["number"].as_u64().unwrap_or(0);
+                // The other layers are context, so a head that cannot be fetched is left out
+                // rather than failing the run.
+                let resolved = if number == subject.number {
+                    Some(commit.clone())
+                } else {
+                    layer["headSha"].as_str().and_then(|sha| {
+                        let branch = layer["headBranch"].as_str().unwrap_or_default();
+                        fetch_head(root, remote, number, sha, branch)
+                            .inspect_err(|error| {
+                                eprintln!("Review guide could not read the head of stack layer #{number}: {error}")
+                            })
+                            .ok()
+                    })
+                };
+                json!({"number":number,"title":layer["title"],"state":layer["state"],"headSha":resolved})
+            })
+            .collect();
 
         // Node's worktrees directory sits beside the server's state directory.
         let worktrees = dir.parent().unwrap_or(dir).join("worktrees");
@@ -389,6 +427,7 @@ impl Checkout {
             root: root.clone(),
             path,
             base_commit: String::new(),
+            stack,
             _directory: directory,
         };
         checkout.base_commit = git(&checkout.path, &["merge-base", &base_tip, "HEAD"])?.trim().to_owned();
@@ -523,6 +562,7 @@ mod tests {
         std::fs::write(origin.join("kept.txt"), "one\n").unwrap();
         run(&origin, &["add", "."]);
         run(&origin, &["commit", "-qm", "base"]);
+        let base = run(&origin, &["rev-parse", "HEAD"]).trim().to_owned();
         run(temp.path(), &["clone", "-q", "origin", "project"]);
         // The head exists only on the remote, so the checkout has to fetch it.
         run(&origin, &["checkout", "-qb", "feature"]);
@@ -541,7 +581,16 @@ mod tests {
         };
         let detail = json!({"baseBranch":"main","headBranch":"feature"});
         let state = temp.path().join("userdata");
-        let checkout = Checkout::new(&state, &subject, "origin", &detail, &head, "run").unwrap();
+        let stack = json!({"layers":[
+            {"number":1,"headBranch":"feature","state":"open","headSha":head},
+            {"number":2,"headBranch":"main","state":"merged","headSha":base},
+            {"number":3,"headBranch":"gone","state":"open","headSha":"0123456789abcdef0123456789abcdef01234567"},
+        ]});
+        let checkout = Checkout::new(&state, &subject, "origin", &detail, &head, "run", &stack).unwrap();
+        assert_eq!(
+            checkout.stack.iter().map(|layer| layer["headSha"].as_str()).collect::<Vec<_>>(),
+            [Some(head.as_str()), Some(base.as_str()), None]
+        );
         assert!(checkout.path.starts_with(temp.path().join("worktrees")));
         let empty = serde_json::from_value(json!({"stops":[]})).unwrap();
         let guide = change::normalize(empty, &checkout.change().unwrap());

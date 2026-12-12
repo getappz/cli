@@ -1191,6 +1191,97 @@ for (const [name, native] of [
         (await dispatch(context, {}, "server.getConfig")).value.threadLinkMetadata,
         true,
       );
+
+      // Older settled threads: cursor order, excluded rows, counts, and bad input.
+      const settled = (settledAt, extra = {}) => ({
+        settledOverride: "settled",
+        settledAt: at(settledAt),
+        ...extra,
+      });
+      for (const [threadId, thread] of [
+        ["old-a", settled(10)],
+        ["old-b", settled(20)],
+        ["old-c", settled(20)],
+        ["old-d", settled(30)],
+        [
+          "old-subagent",
+          settled(5, {
+            lineage: {
+              rootThreadId: "old-d",
+              parentThreadId: "old-d",
+              relationshipToParent: "subagent",
+            },
+          }),
+        ],
+        [
+          "old-side",
+          settled(5, {
+            lineage: {
+              rootThreadId: "old-side",
+              parentThreadId: null,
+              relationshipToParent: null,
+              sideChat: true,
+            },
+          }),
+        ],
+        [
+          "old-delegated",
+          settled(5, {
+            delegatedFrom: { environmentId: "environment-x", threadId: "old-d", title: "From" },
+          }),
+        ],
+        ["old-active", { settledOverride: "active", settledAt: at(5) }],
+        ["old-archived", settled(5, { archivedAt: seededAt })],
+      ]) {
+        seedThread(state, threadId, thread);
+      }
+      const older = async (input) => {
+        const exit = await dispatch(context, input, "orchestration.getOlderSettledThreads");
+        NodeAssert.equal(exit._tag, "Success", JSON.stringify(input) + JSON.stringify(exit));
+        NodeAssert.equal(typeof exit.value.snapshotSequence, "number");
+        return {
+          ids: exit.value.threads.map((thread) => thread.id),
+          counts: exit.value.counts,
+        };
+      };
+      const cursor = (seconds, threadId) => ({
+        settledAt: at(seconds),
+        ...(threadId === undefined ? {} : { threadId }),
+      });
+      NodeAssert.deepEqual(await older({ before: cursor(25), limit: 10 }), {
+        ids: ["old-b", "old-c", "old-a"],
+        counts: [],
+      });
+      NodeAssert.deepEqual(await older({ before: cursor(20, "old-b"), limit: 10 }), {
+        ids: ["old-c", "old-a"],
+        counts: [],
+      });
+      NodeAssert.deepEqual(await older({ before: cursor(25), limit: 2 }), {
+        ids: ["old-b", "old-c"],
+        counts: [],
+      });
+      NodeAssert.deepEqual(await older({ before: cursor(25), limit: 0 }), {
+        ids: [],
+        counts: [{ projectId: "organize-project", count: 3 }],
+      });
+      NodeAssert.deepEqual(
+        await older({ before: cursor(40), projectIds: ["other-project"], limit: 10 }),
+        { ids: [], counts: [] },
+      );
+      NodeAssert.deepEqual(
+        await older({ before: cursor(40), projectIds: ["organize-project"], limit: 1 }),
+        { ids: ["old-d"], counts: [] },
+      );
+      NodeAssert.equal(
+        (
+          await dispatch(
+            context,
+            { before: cursor(25), limit: 51 },
+            "orchestration.getOlderSettledThreads",
+          )
+        )._tag,
+        "Failure",
+      );
     }),
   );
 }

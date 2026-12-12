@@ -58,7 +58,7 @@ pub(crate) fn allowed_tool(p: &McpPrincipal, tool: &str, args: &Value) -> bool {
         && args.get("environmentId").is_none()
         && args.get("environment").is_none()
 }
-pub(super) fn enabled(dir: &Path) -> bool {
+pub(crate) fn enabled(dir: &Path) -> bool {
     let Ok(policy) = policy_cli::installed_policy() else {
         return false;
     };
@@ -570,6 +570,15 @@ fn link_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "lastReachedAt": r.get::<_, Option<String>>(6)?,
         "lastError": r.get::<_, Option<String>>(7)?,
     }))
+}
+/// Node's `PeerLinkRequests.usableLink`: an expired link needs a new pairing code.
+pub(crate) fn live_link(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");
+    Ok(db
+        .query_row(&sql, [id], link_row)
+        .optional()?
+        .filter(|l| l["expiresAt"].as_str() > Some(now.as_str())))
 }
 fn stored_link(db: &Connection, id: &str) -> Result<Option<Value>> {
     let sql = format!("SELECT {LINK_COLUMNS} FROM peer_environment_links WHERE environment_id=?");

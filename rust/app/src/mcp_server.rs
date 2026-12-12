@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 mod html_browser;
 mod html_render;
+mod interrupt;
 pub(crate) mod access;
 mod environment;
 mod links;
@@ -222,13 +223,6 @@ fn tool_schema(name: &str) -> Value {
             else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
             required.extend([key,"message"]);
         }
-        "t3_thread_interrupt" => {
-            for k in ["threadId", "runId", "reason", "clientRequestId"] {
-                props[k] = string.clone()
-            }
-            props["stop"] = json!({"type":"boolean"});
-            required.push("threadId");
-        }
         "t3_workflow_stop" => {
             for key in ["environmentId", "threadId", "subagentId"] {
                 props[key] = string.clone();
@@ -341,6 +335,14 @@ fn tool_schema(name: &str) -> Value {
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
             props["cursor"] = json!({"type":"integer","minimum":0});
             required.push("action");
+        }
+        "t3_thread_interrupt" => {
+            props["threadId"] = string.clone();
+            props["runId"] = string.clone();
+            props["reason"] = json!({"type":"string","maxLength":2000});
+            props["clientRequestId"] = string.clone();
+            props["stop"] = json!({"type":"boolean","description":"Stop the thread as its Stop button does instead: interrupt its running turn whichever run that is and hold its queued messages. `runId` is then not used."});
+            required.push("threadId");
         }
         "t3_thread_wait" => {
             props["threadId"] = string.clone();
@@ -531,7 +533,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if principal.thread_id.is_none() {
                         return Err("Access denied.".into());
                     }
-                    return html_render::preview(&dir, &principal, &args)
+                    let theme = principal.thread_id.as_deref().and_then(|thread| authority.html_preview_themes.latest(thread));
+                    return html_render::preview(&dir, &principal, &args, theme.as_ref())
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if matches!(tool.as_str(), "t3_project_read" | "t3_project_create" | "t3_project_update" | "t3_project_delete" | "t3_project_clone") {
@@ -620,6 +623,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         let db = Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                             .map_err(|e| e.to_string())?;
                         link_origin::assert_same_link(&db, &principal, thread)?;
+                    }
+                    if args["stop"] == true {
+                        return interrupt::stop(&dir, &principal, &args).map_err(|e| e.to_string());
                     }
                     return crate::provider_jobs::interrupt::mcp_call(&dir, &principal, &args);
                 }

@@ -4,6 +4,7 @@
 //! in `STATUSES`, the catalog (`provider_jobs::catalog`) and `server.getConfig` overlay it onto
 //! their pending entries (Node's `makePendingCodexProvider` and `makePendingClaudeProvider`), and
 //! `generation` tells config subscribers to look again.
+pub(crate) mod acp_auth_state;
 mod acp_registry;
 mod antigravity;
 mod claude;
@@ -511,6 +512,7 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
                 if let Some(entry) = provider.as_object_mut() {
                     apply(entry, fields.clone());
                     entry.insert("checkedAt".into(), checked_at.clone().into());
+                    acp_auth_state::apply(dir, &key.1, entry);
                 }
             }
             (_, Probed::ConfigurationError(message)) => {

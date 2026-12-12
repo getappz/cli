@@ -15,7 +15,9 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 pub(crate) mod oauth;
+pub(crate) mod pair;
 pub(crate) mod rpc;
+pub(crate) mod thread;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Why linking or calling a peer failed, with Node's `PeerLinkError` reason.
@@ -218,6 +220,19 @@ fn probe_within(addr: &str, within: Duration) -> Result<Value> {
 fn probe(addr: &str) -> Result<Value> {
     let within = origin(addr).map(|o| probe_timeout(&o))?;
     probe_within(addr, within)
+}
+
+/// The first address that answers as `id` and whose answer `accepts`, with that answer. A link
+/// made over https never falls back to plain http.
+fn answering_origin(urls: &[String], id: &str, accepts: impl Fn(&Value) -> bool) -> Option<(String, Value)> {
+    let primary = urls.first().and_then(|url| origin(url).ok())?;
+    urls.iter()
+        .filter_map(|url| origin(url).ok())
+        .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
+        .find_map(|url| {
+            let peer = probe(&url).ok().filter(|v| v["environmentId"] == id && accepts(v))?;
+            Some((url, peer))
+        })
 }
 
 /// A refusal from a linked environment call, as the agent that asked hears it.
@@ -620,12 +635,7 @@ impl ProjectPeer {
             .and_then(|path| Ok(fs::read_to_string(path)?))
             .map_err(|_| Status::FORBIDDEN)?;
         let urls: Vec<String> = serde_json::from_str(&urls).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        let primary = urls.first().and_then(|url| origin(url).ok()).ok_or(Status::BAD_GATEWAY)?;
-        let origin = urls.iter().filter_map(|url| origin(url).ok())
-            .filter(|url| !primary.starts_with("https://") || url.starts_with("https://"))
-            .find(|url| probe(url).is_ok_and(|v| {
-                v["environmentId"] == id && v["capabilities"]["linkedProjectDispatch"] == true
-            }))
+        let (origin, _) = answering_origin(&urls, id, |v| v["capabilities"]["linkedProjectDispatch"] == true)
             .ok_or(Status::BAD_GATEWAY)?;
         Ok(Self { origin, token })
     }

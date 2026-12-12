@@ -345,6 +345,7 @@ pub(crate) struct Authority {
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
     pub(super) terminals: super::terminal::Manager,
     pub(super) mcp_uploads: super::attachments::McpUploads,
+    pub(crate) html_preview_themes: super::html_preview_theme::Viewers,
     pub(super) previews: super::preview_sessions::Sessions,
     path: PathBuf,
     state_reads: Mutex<Option<Connection>>,
@@ -423,6 +424,7 @@ impl Authority {
             workspace_heads: Default::default(),
             terminals: super::terminal::Manager::new(dir),
             mcp_uploads: Default::default(),
+            html_preview_themes: Default::default(),
             previews: Default::default(),
         })
     }
@@ -1085,6 +1087,15 @@ impl Authority {
                     .as_array()
                     .is_some_and(|grants| grants.iter().any(|g| g == scope))
             })
+    }
+    /// The scopes the session holds, as a pairing it asks for may carry no more.
+    pub(crate) fn scopes(&self, id: &str) -> Vec<String> {
+        self.active_client(id)
+            .ok()
+            .and_then(|v| v["permissions"].as_array().map(|grants| {
+                grants.iter().filter_map(|g| g.as_str().map(str::to_owned)).collect()
+            }))
+            .unwrap_or_default()
     }
     /// Node's `clientSessionLabel`: the session's label, or its browser and system.
     pub(crate) fn client_session_label(&self, id: &str) -> String {

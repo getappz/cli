@@ -27,6 +27,7 @@ mod citations;
 mod context;
 mod edit;
 mod fork;
+pub(crate) mod guest_share;
 mod handoff;
 mod idle_compaction;
 pub(crate) mod interrupt;

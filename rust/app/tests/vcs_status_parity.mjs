@@ -464,14 +464,18 @@ for (const [label, native] of [
   ]) {
     NodeTest.test(label + " " + name, { timeout: 600_000 }, async () => {
       await seed();
-      await withServer(native, async (context) => {
-        const client = await session(context);
-        try {
-          (results[label] ??= {})[name] = await play(client);
-        } finally {
-          client.close();
-        }
-      }, granted);
+      await withServer(
+        native,
+        async (context) => {
+          const client = await session(context);
+          try {
+            (results[label] ??= {})[name] = await play(client);
+          } finally {
+            client.close();
+          }
+        },
+        granted,
+      );
       if (process.env.T3_PARITY_PRINT)
         console.log(label, NodeUtil.inspect(results[label][name], { depth: 8, breakLength: 100 }));
     });

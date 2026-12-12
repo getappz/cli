@@ -624,6 +624,9 @@ fn react(dir: &Path, after: &mut i64, closed: &mut CloseCommands) -> Result<()> 
                 eprintln!("Linking a pull request a command created failed: {error}");
             }
         }
+        if status == "completed" && pull_request_commands::closes(input) {
+            super::pull_request_watch_reactor::agent_ran_close(&thread_id);
+        }
         if pull_request_commands::closes(input)
             && closed
                 .entry(thread_id.clone())
@@ -671,7 +674,11 @@ async fn reactions(dir: PathBuf) {
 }
 
 pub(crate) async fn run(dir: PathBuf) {
-    tokio::join!(sweeps(dir.clone()), reactions(dir));
+    tokio::join!(
+        sweeps(dir.clone()),
+        reactions(dir.clone()),
+        super::pull_request_watch_reactor::run(dir)
+    );
 }
 
 async fn sweeps(dir: PathBuf) {

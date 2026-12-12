@@ -37,6 +37,8 @@ mod merge_back;
 pub(crate) mod organize;
 mod projection;
 mod pull_request_commands;
+mod pull_request_watch;
+mod pull_request_watch_reactor;
 pub(crate) mod pull_request_links;
 pub(crate) mod pull_request_sync;
 mod run_output;

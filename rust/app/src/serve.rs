@@ -61,6 +61,7 @@ pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
 mod preview_sessions;
 mod pull_requests;
+pub(crate) use pull_requests::handle as pull_request_handle;
 pub(crate) use pull_requests::create as pull_request_create;
 pub(crate) use pull_requests::{snapshots as pull_request_snapshots, stack::stack as pull_request_stack};
 pub(crate) mod managed_projects;

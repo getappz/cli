@@ -16,11 +16,11 @@ pub(crate) const CHILD_REPORT_NEXT: &str =
 /// A refusal with the code Node's tool reports.
 pub(crate) type Refusal = (&'static str, String);
 
-fn visible(link: &Value) -> bool {
+pub(super) fn visible(link: &Value) -> bool {
     link["source"] != DISMISSED
 }
 
-fn key_of(link: &Value) -> Key {
+pub(super) fn key_of(link: &Value) -> Key {
     forge_urls::normalize(
         link["host"].as_str().unwrap_or_default(),
         link["repository"].as_str().unwrap_or_default(),
@@ -718,7 +718,10 @@ pub(crate) fn mcp_call(
         let message = message.to_owned();
         move |_: Box<dyn std::error::Error + Send + Sync>| ("invalid_request", message)
     };
-    let failure = if tool.starts_with("unlink") {
+    let watching = tool.ends_with("watch_pull_request");
+    let failure = if watching {
+        "Could not change whether the pull request is watched."
+    } else if tool.starts_with("unlink") {
         "Could not unlink the pull request."
     } else if tool.starts_with("list") {
         "Could not list the pull request."
@@ -788,6 +791,32 @@ pub(crate) fn mcp_call(
             .collect::<Vec<_>>()
     };
     match tool {
+        "watch_pull_request" | "unwatch_pull_request" => {
+            let target = resolve_own()?;
+            let watch = tool == "watch_pull_request";
+            let set = super::pull_request_watch_reactor::set_watching(
+                dir,
+                thread_id,
+                &target.key,
+                &target.url,
+                watch,
+                args["until"].as_str(),
+            )
+            .map_err(|error| ("invalid_request", error.to_string()))?;
+            let mut result = target.json();
+            result["watching"] = set.watching.into();
+            result["wasWatching"] = set.was_watching.into();
+            if let Some(checks) = set.checks_state {
+                result["checksState"] = checks.into();
+            }
+            if let Some(state) = set.state {
+                result["state"] = state.into();
+                result["next"] = format!("This PR is already {state}, so there is nothing to watch. Report that and end your turn.").into();
+            } else if set.checks_state == Some("passing") {
+                result["next"] = "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.".into();
+            }
+            Ok(result)
+        }
         "link_pull_request" => {
             let target = resolve_own()?;
             let already = linked(&target.key);

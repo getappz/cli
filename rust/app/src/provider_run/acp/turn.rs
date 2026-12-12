@@ -1,5 +1,7 @@
 //! What the ACP turns of Kiro and fx (`kiro.rs`, `fx.rs`) share: the prompt, the session
 //! updates a prompt streams, and how the agent's own permission requests are answered.
+mod items;
+
 use super::super::{Event, Turn};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -138,8 +140,8 @@ pub(in super::super) struct State {
     thought: String,
     thoughts: usize,
     pub(in super::super) messages: Vec<String>,
-    /// Each tool call so far, merged from its updates.
-    tools: Vec<(String, Value)>,
+    /// Each tool call so far, with the item last emitted for it.
+    tools: Vec<(String, items::Call, Value)>,
 }
 
 impl State {
@@ -159,26 +161,25 @@ impl State {
                 self.thought.push_str(chunk());
             }
             "tool_call" | "tool_call_update" => {
-                self.close_text(emit)?;
-                self.close_thought(emit)?;
-                let Some(id) = update["toolCallId"].as_str() else {
+                let Some(id) = update["toolCallId"].as_str().map(str::trim).filter(|id| !id.is_empty()) else {
                     return Ok(());
                 };
-                let index = match self.tools.iter().position(|(known, _)| known == id) {
+                let index = match self.tools.iter().position(|(known, ..)| known == id) {
                     Some(index) => index,
                     None => {
-                        self.tools.push((id.to_owned(), json!({})));
+                        // Only a new call splits the reply; a late update leaves it streaming.
+                        self.close_text(emit)?;
+                        self.close_thought(emit)?;
+                        self.tools.push((id.to_owned(), items::Call::default(), Value::Null));
                         self.tools.len() - 1
                     }
                 };
-                let tool = &mut self.tools[index].1;
-                for (key, value) in update.as_object().into_iter().flatten() {
-                    if !value.is_null() {
-                        tool[key] = value.clone();
-                    }
-                }
-                if let Some(item) = tool_item(id, tool) {
-                    emit(&Event::Item(item))?;
+                let (_, call, emitted) = &mut self.tools[index];
+                call.merge(update);
+                let item = call.item(id);
+                if *emitted != item {
+                    emit(&Event::Item(item.clone()))?;
+                    *emitted = item;
                 }
             }
             "plan" => {
@@ -205,8 +206,8 @@ impl State {
     pub(in super::super) fn tool_kind(&self, id: &str) -> Option<&str> {
         self.tools
             .iter()
-            .find(|(known, _)| known == id)
-            .and_then(|(_, tool)| tool["kind"].as_str())
+            .find(|(known, ..)| known == id)
+            .and_then(|(_, call, _)| call.kind())
     }
 
     fn close_text(
@@ -246,68 +247,6 @@ impl State {
     }
 }
 
-/// The text of a tool's output: its content blocks, else the agent's `rawOutput`.
-fn output_text(tool: &Value) -> Option<String> {
-    let text: String = tool["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| block["content"]["text"].as_str())
-        .collect();
-    if !text.is_empty() {
-        return Some(text);
-    }
-    let raw = &tool["rawOutput"];
-    raw.as_str()
-        .or_else(|| raw["message"].as_str().filter(|m| !m.is_empty()))
-        .or_else(|| raw["output"].as_str())
-        .or_else(|| raw["stdout"].as_str())
-        .map(str::to_owned)
-}
-
-/// A tool call as the Codex item `provider_turn::item` projects: a command or a file change.
-/// Other kinds are not shown yet.
-fn tool_item(id: &str, tool: &Value) -> Option<Value> {
-    let status = match tool["status"].as_str() {
-        Some("completed") => "completed",
-        Some("failed") => "failed",
-        _ => "in_progress",
-    };
-    match tool["kind"].as_str()? {
-        "execute" => {
-            let command = tool["rawInput"]["command"]
-                .as_str()
-                .or_else(|| tool["title"].as_str())
-                .unwrap_or("");
-            let mut item =
-                json!({"id":id,"type":"command_execution","status":status,"command":command});
-            if let Some(output) = output_text(tool) {
-                item["aggregated_output"] = output.into();
-            }
-            if status != "in_progress"
-                && let Some(code) = tool["rawOutput"]["exitCode"]
-                    .as_i64()
-                    .or_else(|| tool["rawOutput"]["exit_code"].as_i64())
-            {
-                item["exit_code"] = code.into();
-            }
-            Some(item)
-        }
-        kind @ ("edit" | "delete" | "move") => {
-            let operation = if kind == "delete" { "delete" } else { "update" };
-            let changes: Vec<Value> = tool["locations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|location| location["path"].as_str())
-                .map(|path| json!({"path":path,"kind":operation}))
-                .collect();
-            Some(json!({"id":id,"type":"file_change","status":status,"changes":changes}))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,9 +282,10 @@ mod tests {
             [
                 json!({"id":"reasoning-1","type":"reasoning","status":"completed","text":"hm"}),
                 json!({"text":"Hello"}),
-                json!({"id":"t","type":"command_execution","status":"in_progress","command":"ls -la"}),
-                json!({"id":"t","type":"command_execution","status":"completed","command":"ls -la",
-                    "aggregated_output":"x","exit_code":0}),
+                json!({"id":"t","type":"tool","item_type":"command_execution","status":"in_progress",
+                    "title":"Ran command","fields":{"input":"ls -la"},"counts_for_run":true}),
+                json!({"id":"t","type":"tool","item_type":"command_execution","status":"completed",
+                    "title":"Ran command","fields":{"input":"ls -la","output":"x","exitCode":0},"counts_for_run":true}),
                 json!({"text":"Done"}),
             ]
         );

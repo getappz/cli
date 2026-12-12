@@ -211,11 +211,15 @@ pub(crate) fn prepare(
                 let mut was_gated = false;
                 let mut check_rebases_at = Instant::now();
                 let mut seen_epoch;
+                let mut swept_tasks = 0;
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= check_rebases_at {
                         let _ = check_rebases(&dir);
                         codex.prune();
                         compactions.dispatch_due(&dir);
+                        if let Err(error) = super::delegation::sweep_changed(&dir, &mut swept_tasks) {
+                            eprintln!("Could not settle delegated tasks: {error}");
+                        }
                         check_rebases_at = Instant::now() + Duration::from_secs(1);
                     }
                     {

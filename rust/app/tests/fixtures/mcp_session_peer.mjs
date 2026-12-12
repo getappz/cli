@@ -1,5 +1,5 @@
-// A Codex app-server that hands the thread's T3 MCP server to the test, and whose turns never
-// end, so the test can call MCP tools as that thread.
+// A Codex app-server that hands the thread's T3 MCP server to the test, whose turns stay open so
+// the test can call MCP tools as that thread.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeReadline from "node:readline";
@@ -46,6 +46,38 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
     const turn = { ...responses.turnStart.turn, threadId: thread, id: NodeCrypto.randomUUID() };
     reply({ ...responses.turnStart, turn });
     write({ method: "turn/started", params: { threadId: params.threadId, turn } });
+    // A turn whose prompt says `[answer]` reports and ends at once; every other turn stays open.
+    const prompt = params.input.find(({ type }) => type === "text")?.text ?? "";
+    if (prompt.includes("[answer]")) {
+      const item = {
+        type: "agentMessage",
+        id: NodeCrypto.randomUUID(),
+        text: "the report",
+        phase: "final_answer",
+        memoryCitation: null,
+      };
+      const at = { threadId: params.threadId, turnId: turn.id };
+      write({
+        method: "item/started",
+        params: { ...at, startedAtMs: 1785898342000, item: { ...item, text: "" } },
+      });
+      write({ method: "item/completed", params: { ...at, completedAtMs: 1785898343000, item } });
+      write({
+        method: "turn/completed",
+        params: { threadId: params.threadId, turn: { ...turn, status: "completed" } },
+      });
+    }
+  } else if (method === "turn/steer") {
+    reply({ turnId: params.expectedTurnId });
+  } else if (method === "turn/interrupt") {
+    reply({});
+    write({
+      method: "turn/completed",
+      params: {
+        threadId: params.threadId,
+        turn: { ...responses.turnStart.turn, id: params.turnId, status: "interrupted" },
+      },
+    });
   } else {
     reply({ data: [] });
   }

@@ -81,6 +81,36 @@
   },
   {
     "surface": "mcp",
+    "name": "delegate_task",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "rustSource": "rust/app/src/provider_jobs/delegation.rs",
+    "evidence": "delegation_parity.mjs pairs async and wait delegation, the parent wake, the settled task, node, timeline item and result transfer against Node through a fixture Codex (Windows run). Rust refuses isolation \"worktree\" and linked-environment targets, ignores `role`, does not wait for a child's provider background work, restart continuations or follow-up runs as Node does, queues a wake on a running parent rather than steering it, and Stop on the parent drops later wakes but leaves running delegates working.",
+    "nodeDispatch": "Orchestrator toolkit delegate_task -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::delegate_task"
+  },
+  {
+    "surface": "mcp",
+    "name": "task_status",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "rustSource": "rust/app/src/provider_jobs/delegation.rs",
+    "evidence": "delegation_parity.mjs pairs completed, cancelled and unknown tasks against Node. Rust leaves latestTerminalSummary and executedModel null and does not read linked-environment tasks.",
+    "nodeDispatch": "Orchestrator toolkit task_status -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::task_status"
+  },
+  {
+    "surface": "mcp",
+    "name": "task_cancel",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "rustSource": "rust/app/src/provider_jobs/delegation.rs",
+    "evidence": "delegation_parity.mjs pairs cancelling a running and a finished task against Node. Rust does not stop the child's PR watches, re-check the child's runtime mode before stopping it, or cancel linked-environment tasks.",
+    "nodeDispatch": "Orchestrator toolkit task_cancel -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::task_cancel"
+  },
+  {
+    "surface": "mcp",
     "name": "t3_thread_import",
     "status": "partially-implemented",
     "nodeSource": "apps/server/src/mcp/toolkits/project/handlers.ts",
@@ -349,7 +379,6 @@
       "ci_rerun",
       "comment_on_issue",
       "create_issue",
-      "delegate_task",
       "device_close",
       "device_list",
       "device_open",
@@ -378,8 +407,6 @@
       "t3_pending_request",
       "t3_thread_handoff",
       "t3_worktree_handoff",
-      "task_cancel",
-      "task_status",
       "unlink_issue",
       "unlink_pull_request",
       "unlink_pull_requests",

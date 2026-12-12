@@ -17,14 +17,14 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
-type Failure = (&'static str, String);
-type Outcome<T> = std::result::Result<T, Failure>;
+pub(super) type Failure = (&'static str, String);
+pub(super) type Outcome<T> = std::result::Result<T, Failure>;
 
-fn invalid(message: impl Into<String>) -> Failure {
+pub(super) fn invalid(message: impl Into<String>) -> Failure {
     ("invalid_request", message.into())
 }
 
-fn broken(error: impl std::fmt::Display) -> Failure {
+pub(super) fn broken(error: impl std::fmt::Display) -> Failure {
     ("orchestration_error", error.to_string())
 }
 
@@ -36,15 +36,15 @@ struct Request<'a> {
     interaction: Option<&'a str>,
 }
 
-struct Caller {
-    thread: String,
-    record: Value,
-    run: String,
-    run_record: Value,
+pub(super) struct Caller {
+    pub(super) thread: String,
+    pub(super) record: Value,
+    pub(super) run: String,
+    pub(super) run_record: Value,
 }
 
 /// A trimmed, non-empty string bounded in UTF-16 units, as Node's schemas are.
-fn text<'a>(value: &'a Value, field: &str, max: usize) -> Outcome<Option<&'a str>> {
+pub(super) fn text<'a>(value: &'a Value, field: &str, max: usize) -> Outcome<Option<&'a str>> {
     if value.is_null() {
         return Ok(None);
     }
@@ -56,7 +56,7 @@ fn text<'a>(value: &'a Value, field: &str, max: usize) -> Outcome<Option<&'a str
         .ok_or_else(|| invalid(format!("Invalid {field}")))
 }
 
-fn only(value: &Value, allowed: &[&str], what: &str) -> Outcome<()> {
+pub(super) fn only(value: &Value, allowed: &[&str], what: &str) -> Outcome<()> {
     let object = value
         .as_object()
         .ok_or_else(|| invalid(format!("Expected {what} to be an object")))?;
@@ -126,7 +126,7 @@ fn record(db: &Connection, thread: &str) -> Result<Option<Value>> {
 }
 
 /// The caller's thread and the run its provider session owns.
-fn caller(db: &Connection, session: &str, thread: &str) -> Outcome<Caller> {
+pub(super) fn caller(db: &Connection, session: &str, thread: &str) -> Outcome<Caller> {
     let not_active = || {
         (
             "parent_not_active",
@@ -164,7 +164,7 @@ fn caller(db: &Connection, session: &str, thread: &str) -> Outcome<Caller> {
 
 /// Node's `resolveTargetRechecking`: a refusal may rest on a snapshot taken before the provider
 /// was probed or fixed, so probe it again before refusing.
-fn resolve_target(
+pub(super) fn resolve_target(
     dir: &Path,
     caller: &Value,
     providers: &mut Vec<Value>,

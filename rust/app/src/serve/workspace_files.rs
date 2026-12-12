@@ -102,7 +102,7 @@ fn real_network(path: &Path) -> bool {
     network(path)
 }
 
-pub(super) fn internal_path(state_dir: &Path, real: &Path) -> bool {
+pub(crate) fn internal_path(state_dir: &Path, real: &Path) -> bool {
     let Ok(state) = state_dir.canonicalize() else {
         return true;
     };
@@ -120,7 +120,7 @@ pub(super) fn internal_path(state_dir: &Path, real: &Path) -> bool {
                 .is_some_and(|n| n.to_string_lossy().contains(".sqlite")))
 }
 
-pub(super) fn open(path: &Path) -> io::Result<File> {
+pub(crate) fn open(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

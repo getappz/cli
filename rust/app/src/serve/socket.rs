@@ -2023,7 +2023,7 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
-                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest"))
+                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest" | "secrets.answerRequest"))
                     .filter(|_| input["payload"].is_object())
                 {
                     let a = authority.clone();
@@ -2034,7 +2034,11 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         // Listing shows who may reach this environment's agents; changing it
                         // hands that access out, as a pairing link does.
-                        let scope = if tag == "peerLinks.list" { "access:read" } else { "access:write" };
+                        let scope = match tag.as_str() {
+                            "peerLinks.list" => "access:read",
+                            "secrets.answerRequest" => OPERATE_SCOPE,
+                            _ => "access:write",
+                        };
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
@@ -2042,6 +2046,7 @@ async fn process(
                             "peerLinks.list" => crate::environment_cli::rpc::list(a.dir()),
                             "peerLinks.link" => crate::environment_cli::rpc::link(a.dir(), &payload),
                             "peerLinks.answerRequest" => crate::provider_jobs::link_request::answer(a.dir(), &payload),
+                            "secrets.answerRequest" => crate::provider_jobs::secret_request::answer(a.dir(), &payload),
                             _ => crate::environment_cli::rpc::unlink(a.dir(), &payload),
                         };
                         match reply {

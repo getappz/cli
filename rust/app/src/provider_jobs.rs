@@ -77,6 +77,7 @@ pub(crate) use catalog::{
 };
 mod launch_worktree;
 pub(crate) mod link_request;
+pub(crate) mod secret_request;
 mod worktree_freshness;
 pub(crate) use launch_worktree::scheduled_workspace_strategy;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);

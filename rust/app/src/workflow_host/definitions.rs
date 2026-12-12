@@ -16,8 +16,9 @@ use std::{
 use serde_json::{Value, json};
 
 const NAMING: &str = "Name the file with letters, digits, dashes, underscores and dots, ending in .ts: for example release.ts.";
-/// How long a save or removal waits for the engine to take the change before answering.
-const TAKE_WAIT: Duration = Duration::from_secs(15);
+/// How long a save or removal waits for the engine to take the change before answering. Taking
+/// it is a check and a boot; on a loaded Windows host that passed 15 seconds.
+const TAKE_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Problem {

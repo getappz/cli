@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
 mod html_render;
 pub(crate) mod access;
+mod environment;
+mod mcp_servers;
 pub(crate) mod link_origin;
 mod pull_requests;
 mod queue;
@@ -45,6 +47,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
+    ("t3_environment_read", "Read this server's identity and preferences."),
+    ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
+    ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
+    ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
     ("t3_theme_set", "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only."),
 ];
 fn tool_schema(name: &str) -> Value {
@@ -145,6 +151,44 @@ fn tool_schema(name: &str) -> Value {
         "t3_theme_read" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
         }
+        "t3_environment_read" => {
+            props["environmentId"] = string.clone();
+        }
+        "t3_environment_preferences_update" => {
+            props["environmentId"] = string.clone();
+            props["defaultThreadEnvMode"] = json!({"enum":["local","worktree",null]});
+            props["newWorktreesStartFromOrigin"] = json!({"type":"boolean"});
+            props["enableProviderUpdateChecks"] = json!({"type":"boolean"});
+            props["backgroundActivity"] = json!({"type":"object","properties":{
+                "profile":{"enum":["balanced","performance","battery-saver"]}
+            },"required":["profile"]});
+            props["sourceControlWritingStyle"] = json!({"type":"object","properties":{
+                "mode":{"enum":["repo_conventions","conventional_commits","custom"]},
+                "customInstructions":{"type":"string"},
+                "followChangeRequestTemplates":{"type":"boolean"}
+            }});
+        }
+        "t3_mcp_servers_read" | "t3_mcp_server_update" => {
+            props["environmentId"] = string.clone();
+            props["projectId"] = string.clone();
+            if name == "t3_mcp_server_update" {
+                let value = json!({"anyOf":[{"type":"string"},
+                    {"type":"object","properties":{"secretRef":{"type":"string"},"prefix":{"type":"string"}},"required":["secretRef"]},
+                    {"type":"object","properties":{"stored":{"type":"boolean","enum":[true]}},"required":["stored"]}]});
+                let record = json!({"type":"object","additionalProperties":value});
+                props["name"] = json!({"type":"string","maxLength":48,"pattern":"^[a-z][a-z0-9_-]*$"});
+                props["server"] = json!({"anyOf":[{"type":"object","properties":{
+                    "enabled":{"type":"boolean"},
+                    "command":{"type":"string"},
+                    "args":{"type":"array","items":{"type":"string"}},
+                    "env":record,
+                    "url":{"type":"string"},
+                    "headers":record,
+                    "oauth":{"type":"object","properties":{"clientId":{"type":"string"},"clientSecret":value},"required":["clientId"]}
+                }},{"type":"null"}]});
+                required.extend(["name", "server"]);
+            }
+        }
         "t3_theme_set" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$"});
             props["theme"] = json!({"type":"object","properties":{
@@ -221,7 +265,8 @@ fn tool_schema(name: &str) -> Value {
 const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
 
-pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, request: Request) -> Response {
+/// `environment` is this server's descriptor.
+pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, environment: Value, request: Request) -> Response {
     let dir = authority.dir();
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -286,8 +331,17 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             let coded = plain
                 || matches!(
                     tool.as_str(),
-                    "t3_thread_send_attachments" | "t3_thread_organize" | "html_render" | "t3_theme_read"
-                        | "t3_theme_set" | "t3_thread_launch" | "t3_thread_send"
+                    "t3_thread_send_attachments"
+                        | "t3_thread_organize"
+                        | "html_render"
+                        | "t3_theme_read"
+                        | "t3_theme_set"
+                        | "t3_environment_read"
+                        | "t3_environment_preferences_update"
+                        | "t3_mcp_servers_read"
+                        | "t3_mcp_server_update"
+                        | "t3_thread_launch"
+                        | "t3_thread_send"
                 );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -344,6 +398,23 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 if tool == "t3_theme_read" {
                     return crate::theme_cli::mcp::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_environment_read" {
+                    return Ok(environment::read(&dir, &environment));
+                }
+                if tool == "t3_environment_preferences_update" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return environment::update_preferences(&dir, &args, check)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_mcp_servers_read" {
+                    return mcp_servers::read(&dir, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_mcp_server_update" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return mcp_servers::update(&dir, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_theme_set" {
@@ -1353,7 +1424,7 @@ mod workflow_tests {
         let authority = Arc::new(
             Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
         );
-        let response = handle(authority, operator(), request).await;
+        let response = handle(authority, operator(), json!({}), request).await;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");

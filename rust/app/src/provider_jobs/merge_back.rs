@@ -14,7 +14,10 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     );
     if source == target
         || !matches!(
-            (input["createdBy"].as_str(), input["creationSource"].as_str()),
+            (
+                input["createdBy"].as_str(),
+                input["creationSource"].as_str()
+            ),
             (Some("user"), Some("web" | "mobile")) | (Some("agent"), Some("mcp"))
         )
     {
@@ -38,8 +41,20 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
            AND json_extract(s.payload_json,'$.lineage.parentThreadId')=?2
            AND json_extract(s.payload_json,'$.lineage.relationshipToParent')='fork'",
         params![source,target], |row| row.get(0)).optional()?;
-    let target_provider = target_provider
-        .ok_or("Source must be a fork of an active target thread in the same project")?;
+    let Some(target_provider) = target_provider else {
+        let fork: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1
+               AND json_extract(payload_json,'$.lineage.parentThreadId')=?2
+               AND json_extract(payload_json,'$.lineage.relationshipToParent')='fork')",
+            params![source, target],
+            |row| row.get(0),
+        )?;
+        return Err(if fork {
+            "Source must be a fork of an active target thread in the same project".into()
+        } else {
+            format!("Thread {source} is not a fork of {target}.").into()
+        });
+    };
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
            AND status IN ('queued','preparing','starting','running','waiting'))",
@@ -51,13 +66,19 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     let point = &input["sourcePoint"];
     let (run, provider): (String, String) = tx.query_row(
         "SELECT r.run_id,r.provider_instance_id FROM orchestration_v2_projection_runs r
-         WHERE r.thread_id=?1 AND r.status IN ('completed','waiting')
-           AND (?2='latest_stable' OR (?2='run' AND r.run_id=?3)
-                OR (?2='checkpoint' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_checkpoints c
-                  WHERE c.thread_id=?1 AND c.run_id=r.run_id AND c.checkpoint_id=?3)))
+         WHERE r.thread_id=?1 AND (
+           (?2='latest_stable' AND r.status='completed'
+             AND (json_extract(r.payload_json,'$.checkpointId') IS NOT NULL
+                  OR EXISTS (SELECT 1 FROM native_provider_jobs j WHERE j.run_id=r.run_id AND j.state='completed')))
+           OR (r.status IN ('completed','waiting') AND ((?2='run' AND r.run_id=?3)
+               OR (?2='checkpoint' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_checkpoints c
+                 WHERE c.thread_id=?1 AND c.run_id=r.run_id AND c.checkpoint_id=?3)))))
          ORDER BY r.ordinal DESC LIMIT 1",
         params![source,point["type"].as_str(),point["runId"].as_str().or(point["checkpointId"].as_str())],
-        |row| Ok((row.get(0)?,row.get(1)?))).optional()?.ok_or("No stable source run was found for merge-back")?;
+        |row| Ok((row.get(0)?,row.get(1)?))).optional()?.ok_or_else(|| {
+            let kind = point["type"].as_str().unwrap_or_default();
+            format!("No stable source run was found for merge-back source {kind}.")
+        })?;
     let base: String = tx
         .query_row(
             "SELECT payload_json FROM orchestration_v2_projection_context_transfers
@@ -73,7 +94,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     let transfer_id = id();
     if let Some(previous) = pending(&tx, target)? {
         if previous["sourceThreadId"] != source {
-            return Err("The target already has pending context from another fork.".into());
+            return Err(format!("Thread {target} already has pending context from another side chat or fork. Send a message there first.").into());
         }
         let mut previous = previous;
         previous["status"] = "superseded".into();
@@ -213,7 +234,11 @@ pub(super) fn consume(
     transfer["targetProviderInstanceId"] = instance.into();
     transfer["targetRunId"] = run.into();
     transfer["status"] = "consumed".into();
-    let strategy = if transfer["type"] == "fork" { "portable_context" } else { "fork_delta_context" };
+    let strategy = if transfer["type"] == "fork" {
+        "portable_context"
+    } else {
+        "fork_delta_context"
+    };
     transfer["resolution"] = json!({"strategy":strategy,"contextHandoffId":handoff_id});
     transfer["error"] = Value::Null;
     transfer["consumedAt"] = at.into();

@@ -2038,6 +2038,13 @@ for (const [name, native] of [
         ];
       }
       seen["transfer after fork"] = await links("origin");
+      const back = { action: "merge_back", threadId: child, targetThreadId: "origin" };
+      seen["transfer merge with no run"] = outcome(await transfer(back));
+      seedRun(state, child, "completed", "child-run");
+      seen["transfer merge of latest without checkpoint"] = outcome(await transfer(back));
+      const childRun = { type: "run", runId: "child-run" };
+      seen["transfer merge"] = outcome(await transfer({ ...back, sourcePoint: childRun }));
+      seen["transfer after merge"] = await links("origin");
     }),
   );
 }

@@ -26,6 +26,8 @@ mod checkpoint;
 pub(crate) mod checkpoint_diff;
 mod citations;
 mod context;
+mod create_threads;
+pub(crate) use create_threads::create_threads;
 mod edit;
 mod fork;
 pub(crate) mod guest_share;

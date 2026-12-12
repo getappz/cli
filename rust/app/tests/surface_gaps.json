@@ -61,6 +61,26 @@
   },
   {
     "surface": "mcp",
+    "name": "t3_thread_transfer",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/orchestrator/handlers.ts",
+    "rustSource": "rust/app/src/mcp_server/transfer.rs",
+    "evidence": "Paired fixtures cover status, fork, merge_back and their refusals over disposable state. No provider runs, so the transferred context reaching a provider turn is not exercised.",
+    "nodeDispatch": "Orchestrator toolkit t3_thread_transfer -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> transfer::call"
+  },
+  {
+    "surface": "mcp",
+    "name": "create_threads",
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/orchestrator/handlers.ts",
+    "rustSource": "rust/app/src/provider_jobs/create_threads.rs",
+    "evidence": "A Rust fixture covers creation, replay, inherited checkout and the parent timeline record. There is no paired comparison: Node keeps agent MCP sessions in memory. Linked environment targets, provider health constraints beyond disabled and unauthenticated, and a model-options catalog check are unavailable in Rust.",
+    "nodeDispatch": "Orchestrator toolkit create_threads -> OrchestratorMcpService",
+    "rustDispatch": "mcp_server::handle -> provider_jobs::create_threads"
+  },
+  {
+    "surface": "mcp",
     "name": "t3_feedback",
     "status": "absent",
     "nodeSource": "apps/server/src/mcp/toolkits/feedback/handlers.ts",
@@ -319,7 +339,6 @@
       "ci_rerun",
       "comment_on_issue",
       "create_issue",
-      "create_threads",
       "delegate_task",
       "device_close",
       "device_list",
@@ -349,7 +368,6 @@
       "t3_pending_request",
       "t3_thread_handoff",
       "t3_thread_import",
-      "t3_thread_transfer",
       "t3_worktree_handoff",
       "task_cancel",
       "task_status",

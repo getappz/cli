@@ -47,7 +47,7 @@ fn inspect(
     if holds_any(worktree, projects) {
         return Ok(Some("contains a project checkout".into()));
     }
-    if branch_changed(worktree, branch)? {
+    if branch_changed(worktree, Some(branch))? {
         return Ok(Some("repository or branch changed".into()));
     }
     if let Some(reason) = local_changes(worktree, keep_when)? {
@@ -152,7 +152,7 @@ pub(super) fn key(path: &Path) -> PathBuf {
     }
 }
 
-fn inside(root: &Path, target: &Path) -> bool {
+pub(super) fn inside(root: &Path, target: &Path) -> bool {
     let (root, target) = (key(root), key(target));
     root != target && target.starts_with(root)
 }
@@ -248,12 +248,15 @@ pub(super) fn path_reason(worktree: &Path, roots: &[PathBuf]) -> Check<Option<&'
     if !roots.iter().any(|root| inside(root, &target)) {
         return Ok(Some("outside the managed worktree folder"));
     }
-    let linked = match fs::metadata(resolved.join(".git")) {
-        Ok(metadata) => metadata.is_file() || annexed(&resolved),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(text(error)),
-    };
-    Ok((!linked).then_some("not a linked worktree"))
+    Ok((!linked(&resolved)?).then_some("not a linked worktree"))
+}
+
+pub(super) fn linked(worktree: &Path) -> Check<bool> {
+    match fs::metadata(worktree.join(".git")) {
+        Ok(metadata) => Ok(metadata.is_file() || annexed(worktree)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(text(error)),
+    }
 }
 
 /// Whether any of `paths` is the worktree or inside it, through either spelling of each.
@@ -271,7 +274,8 @@ pub(super) fn holds_any(worktree: &Path, projects: &[PathBuf]) -> bool {
     })
 }
 
-pub(super) fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
+/// With no `branch`, any attached branch passes.
+pub(super) fn branch_changed(cwd: &Path, branch: Option<&str>) -> Check<bool> {
     // `None` for a missing or non-repository directory.
     let read = |args: &[&str], allowed: i32| -> Check<Option<(bool, String)>> {
         let result = match output(cwd, args, None) {
@@ -307,7 +311,7 @@ pub(super) fn branch_changed(cwd: &Path, branch: &str) -> Check<bool> {
     };
     if attached {
         let head = head.trim_matches(|c: char| c.is_ascii_whitespace());
-        return Ok(head.strip_prefix("refs/heads/") != Some(branch));
+        return Ok(branch.is_some_and(|branch| head.strip_prefix("refs/heads/") != Some(branch)));
     }
     // Removal drops a detached HEAD and any paused operation with it.
     let mut paths = vec!["rev-parse"];

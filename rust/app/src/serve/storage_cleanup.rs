@@ -4,6 +4,8 @@
 mod checkpoint_refs;
 #[allow(dead_code)]
 mod leftovers;
+#[allow(dead_code)]
+mod orphans;
 // Removal is not wired yet.
 #[allow(dead_code)]
 mod runtime_guards;
@@ -18,6 +20,10 @@ mod worktree_owner;
 mod worktree_removal;
 #[allow(dead_code)]
 mod worktree_rules;
+#[allow(dead_code)]
+mod worktree_shipped;
+#[allow(dead_code)]
+mod worktree_sweep;
 
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};

@@ -52,7 +52,7 @@ pub(super) struct Checkout {
     pub(super) head: String,
 }
 
-fn path_key(path: &str) -> PathBuf {
+pub(super) fn path_key(path: &str) -> PathBuf {
     let path = Path::new(path);
     key(&real(path).unwrap_or_else(|_| resolve_path(path, "")))
 }
@@ -131,7 +131,7 @@ pub(super) fn evidence(
     })
 }
 
-fn project_roots(state: &Path, project: &str) -> Result<Vec<PathBuf>> {
+pub(super) fn project_roots(state: &Path, project: &str) -> Result<Vec<PathBuf>> {
     let db = shell::open(state)?;
     let mut statement = db.prepare(
         "SELECT workspace_root FROM projection_projects
@@ -144,7 +144,7 @@ fn project_roots(state: &Path, project: &str) -> Result<Vec<PathBuf>> {
 }
 
 /// Why the threads, projects, terminals, sessions or settings no longer allow removal.
-fn blocked(
+pub(super) fn blocked(
     state: &Path,
     terminals: &Manager,
     candidate: &Candidate,
@@ -218,7 +218,7 @@ pub(super) fn remove(
     if let Some(reason) = blocked(state, terminals, candidate, now_ms)? {
         return Ok(Some(reason));
     }
-    if branch_changed(worktree, &checkout.branch)? {
+    if branch_changed(worktree, Some(&checkout.branch))? {
         return Ok(Some("repository or branch changed since check".into()));
     }
     if run(worktree, &["rev-parse", "HEAD"])?.trim() != checkout.head {
@@ -394,13 +394,13 @@ fn delete(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rusqlite::{Connection, params};
     use std::process::Command;
 
     const BEFORE: &str = "2026-12-10T00:00:00.000Z";
-    const NOW: i64 = 1_900_000_000_000;
+    pub(in super::super) const NOW: i64 = 1_900_000_000_000;
 
     fn git(cwd: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -413,15 +413,15 @@ mod tests {
         assert!(status.success(), "{args:?}");
     }
 
-    struct State {
+    pub(in super::super) struct State {
         temp: tempfile::TempDir,
         repo: PathBuf,
-        roots: Vec<PathBuf>,
-        tree: PathBuf,
+        pub(in super::super) roots: Vec<PathBuf>,
+        pub(in super::super) tree: PathBuf,
     }
 
     impl State {
-        fn new() -> Self {
+        pub(in super::super) fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let base = real(temp.path()).unwrap();
             let database = base.join("statev2.sqlite");
@@ -460,7 +460,19 @@ mod tests {
             state
         }
 
-        fn base(&self) -> PathBuf {
+        pub(in super::super) fn project(&self) {
+            Connection::open(self.base().join("statev2.sqlite"))
+                .unwrap()
+                .execute(
+                    "INSERT INTO projection_projects
+                       (project_id,title,workspace_root,scripts_json,created_at,updated_at)
+                     VALUES ('p','p',?1,'[]',?2,?2)",
+                    params![self.repo.to_str().unwrap(), BEFORE],
+                )
+                .unwrap();
+        }
+
+        pub(in super::super) fn base(&self) -> PathBuf {
             real(self.temp.path()).unwrap()
         }
 

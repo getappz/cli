@@ -21,7 +21,7 @@ const CONTINUATION_PREFIX: &str = "t3-sessions-";
 const CURSOR_MAX: usize = 65_536;
 const LEGACY_CURSOR_MAX: usize = 2_048;
 
-static AUTHENTICATION: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static AUTHENTICATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:authenticat(?:e|ed|es|ing|ion)|credentials?|log(?:[\s-]+)?in)\b")
         .unwrap()
 });
@@ -254,7 +254,7 @@ const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMER
     .remove(b'(')
     .remove(b')');
 
-fn opaque(value: &Value, max: usize) -> Option<&str> {
+pub(crate) fn opaque(value: &Value, max: usize) -> Option<&str> {
     value
         .as_str()
         .filter(|value| !value.is_empty() && value.trim() == *value && value.len() <= max)
@@ -267,7 +267,7 @@ fn path(value: &Value, max: usize) -> Option<&str> {
 }
 
 /// Node's `boundedText`, null when nothing is left.
-fn text(value: &Value, max: usize) -> Value {
+pub(crate) fn text(value: &Value, max: usize) -> Value {
     value.as_str().map_or(Value::Null, |text| {
         let text: String = text.trim().chars().take(max).collect();
         if text.is_empty() { Value::Null } else { text.into() }

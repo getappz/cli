@@ -95,15 +95,20 @@ async function redirectSource(env) {
     GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
   };
   const run = (...command) =>
-    NodeChildProcess.execFileSync("git", command, { env: identity, windowsHide: true });
+    NodeChildProcess.execFileSync("git", command, {
+      cwd: source,
+      env: identity,
+      windowsHide: true,
+    });
   const { version } = JSON.parse(
     await NodeFSP.readFile(NodePath.join(repo, "apps/server/package.json"), "utf8"),
   );
-  run("init", "--quiet", "--initial-branch=main", source);
-  run("-C", source, "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Release");
-  run("-C", source, "tag", "--no-sign", "-a", `v${version}`, "-m", "Release");
-  run("-C", source, "config", "uploadpack.allowAnySHA1InWant", "true");
-  run("-C", source, "config", "uploadpack.allowFilter", "true");
+  await NodeFSP.mkdir(source);
+  run("init", "--quiet", "--initial-branch=main");
+  run("commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Release");
+  run("tag", "--no-sign", "-a", `v${version}`, "-m", "Release");
+  run("config", "uploadpack.allowAnySHA1InWant", "true");
+  run("config", "uploadpack.allowFilter", "true");
   Object.assign(env, {
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: `url.${NodeURL.pathToFileURL(source).href}.insteadOf`,

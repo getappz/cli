@@ -16,6 +16,102 @@ fn broken(error: impl std::fmt::Display) -> Failure {
     ("orchestration_error", error.to_string())
 }
 
+/// Node's `threadHandoff.adopt`: a user here makes a moved thread an ordinary one, which
+/// lifts the fence its link put on it. `None` is an input Node's schema would refuse.
+pub(crate) fn adopt(dir: &Path, payload: &Value) -> Option<std::result::Result<Value, Value>> {
+    let id = payload["threadId"].as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let error = |reason: &str, message: String| {
+        json!({"_tag":"ThreadHandoffError","reason":reason,"message":message})
+    };
+    let run = || -> std::result::Result<Value, Value> {
+        let failed = |e: Box<dyn std::error::Error + Send + Sync>| {
+            eprintln!("Adopting a moved thread failed: {e}");
+            error("refused", format!(
+                "Failed to dispatch orchestration command thread.link-origin.adopt (command:handoff:{id}:adopt)."
+            ))
+        };
+        let mut db = open(dir).map_err(|e| failed(e.into()))?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| failed(e.into()))?;
+        // Not `read_thread`: a deleted thread is refused, not missing.
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| failed(e.into()))?;
+        let Some(raw) = raw else {
+            return Err(error("not_found", "The thread was not found.".into()));
+        };
+        let mut thread: Value = serde_json::from_str(&raw).map_err(|e| failed(e.into()))?;
+        if !id.starts_with("thread:import:") || !thread["linkOrigin"].is_object() {
+            return Err(error(
+                "refused",
+                "This thread was not moved here from a linked environment.".into(),
+            ));
+        }
+        if !thread["deletedAt"].is_null() {
+            return Err(failed("the thread is deleted".into()));
+        }
+        if thread["linkOrigin"]["adopted"] != true {
+            let at = now();
+            thread["linkOrigin"]["adopted"] = true.into();
+            thread["updatedAt"] = at.clone().into();
+            super::organize::save_thread(&tx, id, "thread.metadata-updated", &thread, &at)
+                .map_err(failed)?;
+            tx.commit().map_err(|e| failed(e.into()))?;
+            publish_projection(id);
+        }
+        Ok(json!({}))
+    };
+    Some(run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopting_unfences_only_a_thread_that_was_moved_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let mut db = open(dir).unwrap();
+        let at = now();
+        let selection = json!({"instanceId":"codex","model":"gpt-5"});
+        let tx = db.transaction().unwrap();
+        for id in ["thread:import:a", "local"] {
+            projection::create_thread(&tx, id, "project", "Thread", &selection, "codex",
+                "approval-required", "default", "web", None, None, None, None, &at).unwrap();
+            tx.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.linkOrigin',
+                json('{\"sessionId\":\"s\",\"label\":\"Laptop\",\"access\":\"approval-required\"}')) WHERE thread_id=?1", [id]).unwrap();
+        }
+        tx.commit().unwrap();
+        let ask = |id: &str| adopt(dir, &json!({"threadId":id})).unwrap();
+        assert_eq!(ask("missing").unwrap_err()["reason"], "not_found");
+        assert_eq!(
+            ask("local").unwrap_err()["message"],
+            "This thread was not moved here from a linked environment."
+        );
+        assert_eq!(ask("thread:import:a").unwrap(), json!({}));
+        // A second answer changes nothing.
+        assert_eq!(ask("thread:import:a").unwrap(), json!({}));
+        let (adopted, events): (bool, i64) = db.query_row(
+            "SELECT json_extract(payload_json,'$.linkOrigin.adopted'),
+                (SELECT count(*) FROM orchestration_events WHERE event_type='thread.metadata-updated')
+             FROM orchestration_v2_projection_threads WHERE thread_id='thread:import:a'",
+            [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((adopted, events), (true, 1));
+        assert!(adopt(dir, &json!({})).is_none());
+    }
+}
+
 struct Message<'a> {
     user: bool,
     text: &'a str,

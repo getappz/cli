@@ -28,6 +28,9 @@ const workspace = NodePath.join(
   "t3-vcs-parity-" + process.pid,
 );
 const project = NodePath.join(workspace, "project");
+// Opt-in live read: T3_LIVE_PR=owner/repo:branch with GH_TOKEN, a branch a pull request came from.
+const [liveRepository, liveBranch] = process.env.T3_LIVE_PR?.split(":") ?? [];
+const liveToken = liveRepository ? process.env.GH_TOKEN : undefined;
 const plain = NodePath.join(workspace, "plain");
 
 function git(cwd, ...args) {
@@ -72,6 +75,7 @@ async function withServer(native, run) {
     T3CODE_DEV_AUTH_TOKEN: devCredential,
     RUST_ANYTHING_FALLBACK_LOG: NodePath.join(home, "fallback.log"),
     CI: "1",
+    ...(liveToken ? { GH_TOKEN: liveToken } : {}),
   });
   const argv = ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home];
   argv.push("--no-browser", "--dev-url", "http://127.0.0.1:1");
@@ -191,8 +195,8 @@ async function session({ origin, request, cookie }) {
 }
 
 /** Waits until `done` holds and the stream has been quiet for a moment. */
-async function settled(stream, done, label) {
-  const deadline = Date.now() + 45_000;
+async function settled(stream, done, label, timeout = 45_000) {
+  const deadline = Date.now() + timeout;
   let count = -1;
   let since = Date.now();
   for (;;) {
@@ -210,7 +214,7 @@ async function settled(stream, done, label) {
 }
 
 // Fields Node adds that Rust does not report yet.
-const extra = ["sourceControlProvider", "branchChanges", "pr", "refsRevision"];
+const extra = ["refsRevision", "refsDigest"];
 
 function tidy(half) {
   if (half === null) return null;
@@ -248,12 +252,38 @@ async function scenario(client) {
   const outside = client.stream("subscribeVcsStatus", { cwd: plain });
   const outsideBranch = client.stream("subscribeVcsBranch", { cwd: plain });
 
-  const record = async (step, done) => {
-    await settled(status, () => done() && branch.values.length > 0, step);
+  const record = async (step, done, timeout) => {
+    await settled(status, () => done() && branch.values.length > 0, step, timeout);
     answers.push({ step, status: held(status), branch: branch.values.at(-1) });
   };
 
   await record("open", () => held(status).remote !== null);
+
+  // Someone else pushes. Only the background fetch can see it, after its 30 second interval.
+  const refsRevision = () =>
+    status.values.findLast((event) => event._tag === "remoteUpdated" && event.remote)?.remote
+      .refsRevision ?? -1;
+  const revisionBefore = refsRevision();
+  // Node only keeps polling a folder a client says it is looking at.
+  const active = await client.call("server.reportClientActivity", {
+    clientId: "vcs-parity",
+    clientKind: "desktop-renderer",
+    visible: true,
+    focused: true,
+    recentlyInteracted: true,
+    scopes: [{ type: "vcs-status", cwd: project }],
+    observedAt: new Date().toISOString(),
+    ttlMs: 60_000,
+  });
+  NodeAssert.equal(active._tag, "Success", JSON.stringify(active));
+  const other = NodePath.join(workspace, "other");
+  git(workspace, "clone", "-q", "origin.git", other);
+  git(other, "commit", "-qm", "theirs", "--allow-empty");
+  git(other, "push", "-q", "origin", "main");
+  await record("background fetch", () => held(status).remote?.behindCount === 1, 90_000);
+  answers.push({ step: "refs revision", moved: refsRevision() > revisionBefore });
+  git(project, "merge", "-q", "--ff-only", "origin/main");
+  await record("caught up", () => held(status).remote?.behindCount === 0);
   await settled(outside, () => outside.values.length > 0, "outside status");
   await settled(outsideBranch, () => outsideBranch.values.length > 0, "outside branch");
   answers.push({
@@ -274,16 +304,65 @@ async function scenario(client) {
     switchRef: true,
   });
   NodeAssert.equal(created._tag, "Success", JSON.stringify(created));
-  await record("switch through the server", () => held(status).local?.refName === "feature");
+  await record(
+    "switch through the server",
+    () => held(status).local?.refName === "feature" && held(status).remote !== null,
+  );
 
   git(project, "commit", "-qam", "second");
-  await record("commit outside the server", () => branch.values.at(-1)?.refName === "feature");
+  await record("commit outside the server", () => held(status).remote?.aheadCount === 1);
 
   git(project, "switch", "-q", "main");
-  await record("switch outside the server", () => held(status).local?.refName === "main");
+  await record(
+    "switch outside the server",
+    () => held(status).local?.refName === "main" && held(status).remote !== null,
+  );
+
+  // Committed, staged, modified and untracked lines since the branch left main.
+  git(project, "switch", "-q", "feature");
+  await NodeFSP.writeFile(NodePath.join(project, "a.txt"), "one\nthree\nfour\n");
+  await NodeFSP.writeFile(NodePath.join(project, "new.txt"), "a\nb\n");
+  await client.call("vcs.refreshStatus", { cwd: project });
+  await record("branch totals", () => held(status).local?.branchChanges?.insertions === 4);
+
+  git(project, "config", "branch.feature.t3-merge-base", "feature");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "third");
+  const refreshed = await client.call("vcs.refreshStatus", { cwd: project });
+  answers.push({ step: "refresh answer", status: tidy(refreshed.value) });
+  // Each server digests its own snapshot, so only when the value changes is compared.
+  const digest = async () =>
+    (await client.call("vcs.refreshStatus", { cwd: project })).value.refsDigest;
+  const before = await digest();
+  NodeAssert.match(before, /^[0-9a-f]{32}$/);
+  const unchanged = (await digest()) === before;
+  git(project, "branch", "digest-probe");
+  answers.push({ step: "refs digest", unchanged, moved: (await digest()) !== before });
+  await record("committed totals", () => held(status).local?.hasWorkingTreeChanges === false);
+  git(project, "switch", "-q", "main");
+
+  // A reserved name, so neither server can reach the host it recognises.
+  git(project, "remote", "set-url", "origin", "https://gitlab.invalid:8443/group/project.git");
+  await client.call("vcs.refreshStatus", { cwd: project });
+  await record("forge remote", () => held(status).local?.sourceControlProvider?.kind === "gitlab");
 
   git(project, "checkout", "-q", "--detach");
   await record("detached head", () => held(status).local?.refName === null);
+  // Known difference: Node holds the remote half at null until its next remote read,
+  // Rust answers with the detached head's at once.
+  delete answers.at(-1).status.remote;
+
+  if (liveRepository) {
+    git(project, "remote", "set-url", "origin", `https://github.com/${liveRepository}.git`);
+    git(project, "switch", "-qc", liveBranch, "main");
+    // As if pushed: a branch no remote has is never looked up.
+    git(project, "update-ref", `refs/remotes/origin/${liveBranch}`, "HEAD");
+    git(project, "branch", `--set-upstream-to=origin/${liveBranch}`);
+    const live = await client.call("vcs.refreshStatus", { cwd: project });
+    NodeAssert.ok(live.value.pr, "no pull request: " + JSON.stringify(live));
+    answers.push({ step: "live pull request", pr: live.value.pr });
+    await record("live stream", () => held(status).remote?.pr?.number === live.value.pr.number);
+  }
 
   return answers;
 }
@@ -316,4 +395,7 @@ if (!selected) {
   });
 }
 
-NodeTest.after(() => NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 4 }));
+// A server's fetch can outlive it for a moment, and Windows keeps its folder until it ends.
+NodeTest.after(() =>
+  NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }),
+);

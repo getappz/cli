@@ -1996,7 +1996,7 @@ it.effect("reports a pending dialog without evaluating the page and resolves it 
           scope,
           tabId,
           operation: "evaluate",
-          input: { expression: 'confirm("Delete row?")' },
+          input: { expression: 'prompt("Delete row?", "no")' },
         })
         .pipe(Effect.forkScoped);
       yield* Effect.addFinalizer(() =>
@@ -2007,11 +2007,11 @@ it.effect("reports a pending dialog without evaluating the page and resolves it 
       const message = `Delete row?${" ".repeat(3_988)}😀`;
       const defaultValue = `Delete row?${" ".repeat(3_987)}🇺🇸`;
       const dialog = {
-        type: () => "confirm",
+        type: () => "prompt",
         message: () => message,
         defaultValue: () => defaultValue,
-        accept: vi.fn(async () => {
-          resolvedEvaluation.resolve({ result: { value: true } });
+        accept: vi.fn(async (text?: string) => {
+          resolvedEvaluation.resolve({ result: { value: text } });
         }),
         dismiss: vi.fn(async () => {}),
       };
@@ -2024,7 +2024,7 @@ it.effect("reports a pending dialog without evaluating the page and resolves it 
         input: {},
       });
       expect(status.dialog).toMatchObject({
-        type: "confirm",
+        type: "prompt",
         message: message.slice(0, 3_999),
         defaultValue: defaultValue.slice(0, 3_998),
       });
@@ -2043,9 +2043,14 @@ it.effect("reports a pending dialog without evaluating the page and resolves it 
         reason: "dialogPending",
       });
       expect(page.goto).toHaveBeenCalledTimes(1);
-      yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: true } });
-      expect(yield* Fiber.join(blockedAction)).toBe(true);
-      expect(dialog.accept).toHaveBeenCalledTimes(1);
+      yield* broker.invoke({
+        scope,
+        tabId,
+        operation: "dialog",
+        input: { accept: true, promptText: "yes" },
+      });
+      expect(yield* Fiber.join(blockedAction)).toBe("yes");
+      expect(dialog.accept).toHaveBeenCalledExactlyOnceWith("yes");
       const resolved = yield* broker.invoke<PreviewAutomationStatus>({
         scope,
         tabId,

@@ -1,0 +1,182 @@
+//! The background fetch behind a full VCS status subscription, and the refs counter a client
+//! reloads its branch list on.
+
+use super::git_vcs::{git_cmd, refs_digest};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
+/// However low the setting, a repository is not fetched more often than this.
+const MIN_INTERVAL: Duration = Duration::from_secs(15);
+const FAILURE_BASE: Duration = Duration::from_secs(30);
+const FAILURE_MAX: Duration = Duration::from_secs(15 * 60);
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Repository {
+    next: Option<Instant>,
+    running: bool,
+    failures: u32,
+    digest: Option<String>,
+    revision: u64,
+    polls: u64,
+}
+
+/// By git common directory, so linked worktrees share one schedule.
+static REPOSITORIES: LazyLock<Mutex<HashMap<PathBuf, Repository>>> =
+    LazyLock::new(Default::default);
+
+fn repositories() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Repository>> {
+    REPOSITORIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// How many times this server has seen the repository's refs move, and whether this read did.
+pub(super) fn revision(common: &Path, cwd: &Path) -> (u64, bool) {
+    let digest = refs_digest(cwd);
+    let mut repositories = repositories();
+    let repository = repositories.entry(common.to_owned()).or_default();
+    let moved = digest.is_some() && repository.digest.is_some() && digest != repository.digest;
+    if moved {
+        repository.revision += 1;
+    }
+    if digest.is_some() {
+        repository.digest = digest;
+    }
+    (repository.revision, moved)
+}
+
+/// Moves when a poll finishes, so a full subscription reads again as Node does each interval.
+pub(super) fn polls(common: &Path) -> u64 {
+    repositories()
+        .get(common)
+        .map_or(0, |repository| repository.polls)
+}
+
+/// Fetches the current branch's upstream when one is due. Cheap enough for every socket tick.
+pub(super) fn tick(common: &Path, cwd: &Path, settings_dir: &Path) {
+    {
+        let mut repositories = repositories();
+        let repository = repositories.entry(common.to_owned()).or_default();
+        if repository.running || repository.next.is_some_and(|next| next > Instant::now()) {
+            return;
+        }
+        repository.running = true;
+    }
+    let (common, cwd, settings_dir) = (common.to_owned(), cwd.to_owned(), settings_dir.to_owned());
+    std::thread::spawn(move || {
+        let interval = interval(&super::limit_sources::settings(&settings_dir));
+        let fetched = (!interval.is_zero()).then(|| fetch(&cwd)).flatten();
+        let mut repositories = repositories();
+        let repository = repositories.entry(common).or_default();
+        repository.running = false;
+        repository.failures = match fetched {
+            Some(false) => repository.failures + 1,
+            _ => 0,
+        };
+        let wait = if repository.failures > 0 {
+            FAILURE_BASE
+                .saturating_mul(1 << (repository.failures - 1).min(16))
+                .min(FAILURE_MAX)
+        } else if interval.is_zero() {
+            DEFAULT_INTERVAL
+        } else {
+            interval.max(MIN_INTERVAL)
+        };
+        repository.next = Some(Instant::now() + wait);
+        if !interval.is_zero() {
+            repository.polls += 1;
+        }
+    });
+}
+
+/// `automaticGitFetchInterval` as the background activity profile resolves it; zero is off.
+fn interval(settings: &serde_json::Value) -> Duration {
+    let background = &settings["backgroundActivity"];
+    let profile = match background["profile"].as_str() {
+        Some("custom") => background["baseProfile"].as_str(),
+        profile => profile,
+    }
+    .or_else(|| settings["backgroundActivityProfile"].as_str());
+    background["overrides"]["automaticGitFetchInterval"]
+        .as_u64()
+        .or_else(|| settings["automaticGitFetchInterval"].as_u64())
+        .map(Duration::from_millis)
+        .unwrap_or(match profile {
+            Some("performance") => Duration::from_secs(15),
+            Some("battery-saver") => Duration::ZERO,
+            _ => DEFAULT_INTERVAL,
+        })
+}
+
+/// `None` when the branch has no remote upstream, else whether the fetch worked.
+fn fetch(cwd: &Path) -> Option<bool> {
+    let read = |args: &[&str]| {
+        let (0, out, _) = git_cmd(cwd, args).ok()? else {
+            return None;
+        };
+        Some(out.trim().to_owned()).filter(|out| !out.is_empty())
+    };
+    let head = read(&["symbolic-ref", "--quiet", "HEAD"])?;
+    let remote = read(&["for-each-ref", "--format=%(upstream:remotename)", &head])
+        .filter(|remote| remote != ".")?;
+    let mut command = Command::new("git");
+    // No FETCH_HEAD: it is written without a lock, and a user's own `git pull` reads it.
+    command
+        .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--"])
+        .arg(remote)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Nobody is there to answer a prompt.
+    for (key, value) in [
+        ("GCM_INTERACTIVE", "never"),
+        ("GIT_ASKPASS", ""),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("SSH_ASKPASS", ""),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+    ] {
+        command.env(key, value);
+    }
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+        command.env_remove(key);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return Some(false);
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_interval_follows_the_setting_then_the_profile() {
+        assert_eq!(interval(&json!({})), DEFAULT_INTERVAL);
+        let saver = json!({"backgroundActivity":{"profile":"battery-saver"}});
+        assert_eq!(interval(&saver), Duration::ZERO);
+        let custom = json!({"backgroundActivity":{"profile":"custom","baseProfile":"battery-saver",
+            "overrides":{"automaticGitFetchInterval":90_000}}});
+        assert_eq!(interval(&custom), Duration::from_secs(90));
+    }
+}

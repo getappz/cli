@@ -7,6 +7,7 @@ mod guest_share;
 mod provider_auth;
 mod provider_install;
 mod subscriptions;
+pub(super) use subscriptions::repository_changed;
 mod update;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
@@ -162,6 +163,23 @@ fn thread_id(input: &Value) -> Option<&str> {
     input["payload"]["threadId"]
         .as_str()
         .filter(|id| !id.is_empty() && *id == id.trim())
+}
+
+/// A linked environment's thread page or item, as the reply frame.
+fn peer_thread_read(authority: &auth::Authority, session: &str, id: &RpcId, history: bool, payload: &Value) -> Value {
+    if !authority.has_scope(session, READ_SCOPE) {
+        return read_denied(id);
+    }
+    let reply = if history {
+        crate::environment_cli::thread::history(authority.dir(), payload)
+    } else {
+        crate::environment_cli::thread::item(authority.dir(), payload)
+    };
+    match reply {
+        Some(Ok(value)) => exit(id, Some(value)),
+        Some(Err(error)) => failure(id, error),
+        None => exit(id, None),
+    }
 }
 
 fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
@@ -476,10 +494,14 @@ async fn process(
             }
         }
         let message = tokio::select! {
-            changed = streams.lifecycle_changed() => {
-                if !changed { break; }
-                continue;
-            }
+            wake = streams.wake() => match wake {
+                None => break,
+                Some(None) => continue,
+                Some(Some(frame)) => {
+                    if socket.send(reply_frame(frame)).await.is_err() { break; }
+                    continue;
+                }
+            },
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),
@@ -651,6 +673,27 @@ async fn process(
                     pending = Some(Pending {
                         id: id.clone(),
                         canceled,
+                        framed: true,
+                        task,
+                        span: std::mem::take(&mut rpc),
+                    });
+                    continue;
+                }
+                if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str()
+                    && pending.is_none()
+                {
+                    // The linked environment can take a while to answer: the socket keeps reading frames.
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let history = tag == "peerLinks.threadHistoryPage";
+                    let task = tokio::task::spawn_blocking(move || {
+                        Some(peer_thread_read(&a, &session, &request_id, history, &payload))
+                    });
+                    pending = Some(Pending {
+                        id: id.clone(),
+                        canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         framed: true,
                         task,
                         span: std::mem::take(&mut rpc),
@@ -1551,6 +1594,8 @@ async fn process(
                             | "orchestration.getThreadLinkMetadata"
                             | "orchestration.getWorktreeThreadIds"
                             | "orchestration.getOlderSettledThreads"
+                            | "orchestration.getTurnDiff"
+                            | "orchestration.getFullThreadDiff"
                     )
                 ) {
                     let a = authority.clone();
@@ -1582,6 +1627,14 @@ async fn process(
                                     "Failed to load the thread family",
                                 )
                             }
+                            "orchestration.getTurnDiff" => (
+                                crate::provider_jobs::checkpoint_diff::read(a.dir(), &payload, false),
+                                "Failed to load turn diff",
+                            ),
+                            "orchestration.getFullThreadDiff" => (
+                                crate::provider_jobs::checkpoint_diff::read(a.dir(), &payload, true),
+                                "Failed to load full thread diff",
+                            ),
                             "orchestration.getOlderSettledThreads" => (
                                 shell::older_settled(a.dir(), &payload),
                                 "Failed to load older settled threads",
@@ -1607,7 +1660,13 @@ async fn process(
                             Err(_) => failure(
                                 &request_id,
                                 json!({
-                                    "_tag":"OrchestrationV2GetShellSnapshotError",
+                                    "_tag":match tag.as_str() {
+                                        "orchestration.getTurnDiff" => "OrchestrationGetTurnDiffError",
+                                        "orchestration.getFullThreadDiff" => {
+                                            "OrchestrationGetFullThreadDiffError"
+                                        }
+                                        _ => "OrchestrationV2GetShellSnapshotError",
+                                    },
                                     "message":message
                                 }),
                             ),
@@ -1789,6 +1848,31 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "peerLinks.subscribeThread" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let permitted = tokio::task::spawn_blocking(move || a.has_scope(&session, READ_SCOPE))
+                        .await
+                        .unwrap_or(false);
+                    if !permitted {
+                        read_denied(id)
+                    } else if streams.start_relay(id, authority.dir(), &input) {
+                        rpc.finish(Exit::Success);
+                        continue;
+                    } else {
+                        exit(id, None)
+                    }
+                } else if let Some(tag @ ("peerLinks.threadHistoryPage" | "peerLinks.threadItem")) = input["tag"].as_str() {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.clone();
+                    let payload = input["payload"].clone();
+                    let history = tag == "peerLinks.threadHistoryPage";
+                    tokio::task::spawn_blocking(move || {
+                        peer_thread_read(&a, &session, &request_id, history, &payload)
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "peerLinks.names" && input["payload"].is_object() {
                     let a = authority.clone();
                     let sid = sid.clone();
@@ -1797,6 +1881,40 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if let Some(tag @ ("peerLinks.pairClient" | "peerLinks.pairLink")) = input["tag"].as_str()
+                    && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let client = tag == "peerLinks.pairClient";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Handing out access takes holding it: the caller gets back a credential it can spend itself.
+                        let held = if client {
+                            Vec::new()
+                        } else {
+                            crate::environment_cli::pair::link_access(&payload)
+                                .and_then(crate::environment_cli::access)
+                                .unwrap_or_default()
+                        };
+                        if let Some(scope) = std::iter::once("access:write").chain(held).find(|scope| !a.has_scope(&session, scope)) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let label = a.client_session_label(&session);
+                        let reply = if client {
+                            crate::environment_cli::pair::pair_client(a.dir(), &payload, &a.scopes(&session), &label)
+                        } else {
+                            crate::environment_cli::pair::pair_link(a.dir(), &payload, &label)
+                        };
+                        match reply {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(
                     tag @ ("projects.ensureScratch"
                     | "projects.createNew"

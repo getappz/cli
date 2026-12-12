@@ -261,7 +261,7 @@ pub(super) fn caller_access(db: &Connection, principal: &McpPrincipal) -> Result
     Ok((full, link.is_some()))
 }
 
-fn authorize_write(
+pub(super) fn authorize_write(
     db: &Connection,
     principal: &McpPrincipal,
     caller: Option<&str>,

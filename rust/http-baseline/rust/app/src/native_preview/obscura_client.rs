@@ -1,12 +1,14 @@
 use super::*;
 use axum::http::header;
 use futures_util::SinkExt;
+use std::collections::HashMap;
 use std::{
     io,
     path::PathBuf,
     process::{Command as Process, ExitStatus, Stdio},
 };
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message as Frame, client::IntoClientRequest},
@@ -55,14 +57,119 @@ pub(crate) fn find_executable(
         .find(|candidate| valid(candidate))
 }
 
+#[derive(Clone)]
 pub(crate) struct Client {
-    _child: Box<dyn FnMut() -> io::Result<Option<ExitStatus>> + Send>,
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    commands: mpsc::Sender<Request>,
+    actor: tokio::task::AbortHandle,
     session: Option<String>,
-    sequence: u64,
+    dialog: watch::Sender<(u64, Value)>,
+    pub(crate) resume_on_dialog: bool,
+}
+
+struct Request {
+    method: String,
+    params: Value,
+    session: Option<String>,
+    resume_on_dialog: bool,
+    reply: oneshot::Sender<Result<Value>>,
 }
 
 impl Client {
+    fn connected(
+        mut socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        child: impl Send + 'static,
+    ) -> Self {
+        let (commands, mut requests) = mpsc::channel::<Request>(8);
+        let (dialog, _) = watch::channel((0, Value::Null));
+        let state = dialog.clone();
+        let actor = tokio::spawn(async move {
+            let _child = child;
+            let mut sequence = 0u64;
+            let mut target_session = None;
+            let mut pending = HashMap::<u64, Request>::new();
+            loop {
+                tokio::select! {
+                    request = requests.recv() => {
+                        let Some(request) = request else { break };
+                        pending.retain(|_, request| !request.reply.is_closed());
+                        let resolving = request.method == "Page.handleJavaScriptDialog";
+                        if resolving && (state.borrow().1.is_null()
+                            || pending.values().any(|request| request.method == "Page.handleJavaScriptDialog"))
+                        {
+                            let _ = request.reply.send(Err("No dialog is pending.".into()));
+                            continue;
+                        }
+                        if !state.borrow().1.is_null() && !resolving {
+                            let _ = request.reply.send(Err(DIALOG_PENDING.into()));
+                            continue;
+                        }
+                        sequence += 1;
+                        let mut wire = json!({"id":sequence,"method":request.method,"params":request.params});
+                        if let Some(session) = &request.session {
+                            wire["sessionId"] = json!(session);
+                            target_session = Some(session.clone());
+                        }
+                        if socket.send(Frame::Text(wire.to_string().into())).await.is_err() {
+                            break;
+                        }
+                        pending.insert(sequence, request);
+                    }
+                    frame = socket.next() => {
+                        let Some(Ok(frame)) = frame else { break };
+                        let Frame::Text(text) = frame else { continue };
+                        let Ok(wire) = serde_json::from_str::<Value>(&text) else { continue };
+                        if let Some(id) = wire["id"].as_u64() {
+                            if let Some(request) = pending.remove(&id) {
+                                let result = match wire["error"]["message"].as_str() {
+                                    Some(message) => Err(message.to_owned().into()),
+                                    None => Ok(wire["result"].clone()),
+                                };
+                                let _ = request.reply.send(result);
+                            }
+                            continue;
+                        }
+                        if wire["sessionId"].as_str() != target_session.as_deref() {
+                            continue;
+                        }
+                        let mut opened = false;
+                        state.send_if_modified(|state| {
+                            match wire["method"].as_str() {
+                                Some("Page.javascriptDialogOpening") => {
+                                    opened = true;
+                                    state.0 += 1;
+                                }
+                                Some("Page.javascriptDialogClosed") => {}
+                                _ => return false,
+                            }
+                            update_dialog(&mut state.1, wire["method"].as_str().unwrap(), &wire["params"]);
+                            true
+                        });
+                        if opened {
+                            for (_, request) in pending.extract_if(|_, request| {
+                                !request.resume_on_dialog && request.method != "Page.handleJavaScriptDialog"
+                            }) {
+                                let _ = request.reply.send(Err(DIALOG_PENDING.into()));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            commands,
+            actor: actor.abort_handle(),
+            session: None,
+            dialog,
+            resume_on_dialog: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_connection(endpoint: String) -> Result<Self> {
+        let (socket, _) = connect_async(endpoint).await?;
+        Ok(Self::connected(socket, ()))
+    }
+
     pub(crate) async fn start<F>(
         executable: &std::path::Path,
         spawn: impl FnOnce(Process) -> io::Result<F>,
@@ -118,12 +225,7 @@ impl Client {
             .headers_mut()
             .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
         let (socket, _) = connect_async(handshake).await?;
-        let mut client = Self {
-            _child: Box::new(child),
-            socket,
-            session: None,
-            sequence: 0,
-        };
+        let mut client = Self::connected(socket, child);
         let target = client
             .command("Target.createTarget", json!({"url":"about:blank"}))
             .await?;
@@ -143,27 +245,48 @@ impl Client {
     }
 
     async fn command(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.sequence += 1;
-        let id = self.sequence;
-        let mut request = json!({"id":id,"method":method,"params":params});
-        if let Some(session) = &self.session {
-            request["sessionId"] = json!(session);
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Request {
+                method: method.to_owned(),
+                params,
+                session: self.session.clone(),
+                resume_on_dialog: self.resume_on_dialog,
+                reply,
+            })
+            .await
+            .map_err(|_| "The Obscura connection closed.")?;
+        match response.await {
+            Ok(result) => result,
+            Err(_) => Err("The Obscura connection closed.".into()),
         }
-        self.socket
-            .send(Frame::Text(request.to_string().into()))
-            .await?;
-        while let Some(frame) = self.socket.next().await {
-            if let Frame::Text(text) = frame? {
-                let reply: Value = serde_json::from_str(&text)?;
-                if reply["id"] == id {
-                    if let Some(error) = reply["error"]["message"].as_str() {
-                        return Err(error.to_owned().into());
-                    }
-                    return Ok(reply["result"].clone());
-                }
+    }
+
+    pub(crate) fn close(&self) {
+        self.actor.abort();
+    }
+
+    pub(crate) fn dialog(&self) -> (u64, Value) {
+        self.dialog.borrow().clone()
+    }
+
+    pub(crate) fn clear_dialog(&self, generation: u64) {
+        self.dialog.send_if_modified(|state| {
+            if state.0 != generation || state.1.is_null() {
+                return false;
             }
-        }
-        Err("The Obscura connection closed.".into())
+            state.1 = Value::Null;
+            true
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_dialog(&self) {
+        self.dialog
+            .subscribe()
+            .wait_for(|state| !state.1.is_null())
+            .await
+            .unwrap();
     }
 
     pub(crate) async fn execute<T: Command>(&mut self, command: T) -> Result<T::Response> {

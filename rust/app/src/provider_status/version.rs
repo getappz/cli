@@ -134,10 +134,15 @@ const URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHAN
     .remove(b'*').remove(b'\'').remove(b'(').remove(b')');
 
 pub(super) fn npm(environment: &[(String, String)]) -> Option<PathBuf> {
+    tool(environment, "npm")
+}
+
+/// A package manager on the instance's PATH; Windows installs them as `.cmd` shims.
+pub(super) fn tool(environment: &[(String, String)], name: &str) -> Option<PathBuf> {
     let path = crate::provider_run::instance_path(environment)
         .map(Into::into)
         .or_else(|| env::var_os("PATH"))?;
-    let names: &[&str] = if cfg!(windows) { &["npm.cmd", "npm.exe"] } else { &["npm"] };
+    let names = if cfg!(windows) { vec![format!("{name}.cmd"), format!("{name}.exe")] } else { vec![name.to_owned()] };
     env::split_paths(&path)
         .filter(|directory| directory.is_absolute())
         .find_map(|directory| names.iter().map(|name| directory.join(name)).find(|path| path.is_file()))

@@ -1,0 +1,379 @@
+//! Node's storageCleanup for its two file categories, browser artifacts and rotated logs.
+//! The worktree rules are not served yet, so the capability stays unadvertised.
+
+use chrono::{SecondsFormat, Utc};
+use serde_json::{Value, json};
+use sha2::Digest;
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
+};
+
+static LATEST: Mutex<Value> = Mutex::new(Value::Null);
+// Node runs sweeps one at a time on a single worker.
+static SWEEPING: Mutex<()> = Mutex::new(());
+
+pub(super) fn latest() -> Value {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn retention(dir: &Path, key: &str) -> Option<u64> {
+    let text = fs::read_to_string(dir.join("settings.json")).ok()?;
+    serde_json::from_str::<Value>(&text).ok()?["storageCleanup"][key].as_u64()
+}
+
+/// Sweeps at start, hourly, and when a file rule changes, as Node does.
+pub(super) async fn run(dir: PathBuf) {
+    let mut swept: Option<(Instant, [Option<u64>; 2])> = None;
+    loop {
+        let rules = ["browserArtifactsAfterDays", "logsAfterDays"].map(|key| retention(&dir, key));
+        if swept.is_none_or(|(at, before)| before != rules || at.elapsed().as_secs() >= 3600) {
+            swept = Some((Instant::now(), rules));
+            let dir = dir.clone();
+            let _ = tokio::task::spawn_blocking(move || sweep(&dir, "automatic")).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// The `server.runStorageCleanup` result for one sweep.
+pub(super) fn sweep(dir: &Path, trigger: &str) -> Value {
+    let _running = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
+    let started = timestamp();
+    let mut entries = Vec::new();
+    for (kind, folder, key, label, singular) in [
+        (
+            "browser-artifacts",
+            "browser-artifacts",
+            "browserArtifactsAfterDays",
+            "browser artifacts",
+            "browser artifact",
+        ),
+        (
+            "logs",
+            "logs",
+            "logsAfterDays",
+            "rotated logs",
+            "rotated log",
+        ),
+    ] {
+        let Some(days) = retention(dir, key) else {
+            continue;
+        };
+        let mut removed = (0u64, 0u64);
+        let result = clean_files(dir, folder, key, days, kind == "logs", &mut removed);
+        let (files, bytes) = removed;
+        let (outcome, reason) = match result {
+            Err(error) => ("failed", error),
+            Ok(()) if files == 0 => ("kept", "No expired files".into()),
+            Ok(()) => (
+                "removed",
+                format!(
+                    "Removed {files} {}",
+                    if files == 1 { singular } else { label }
+                ),
+            ),
+        };
+        entries.push(json!({
+            "kind": kind, "outcome": outcome, "reason": reason,
+            "path": null, "projectPath": null, "threadId": null, "threadTitle": null,
+            "bytes": (files > 0).then_some(bytes), "files": (files > 0).then_some(files),
+        }));
+    }
+    let count = |outcome: &str| entries.iter().filter(|e| e["outcome"] == outcome).count();
+    let counts =
+        json!({"removed": count("removed"), "kept": count("kept"), "failed": count("failed")});
+    let freed: u64 = entries
+        .iter()
+        .filter(|e| e["outcome"] != "kept")
+        .filter_map(|e| e["bytes"].as_u64())
+        .sum();
+    entries.sort_by_key(|e| match e["outcome"].as_str() {
+        Some("failed") => 0,
+        Some("removed") => 1,
+        _ => 3,
+    });
+    let report = json!({
+        "trigger": trigger, "startedAt": started, "finishedAt": timestamp(),
+        "entries": entries, "counts": counts, "omittedCount": 0, "bytesFreed": freed,
+    });
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = report.clone();
+    report
+}
+
+fn clean_files(
+    dir: &Path,
+    folder: &str,
+    key: &str,
+    days: u64,
+    rotated_logs: bool,
+    removed: &mut (u64, u64),
+) -> Result<(), String> {
+    let root = dir.join(folder);
+    if !root.exists() {
+        return Ok(());
+    }
+    let deleted_logs = if rotated_logs {
+        deleted_thread_logs(dir).map_err(|e| e.to_string())?
+    } else {
+        HashSet::new()
+    };
+    // A symlinked parent (a linked T3 home) is fine; a symlinked folder is not.
+    let real_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    if real_root
+        != fs::canonicalize(dir)
+            .map_err(|e| e.to_string())?
+            .join(folder)
+    {
+        return Ok(());
+    }
+    let Some(cutoff) = days
+        .checked_mul(86_400)
+        .and_then(|age| SystemTime::now().checked_sub(Duration::from_secs(age)))
+    else {
+        return Ok(());
+    };
+    let sweep = Sweep {
+        dir,
+        root: &real_root,
+        key,
+        days,
+        cutoff,
+        rotated_logs,
+        deleted_logs,
+    };
+    sweep.visit(&real_root, removed).map_err(|e| e.to_string())
+}
+
+struct Sweep<'a> {
+    dir: &'a Path,
+    root: &'a Path,
+    key: &'a str,
+    days: u64,
+    cutoff: SystemTime,
+    rotated_logs: bool,
+    deleted_logs: HashSet<PathBuf>,
+}
+
+impl Sweep<'_> {
+    fn visit(&self, directory: &Path, removed: &mut (u64, u64)) -> io::Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let target = entry.path();
+            let metadata = fs::symlink_metadata(&target)?;
+            if metadata.is_symlink() || fs::canonicalize(&target)? != target {
+                continue;
+            }
+            if metadata.is_dir() {
+                if self.rotated_logs {
+                    self.visit(&target, removed)?;
+                }
+                continue;
+            }
+            let expendable = metadata.is_file()
+                && (!self.rotated_logs
+                    || is_rotated(&entry.file_name().to_string_lossy())
+                    || target
+                        .strip_prefix(self.root)
+                        .is_ok_and(|relative| self.deleted_logs.contains(relative)));
+            if expendable && metadata.modified()? < self.cutoff {
+                // A rule changed mid-sweep must not delete under the old one.
+                if retention(self.dir, self.key) != Some(self.days) {
+                    return Ok(());
+                }
+                fs::remove_file(&target)?;
+                removed.0 += 1;
+                removed.1 += metadata.len();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_rotated(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, number)| {
+        !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && (stem.ends_with(".log") || stem.ends_with(".ndjson"))
+    })
+}
+
+fn provider_log(thread: &str) -> PathBuf {
+    let mut segment =
+        super::attachments::thread_segment(thread).unwrap_or_else(|_| "_global".into());
+    if segment != "_global" && thread.encode_utf16().count() > 80 {
+        let hash = format!("{:x}", sha2::Sha256::digest(thread.as_bytes()));
+        segment = format!("{segment}-{}", &hash[..16]);
+    }
+    Path::new("provider").join(format!("events.{segment}.log"))
+}
+
+// A deleted thread's base provider log is never rotated, so only its tombstone marks it as expired.
+fn deleted_thread_logs(dir: &Path) -> rusqlite::Result<HashSet<PathBuf>> {
+    let db = rusqlite::Connection::open_with_flags(
+        dir.join("statev2.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let mut statement = db.prepare(
+        "SELECT thread_id, deleted_at IS NOT NULL FROM orchestration_v2_projection_threads",
+    )?;
+    let mut live = HashSet::new();
+    let mut deleted = HashSet::new();
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+        let (thread, gone): (String, bool) = row?;
+        if gone { &mut deleted } else { &mut live }.insert(provider_log(&thread));
+    }
+    // Thread ids that share a file name keep it while any of them is live.
+    Ok(&deleted - &live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use sha2::Digest;
+
+    const SENTINEL_AGE: Duration = Duration::from_secs(30 * 86_400);
+
+    fn file(root: &Path, name: &str, old: bool) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"1234").unwrap();
+        if old {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - SENTINEL_AGE).unwrap();
+        }
+        path
+    }
+
+    fn state(rules: Value, threads: &[(&str, bool)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            json!({"storageCleanup": rules}).to_string(),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, deleted_at TEXT)",
+        )
+        .unwrap();
+        for (thread, deleted) in threads {
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES(?1, ?2)",
+                (thread, deleted.then_some("2026-01-01T00:00:00.000Z")),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn removes_expired_artifacts_rotated_logs_and_deleted_thread_logs_only() {
+        // A delegated id is longer than the 80-character segment, so Node adds a hash to it.
+        let delegated = format!("Delegated:{}", "a".repeat(90));
+        let hashed = format!(
+            "provider/events.delegated-{}-{}.log",
+            "a".repeat(70),
+            &format!("{:x}", &sha2::Sha256::digest(delegated.as_bytes()))[..16]
+        );
+        let dir = state(
+            json!({"browserArtifactsAfterDays": 7, "logsAfterDays": 7}),
+            &[
+                ("Gone Thread", true),
+                ("live", false),
+                (&delegated, true),
+                // Two ids that share a file name keep it while either is live.
+                ("shared", true),
+                ("Shared", false),
+            ],
+        );
+        let artifacts = dir.path().join("browser-artifacts");
+        let logs = dir.path().join("logs");
+        let removed = [
+            file(&artifacts, "old.webm", true),
+            file(&logs, "server.trace.ndjson.1", true),
+            file(&logs, "provider/events.live.log.12", true),
+            file(&logs, "provider/events.gone-thread.log", true),
+            file(&logs, &hashed, true),
+        ];
+        let kept = [
+            file(&artifacts, "new.webm", false),
+            file(&artifacts, "nested/old.webm", true),
+            file(&logs, "server.trace.ndjson", true),
+            file(&logs, "server.trace.ndjson.2", false),
+            file(&logs, "notes.txt.1", true),
+            file(&logs, "provider/events.live.log", true),
+            file(&logs, "provider/events.shared.log", true),
+            file(&logs, "provider/events.unknown.log", true),
+        ];
+
+        let report = sweep(dir.path(), "manual");
+
+        for path in removed {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in kept {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert_eq!(report["trigger"], "manual");
+        assert_eq!(report["counts"], json!({"removed":2,"kept":0,"failed":0}));
+        assert_eq!(report["bytesFreed"], 20);
+        assert_eq!(report["omittedCount"], 0);
+        assert_eq!(
+            report["entries"],
+            json!([
+                {"kind":"browser-artifacts","outcome":"removed","reason":"Removed 1 browser artifact",
+                 "path":null,"projectPath":null,"threadId":null,"threadTitle":null,"bytes":4,"files":1},
+                {"kind":"logs","outcome":"removed","reason":"Removed 4 rotated logs",
+                 "path":null,"projectPath":null,"threadId":null,"threadTitle":null,"bytes":16,"files":4},
+            ])
+        );
+    }
+
+    #[test]
+    fn only_categories_with_a_rule_are_reported() {
+        let dir = state(json!({"logsAfterDays": 7}), &[]);
+        let artifact = file(&dir.path().join("browser-artifacts"), "old.webm", true);
+        let report = sweep(dir.path(), "automatic");
+        assert!(artifact.exists());
+        assert_eq!(
+            report["entries"],
+            json!([{"kind":"logs","outcome":"kept","reason":"No expired files",
+                    "path":null,"projectPath":null,"threadId":null,"threadTitle":null,"bytes":null,"files":null}])
+        );
+        assert_eq!(report["counts"], json!({"removed":0,"kept":1,"failed":0}));
+
+        let unruled = state(json!({}), &[]);
+        let log = file(&unruled.path().join("logs"), "server.trace.ndjson.1", true);
+        assert_eq!(sweep(unruled.path(), "manual")["entries"], json!([]));
+        assert!(log.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_or_file_is_never_followed() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let precious = file(outside.path(), "precious.log.1", true);
+        let dir = state(
+            json!({"browserArtifactsAfterDays": 7, "logsAfterDays": 7}),
+            &[],
+        );
+        symlink(outside.path(), dir.path().join("browser-artifacts")).unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        symlink(outside.path(), logs.join("linked")).unwrap();
+        symlink(&precious, logs.join("linked.log.1")).unwrap();
+        sweep(dir.path(), "manual");
+        assert!(precious.exists());
+    }
+}

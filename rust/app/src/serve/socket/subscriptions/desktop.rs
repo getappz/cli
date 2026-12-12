@@ -20,6 +20,7 @@ enum Kind {
     Device,
     Discovery(Vec<url::Url>),
     Preview,
+    StorageCleanupReport,
     Terminal,
     TerminalOutput(&'static str),
 }
@@ -61,6 +62,7 @@ impl Kind {
                 let owners = authority.terminals.owners();
                 Some(json!(discover(urls, &owners)))
             }
+            Self::StorageCleanupReport => Some(crate::serve::storage_cleanup::latest()),
             Self::Terminal => Some(json!({
                 "type":"snapshot", "terminals":authority.terminals.summaries(), "managerId":authority.terminals.id
             })),
@@ -108,6 +110,7 @@ impl Subscription {
             }
             "subscribePreviewEvents" => Kind::Preview,
             "subscribeTerminalMetadata" => Kind::Terminal,
+            "server.getStorageCleanupReport" => Kind::StorageCleanupReport,
             _ => return None,
         };
         // Subscribed here, so no change between this request and the next frame is missed.
@@ -276,6 +279,7 @@ pub(super) async fn update(
                             | Kind::DatabaseStorage
                             | Kind::Discovery(_)
                             | Kind::Terminal
+                            | Kind::StorageCleanupReport
                             | Kind::ProviderAuth(_)
                             | Kind::Handoff(_)
                             | Kind::ProviderInstall(_)

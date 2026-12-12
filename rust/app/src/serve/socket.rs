@@ -784,6 +784,7 @@ async fn process(
                     | "server.discoverSourceControl"
                     | "server.upsertKeybinding"
                     | "server.removeKeybinding"
+                    | "server.runStorageCleanup"
                     | "agentSessions.scan"
                     | "agentSessions.import"),
                 ) = input["tag"].as_str()
@@ -797,7 +798,7 @@ async fn process(
                             | "workspace.taskFolder"
                     ) {
                         "filesystem:read"
-                    } else if method.ends_with("Keybinding") {
+                    } else if method.ends_with("Keybinding") || method == "server.runStorageCleanup" {
                         "settings:write"
                     } else if method == "agentSessions.import" {
                         OPERATE_SCOPE
@@ -852,6 +853,7 @@ async fn process(
                                 &agent_sessions::Host::current(a.dir()),
                                 &payload,
                             ),
+                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual")),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }

@@ -404,6 +404,9 @@ pub(crate) fn dispatch_browser_command(
             approvals::dispatch(dir, input, authorized)
         };
     }
+    if input["type"] == "thread.user-input.dismiss" {
+        return interactive::dismiss(dir, input, authorized);
+    }
     if input["type"] == "thread.visit" {
         return visit::dispatch(dir, input, authorized);
     }

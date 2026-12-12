@@ -219,7 +219,7 @@ fn patch(result: &Value) -> Option<String> {
 }
 
 /// `quoteGitPatchPath` from `packages/shared/src/gitPatchPath.ts`.
-fn quote_path(path: &str) -> String {
+pub(super) fn quote_path(path: &str) -> String {
     let mut body = String::new();
     let mut quoting = false;
     for ch in path.chars() {
@@ -303,7 +303,7 @@ fn title(call: &Call, name: &str) -> Option<String> {
 }
 
 /// `formatSearchToolLabel` from `packages/shared/src/toolActivity.ts`.
-fn search_label(input: &Value) -> Option<String> {
+pub(super) fn search_label(input: &Value) -> Option<String> {
     let query = first_text(input, &["pattern", "query", "searchTerm", "regex", "grep", "needle"]);
     let glob = first_text(input, &["glob", "globPattern", "glob_pattern", "include", "filePattern", "file_pattern"]);
     let target = first_text(input, &["path", "target_directory", "targetDirectory", "directory", "cwd", "root"])
@@ -345,24 +345,41 @@ fn presentation(row: &Value, id: &str, name: &str) -> Map<String, Value> {
     if tool.is_some() && server.as_deref().is_some_and(|server| matches!(server.to_ascii_lowercase().as_str(), "t3-code" | "t3_code" | "t3code")) {
         return Map::new();
     }
+    mcp_presentation(server, tool, field("display_name"), display, field("icon_url"), None)
+}
+
+/// `mcpToolPresentation` for a tool that is not one of T3's own.
+pub(super) fn mcp_presentation(
+    server: Option<String>,
+    tool: Option<String>,
+    title: Option<&str>,
+    display: Option<&str>,
+    logo: Option<&str>,
+    source: Option<&Value>,
+) -> Map<String, Value> {
     let spaced = |value: &str| text(&value.split(['_', '-']).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" "), 160);
+    let url = |value: Option<&str>| value
+        .filter(|url| url.encode_utf16().count() <= 4096)
+        .and_then(|url| url::Url::parse(url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 4096);
+    let sent = |key: &str| source.and_then(|source| source[key].as_str());
     let mut result = Map::new();
-    let title = field("display_name").and_then(|title| text(title, 160))
+    let title = title.and_then(|title| text(title, 160))
         .or_else(|| spaced(tool.as_deref().filter(|_| server.is_some())?));
     if let Some(title) = title {
         result.insert("title".into(), title.into());
     }
     let Some(server) = server else { return result };
-    let name = display.and_then(|display| text(display, 160))
+    let name = display.and_then(|name| text(name, 160))
+        .or_else(|| text(sent("name")?, 160))
         .or_else(|| spaced(&server))
         .unwrap_or_else(|| server.clone());
     let mut source = json!({"key": format!("mcp:{}", server.to_lowercase()), "name": name, "kind": "integration"});
-    let logo = field("icon_url")
-        .filter(|url| url.encode_utf16().count() <= 4096)
-        .and_then(|url| url::Url::parse(url).ok())
-        .filter(|url| matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 4096);
-    if let Some(logo) = logo {
-        let icon = json!({"_tag": "themed-logo", "logoUrl": logo.as_str()});
+    if let Some(logo) = url(logo).or_else(|| url(sent("logoUrl"))) {
+        let mut icon = json!({"_tag": "themed-logo", "logoUrl": logo.as_str()});
+        if let Some(dark) = url(sent("logoUrlDark")) {
+            icon["logoUrlDark"] = dark.as_str().into();
+        }
         source["icon"] = icon.clone();
         result.insert("toolIcon".into(), icon);
     }

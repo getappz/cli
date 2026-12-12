@@ -627,7 +627,11 @@ async fn process(
                     }).await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some("orchestration.searchThread" | "orchestration.searchThreadStream")
+                    Some(
+                        "orchestration.searchThread"
+                            | "orchestration.searchThreadStream"
+                            | "orchestration.getNativeChildWork"
+                    )
                 ) {
                     if !authority.has_scope(&sid, READ_SCOPE) {
                         read_denied(id)
@@ -636,19 +640,24 @@ async fn process(
                         let payload = input["payload"].clone();
                         let frames = find_frames.clone();
                         let key = id.clone();
+                        let method = (input["tag"] == "orchestration.getNativeChildWork")
+                            .then_some("nativeChildWork");
+                        let refusal = thread_find::error(method, &input["payload"], "");
                         let search = tokio::task::spawn_blocking(move || {
-                            a.thread_find.search(a.dir(), &payload, move |frame| {
+                            a.thread_find.search(a.dir(), method, &payload, move |frame| {
                                 let _ = frames.send((key.clone(), frame));
                             })
                         });
                         match search.await {
                             Ok(Ok(search)) => {
-                                let unary = input["tag"] == "orchestration.searchThread";
-                                streams.start_find(id, search, unary);
+                                let unary = input["tag"] != "orchestration.searchThreadStream";
+                                streams.start_find(id, search, unary, refusal);
                                 rpc.finish(Exit::Success);
                                 continue;
                             }
-                            Ok(Err(error)) => failure(id, thread_find::error(&error)),
+                            Ok(Err(error)) => {
+                                failure(id, thread_find::error(method, &input["payload"], &error))
+                            }
                             Err(_) => exit(id, None),
                         }
                     }

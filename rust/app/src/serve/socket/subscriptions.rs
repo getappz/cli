@@ -50,6 +50,8 @@ struct Find {
     _search: thread_find::Search,
     unary: bool,
     last: Option<Value>,
+    /// The request's failure, still without its message.
+    refusal: Value,
 }
 
 pub(super) struct Subscriptions {
@@ -86,11 +88,18 @@ impl Subscriptions {
             || self.finds.contains_key(id)
     }
 
-    pub(super) fn start_find(&mut self, id: &RpcId, search: thread_find::Search, unary: bool) {
+    pub(super) fn start_find(
+        &mut self,
+        id: &RpcId,
+        search: thread_find::Search,
+        unary: bool,
+        refusal: Value,
+    ) {
         let find = Find {
             _search: search,
             unary,
             last: None,
+            refusal,
         };
         self.finds.insert(id.clone(), find);
     }
@@ -111,8 +120,9 @@ impl Subscriptions {
                 exit(id, Some(last.unwrap_or(Value::Null)))
             }
             thread_find::Frame::Failed(error) => {
-                self.finds.remove(id);
-                failure(id, thread_find::error(&error))
+                let mut refusal = self.finds.remove(id)?.refusal;
+                refusal["cause"]["message"] = error.into();
+                failure(id, refusal)
             }
         })
     }

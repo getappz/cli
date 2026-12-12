@@ -264,7 +264,6 @@
       "issues.templates",
       "issues.update",
       "orchestration.getFullThreadDiff",
-      "orchestration.getNativeChildWork",
       "orchestration.getOlderSettledThreads",
       "orchestration.getThreadLinkMetadata",
       "orchestration.getThreadTitles",

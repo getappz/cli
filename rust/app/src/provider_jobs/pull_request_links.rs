@@ -238,6 +238,12 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     organize::save_thread(&tx, thread_id, "thread.pull-request-synced", &thread, &at)?;
     let result = control::commit(tx, thread_id, &key, input)?;
     publish_projection(thread_id);
+    // A new link reads at once.
+    if thread["pullRequests"].as_array().is_some_and(|links| {
+        links.iter().any(|link| key_of(link) == change.key && link["snapshot"].is_null())
+    }) {
+        super::pull_request_sync::request(change.key.clone());
+    }
     Ok(result)
 }
 

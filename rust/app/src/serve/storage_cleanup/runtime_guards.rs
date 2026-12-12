@@ -79,20 +79,7 @@ fn check(
     if live.iter().chain(&deleted).any(|id| is_pending(id)) {
         return Ok(Some("settle script is queued"));
     }
-    let activity = threads
-        .iter()
-        .flat_map(|thread| {
-            [
-                "createdAt",
-                "latestUserMessageAt",
-                "latestRunRequestedAt",
-                "latestRunStartedAt",
-                "latestRunCompletedAt",
-            ]
-            .map(|field| millis(&thread[field]))
-        })
-        .flatten()
-        .max();
+    let activity = threads.iter().filter_map(activity).max();
     if threads.iter().any(|thread| {
         millis(&thread["settledAt"]).is_some()
             && millis(&thread["updatedAt"])
@@ -118,6 +105,20 @@ fn check(
     )
 }
 
+/// Node's `storageCleanupActivityAt`: metadata refreshes do not reset the inactivity clock.
+pub(super) fn activity(thread: &Value) -> Option<i64> {
+    [
+        "createdAt",
+        "latestUserMessageAt",
+        "latestRunRequestedAt",
+        "latestRunStartedAt",
+        "latestRunCompletedAt",
+    ]
+    .iter()
+    .filter_map(|field| millis(&thread[*field]))
+    .max()
+}
+
 fn millis(value: &Value) -> Option<i64> {
     DateTime::parse_from_rfc3339(value.as_str()?)
         .ok()
@@ -125,7 +126,12 @@ fn millis(value: &Value) -> Option<i64> {
 }
 
 /// Node's `threadIdle`, over a shell row read with its background work.
-pub(super) fn thread_idle(thread: &Value, now_ms: i64, auto_resume: bool, snooze_limited: bool) -> bool {
+pub(super) fn thread_idle(
+    thread: &Value,
+    now_ms: i64,
+    auto_resume: bool,
+    snooze_limited: bool,
+) -> bool {
     thread["activeRunId"].is_null()
         && matches!(
             thread["status"].as_str(),

@@ -11,6 +11,8 @@ mod worktree_checks;
 #[allow(dead_code)]
 mod worktree_owner;
 #[allow(dead_code)]
+mod worktree_removal;
+#[allow(dead_code)]
 mod worktree_rules;
 
 use chrono::{SecondsFormat, Utc};

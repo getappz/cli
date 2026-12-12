@@ -382,8 +382,6 @@
       "send_to_user",
       "set_issue_state",
       "t3_environment_link",
-      "t3_environment_links",
-      "t3_environment_unlink",
       "t3_pending_request",
       "t3_preview_list",
       "t3_project_clone",

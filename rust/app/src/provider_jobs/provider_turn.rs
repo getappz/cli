@@ -186,7 +186,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         Some("in_progress") | None => "running",
         Some("completed") => "completed",
         Some("waiting") if item["type"] == "approval_request" => "waiting",
-        Some(status @ ("interrupted" | "cancelled")) if item["type"] == "tool" => status,
+        Some(status @ ("pending" | "interrupted" | "cancelled")) if item["type"] == "tool" => status,
         Some(_) => "failed",
     };
     let mut entries: Vec<(String, &str, &str, Value)> = Vec::new();
@@ -251,7 +251,9 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
         _ => return Ok(()),
     }
     let tid: String = tx.query_row("SELECT thread_id FROM orchestration_v2_projection_runs WHERE run_id=?1", [rid], |r| r.get(0))?;
-    let ended = (!matches!(status, "running" | "waiting")).then_some(at);
+    let ended = (!matches!(status, "pending" | "running" | "waiting")).then_some(at);
+    // A node has no pending state of its own.
+    let node_status = if status == "pending" { "running" } else { status };
     for (native_item, kind, node_kind, fields) in entries {
         let key = format!("{rid}:{native_item}");
         let node = format!("node:provider:{}:native-item:{key}", native.driver);
@@ -266,12 +268,12 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
                 [&tid], |r| r.get(0))?, at.into()),
         };
         let node_payload = json!({"id":node,"threadId":tid,"runId":rid,"parentNodeId":root(rid),"rootNodeId":root(rid),
-            "kind":node_kind,"status":status,"countsForRun":false,"providerThreadId":native.thread,"providerTurnId":native.turn,
+            "kind":node_kind,"status":node_status,"countsForRun":item["counts_for_run"] == true,"providerThreadId":native.thread,"providerTurnId":native.turn,
             "nativeItemRef":item_ref,"runtimeRequestId":fields["requestId"],"checkpointScopeId":null,"startedAt":started,"completedAt":ended});
         tx.execute("INSERT INTO orchestration_v2_projection_nodes(node_id,thread_id,run_id,root_node_id,kind,status,started_at,completed_at,payload_json)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node_id) DO UPDATE SET status=excluded.status,
             completed_at=excluded.completed_at,payload_json=excluded.payload_json",
-            params![node, tid, rid, root(rid), node_kind, status, started.as_str(), ended, node_payload.to_string()])?;
+            params![node, tid, rid, root(rid), node_kind, node_status, started.as_str(), ended, node_payload.to_string()])?;
         projection::event(tx, &tid, Some(rid), "node.updated", &node_payload, at)?;
         let mut payload = json!({"id":item_id,"threadId":tid,"runId":rid,"nodeId":node,"providerThreadId":native.thread,
             "providerTurnId":native.turn,"nativeItemRef":item_ref,"parentItemId":null,"ordinal":ordinal,"status":status,
@@ -280,7 +282,7 @@ pub(super) fn item(tx: &Transaction, rid: &str, native: &Native, item: &Value, a
             payload[key] = value.clone();
         }
         tx.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET status=excluded.status,
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(turn_item_id) DO UPDATE SET type=excluded.type,status=excluded.status,
             updated_at=excluded.updated_at,payload_json=excluded.payload_json",
             params![item_id, tid, rid, node, ordinal, kind, status, at, payload.to_string()])?;
         projection::event(tx, &tid, Some(rid), "turn-item.updated", &payload, at)?;

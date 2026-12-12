@@ -14,6 +14,12 @@ const SHARE_TTL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 
 /// Node's `ServerSecretStore.getOrCreateRandom`: a private file that concurrent callers create once.
 fn signing_key(dir: &Path) -> io::Result<Vec<u8>> {
+    // Node's `emptySecretRepair` permit: a caller that saw the empty file must not remove a key
+    // another caller has created since.
+    static REPAIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _repairing = REPAIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let secrets = dir.join("secrets");
     fs::create_dir_all(&secrets)?;
     let path = secrets.join(format!("{SIGNING_SECRET}.bin"));

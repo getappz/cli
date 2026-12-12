@@ -3,6 +3,7 @@
 //! scripts, and writes its output to `logs/setup-scripts`.
 use super::settlement::script::{saved_settings, shells};
 use super::*;
+use crate::worktree_setup;
 use std::process::Stdio;
 
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_provider_setup_waits(
@@ -15,15 +16,31 @@ pub(super) const RESTART_NOTICE: &str =
 pub(super) struct Launch {
     pub(super) checkout: Option<launch_worktree::Checkout>,
     pub(super) setup: Option<Setup>,
+    /// The thread whose setup progress this launch reports.
+    pub(super) tracked: Option<String>,
+}
+
+/// A launch that never committed leaves no setup running.
+impl Drop for Launch {
+    fn drop(&mut self) {
+        if let Some(thread) = self.tracked.take() {
+            worktree_setup::finish(&thread, "failed", None);
+        }
+    }
 }
 
 impl Launch {
-    pub(super) fn keep(self, dir: &Path) {
-        if let Some(checkout) = self.checkout {
+    pub(super) fn keep(mut self, dir: &Path) {
+        if let Some(checkout) = self.checkout.take() {
             checkout.keep();
         }
-        if let Some(setup) = self.setup {
+        let tracked = self.tracked.take();
+        if let Some(setup) = self.setup.take() {
             start(dir, setup);
+        } else if let Some(thread) = tracked {
+            worktree_setup::settle(&thread, "setup-script");
+            worktree_setup::stage(&thread, "agent", "done", None);
+            worktree_setup::finish(&thread, "done", None);
         }
     }
 }
@@ -88,6 +105,12 @@ impl Setup {
 fn start(dir: &Path, setup: Setup) {
     let dir = dir.to_owned();
     let run = setup.run.clone();
+    let thread = setup.thread.clone();
+    worktree_setup::stage(&thread, "setup-script", "running", None);
+    // Only a script the launch waits for keeps the agent back.
+    if !setup.holds {
+        worktree_setup::stage(&thread, "agent", "done", None);
+    }
     let spawned = std::thread::Builder::new()
         .name("setup-script".into())
         // fire-and-forget: the thread records the script's outcome in the database itself.
@@ -98,21 +121,53 @@ fn start(dir: &Path, setup: Setup) {
                 if let Err(error) = &outcome {
                     eprintln!("Setup script for thread {} failed: {error}", setup.thread);
                 }
+                let failure = match &outcome {
+                    Ok(None | Some(Some(0))) => None,
+                    Ok(Some(Some(code))) => Some(format!("Setup script exited with {code}.")),
+                    _ => Some("Setup script exited with no exit code.".to_owned()),
+                };
                 if let Some(run) = &setup.run {
-                    let failure = match outcome {
-                        Ok(Some(0)) => None,
-                        Ok(Some(code)) => Some(format!("Setup script exited with {code}.")),
-                        _ => Some("Setup script exited with no exit code.".to_owned()),
-                    };
                     finish(&dir, run, failure.as_deref());
                 }
+                report(&setup, outcome.ok(), failure.as_deref());
             }
         });
     if spawned.is_err()
         && let Some(run) = run
     {
         finish(&dir, &run, Some("Setup script exited with no exit code."));
+        worktree_setup::finish(
+            &thread,
+            "failed",
+            Some("Setup script exited with no exit code."),
+        );
     }
+}
+
+/// Records how the script ended in the launch's progress. `Some(None)` is a skipped script.
+fn report(setup: &Setup, outcome: Option<Option<Option<i32>>>, failure: Option<&str>) {
+    let thread = &setup.thread;
+    if outcome == Some(None) {
+        worktree_setup::stage(thread, "setup-script", "skipped", None);
+    } else {
+        let code = outcome.flatten().flatten();
+        let code = code.map_or_else(|| "no exit code".to_owned(), |code| code.to_string());
+        let status = if failure.is_none() { "done" } else { "failed" };
+        worktree_setup::stage(
+            thread,
+            "setup-script",
+            status,
+            Some(&format!("exited with {code}")),
+        );
+    }
+    if setup.holds {
+        if let Some(failure) = failure {
+            worktree_setup::finish(thread, "failed", Some(failure));
+            return;
+        }
+        worktree_setup::stage(thread, "agent", "done", None);
+    }
+    worktree_setup::finish(thread, "done", None);
 }
 
 fn finish(dir: &Path, run: &str, failure: Option<&str>) {
@@ -122,9 +177,9 @@ fn finish(dir: &Path, run: &str, failure: Option<&str>) {
     worker::notify();
 }
 
-/// Runs the script to its end. A thread a link below full access started runs none, as Node's
-/// runner skips it (`skipped-for-link`); that counts as a success.
-fn execute(dir: &Path, setup: &Setup) -> Result<Option<i32>> {
+/// Runs the script to its end, for its exit code. A thread a link below full access started runs
+/// none, as Node's runner skips it (`skipped-for-link`); that is `None` and counts as a success.
+fn execute(dir: &Path, setup: &Setup) -> Result<Option<Option<i32>>> {
     let db = open(dir)?;
     let fenced: bool = db
         .query_row(
@@ -139,11 +194,11 @@ fn execute(dir: &Path, setup: &Setup) -> Result<Option<i32>> {
         .unwrap_or(true);
     drop(db);
     if fenced {
-        return Ok(Some(0));
+        return Ok(None);
     }
     let logs = dir.join("logs").join("setup-scripts");
     fs::create_dir_all(&logs)?;
-    let (log, _) = tempfile::Builder::new()
+    let (log, log_path) = tempfile::Builder::new()
         .prefix("setup-")
         .suffix(".log")
         .tempfile_in(logs)?
@@ -160,12 +215,50 @@ fn execute(dir: &Path, setup: &Setup) -> Result<Option<i32>> {
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?);
         match provider_run::Tree::new(&mut shell) {
-            Ok(mut tree) => return Ok(tree.child_mut().wait()?.code()),
+            Ok(mut tree) => {
+                let mut shown = Vec::new();
+                loop {
+                    let ended = tree.try_wait()?;
+                    let lines = last_lines(&log_path);
+                    if lines != shown {
+                        worktree_setup::tail(&setup.thread, "setup-script", &lines);
+                        shown = lines;
+                    }
+                    if let Some(status) = ended {
+                        return Ok(Some(status.code()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => last_error = Some(error),
             Err(error) => return Err(error.into()),
         }
     }
     Err(last_error.ok_or("No setup script shell candidates")?.into())
+}
+
+/// The script's latest output, for the lines shown while it runs.
+fn last_lines(log: &Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    let read = fs::File::open(log).and_then(|mut file| {
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(4096)))?;
+        file.read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(worktree_setup::TAIL_LINES)
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    lines.reverse();
+    lines
 }
 
 fn release(dir: &Path, run: &str, failure: Option<&str>) -> Result<()> {

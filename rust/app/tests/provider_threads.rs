@@ -2059,13 +2059,20 @@ fn worktree_launches_run_the_project_setup_script() {
             "projectSettingsOverrides": {&project_id: {"defaultProjectScripts": [script]}}
         }}));
         assert_eq!(saved["_tag"], "Success", "{}", saved["cause"]);
-        let launched = rpc("orchestration.launchThread", &json!({
+        let mut ws = scoped_socket(home, &bin, &["orchestration:read", "orchestration:operate"]);
+        let mut send = |frame: Value| ws.send(tungstenite::Message::Text(frame.to_string().into())).unwrap();
+        send(json!({"_tag":"Request","id":"1","tag":"orchestration.launchThread","headers":[],"payload":{
             "commandId": format!("{id}-launch"), "threadId": id, "projectId": project_id,
             "title": "Setup thread", "modelSelection": {"instanceId": "codex", "model": "fixture-model"},
             "workspaceStrategy": {"type": "worktree", "baseRef": "main", "branch": format!("t3/{id}")},
             "runtimeMode": "approval-required", "interactionMode": "default",
             "initialMessage": {"messageId": format!("{id}-message"), "text": "fixture first", "attachments": []}
-        }));
+        }}));
+        // The socket answers while the checkout is still being prepared.
+        send(json!({"_tag":"Ping"}));
+        let mut read = || -> Value { serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap() };
+        assert_eq!(read()["_tag"], "Pong");
+        let launched = read()["exit"].take();
         assert_eq!(launched["_tag"], "Success", "{}", launched["cause"]);
         db.query_row(
             "SELECT j.run_id, json_extract(t.payload_json,'$.worktreePath')
@@ -2110,6 +2117,39 @@ fn worktree_launches_run_the_project_setup_script() {
     appears(&worktree.join("setup-started"));
     assert!(held(&run));
     assert_eq!(job(&run).0, "queued");
+    let statuses = |snapshot: &Value| -> Vec<String> {
+        snapshot["stages"].as_array().unwrap().iter()
+            .map(|stage| format!("{} {}", stage["id"].as_str().unwrap(), stage["status"].as_str().unwrap()))
+            .collect()
+    };
+    // Sends each snapshot of a thread's setup until one satisfies `last`.
+    let progress = |id: &str, last: &dyn Fn(&Value) -> bool| -> Vec<Value> {
+        let mut ws = scoped_socket(home, &bin, &["orchestration:read"]);
+        let mut send = |frame: Value| ws.send(tungstenite::Message::Text(frame.to_string().into())).unwrap();
+        send(json!({"_tag":"Request","id":"1","tag":"subscribeWorktreeSetup","payload":{"threadId":id},"headers":[]}));
+        let mut seen = vec![];
+        loop {
+            let mut frame: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(frame["_tag"], "Chunk", "{frame}");
+            seen.push(frame["values"][0].take());
+            if last(seen.last().unwrap()) {
+                return seen;
+            }
+            ws.send(tungstenite::Message::Text(json!({"_tag":"Ack","requestId":"1"}).to_string().into())).unwrap();
+        }
+    };
+    let seen = progress("held-setup", &|snapshot| snapshot["phase"] != "running");
+    assert_eq!(seen[0]["phase"], "running");
+    assert_eq!(seen[0]["branch"], "t3/held-setup");
+    assert_eq!(statuses(&seen[0]), [
+        "fetch skipped", "checkout done", "submodules skipped", "setup-script running", "agent pending",
+    ]);
+    let ended = seen.last().unwrap();
+    assert_eq!(ended["phase"], "done", "{ended}");
+    assert_eq!(ended["stages"][3]["detail"], "exited with 0");
+    assert_eq!(statuses(ended), [
+        "fetch skipped", "checkout done", "submodules skipped", "setup-script done", "agent done",
+    ]);
     wait(&db, &run, "completed");
     assert!(worktree.join("setup-done").exists());
     assert!(!held(&run));
@@ -2118,6 +2158,10 @@ fn worktree_launches_run_the_project_setup_script() {
     let (run, _) = launch("failed-setup", marks(&["setup-failed"], 0, 3), true);
     wait(&db, &run, "failed");
     assert_eq!(job(&run).1.as_deref(), Some("Setup script exited with 3."));
+    let ended = progress("failed-setup", &|snapshot| snapshot["phase"] != "running").pop().unwrap();
+    assert_eq!(ended["phase"], "failed", "{ended}");
+    assert_eq!(ended["error"], "Setup script exited with 3.");
+    assert_eq!(statuses(&ended)[3..], ["setup-script failed", "agent pending"]);
     let status: String = db
         .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id=?1", [&run], |row| row.get(0))
         .unwrap();

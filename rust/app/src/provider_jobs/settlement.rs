@@ -135,6 +135,7 @@ pub(crate) fn dispatch(
     }
     let result = control::commit(tx, thread_id, &key, input)?;
     if event == "thread.settled" && thread != before {
+        super::pull_request_sync::request_unmerged(&thread);
         on_settled(thread_id);
     }
     let worktree = thread["worktreePath"]

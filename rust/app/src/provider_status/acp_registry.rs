@@ -17,6 +17,7 @@ const MAX_NAME_LENGTH: usize = 160;
 /// which its pending entry already reports.
 pub(super) fn probe(dir: &Path, instance: &str, config: &Value) -> Option<Value> {
     let (executable, environment, options) = crate::provider_jobs::acp_launch(dir, instance).ok()?;
+    let options = options.with_url_auth(dir, instance);
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_owned());
     let active = || true;
     let mut agent = match AcpAgent::start(&options, &executable, &environment, &cwd, &active) {
@@ -147,9 +148,23 @@ mod tests {
 
     const FAKE_AGENT: &str = r#"
 const mode = process.argv[2];
+let opening;
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params, result: answer } = JSON.parse(line);
+  if (id === "sign-in") {
+    return send(answer.action === "accept" ? { id: opening, result: { sessionId: "probe" } }
+      : { id: opening, error: { code: -32000, message: "Authentication required" } });
+  }
   if (id === undefined) return;
+  if (method === "initialize" && mode === "url" && !params.clientCapabilities.elicitation?.url) {
+    return send({ id, error: { code: -1, message: "no url elicitation" } });
+  }
+  if (method === "session/new" && mode === "url") {
+    opening = id;
+    return send({ id: "sign-in", method: "elicitation/create", params: { mode: "url",
+      elicitationId: "login-1", url: "https://login.test/device", message: "Open the link" } });
+  }
   const results = {
     initialize: { protocolVersion: 1,
       agentInfo: { name: "fake", version: " 2.1.0 " },
@@ -184,7 +199,30 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 .to_string(),
         )
         .unwrap();
-        probe(&state, "fake", &config).unwrap()
+        let accepting = (mode == "url").then(|| std::thread::spawn({
+            let state = state.clone();
+            move || loop {
+                if let Some(action) = super::super::url_auth::current(&state, "fake") {
+                    let payload = json!({"instanceId":"fake","elicitationId":action["elicitationId"]});
+                    return (action, super::super::accept_url_auth(&state, &payload).unwrap());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }));
+        let probed = probe(&state, "fake", &config).unwrap();
+        if let Some(accepting) = accepting {
+            let (action, accepted) = accepting.join().unwrap();
+            assert_eq!(action["url"], "https://login.test/device");
+            assert_eq!(action["message"], "Open the link");
+            assert_eq!(accepted, json!({"accepted":true}));
+            assert!(super::super::url_auth::current(&state, "fake").is_none());
+        }
+        probed
+    }
+
+    #[test]
+    fn an_accepted_url_sign_in_lets_the_probe_open_its_session() {
+        assert_eq!(probed("url", None)["status"], "ready");
     }
 
     #[test]

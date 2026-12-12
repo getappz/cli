@@ -21,6 +21,8 @@ pub(crate) struct Options {
     remote: Option<super::opencode_remote::Remote>,
     server_password: Option<String>,
     auth_method_id: Option<String>,
+    /// The state directory and instance whose agent may ask the user to sign in at a URL.
+    url_auth: Option<(std::path::PathBuf, String)>,
     args: Vec<String>,
     options: Vec<Value>,
 }
@@ -29,6 +31,7 @@ impl Options {
     pub(crate) fn new(config: &Value, selection: &Value) -> Result<Self, String> {
         Ok(Self {
             registry: None,
+            url_auth: None,
             remote: super::opencode_remote::Remote::from_config(config, selection)?,
             server_password: config["serverPassword"]
                 .as_str()
@@ -55,6 +58,34 @@ impl Options {
         }
         self
     }
+
+    /// Lets the agent ask the user to sign in at a URL, as Node's ACP Registry adapter does.
+    pub(crate) fn with_url_auth(mut self, dir: &std::path::Path, instance: &str) -> Self {
+        self.url_auth = Some((dir.to_owned(), instance.to_owned()));
+        self
+    }
+}
+
+/// Answers a request the client does not serve: an ACP Registry agent's `url` elicitation waits
+/// for the user while `active`; anything else is declined.
+fn answer(
+    connection: &mut Connection,
+    incoming: Incoming,
+    url_auth: Option<&(std::path::PathBuf, String)>,
+    active: &dyn Fn() -> bool,
+) -> Result<(), Failure> {
+    use crate::provider_status::{is_elicitation, request_url_auth, url_auth_action};
+    match incoming {
+        Incoming::Request { id, method, params } if is_elicitation(&method) => {
+            let accepted = url_auth
+                .zip(url_auth_action(&params))
+                .is_some_and(|((dir, instance), action)| request_url_auth(dir, instance, action, active));
+            let action = if accepted { "accept" } else { "decline" };
+            connection.respond(id, Ok(json!({"action":action})))
+        }
+        Incoming::Request { id, .. } => connection.decline(id),
+        Incoming::Notification { .. } => Ok(()),
+    }
 }
 
 /// The agent's command: the registry distribution the instance names, or its local command.
@@ -74,12 +105,14 @@ fn launch(
 
 /// Node's ACP management runtime: a fresh agent process, initialized without signing in, that
 /// answers management requests until it is dropped. Requests the agent makes are declined, so
-/// it gets no URL sign-in, file or terminal access.
+/// it gets no file or terminal access, and URL sign-in only for options `with_url_auth` (the
+/// status probe).
 pub(crate) struct Agent {
     connection: Connection,
     /// The agent's `initialize` result.
     pub(crate) initialized: Value,
     deadline: Instant,
+    url_auth: Option<(std::path::PathBuf, String)>,
 }
 
 impl Agent {
@@ -101,17 +134,24 @@ impl Agent {
             connection,
             initialized: Value::Null,
             deadline: Instant::now() + MANAGEMENT_TIMEOUT,
+            url_auth: options.url_auth.clone(),
         };
+        let mut capabilities = json!({
+            "auth":{"terminal":false},
+            "fs":{"readTextFile":false,"writeTextFile":false},
+            "terminal":false,
+        });
+        let mut client = "t3-code-session-manager";
+        if agent.url_auth.is_some() {
+            capabilities["elicitation"] = json!({"url":{}});
+            client = "t3-code-provider-test";
+        }
         agent.initialized = agent.call(
             "initialize",
             json!({
                 "protocolVersion":1,
-                "clientCapabilities":{
-                    "auth":{"terminal":false},
-                    "fs":{"readTextFile":false,"writeTextFile":false},
-                    "terminal":false,
-                },
-                "clientInfo":{"name":"t3-code-session-manager","version":"0.0.0"},
+                "clientCapabilities":capabilities,
+                "clientInfo":{"name":client,"version":"0.0.0"},
             }),
             active,
         )?;
@@ -136,12 +176,14 @@ impl Agent {
         params: Value,
         active: &impl Fn() -> bool,
     ) -> Result<Value, Failure> {
-        let decline = |connection: &mut Connection, incoming| match incoming {
-            Incoming::Request { id, .. } => connection.decline(id),
-            Incoming::Notification { .. } => Ok(()),
+        let Self { connection, deadline, url_auth, .. } = self;
+        let deadline = *deadline;
+        // Node's probe deadline also ends a sign-in still waiting for the user.
+        let waiting = || active() && Instant::now() < deadline;
+        let requests = |connection: &mut Connection, incoming| {
+            answer(connection, incoming, url_auth.as_ref(), &waiting)
         };
-        self.connection
-            .request_while(method, params, self.deadline, active, decline)
+        connection.request_while(method, params, deadline, active, requests)
     }
 }
 
@@ -215,13 +257,14 @@ pub(super) fn run(
     let mut connection =
         Connection::start(&mut command).map_err(|_| "Could not start local ACP command")?;
     let setup = Instant::now() + Duration::from_secs(60);
-    let ignore = |connection: &mut Connection, incoming| match incoming {
-        Incoming::Request { id, .. } => connection.decline(id),
-        Incoming::Notification { .. } => Ok(()),
+    let url_auth = options.url_auth.as_ref();
+    let during_setup = || active() && Instant::now() < setup;
+    let ignore = |connection: &mut Connection, incoming| {
+        answer(connection, incoming, url_auth, &during_setup)
     };
     let initialization = json!({
         "protocolVersion":1,
-        "clientCapabilities":{},
+        "clientCapabilities":if url_auth.is_some() { json!({"elicitation":{"url":{}}}) } else { json!({}) },
         "clientInfo":{"name":"t3-code","version":"0.0.0"},
     });
     let initialized = connection
@@ -400,7 +443,7 @@ pub(super) fn run(
                 );
                 connection.respond(id, Ok(json!({"outcome":outcome})))
             }
-            other => ignore(connection, other),
+            other => answer(connection, other, url_auth, &active),
         },
     );
     if matches!(&outcome, Err(Failure::Stopped(reason)) if reason == "canceled") {

@@ -499,7 +499,7 @@ fn providers(agent: &mut AcpAgent, active: &impl Fn() -> bool) -> Reply {
 }
 
 /// Node's `normalizeAcpRegistryWebUrl`.
-fn web_url(value: &Value) -> Option<String> {
+pub(crate) fn web_url(value: &Value) -> Option<String> {
     let value = value.as_str().filter(|value| value.len() <= 2_048)?;
     let url = url::Url::parse(value).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| url.to_string())

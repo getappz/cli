@@ -135,10 +135,14 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" | "preview:operate" | "environment:maintain" => {
-            OPERATE_SCOPE
-        }
+        "settings:write"
+        | "providers:manage"
+        | "preview:operate"
+        | "environment:maintain"
+        | "source-control:write"
+        | "filesystem:write" => OPERATE_SCOPE,
         "terminal:read" => "terminal:operate",
+        "relay:configure" => "relay:write",
         _ => scope,
     };
     failure(
@@ -2335,12 +2339,24 @@ mod scope_tests {
 
     #[test]
     fn legacy_scopes_map_to_the_operate_scope_like_the_node_contract() {
-        for scope in ["settings:write", "providers:manage"] {
+        for scope in [
+            "settings:write",
+            "providers:manage",
+            "preview:operate",
+            "environment:maintain",
+            "source-control:write",
+            "filesystem:write",
+        ] {
             let denied = scope_denied(&RpcId::Unsigned(1), scope);
             let error = &denied["exit"]["cause"][0]["error"];
             assert_eq!(error["requiredScope"], OPERATE_SCOPE, "{scope}");
             assert_eq!(error["requiredPermission"], scope);
         }
+        let denied = scope_denied(&RpcId::Unsigned(1), "relay:configure");
+        assert_eq!(
+            denied["exit"]["cause"][0]["error"]["requiredScope"],
+            "relay:write"
+        );
         let denied = scope_denied(&RpcId::Unsigned(1), "diagnostics:read");
         assert_eq!(
             denied["exit"]["cause"][0]["error"]["requiredScope"],

@@ -1,4 +1,4 @@
-//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Linear and Jira: which repositories and
+//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Forgejo, Linear and Jira: which repositories and
 //! teams a project's issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
@@ -7,8 +7,9 @@ use standalone::Standalone;
 use std::collections::HashMap;
 use std::path::Path;
 
-mod details;
 pub(crate) mod azure;
+mod details;
+pub(crate) mod forgejo;
 pub(crate) mod gitlab;
 pub(crate) mod jira;
 pub(crate) mod linear;
@@ -78,6 +79,7 @@ fn valid_number(key: &str) -> Option<u64> {
 
 fn binding(remote: &str) -> Option<Binding> {
     let parsed = forge_urls::parse_remote(remote)?;
+    let mut host = parsed.host.clone();
     let (tracker, scope) = match parsed.forge? {
         Forge::GitHub => {
             let (_, repository) = super::pull_requests::parse_github_remote(remote)?;
@@ -86,11 +88,16 @@ fn binding(remote: &str) -> Option<Binding> {
         // GitLab nests projects in groups, so the whole path names one.
         Forge::GitLab if parsed.path.contains('/') => (gitlab::TRACKER, parsed.path),
         Forge::Azure => (azure::TRACKER, azure::scope_of(&parsed.path)?),
+        // The server's HTTP port is part of which instance it is.
+        Forge::Forgejo if parsed.path.contains('/') => {
+            host = parsed.change_request_host();
+            (forgejo::TRACKER, parsed.path)
+        }
         _ => return None,
     };
     Some(Binding {
         tracker,
-        host: parsed.host,
+        host,
         scope,
         account: None,
     })
@@ -201,8 +208,10 @@ fn resolve_url(
     projects: &[(String, Vec<Binding>)],
     preferred: &str,
 ) -> Result<Target, Refusal> {
-    let (tracker, host, scope, number) =
-        parse_issue_url(url).ok_or_else(|| operation("This is not a recognised issue URL."))?;
+    let (tracker, host, scope, number) = forgejo::claim(url, projects)
+        .map(|(host, scope, number)| (forgejo::TRACKER, host, scope, number))
+        .or_else(|| parse_issue_url(url))
+        .ok_or_else(|| operation("This is not a recognised issue URL."))?;
     let pick = |matches: &dyn Fn(&Binding) -> bool| {
         let found = |(_, bindings): &&(String, Vec<Binding>)| {
             bindings.iter().any(|b| b.tracker == tracker && matches(b))
@@ -343,7 +352,17 @@ pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Ref
     } else if target.tracker == azure::TRACKER {
         let api = azure::api(&workspace_root(dir, &target.project_id));
         let input = serde_json::json!({"key":target.key});
-        Some(azure::run("detail", &target.host, &target.scope, &input, &api))
+        Some(azure::run(
+            "detail",
+            &target.host,
+            &target.scope,
+            &input,
+            &api,
+        ))
+    } else if target.tracker == forgejo::TRACKER {
+        let cwd = workspace_root(dir, &target.project_id);
+        let api = forgejo::api(&target.host, &target.scope, &cwd);
+        Some(forgejo::detail(&api, &target.scope, &target.key))
     } else {
         None
     };
@@ -454,7 +473,11 @@ mod tests {
         ] {
             let found = bindings(Some(remote), None);
             assert_eq!(
-                (found[0].tracker, found[0].host.as_str(), found[0].scope.as_str()),
+                (
+                    found[0].tracker,
+                    found[0].host.as_str(),
+                    found[0].scope.as_str()
+                ),
                 (azure::TRACKER, "dev.azure.com", "acme/web")
             );
         }

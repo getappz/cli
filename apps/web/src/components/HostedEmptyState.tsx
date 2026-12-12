@@ -172,11 +172,11 @@ function InstallStep({ number }: { readonly number: number }) {
       </p>
       <div className="mt-2 space-y-2">
         <p className="text-xs text-muted-foreground">Windows</p>
-        <CommandBlock command={`irm ${origin}/install.ps1 | iex`} />
+        <CommandBlock wrap command={`irm ${origin}/install.ps1 | iex`} />
         <p className="text-xs text-muted-foreground">
           <T>macOS or Linux</T>
         </p>
-        <CommandBlock command={`curl -fsSL ${origin}/install.sh | sh`} />
+        <CommandBlock wrap command={`curl -fsSL ${origin}/install.sh | sh`} />
       </div>
     </SetupStep>
   );

@@ -16,6 +16,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
+mod html_browser;
 mod html_render;
 pub(crate) mod access;
 pub(crate) mod link_origin;

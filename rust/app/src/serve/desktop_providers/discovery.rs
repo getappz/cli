@@ -156,11 +156,11 @@ fn option(s: Option<&str>) -> Value {
 fn auth(status: &str, account: Option<&str>, host: Option<&str>, detail: Option<&str>) -> Value {
     json!({"status":status,"account":option(account),"host":option(host),"detail":option(detail)})
 }
-struct Output {
-    ok: bool,
-    code: Option<i32>,
+pub(in crate::serve) struct Output {
+    pub(in crate::serve) ok: bool,
+    pub(in crate::serve) code: Option<i32>,
     out: String,
-    err: String,
+    pub(in crate::serve) err: String,
 }
 fn drain(pipe: impl Read + Send + 'static, bytes: u64) -> mpsc::Receiver<String> {
     let (send, recv) = mpsc::channel();
@@ -260,7 +260,12 @@ fn gitlab_token_in_scope(args: &[&str], default: Option<&str>) -> bool {
         .any(|pair| pair[0] == "--hostname" && Some(pair[1]) == default)
 }
 
-fn capture(cmd: &mut Command, limit: Duration, bytes: u64) -> io::Result<Output> {
+/// Runs a command to its end or its limit, then kills whatever it left running.
+pub(in crate::serve) fn capture(
+    cmd: &mut Command,
+    limit: Duration,
+    bytes: u64,
+) -> io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -6,7 +6,10 @@ use serde_json::Value;
 use std::path::Path;
 
 mod list;
+pub(crate) mod mcp;
 pub(crate) mod rpc;
+mod templates;
+pub(crate) mod trackers;
 
 pub(crate) const TRACKER: &str = "github";
 

@@ -773,7 +773,7 @@ fn run_version(
 }
 
 /// `hasClaudeManagedMcpConfig`: managed-mcp.json forbids `--strict-mcp-config`.
-fn has_managed_mcp_config() -> bool {
+pub(crate) fn has_managed_mcp_config() -> bool {
     let path = if cfg!(target_os = "macos") {
         "/Library/Application Support/ClaudeCode/managed-mcp.json"
     } else if cfg!(windows) {

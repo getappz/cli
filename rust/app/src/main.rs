@@ -62,6 +62,7 @@ mod trace_cli;
 mod triage_cli;
 mod workflow_cli;
 mod workflow_host;
+mod workspace_lease;
 mod worktree_setup;
 
 use std::ffi::OsString;

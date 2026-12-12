@@ -326,8 +326,19 @@ pub(super) fn github_token(dir: &Path, host: &str) -> Result<String, Value> {
     }
 }
 
+/// Tests stand in a local forge. Only a loopback address is honored, so a credential cannot be
+/// sent anywhere else.
+fn local_forge() -> Option<String> {
+    let base = std::env::var("T3CODE_GITHUB_API_BASE_URL").ok()?;
+    let url = url::Url::parse(&base).ok()?;
+    (url.host_str() == Some("127.0.0.1") && url.username().is_empty())
+        .then(|| base.trim_end_matches('/').to_owned())
+}
+
 fn graphql_endpoint(host: &str) -> String {
-    if host == "github.com" {
+    if let Some(base) = local_forge() {
+        format!("{base}/graphql")
+    } else if host == "github.com" {
         "https://api.github.com/graphql".to_owned()
     } else {
         format!("https://{host}/api/graphql")
@@ -335,7 +346,9 @@ fn graphql_endpoint(host: &str) -> String {
 }
 
 pub(super) fn rest_endpoint(host: &str, path: &str) -> String {
-    if host == "github.com" {
+    if let Some(base) = local_forge() {
+        format!("{base}{path}")
+    } else if host == "github.com" {
         format!("https://api.github.com{path}")
     } else {
         format!("https://{host}/api/v3{path}")
@@ -743,7 +756,10 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         "pullRequests.stack" => stack::stack(dir, payload),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
         "pullRequests.setFilesViewed" => set_files_viewed(dir, payload),
-        "pullRequests.reviewGuide" => Ok(Value::Null),
+        "pullRequests.reviewGuide" => super::pull_request_review_guide::get(dir, payload),
+        "pullRequests.generateReviewGuide" => {
+            super::pull_request_review_guide::generate(dir, payload).map(|(result, _)| result)
+        }
         "pullRequests.detail" => detail(dir, payload),
         "pullRequests.diffFileContents" => diff_file_contents(dir, payload),
         "pullRequests.threadComments" => thread_comments(dir, payload),

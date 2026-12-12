@@ -383,8 +383,6 @@
       "t3_thread_update",
       "t3_workflow_stop",
       "t3_worktree_handoff",
-      "t3_worktree_list",
-      "t3_worktree_status",
       "task_cancel",
       "task_status",
       "unlink_issue",
@@ -424,6 +422,17 @@
       "subscribeTerminalMetadata",
       "subscribeWorktreeSetup"
     ]
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_worktree_status",
+    "relatedNames": ["t3_worktree_list"],
+    "status": "implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/worktree/handlers.ts",
+    "nodeDispatch": "WorktreeMcpService.status and listRefs",
+    "rustSource": "rust/app/src/mcp_server/worktree.rs",
+    "rustDispatch": "worktree::call",
+    "evidence": "worktree_tools_parity.mjs pairs outside-client calls with Node. A thread's own status is asserted on Rust only. Linked callers are still refused."
   },
   {
     "surface": "rpc",

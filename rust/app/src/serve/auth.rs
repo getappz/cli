@@ -867,6 +867,10 @@ impl Authority {
         }
         Ok(scopes)
     }
+    /// `vcs.listRefs`, sharing the cache the browser's calls use.
+    pub(crate) fn list_refs(&self, payload: &Value) -> std::result::Result<Value, Value> {
+        super::git_vcs::handle("vcs.listRefs", payload, &self.git_refs)
+    }
     pub fn mutate_project(
         &self,
         token: &str,

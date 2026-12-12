@@ -26,6 +26,7 @@ mod pull_requests;
 mod queue;
 mod search;
 mod threads;
+mod worktree;
 
 pub(crate) use search::client as client_thread_search;
 
@@ -36,6 +37,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_search", "Search active threads by metadata and message text."),
     ("t3_queue", "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn."),
     ("t3_thread_wait", "Wait for a thread or a specific run."),
+    ("t3_worktree_status", "Report this thread's worktree: attached or not, path, branch, project root, and the `startFromOrigin` default. Check before `t3_worktree_handoff`."),
+    ("t3_worktree_list", "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out."),
     ("t3_thread_launch","Start a thread in a project."),
     ("t3_thread_send","Send a message to a thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
@@ -67,6 +70,17 @@ fn tool_schema(name: &str) -> Value {
     let mut props = json!({});
     let mut required = vec![];
     match name {
+        "t3_worktree_status" => {}
+        "t3_worktree_list" => {
+            props = json!({
+                "threadId": string,
+                "query": {"type":"string","minLength":1,"maxLength":4096},
+                "cursor": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":1,"maximum":200},
+                "refKind": {"type":"string","enum":["all","local","remote"]},
+                "includeMatchingRemoteRefs": {"type":"boolean"},
+            });
+        }
         "t3_attachment_prepare_upload" => {
             let upload = |kind, mime, max| json!({
                 "type":"object",
@@ -331,15 +345,18 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
         "tools/list" => {
             let links_on = crate::environment_cli::enabled(dir);
             json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).filter(|(name,_)|
-                (!matches!(*name, "t3_submit_output" | "html_render") || principal.thread_id.is_some())
+                (!matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render")
+                    || principal.thread_id.is_some())
                     && (links_on || !links::TOOLS.contains(name))
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let tool = params["name"].as_str().unwrap_or("").to_owned();
+            // Node does not register a thread's own status for a client outside a thread.
             if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
+                || (tool == "t3_worktree_status" && principal.thread_id.is_none())
             {
                 return rpc_error(
                     id,
@@ -367,6 +384,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_mcp_server_update"
                         | "t3_thread_launch"
                         | "t3_thread_send"
+                        | "t3_worktree_status"
+                        | "t3_worktree_list"
                 );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -410,6 +429,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if matches!(tool.as_str(), "t3_worktree_status" | "t3_worktree_list") {
+                    return worktree::call(&authority, &principal, &tool, &args);
                 }
                 // Only a thread's agent can render, read-only runs included.
                 if tool == "html_render" {

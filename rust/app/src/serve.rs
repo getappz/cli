@@ -41,6 +41,7 @@ pub(crate) mod git_vcs;
 mod keybindings;
 mod lifecycle;
 mod limit_sources;
+mod link_thread;
 pub(crate) use keybindings::parse_lenient_json;
 mod models;
 mod npm_release;
@@ -498,6 +499,9 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         // asks for one, are what let a request in.
         if path.starts_with(scheduled_tasks::HOOK_ROUTE) {
             return scheduled_tasks::hook(authority, request).await;
+        }
+        if request.method() == Method::GET && link_thread::serves(path) {
+            return link_thread::handle(authority.clone(), request).await;
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
@@ -1242,6 +1246,7 @@ async fn run(config: Config) -> Result<()> {
     let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
     descriptor["capabilities"]["usageLimitSources"] = true.into();
+    descriptor["capabilities"]["linkThreadStream"] = true.into();
     let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();

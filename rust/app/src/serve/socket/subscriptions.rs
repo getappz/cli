@@ -6,6 +6,7 @@ use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod desktop;
+mod relay;
 mod vcs;
 pub(super) use vcs::changed as repository_changed;
 
@@ -61,6 +62,7 @@ pub(super) struct Subscriptions {
     active: BTreeMap<RpcId, Subscription>,
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
+    relays: relay::Relays,
     finds: BTreeMap<RpcId, Find>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
@@ -75,6 +77,7 @@ impl Subscriptions {
             active: BTreeMap::new(),
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
+            relays: relay::Relays::new(),
             finds: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
             http_sources,
@@ -85,6 +88,7 @@ impl Subscriptions {
         self.active.contains_key(id)
             || self.desktop.contains_key(id)
             || self.vcs.contains_key(id)
+            || self.relays.contains(id)
             || self.finds.contains_key(id)
     }
 
@@ -146,6 +150,23 @@ impl Subscriptions {
         };
         self.desktop.insert(id.clone(), stream);
         true
+    }
+
+    pub(super) fn start_relay(&mut self, id: &RpcId, dir: &std::path::Path, input: &Value) -> bool {
+        self.relays.start(id, dir, &input["payload"])
+    }
+
+    /// The next frame of a linked environment's thread stream.
+    /// Waits for a lifecycle change or a relayed frame. `None` means the lifecycle channel closed.
+    pub(super) async fn wake(&mut self) -> Option<Option<Value>> {
+        tokio::select! {
+            changed = self.lifecycle.changed() => {
+                changed.ok()?;
+                self.mark_lifecycle_dirty();
+                Some(None)
+            }
+            frame = self.relays.next() => Some(Some(frame)),
+        }
     }
 
     pub(super) fn start(&mut self, id: &RpcId, input: &Value) -> bool {
@@ -256,20 +277,17 @@ impl Subscriptions {
             || self.vcs.values().any(vcs::Watch::is_new)
     }
 
-    pub(super) async fn lifecycle_changed(&mut self) -> bool {
-        if self.lifecycle.changed().await.is_err() {
-            return false;
-        }
+    fn mark_lifecycle_dirty(&mut self) {
         for stream in self.active.values_mut().filter(|stream| matches!(stream.kind, Kind::Lifecycle)) {
             stream.dirty = true;
         }
-        true
     }
 
     pub(super) fn interrupt(&mut self, id: &RpcId) -> Option<Value> {
         if self.active.remove(id).is_none()
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
+            && !self.relays.interrupt(id)
             && self.finds.remove(id).is_none()
         {
             return None;
@@ -642,7 +660,7 @@ mod tests {
 
         let complete = json!({"status":"complete","totalThreadCount":2});
         lifecycle.publish("legacyThreadMigration", complete.clone());
-        assert!(subscriptions.lifecycle_changed().await);
+        assert_eq!(subscriptions.wake().await, Some(None));
         assert!(!subscriptions.needs_refresh());
         subscriptions.ack(&id);
         assert!(subscriptions.needs_refresh());

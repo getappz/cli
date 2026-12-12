@@ -46,6 +46,7 @@ enum Operation {
     ProvidersSet,
     ProvidersDisable,
     Logout,
+    Import,
 }
 
 impl Operation {
@@ -64,6 +65,10 @@ impl Operation {
                 "The ACP agent does not advertise provider configuration.",
             ),
             Self::Logout => error("logout_unsupported", "The ACP agent does not advertise logout."),
+            Self::Import => error(
+                "session_resume_unsupported",
+                "The ACP agent cannot load or resume native sessions.",
+            ),
         }
     }
 
@@ -87,6 +92,7 @@ impl Operation {
                 "The ACP provider disable request timed out.",
             ),
             Self::Logout => error("probe_failed", "The ACP logout request timed out."),
+            Self::Import => import_failed(),
         }
     }
 
@@ -110,12 +116,17 @@ impl Operation {
                 "provider_configuration_failed",
                 "Could not update the ACP provider configuration.",
             ),
+            Self::Import => import_failed(),
             Self::List | Self::Logout => error(
                 "probe_failed",
                 "The ACP agent could not create a test session.",
             ),
         }
     }
+}
+
+fn import_failed() -> Value {
+    error("session_import_failed", "Could not import the ACP session history.")
 }
 
 fn authentication() -> Value {
@@ -187,20 +198,24 @@ fn start(
 }
 
 /// The thread a native session was imported into, as Node's `findOwner` or else the derived
-/// `importedThreadId`, with whether its history is still pending.
-fn imported(dir: &Path, instance: &str, session: &str) -> Result<Option<(String, bool)>, Value> {
-    let failed = |_| {
+/// `importedThreadId`.
+struct Imported {
+    thread: String,
+    /// Node's `isNativeHistoryPending`.
+    pending: bool,
+    /// Found through `findOwner`, not only by the derived id.
+    owned: bool,
+    project: String,
+}
+
+fn imported(dir: &Path, instance: &str, session: &str) -> Result<Option<Imported>, Value> {
+    let failed = || {
         error(
             "session_import_failed",
             "Could not inspect existing imported ACP sessions.",
         )
     };
-    let db = crate::serve::shell::open(dir).map_err(|_| {
-        error(
-            "session_import_failed",
-            "Could not inspect existing imported ACP sessions.",
-        )
-    })?;
+    let db = crate::serve::shell::open(dir).map_err(|_| failed())?;
     let owner: Option<String> = db
         .query_row(
             "SELECT provider.thread_id
@@ -215,19 +230,22 @@ fn imported(dir: &Path, instance: &str, session: &str) -> Result<Option<(String,
             |row| row.get(0),
         )
         .optional()
-        .map_err(failed)?;
+        .map_err(|_| failed())?;
+    let owned = owner.is_some();
     let thread = owner.unwrap_or_else(|| imported_thread_id(instance, session));
-    let found: Option<bool> = db
+    let Some(pending) =
+        crate::provider_jobs::native_history_pending(&db, &thread).map_err(|_| failed())?
+    else {
+        return Ok(None);
+    };
+    let project = db
         .query_row(
-            "SELECT json_extract(t.payload_json,'$.historyOrigin') IS NOT 'v1_import'
-                AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id=t.thread_id)
-             FROM orchestration_v2_projection_threads t WHERE t.thread_id=?1 AND t.deleted_at IS NULL",
+            "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
             [&thread],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(failed)?;
-    Ok(found.map(|pending| (thread, pending)))
+        .map_err(|_| failed())?;
+    Ok(Some(Imported { thread, pending, owned, project }))
 }
 
 /// Node's `IdAllocator.deriveThreadFromProviderThread` for an ACP Registry instance.
@@ -414,7 +432,7 @@ fn fetch_sessions(
 fn annotate(dir: &Path, instance: &str, listed: &mut Value) -> Result<(), Value> {
     for session in listed["sessions"].as_array_mut().into_iter().flatten() {
         let id = session["sessionId"].as_str().unwrap_or_default().to_owned();
-        if let Some((thread, pending)) = imported(dir, instance, &id)? {
+        if let Some(Imported { thread, pending, .. }) = imported(dir, instance, &id)? {
             session["importedThreadId"] = thread.into();
             if pending {
                 session["nativeHistoryPending"] = true.into();
@@ -459,6 +477,56 @@ pub(in crate::serve) fn delete_session(dir: &Path, payload: &Value, active: &imp
     Ok(json!({"deleted":true}))
 }
 
+/// Node's `withSessionMutation` around an import, so two imports of one session cannot both
+/// create a thread.
+static IMPORTS: Mutex<()> = Mutex::new(());
+
+/// `server.importAcpRegistrySession`, as Node's `AcpRegistrySessions.importSession`.
+pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
+    let instance = instance_id(payload).ok_or(Value::Null)?;
+    let session = trimmed(&payload["sessionId"], 1_024).ok_or(Value::Null)?;
+    let optional = |key: &str, max: usize| match payload.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => trimmed(value, max).map(Some).ok_or(Value::Null),
+    };
+    let title = optional("title", 1_024)?;
+    let updated_at = optional("updatedAt", 128)?;
+    let project_id = trimmed(&payload["projectId"], usize::MAX).ok_or(Value::Null)?;
+    let cwd = project(dir, payload)?;
+    let operation = Operation::Import;
+    let mut agent = start(dir, instance, &cwd, operation, active)?;
+    // A Rust turn resumes an imported session only through `session/load`.
+    if agent.initialized["agentCapabilities"]["loadSession"] != true {
+        return Err(operation.unsupported());
+    }
+    let _serialized = IMPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let thread = match imported(dir, instance, session)? {
+        // A derived id alone does not verify the native session binding for a cross-project repair.
+        Some(found) if !found.pending || (!found.owned && found.project != project_id) => {
+            return Ok(json!({"threadId":found.thread,"imported":false}));
+        }
+        Some(found) => found.thread,
+        None => crate::provider_jobs::create_imported_thread(
+            dir, project_id, instance, session, title, updated_at,
+        )
+        .map_err(|_| {
+            error(
+                "session_import_failed",
+                "Could not create a T3 thread for the ACP session.",
+            )
+        })?,
+    };
+    let failed = || {
+        let mut failed = import_failed();
+        failed["threadId"] = thread.clone().into();
+        failed
+    };
+    let history = agent.load_history(session, &cwd, active).map_err(|_| failed())?;
+    drop(agent);
+    crate::provider_jobs::write_native_history(dir, &thread, history).map_err(|_| failed())?;
+    Ok(json!({"threadId":thread,"imported":true}))
+}
+
 /// Node's `listAcpRegistryProviders`; set and disable list first and fail as this list does.
 fn providers(agent: &mut AcpAgent, active: &impl Fn() -> bool) -> Reply {
     let operation = Operation::ProvidersList;
@@ -499,7 +567,7 @@ fn providers(agent: &mut AcpAgent, active: &impl Fn() -> bool) -> Reply {
 }
 
 /// Node's `normalizeAcpRegistryWebUrl`.
-fn web_url(value: &Value) -> Option<String> {
+pub(crate) fn web_url(value: &Value) -> Option<String> {
     let value = value.as_str().filter(|value| value.len() <= 2_048)?;
     let url = url::Url::parse(value).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| url.to_string())
@@ -679,6 +747,17 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) return;
   fs.appendFileSync(log, method + "\n");
+  if (method === "session/load") {
+    const update = (sessionId, sessionUpdate, text, messageId) => process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId, update: { sessionUpdate, content: { type: "text", text }, messageId } } }) + "\n");
+    update(params.sessionId, "user_message_chunk", "Fix it");
+    update(params.sessionId, "agent_thought_chunk", "Looking");
+    update(params.sessionId, "agent_message_chunk", "Done", "a1");
+    update(params.sessionId, "agent_message_chunk", ".", "a1");
+    update(params.sessionId, "agent_message_chunk", "Again", "a2");
+    update("other", "agent_message_chunk", "Not this session");
+  }
   const results = {
     initialize: { protocolVersion: 1, agentCapabilities: {
       loadSession: true, sessionCapabilities: { list: {}, delete: {} }, providers: {}, auth: { logout: {} } } },
@@ -690,7 +769,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
       { providerId: "main", supported: ["openai"], required: true,
         current: { apiType: "openai", baseUrl: "https://api.test" } },
       { providerId: "extra", supported: ["anthropic"] } ] },
-    "providers/set": {}, "providers/disable": {}, logout: {},
+    "providers/set": {}, "providers/disable": {}, logout: {}, "session/load": {},
   };
   const result = results[method];
   process.stdout.write(JSON.stringify(result === undefined
@@ -702,29 +781,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
     #[test]
     fn management_calls_reach_the_agent_as_node_sends_them() {
         let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("userdata");
-        let workspace = dir.path().join("workspace");
-        fs_create(&state, &workspace);
-        let script = dir.path().join("agent.cjs");
-        let log = dir.path().join("calls.log");
-        std::fs::write(&script, FAKE_AGENT).unwrap();
-        std::fs::write(
-            state.join("settings.json"),
-            json!({"providerInstances":{"fake":{"driver":"acpRegistry","config":{
-                "source":"local","commandPath":"node",
-                "commandArgs":[script.to_str().unwrap(), log.to_str().unwrap()]}}}})
-            .to_string(),
-        )
-        .unwrap();
-        crate::migrations::startup::standalone(&state.join("statev2.sqlite"), |_| Ok(())).unwrap();
-        rusqlite::Connection::open(state.join("statev2.sqlite"))
-            .unwrap()
-            .execute(
-                "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
-                 VALUES('p','P',?1,'[]','2026-01-01','2026-01-01','[]')",
-                [workspace.to_str().unwrap()],
-            )
-            .unwrap();
+        let (state, workspace, log) = fixture(dir.path());
         let active = || true;
         let payload = json!({"instanceId":"fake","projectId":"p"});
 
@@ -770,9 +827,99 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         );
     }
 
-    fn fs_create(state: &Path, workspace: &Path) {
-        std::fs::create_dir_all(state).unwrap();
-        std::fs::create_dir_all(workspace).unwrap();
+    /// The fake agent as instance `fake` and project `p`: the state dir, workspace and call log.
+    fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let state = dir.join("userdata");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let script = dir.join("agent.cjs");
+        let log = dir.join("calls.log");
+        std::fs::write(&script, FAKE_AGENT).unwrap();
+        std::fs::write(
+            state.join("settings.json"),
+            json!({"providerInstances":{"fake":{"driver":"acpRegistry","config":{
+                "source":"local","commandPath":"node",
+                "commandArgs":[script.to_str().unwrap(), log.to_str().unwrap()]}}}})
+            .to_string(),
+        )
+        .unwrap();
+        crate::migrations::startup::standalone(&state.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        rusqlite::Connection::open(state.join("statev2.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+                 VALUES('p','P',?1,'[]','2026-01-01','2026-01-01','[]')",
+                [workspace.to_str().unwrap()],
+            )
+            .unwrap();
+        (state, workspace, log)
+    }
+
+    #[test]
+    fn importing_a_session_copies_its_replayed_history_into_one_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixture(dir.path());
+        let _workers = crate::provider_jobs::prepare(&state, None).unwrap();
+        let active = || true;
+        let payload = json!({"instanceId":"fake","projectId":"p","sessionId":"s1",
+            "title":" One ","updatedAt":"2026-01-01"});
+
+        let first = import_session(&state, &payload, &active).unwrap();
+        assert_eq!(first["imported"], true);
+        let thread = first["threadId"].as_str().unwrap().to_owned();
+        let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
+        let (title, origin, instance): (String, String, String) = db
+            .query_row(
+                "SELECT title,json_extract(payload_json,'$.historyOrigin'),
+                    json_extract(payload_json,'$.modelSelection.instanceId')
+                 FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [&thread],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((title.as_str(), origin.as_str(), instance.as_str()), ("One", "v1_import", "fake"));
+        let items: Vec<(String, String)> = db
+            .prepare(
+                "SELECT type,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id=?1 ORDER BY ordinal",
+            )
+            .unwrap()
+            .query_map([&thread], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected = [("user_message", "Fix it"), ("reasoning", "Looking"),
+            ("assistant_message", "Done."), ("assistant_message", "Again")];
+        assert_eq!(items, expected.map(|(kind, text)| (kind.to_owned(), text.to_owned())));
+        let messages: i64 = db
+            .query_row(
+                "SELECT count(*) FROM orchestration_v2_projection_messages WHERE thread_id=?1",
+                [&thread],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 3);
+        let (native, metadata): (String, String) = db
+            .query_row(
+                "SELECT n.native_session,json_extract(p.payload_json,'$.nativeMetadata')
+                 FROM native_provider_threads n JOIN orchestration_v2_projection_provider_threads p
+                   ON p.thread_id=n.thread_id WHERE n.thread_id=?1",
+                [&thread],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(native, "s1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&metadata).unwrap(),
+            json!({"itemIdentityVersion":2,"title":"One","updatedAt":"2026-01-01"})
+        );
+
+        let again = import_session(&state, &payload, &active).unwrap();
+        assert_eq!(again, json!({"threadId":thread,"imported":false}));
+        let listed = list_sessions(&state, &json!({"instanceId":"fake","projectId":"p"}), &active).unwrap();
+        assert_eq!(listed["sessions"][0]["importedThreadId"], thread);
+        assert!(listed["sessions"][0].get("nativeHistoryPending").is_none());
     }
 
     #[test]

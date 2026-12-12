@@ -40,6 +40,7 @@ NodeAssert.ok(
     "offered-source-control-providers",
     "database-storage",
     "keybindings",
+    "triage",
   ].includes(scenario),
 );
 const repo = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
@@ -84,6 +85,39 @@ process.exitCode = reply[0];
   const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
   env[key] = `${bin}${NodePath.delimiter}${env[key] ?? ""}`;
 }
+// A local repository stands in for GitHub, with fixed dates so both servers see one commit.
+async function redirectSource(env) {
+  const source = NodePath.join(base, "upstream");
+  const identity = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.test",
+    GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.test",
+    GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+  };
+  const run = (...command) =>
+    NodeChildProcess.execFileSync("git", command, {
+      cwd: source,
+      env: identity,
+      windowsHide: true,
+    });
+  const { version } = JSON.parse(
+    await NodeFSP.readFile(NodePath.join(repo, "apps/server/package.json"), "utf8"),
+  );
+  await NodeFSP.mkdir(source);
+  run("init", "--quiet", "--initial-branch=main");
+  run("commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Release");
+  run("tag", "--no-sign", "-a", `v${version}`, "-m", "Release");
+  run("config", "uploadpack.allowAnySHA1InWant", "true");
+  run("config", "uploadpack.allowFilter", "true");
+  Object.assign(env, {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${NodeURL.pathToFileURL(source).href}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/pingdotgg/t3code",
+  });
+}
 try {
   const portReservation = NodeNet.createServer().listen(0, "127.0.0.1");
   await NodeEvents.once(portReservation, "listening");
@@ -99,8 +133,11 @@ try {
     T3CODE_NATIVE_SERVICE_LAUNCHER: "1",
   };
   delete env.VITE_DEV_SERVER_URL;
+  // As run by hand: nothing would start the server again after a reclaim stopped it.
+  if (scenario === "database-storage") delete env.T3CODE_NATIVE_SERVICE_LAUNCHER;
   await NodeFSP.mkdir(NodePath.join(base, "userdata"));
   if (scenario === "server-checks") await installFakeNpm(env);
+  if (scenario === "triage") await redirectSource(env);
   if (scenario === "corrupt-file") await NodeFSP.writeFile(settingsPath, "[]\n");
   const flags = [
     "serve",
@@ -155,6 +192,8 @@ try {
   ) {
     pair.push("--scope", "providers:manage");
   }
+  if (scenario === "database-storage") pair.push("--scope", "environment:maintain");
+  if (scenario === "triage") pair.push("--scope", "orchestration:operate");
   if (scenario === "server-checks") pair.push("--scope", "environment:maintain");
   const pairing = NodeChildProcess.execFileSync(
     binary ?? process.execPath,
@@ -240,7 +279,10 @@ try {
       compactCommand: _command,
       ...rest
     } = status;
-    result = { keys: Object.keys(status).sort(), ...rest };
+    const refused = await rpc("server.reclaimDatabaseSpace", {});
+    const { reason, ...error } = refused.cause[0].error;
+    NodeAssert.match(reason, /^Stop .+ on this machine, then run: .+ doctor /);
+    result = { keys: Object.keys(status).sort(), ...rest, refused: error };
   } else if (scenario === "defaults") {
     result = await read();
   } else if (scenario === "config-settings") {
@@ -466,6 +508,46 @@ try {
     const refs = git("for-each-ref", "--format=%(refname)", "refs/t3").trim().split("\n");
     NodeAssert.deepEqual(refs, [`refs/t3/checkpoints/${ref("live")}/turn/1`]);
     result = { automatic: timeless(swept), manual: timeless(run.value), remaining, refs };
+  } else if (scenario === "triage") {
+    const client = {
+      label: "Parity",
+      appVersion: "1.2.3",
+      os: "TestOS",
+      browser: "TestBrowser",
+      webDeployment: "hosted",
+    };
+    const triageDir = NodePath.join(base, "userdata", "triage");
+    const prepare = async () => {
+      const before = await NodeFSP.readdir(triageDir).catch(() => []);
+      const exit = await rpc("server.prepareTriage", { client });
+      NodeAssert.equal(exit._tag, "Success", JSON.stringify(exit));
+      const [session] = (await NodeFSP.readdir(triageDir)).filter((name) => !before.includes(name));
+      const read = (name) => NodeFSP.readFile(NodePath.join(triageDir, session, name), "utf8");
+      // What differs by run or by runtime: times, the pid and the line naming the runtime.
+      const timeless = (text) =>
+        text
+          .replaceAll(session, "<SESSION>")
+          .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<AT>")
+          .replace(/pid \d+/g, "pid <PID>")
+          .replace(/^- (Node: .*|Runtime: .*)$/m, "- <RUNTIME>")
+          .replaceAll(JSON.stringify(encodeURI(base)).slice(1, -1), "<ENCODED_BASE>")
+          .replaceAll(encodeURI(base), "<ENCODED_BASE>");
+      return {
+        prompt: timeless(exit.value.prompt),
+        context: timeless(await read("context.md")),
+        // The body is each server's own copy of the playbook, and the Rust one is newer.
+        playbook: timeless(await read("triage-playbook.md")).split("\n---\n")[0],
+      };
+    };
+    const first = await prepare();
+    const sourceDir = NodePath.join(base, "source");
+    const deadline = Date.now() + 30_000;
+    while ((await NodeFSP.readdir(sourceDir)).length === 0) {
+      NodeAssert.ok(Date.now() < deadline, "the source clone did not appear");
+      await NodeTimersPromises.setTimeout(100);
+    }
+    const second = await prepare();
+    result = { first, second, cloned: await NodeFSP.readdir(sourceDir) };
   } else if (scenario === "project-preferences") {
     const keys = [
       "enableAgentBrowserAccess",

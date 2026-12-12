@@ -5,8 +5,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
+mod client;
 mod message;
 mod palette;
+
+pub(crate) use client::client;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -114,6 +117,12 @@ fn opens(value: &Value) -> Option<palette::Opens> {
         opened_at: value["openedAt"].as_f64()?,
         scored_at: value["scoredAt"].as_f64(),
         score: value["score"].as_f64()?,
+        picks: value["picks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pick| Some((pick["query"].as_str()?.to_owned(), pick["at"].as_f64()?)))
+            .collect(),
     })
 }
 
@@ -172,6 +181,7 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
             title: row.get(4)?,
             branch: thread["branch"].as_str().map(str::to_owned),
             project_title: row.get(2)?,
+            environment_label: String::new(),
             pull_requests: pull_requests(&thread),
             activity_at: latest
                 .as_deref()
@@ -186,13 +196,14 @@ pub(super) fn call(dir: &Path, principal: &McpPrincipal, args: &Value) -> Result
         .enumerate()
         .map(|(index, subject)| (subject.id.as_str(), index))
         .collect();
-    let titles = palette::rank(&palette::fold_search_query(query), &subjects, now);
+    let titles = palette::rank(&palette::fold_search_query(query), &subjects, now, false);
     // The message slots are for threads the titles miss.
     let shown: Vec<&str> = titles
         .iter()
         .map(|&index| subjects[index].id.as_str())
         .collect();
-    let messages = message_matches(&tx, query, project, &shown, now)?
+    let scope = project.map(|id| json!([id]).to_string());
+    let messages = message_matches(&tx, query, scope.as_deref(), &shown, now, false)?
         .into_iter()
         .filter_map(|hit| {
             let &index = by_id.get(hit.thread.as_str())?;
@@ -295,6 +306,8 @@ fn unaccented_text() -> String {
 
 struct Hit {
     thread: String,
+    project: String,
+    message_id: String,
     role: String,
     created_at: String,
     text: String,
@@ -307,9 +320,11 @@ struct Hit {
 fn message_matches(
     db: &Connection,
     query: &str,
-    project: Option<&str>,
+    // A JSON list, or every project.
+    projects: Option<&str>,
     shown: &[&str],
     now: f64,
+    picks: bool,
 ) -> Result<Vec<Hit>> {
     let search = message::tokens(query);
     if search.long.is_empty() {
@@ -396,15 +411,16 @@ fn message_matches(
     let text = unaccented_text();
     let mut select = db.prepare(&format!(
         "WITH eligible AS MATERIALIZED (
-           SELECT t.thread_id FROM orchestration_v2_projection_threads AS t
+           SELECT t.thread_id,t.project_id FROM orchestration_v2_projection_threads AS t
            INNER JOIN projection_projects AS p ON p.project_id=t.project_id
            WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL
-             AND (?2 IS NULL OR t.project_id=?2)
+             AND (?2 IS NULL OR t.project_id IN (SELECT value FROM json_each(?2)))
              AND t.thread_id NOT IN (SELECT value FROM json_each(?3))
              AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
              AND json_extract(t.payload_json,'$.lineage.sideChat') IS NOT 1
          )
-         SELECT m.thread_id,m.role,m.created_at,COALESCE(m.search_text,json_extract(m.payload_json,'$.text'))
+         SELECT m.thread_id,m.role,m.created_at,COALESCE(m.search_text,json_extract(m.payload_json,'$.text')),
+           m.message_id,eligible.project_id
          FROM {from} INNER JOIN eligible ON eligible.thread_id=m.thread_id
          WHERE {filter} AND {condition}
            AND m.message_id NOT LIKE 'async-answer:%'
@@ -434,7 +450,7 @@ fn message_matches(
     ))?;
     let mut rows = select.query(params![
         matching,
-        project,
+        projects,
         serde_json::to_string(shown)?,
         serde_json::to_string(&substrings)?,
         serde_json::to_string(&short_spellings)?,
@@ -452,6 +468,8 @@ fn message_matches(
         };
         let hit = Hit {
             thread: row.get(0)?,
+            project: row.get(5)?,
+            message_id: row.get(4)?,
             role: row.get(1)?,
             created_at: row.get(2)?,
             text: text.into_owned(),
@@ -499,15 +517,22 @@ fn message_matches(
         };
         let score =
             (1.0 + (1.0 + f64::from(hit.count)).log2()) * palette::usage_boost(&subject, now);
-        ranked.push((score, hit));
+        let picked = picks
+            .then(|| palette::active_pick(&subject, &palette::fold_search_query(query), now))
+            .flatten()
+            .map_or(0.0, |(at, _)| at);
+        ranked.push((picked, score, hit));
     }
-    // Word matches first, then the closer match, then how much the thread says and is used.
-    ranked.sort_by(|(left_score, left), (right_score, right)| {
-        (right.quality >= 0.8)
-            .cmp(&(left.quality >= 0.8))
-            .then(right.quality.total_cmp(&left.quality))
-            .then(right_score.total_cmp(left_score))
-            .then(right.created_at.cmp(&left.created_at))
-    });
-    Ok(ranked.into_iter().take(50).map(|(_, hit)| hit).collect())
+    // Word matches first, then a pick, the closer match, and how much the thread says and is used.
+    ranked.sort_by(
+        |(left_pick, left_score, left), (right_pick, right_score, right)| {
+            (right.quality >= 0.8)
+                .cmp(&(left.quality >= 0.8))
+                .then(right_pick.total_cmp(left_pick))
+                .then(right.quality.total_cmp(&left.quality))
+                .then(right_score.total_cmp(left_score))
+                .then(right.created_at.cmp(&left.created_at))
+        },
+    );
+    Ok(ranked.into_iter().take(50).map(|(_, _, hit)| hit).collect())
 }

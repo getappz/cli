@@ -9,9 +9,11 @@ fn setup_error(instance: &str, operation: &str, detail: &str) -> Value {
 enum Driver {
     Codex,
     Grok,
+    Acp,
 }
 
-/// Managed Codex and Grok Build have Appz Studio sign-in, as in Node's provider registry.
+/// Managed Codex, Grok Build and ACP Registry agents have Appz Studio sign-in, as in Node's
+/// provider registry.
 fn require(authority: &auth::Authority, instance: &str, operation: &str) -> Result<Driver, Value> {
     let settings = rpc_config::get_settings(authority.dir());
     let entry = &settings["providerInstances"][instance];
@@ -21,6 +23,9 @@ fn require(authority: &auth::Authority, instance: &str, operation: &str) -> Resu
     }
     if driver("cursor") {
         return Ok(Driver::Grok);
+    }
+    if entry["driver"] == "acpRegistry" {
+        return Ok(Driver::Acp);
     }
     Err(setup_error(instance, operation, "This provider does not support sign-in in Appz Studio."))
 }
@@ -51,6 +56,7 @@ pub(super) fn watch(authority: &auth::Authority, sid: &str, instance: &str) -> R
     Ok(match require(authority, instance, "subscribe")? {
         Driver::Codex => authority.codex_signin.watch(authority.dir(), instance, sid),
         Driver::Grok => authority.grok_signin.watch(instance, sid),
+        Driver::Acp => authority.acp_signin.watch(authority.dir(), instance, sid),
     })
 }
 
@@ -86,13 +92,32 @@ pub(super) fn mutate(
         return exit(request, None);
     };
     let operation = method.strip_prefix("provider.auth.").unwrap_or(method);
+    if operation == "respond"
+        && (operation_id(&payload["flowId"]).is_none()
+            || operation_id(&payload["interactionId"]).is_none()
+            || !valid_response(&payload["response"]))
+    {
+        return exit(request, None);
+    }
     match require(authority, instance, operation) {
+        // Only ACP Registry sign-in shows an interaction that takes a response.
+        Ok(Driver::Codex | Driver::Grok) if operation == "respond" => {
+            let detail = "This sign-in interaction is no longer available.";
+            return failure(request, setup_error(instance, operation, detail));
+        }
         Ok(Driver::Codex) => {}
         Ok(Driver::Grok) => {
             return match grok_mutate(authority, sid, payload, instance, operation) {
                 Ok(Some(state)) => exit(request, Some(state)),
                 Ok(None) => exit(request, None),
                 Err((operation, detail)) => failure(request, setup_error(instance, operation, detail)),
+            };
+        }
+        Ok(Driver::Acp) => {
+            return match acp_mutate(authority, sid, payload, instance, operation, codex) {
+                Ok(Some(state)) => exit(request, Some(state)),
+                Ok(None) => exit(request, None),
+                Err((operation, detail)) => failure(request, setup_error(instance, operation, &detail)),
             };
         }
         Err(error) => return failure(request, error),
@@ -142,6 +167,24 @@ pub(super) fn mutate(
     }
 }
 
+/// `ProviderAuthResponse`.
+fn valid_response(response: &Value) -> bool {
+    let bounded = |value: &Value, max: usize| value.as_str().is_some_and(|text| text.encode_utf16().count() <= max);
+    match response["type"].as_str() {
+        Some("browser") => matches!(response["action"].as_str(), Some("accept" | "decline")),
+        Some("terminal") => {
+            let between = |value: &Value, max| value.as_u64().is_some_and(|n| (1..=max).contains(&n));
+            bounded(&response["data"], 4_096)
+                && response.get("binary").is_none_or(Value::is_boolean)
+                && response.get("size").is_none_or(|size| between(&size["cols"], 500) && between(&size["rows"], 200))
+        }
+        Some("credentials") => response["values"].as_object().is_some_and(|values| {
+            values.len() <= 16 && values.values().all(|value| bounded(value, 16_384))
+        }),
+        _ => false,
+    }
+}
+
 /// Node's Cursor controller; `None` is a malformed request.
 fn grok_mutate(
     authority: &auth::Authority,
@@ -179,6 +222,61 @@ fn grok_mutate(
     }))
 }
 
+/// Node's ACP Registry controller; `None` is a malformed request.
+fn acp_mutate(
+    authority: &auth::Authority,
+    sid: &str,
+    payload: &Value,
+    instance: &str,
+    operation: &str,
+    codex: &std::sync::Arc<crate::provider_run::CodexPool>,
+) -> Result<Option<Value>, crate::serve::acp_registry::signin::Error> {
+    let (sign_in, dir) = (&authority.acp_signin, authority.dir());
+    let stop_sessions = {
+        let (dir, codex) = (dir.to_owned(), codex.clone());
+        move |instance: &str| crate::provider_jobs::stop_instance_sessions(&dir, instance, &codex).is_ok()
+    };
+    let changed = {
+        let dir = dir.to_owned();
+        move |instance: &str| crate::provider_status::refresh(&dir, Some(instance))
+    };
+    let flow = || operation_id(&payload["flowId"]);
+    Ok(Some(match operation {
+        "start" => {
+            let method = match payload.get("methodId") {
+                None => None,
+                Some(id) => match operation_id(id) {
+                    Some(id) => Some(id),
+                    None => return Ok(None),
+                },
+            };
+            if payload.get("callbackMode").is_some_and(|mode| mode != "server" && mode != "client") {
+                return Ok(None);
+            }
+            sign_in.start(dir, instance, sid, method, stop_sessions, changed)?
+        }
+        "logout" => sign_in.logout(dir, instance, stop_sessions, changed)?,
+        "removeMethod" => {
+            let detail = "This provider does not support removing saved sign-in methods.";
+            return Err(("removeMethod", detail.to_owned()));
+        }
+        "cancel" => {
+            let Some(flow) = flow() else { return Ok(None) };
+            sign_in.cancel(instance, sid, flow)?
+        }
+        "respond" => {
+            let (Some(flow), Some(interaction)) = (flow(), operation_id(&payload["interactionId"])) else {
+                return Ok(None);
+            };
+            sign_in.respond(instance, sid, flow, interaction, &payload["response"])?
+        }
+        _ => {
+            let Some(flow) = flow() else { return Ok(None) };
+            sign_in.complete(instance, sid, flow)?
+        }
+    }))
+}
+
 /// `provider.chatgpt.reconnect-profile` and `provider.chatgpt.import-profile`.
 pub(super) fn transfer(
     authority: &auth::Authority,
@@ -197,7 +295,7 @@ pub(super) fn transfer(
     let operation = if method == "provider.chatgpt.import-profile" { "import" } else { "export" };
     match require(authority, instance, operation) {
         Ok(Driver::Codex) => {}
-        Ok(Driver::Grok) => {
+        Ok(Driver::Grok | Driver::Acp) => {
             let detail = "This provider does not support ChatGPT profile transfer.";
             return failure(request, setup_error(instance, operation, detail));
         }

@@ -31,6 +31,7 @@ pub(super) fn git_cmd_input(
     git_cmd_env(cwd, args, input, None)
 }
 
+/// `git` with its own deadline, for a commit, fetch or checkout that may run for minutes.
 pub(super) fn git_cmd_timeout(
     cwd: &Path,
     args: &[&str],

@@ -141,7 +141,7 @@ fn header_path(line: &str, prefix: &str) -> Option<String> {
 }
 
 /// Git's C-style quoting: octal escapes are bytes, so they join before UTF-8 decoding.
-fn unquote(token: &str) -> String {
+pub(super) fn unquote(token: &str) -> String {
     let body = token
         .strip_prefix('"')
         .and_then(|token| token.strip_suffix('"'))

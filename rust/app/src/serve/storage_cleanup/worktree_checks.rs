@@ -1,6 +1,5 @@
 //! Node's worktree removal safety checks. Nothing here deletes anything.
-//! Removal stays unwired until the runtime guards (idle thread, terminals,
-//! provider sessions, settle scripts, pending effects, workspace lease) exist.
+//! Removal stays unwired while `runtime_guards` still holds every worktree.
 
 use std::{
     collections::HashSet,
@@ -45,7 +44,7 @@ fn inspect(
     if let Some(reason) = path_reason(worktree, roots)? {
         return Ok(Some(reason.into()));
     }
-    if contains_project_root(worktree, projects) {
+    if holds_any(worktree, projects) {
         return Ok(Some("contains a project checkout".into()));
     }
     if branch_changed(worktree, branch)? {
@@ -257,7 +256,8 @@ fn path_reason(worktree: &Path, roots: &[PathBuf]) -> Check<Option<&'static str>
     Ok((!linked).then_some("not a linked worktree"))
 }
 
-fn contains_project_root(worktree: &Path, projects: &[PathBuf]) -> bool {
+/// Whether any of `paths` is the worktree or inside it, through either spelling of each.
+pub(super) fn holds_any(worktree: &Path, projects: &[PathBuf]) -> bool {
     let mut worktrees = vec![resolve(worktree, "")];
     worktrees.extend(real(worktree).ok());
     projects.iter().any(|project| {

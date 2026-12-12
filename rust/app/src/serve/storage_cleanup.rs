@@ -4,6 +4,9 @@
 mod checkpoint_refs;
 // Removal is not wired yet.
 #[allow(dead_code)]
+mod runtime_guards;
+// Removal is not wired yet.
+#[allow(dead_code)]
 mod worktree_checks;
 
 use chrono::{SecondsFormat, Utc};

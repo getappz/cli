@@ -95,7 +95,7 @@ NodeTest.test("records reviewed gaps alongside declarations on this branch", () 
   NodeAssert.equal(reviewed("orchestration.forceStopThread").status, "implemented");
   NodeAssert.ok(!withoutRustRpcLiteral.includes("orchestration.forceStopThread"));
   NodeAssert.ok(!withoutMappedCases.rpc.includes("orchestration.forceStopThread"));
-  NodeAssert.equal(candidate("pullRequests.generateReviewGuide").status, "partially-implemented");
+  NodeAssert.equal(reviewed("pullRequests.generateReviewGuide").status, "partially-implemented");
   NodeAssert.equal(candidate("t3_feedback").status, "absent");
   NodeAssert.equal(reviewed("t3_attachment_prepare_upload").status, "implemented");
   NodeAssert.ok(!withoutRustMcpDeclaration.includes("t3_attachment_prepare_upload"));

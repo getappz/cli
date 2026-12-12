@@ -357,7 +357,13 @@ fn snapshot(db: &Connection, id: &str) -> Result<Value> {
     )?)
 }
 
-pub(crate) use folders::WorkspaceHeads;
+pub(crate) use folders::{WorkspaceHeads, task_folder};
+/// `workspace.scanFolders` for a path as a client names it. Fails with the text to show.
+pub(crate) fn scan_folders(raw: &str) -> std::result::Result<Value, String> {
+    let named = expand(raw.trim());
+    let folder = normalized(&named).unwrap_or(named);
+    folders::scan(&folder).ok_or_else(|| format!("Could not read {}.", folder.display()))
+}
 
 pub(crate) fn workspace_folder_projection(db: &Connection, id: &str) -> rusqlite::Result<(String, String)> {
     db.prepare_cached(

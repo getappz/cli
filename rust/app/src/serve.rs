@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod attachments;
 pub(crate) mod auth;
 pub(crate) mod acp_registry;
+mod agent_sessions;
 mod activity;
 mod connect_activity;
 mod database_storage;
@@ -69,6 +70,7 @@ pub(crate) mod shell;
 mod socket;
 mod terminal;
 mod thread_detail;
+mod thread_find;
 pub(crate) use thread_detail::{compact as compact_tool_output, truncate as truncate_detail};
 pub(crate) mod usage;
 mod workflow_script;
@@ -586,7 +588,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             }
             let expires = principal.link_expires_at.take();
             let mut response =
-                crate::mcp_server::handle(authority.clone(), principal, request).await;
+                crate::mcp_server::handle(authority.clone(), principal, ready.descriptor.clone(), request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }
@@ -1160,6 +1162,10 @@ async fn run(config: Config) -> Result<()> {
     if crate::ownership::legacy_server_running(&dir) {
         return Err(StateDirOwned(dir).into());
     }
+    // Settings' Reclaim stopped the last server; repair while nothing has the database open.
+    if trial.is_none() {
+        database_storage::run_requested_reclaim(&dir);
+    }
     let host = config.host.trim_start_matches('[').trim_end_matches(']');
     let host = match host.trim_end_matches('.') {
         name if name.eq_ignore_ascii_case("localhost") => "127.0.0.1",
@@ -1353,9 +1359,10 @@ async fn run(config: Config) -> Result<()> {
         codex: provider_workers.as_ref().map(|workers| workers.codex.clone()),
         preview,
     };
+    shared.set(ready).map_err(|_| "Server ready twice")?;
+    // Clients take the runtime file as the sign that requests are served.
     tmp.persist(&state)?;
     let _published = Published(state);
-    shared.set(ready).map_err(|_| "Server ready twice")?;
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();
         if allow_http.send(accepted).is_err() {

@@ -334,10 +334,12 @@ fn local_session(
 
 pub(crate) struct Authority {
     pub(crate) workflows: crate::workflow_host::Host,
+    pub(super) thread_find: super::thread_find::Finder,
     pub(super) activity: super::activity::Activity,
     pub(super) codex_install: Arc<crate::codex_install::managed::Manager>,
     pub(super) codex_signin: Arc<crate::codex_managed::signin::SignIn>,
     pub(super) grok_signin: Arc<crate::provider_run::cursor::signin::SignIn>,
+    pub(super) acp_signin: Arc<super::acp_registry::signin::SignIn>,
     pub(super) source_control_discovery: super::desktop_providers::SourceControlDiscovery,
     pub(super) git_refs: super::git_vcs::RefCache,
     pub(super) workspace_heads: crate::project_cli::WorkspaceHeads,
@@ -403,6 +405,7 @@ impl Authority {
         Ok(Self {
             path: dir.join("statev2.sqlite"),
             workflows: Default::default(),
+            thread_find: Default::default(),
             state_reads: Mutex::default(),
             key: fs::read(key_path)?
                 .try_into()
@@ -414,6 +417,7 @@ impl Authority {
             codex_install: Default::default(),
             codex_signin: Default::default(),
             grok_signin: Default::default(),
+            acp_signin: Default::default(),
             source_control_discovery: Default::default(),
             git_refs: Default::default(),
             workspace_heads: Default::default(),

@@ -1,6 +1,6 @@
 use super::{
     Arc, OPERATE_SCOPE, READ_SCOPE, RpcId, Value, WebSocket, auth, exit, failure, json, missing_thread, read_denied, reply_frame,
-    lifecycle::Lifecycle, rpc_config, scheduled_tasks, shell, thread_detail, thread_id,
+    lifecycle::Lifecycle, rpc_config, scheduled_tasks, shell, thread_detail, thread_find, thread_id,
 };
 use crate::mcp_server::WorkflowFeed;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -46,6 +46,15 @@ struct Subscription {
     previous_sources: Option<Vec<Value>>,
 }
 
+struct Find {
+    /// Dropping it cancels the search.
+    _search: thread_find::Search,
+    unary: bool,
+    last: Option<Value>,
+    /// The request's failure, still without its message.
+    refusal: Value,
+}
+
 pub(super) struct Subscriptions {
     feed: WorkflowFeed,
     shell: shell::Feed,
@@ -54,6 +63,7 @@ pub(super) struct Subscriptions {
     desktop: BTreeMap<RpcId, desktop::Subscription>,
     vcs: BTreeMap<RpcId, vcs::Watch>,
     relays: relay::Relays,
+    finds: BTreeMap<RpcId, Find>,
     lifecycle: tokio::sync::watch::Receiver<Arc<Value>>,
     http_sources: bool,
 }
@@ -68,6 +78,7 @@ impl Subscriptions {
             desktop: BTreeMap::new(),
             vcs: BTreeMap::new(),
             relays: relay::Relays::new(),
+            finds: BTreeMap::new(),
             lifecycle: lifecycle.subscribe(),
             http_sources,
         }
@@ -78,6 +89,46 @@ impl Subscriptions {
             || self.desktop.contains_key(id)
             || self.vcs.contains_key(id)
             || self.relays.contains(id)
+            || self.finds.contains_key(id)
+    }
+
+    pub(super) fn start_find(
+        &mut self,
+        id: &RpcId,
+        search: thread_find::Search,
+        unary: bool,
+        refusal: Value,
+    ) {
+        let find = Find {
+            _search: search,
+            unary,
+            last: None,
+            refusal,
+        };
+        self.finds.insert(id.clone(), find);
+    }
+
+    /// The socket frame a search result becomes; a unary call answers once, with the last one.
+    pub(super) fn find_reply(&mut self, id: &RpcId, frame: thread_find::Frame) -> Option<Value> {
+        let find = self.finds.get_mut(id)?;
+        Some(match frame {
+            thread_find::Frame::Result(value) if find.unary => {
+                find.last = Some(value);
+                return None;
+            }
+            thread_find::Frame::Result(value) => {
+                json!({"_tag":"Chunk","requestId":id,"values":[value]})
+            }
+            thread_find::Frame::Done => {
+                let last = self.finds.remove(id)?.last;
+                exit(id, Some(last.unwrap_or(Value::Null)))
+            }
+            thread_find::Frame::Failed(error) => {
+                let mut refusal = self.finds.remove(id)?.refusal;
+                refusal["cause"]["message"] = error.into();
+                failure(id, refusal)
+            }
+        })
     }
 
     pub(super) fn start_terminal(&mut self, id: &RpcId, stream: crate::serve::terminal::Output, scope: &'static str) {
@@ -237,6 +288,7 @@ impl Subscriptions {
             && self.desktop.remove(id).is_none()
             && self.vcs.remove(id).is_none()
             && !self.relays.interrupt(id)
+            && self.finds.remove(id).is_none()
         {
             return None;
         }

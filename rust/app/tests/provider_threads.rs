@@ -679,6 +679,20 @@ export default T3.workflow("launch-options", {
     let skipped = Path::new(&thread_of(&skipped).0).to_path_buf();
     assert!(skipped.join("lib").is_dir());
     assert!(!skipped.join("lib/lib.txt").exists());
+    // The remote deleted the branch it tracked: the local branch is the base, as in Node.
+    git(&project, &["branch", "gone"]);
+    git(&project, &["push", "-u", "origin", "gone"]);
+    git(&upstream_clone, &["push", "origin", "--delete", "gone"]);
+    let gone = launch(
+        "remote-branch-gone",
+        json!({"type": "worktree", "baseRef": "gone", "startFromOrigin": true}),
+        "default",
+    );
+    assert_eq!(settle(&gone), "completed: ");
+    assert_eq!(
+        git(Path::new(&thread_of(&gone).0), &["rev-parse", "HEAD"]),
+        git(&project, &["rev-parse", "gone"]),
+    );
     let missing = launch(
         "missing-origin-base",
         json!({"type": "worktree", "baseRef": "no-such-branch", "startFromOrigin": true}),
@@ -688,7 +702,7 @@ export default T3.workflow("launch-options", {
     let turns: i64 = db
         .query_row("SELECT count(*) FROM native_provider_jobs", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(turns, 4);
+    assert_eq!(turns, 5);
 }
 
 #[test]
@@ -1860,6 +1874,82 @@ fn threads_in_one_project_run_their_turns_concurrently(){
     for rid in &runs{wait(&db,rid,"completed");}
 }
 
+#[test]
+fn workflow_definitions_are_read_checked_saved_and_deleted_over_rpc() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = home.join("bin");
+    let definitions = home.join("workflows");
+    for path in [&bin, &definitions, &home.join("userdata")] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(home.join("userdata/settings.json"), json!({"workflowsEnabled": true}).to_string()).unwrap();
+    let workflow = |name: &str| format!(
+        "export default T3.workflow(\"{name}\", {{ version: 1, payload: Schema.Struct({{}}), returns: Schema.Number }}, Effect.fn(function* () {{ return 1; }}));\n"
+    );
+    fs::write(definitions.join("first.ts"), workflow("first")).unwrap();
+    fs::write(definitions.join("Bad Name.ts"), workflow("ignored")).unwrap();
+    let mut host = cli(home, &bin);
+    host.env("T3CODE_WORKFLOWS", &definitions);
+    let _server = server_with_command(home, host);
+    let mut ws = scoped_socket(home, &bin, &["filesystem:read", "terminal:operate"]);
+    // A save answers once the engine has taken it: a check and a boot, slow in a debug build.
+    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    }
+    let mut next = 0;
+    let mut call = |tag: &str, input: Value| {
+        next += 1;
+        let request = json!({"_tag":"Request","id":next.to_string(),"tag":tag,"payload":input,"headers":[]});
+        ws.send(tungstenite::Message::Text(request.to_string().into())).unwrap();
+        let response: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        let exit = response["exit"].clone();
+        assert_eq!(exit["_tag"], "Success", "{tag}: {exit}");
+        exit["value"].clone()
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    let read = loop {
+        let read = call("workflows.getDefinition", json!({}));
+        if read["files"][0]["workflows"] == json!(["first@1"]) {
+            break read;
+        }
+        assert!(Instant::now() < end, "definitions did not load: {read}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(read["single"], false);
+    assert_eq!(read["files"].as_array().unwrap().len(), 1);
+    assert_eq!(read["files"][0]["name"], "first.ts");
+    assert_eq!(read["files"][0]["source"], workflow("first"));
+    assert_eq!(read["problems"][0]["file"], "Bad Name.ts");
+    assert!(read["problem"].as_str().unwrap().starts_with("Bad Name.ts: It is not loaded."));
+
+    let refused = call("workflows.saveDefinition", json!({"name": "../x.ts", "source": ""}));
+    assert_eq!(refused["changed"], false);
+    assert!(refused["problems"][0]["message"].as_str().unwrap().starts_with("Name the file"));
+    let broken = call("workflows.saveDefinition", json!({"name": "second.ts", "source": "export default nope(;"}));
+    assert_eq!((broken["changed"].clone(), broken["problems"][0]["file"].clone()), (json!(false), json!("second.ts")), "{broken}");
+    let clash = call("workflows.saveDefinition", json!({"name": "second.ts", "source": workflow("first")}));
+    assert_eq!(clash["changed"], false);
+    assert_eq!(
+        clash["problems"][0]["message"],
+        "first@1 is defined twice, in first.ts and second.ts. A workflow's name and version name one body."
+    );
+    assert!(!definitions.join("second.ts").exists());
+    assert!(fs::read_dir(&definitions).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with('.')));
+
+    let saved = call("workflows.saveDefinition", json!({"name": "second.ts", "source": workflow("second")}));
+    assert_eq!(saved, json!({"changed": true, "problems": []}));
+    let read = call("workflows.getDefinition", json!({}));
+    assert_eq!(read["files"][1]["workflows"], json!(["second@1"]), "{read}");
+    let removed = call("workflows.deleteDefinition", json!({"name": "second.ts"}));
+    assert_eq!(removed, json!({"changed": true, "problems": []}));
+    assert!(!definitions.join("second.ts").exists());
+
+    let mut reader = scoped_rpc(home, &bin, &["orchestration:read"]);
+    let denied = reader("workflows.saveDefinition", &json!({"name": "third.ts", "source": ""}));
+    assert_eq!(denied["_tag"], "Failure");
+}
+
 fn read_rpc(home:&Path,bin:&Path,scope:&str)->impl FnMut(&str,&Value)->Value{
     scoped_rpc(home, bin, &[scope])
 }
@@ -1986,9 +2076,10 @@ fn worktree_launches_run_the_project_setup_script() {
         )
         .unwrap()
     };
+    // Set-Content creates the file before it writes, so wait for content, not existence.
     let appears = |path: &Path| {
         let end = Instant::now() + Duration::from_secs(30);
-        while !path.exists() {
+        while fs::read_to_string(path).map_or(true, |text| text.trim().is_empty()) {
             assert!(Instant::now() < end, "{} never appeared", path.display());
             thread::sleep(Duration::from_millis(50));
         }
@@ -2081,7 +2172,8 @@ fn settling_runs_the_saved_project_script_in_the_worktree_without_node() {
         format!(r#"test -f worktree-marker && test -f "$T3CODE_PROJECT_ROOT/project-marker" && test "$PWD" -ef "$T3CODE_WORKTREE_PATH" && echo {message}"#)
     };
     let wait_for_script = |message: &str, expected_count: usize| {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // A cold PowerShell on a loaded runner can sit on its CLIXML progress header for over 15s.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let output: Vec<_> = fs::read_dir(&logs).into_iter().flatten().map(|entry| {
                 fs::read_to_string(entry.unwrap().path()).unwrap()
@@ -2536,7 +2628,7 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             ("sample.mp4", b"fixture video".as_slice(), "video/mp4", "inline"),
             ("sample.wav", b"fixture audio".as_slice(), "audio/wav", "inline"),
             ("sample.html", b"<script>void 0</script>".as_slice(), "text/html; charset=utf-8", "inline"),
-            ("sample.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(), "application/octet-stream", "attachment"),
+            ("sample.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(), "image/svg+xml", "inline"),
         ] {
             let upload = rpc("preview-upload", "attachments.createUploadUrl", &json!({
                 "type":"file","name":name,"mimeType":"application/octet-stream","sizeBytes":bytes.len(),
@@ -2553,10 +2645,10 @@ fn browser_turns(home: &Path, bin: &Path, db: &Connection) {
             assert!(head.header("Content-Disposition").unwrap().starts_with(expected_disposition));
             assert_eq!(head.header("X-Content-Type-Options"), Some("nosniff"));
             // A page may run scripts, but never in the server's own origin.
-            let policy = if name == "sample.html" {
-                "sandbox allow-scripts allow-forms allow-popups allow-downloads"
-            } else {
-                "sandbox"
+            let policy = match name {
+                "sample.html" => "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                "sample.svg" => "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                _ => "sandbox",
             };
             assert_eq!(head.header("Content-Security-Policy"), Some(policy), "{name}");
             let partial = agent.get(&url).set("Range", "bytes=0-3").call().unwrap();

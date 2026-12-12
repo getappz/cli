@@ -28,6 +28,7 @@ pub(crate) mod auth;
 pub(crate) mod acp_registry;
 mod agent_sessions;
 mod activity;
+pub(crate) mod html_preview_theme;
 mod connect_activity;
 mod database_storage;
 mod desktop_providers;
@@ -1275,6 +1276,7 @@ async fn run(config: Config) -> Result<()> {
     };
     let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
+    descriptor["capabilities"]["htmlPreviewTheme"] = true.into();
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
     descriptor["capabilities"]["linkClientPairing"] = true.into();

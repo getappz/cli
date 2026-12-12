@@ -1155,7 +1155,7 @@ pub(crate) fn run(
     let text = |key: &str| input[key].as_str().unwrap_or_default();
     // Azure has no issue templates.
     if name == "templates" {
-        return Ok(json!({"templates":[],"blankIssuesEnabled":true}));
+        return Err(refused("This tracker does not support issue templates."));
     }
     let scope = parse_scope(host, scope)?;
     let target = || number(text("key")).ok_or_else(not_found);

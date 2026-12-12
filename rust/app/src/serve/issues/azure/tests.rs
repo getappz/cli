@@ -217,6 +217,7 @@ fn writes_at_values_over_stdin_and_a_bugs_text_to_repro_steps() {
 #[test]
 fn holds_state_and_reactions_to_what_azure_offers() {
     let fake = fake(answers);
+    assert!(fake.run("templates", "acme/web app", json!({})).is_err());
     let gone = fake.run(
         "setState",
         "acme/web app",

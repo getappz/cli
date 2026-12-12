@@ -443,14 +443,14 @@ fn update_dialog(dialog: &mut Value, method: &str, params: &Value) -> bool {
 }
 
 impl Cdp {
-    pub(crate) fn dialog(&mut self) -> Option<&mut Value> {
+    pub(crate) fn dialog(&self) -> Option<Value> {
         match self {
             Self::Webview(_) => None,
-            Self::Obscura(client) => Some(client.dialog()),
+            Self::Obscura(client) => Some(client.dialog().1),
         }
     }
 
-    pub(crate) fn has_dialog(&mut self) -> bool {
+    pub(crate) fn has_dialog(&self) -> bool {
         self.dialog().is_some_and(|dialog| !dialog.is_null())
     }
 

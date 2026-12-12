@@ -90,6 +90,7 @@ pub(crate) struct Preview {
 struct Run {
     closed: AtomicBool,
     tabs: tokio::sync::Mutex<HashMap<String, Tab>>,
+    tab_controls: Mutex<HashMap<String, Option<obscura_client::Client>>>,
 }
 
 enum Tab {
@@ -137,6 +138,7 @@ impl Drop for Credential {
             return;
         };
         run.closed.store(true, Ordering::Release);
+        run.tab_controls.lock().unwrap().clear();
         let state = self.state.clone();
         self.state.runtime.spawn(async move {
             let mut tabs = run.tabs.lock().await;
@@ -259,6 +261,33 @@ impl Preview {
         let empty = json!({});
         let args = message["params"].get("arguments").unwrap_or(&empty);
         let tool = message["params"]["name"].as_str().unwrap_or("");
+        if run.closed.load(Ordering::Acquire) {
+            return Err("This provider run ended.".into());
+        }
+        if matches!(tool, "preview_status" | "preview_dialog") {
+            let control = {
+                let controls = run.tab_controls.lock().unwrap();
+                match args.get("tabId") {
+                    Some(Value::String(id)) => controls.get_key_value(id),
+                    None if tool == "preview_dialog" && controls.len() == 1 => {
+                        controls.iter().next()
+                    }
+                    _ => None,
+                }
+                .and_then(|(id, client)| Some((id.clone(), client.clone()?)))
+            };
+            if let Some((id, client)) = control {
+                let mut cdp = Cdp::Obscura(client);
+                let value = tokio::time::timeout(BUDGET, async {
+                    if tool == "preview_dialog" {
+                        resolve_dialog(&mut cdp, args).await?;
+                    }
+                    status(&id, &mut cdp, false).await
+                })
+                .await??;
+                return Ok((value, Some("obscura")));
+            }
+        }
         let mut tabs = run.tabs.lock().await;
         if run.closed.load(Ordering::Acquire) {
             return Err("This provider run ended.".into());
@@ -273,6 +302,7 @@ impl Preview {
             for id in visible {
                 if matches!(relay.exists(&id).await, Ok(false)) {
                     tabs.remove(&id);
+                    run.tab_controls.lock().unwrap().remove(&id);
                 }
             }
         }
@@ -281,7 +311,23 @@ impl Preview {
                 return Err("Close a Preview tab before opening another.".into());
             }
             let id = Uuid::new_v4().simple().to_string();
-            let (tab, value) = self.open(&id, args).await?;
+            let (mut tab, value) = self.open(&id, args).await?;
+            let control = if let Tab::Headless { cdp, .. } = &mut tab
+                && let Cdp::Obscura(client) = cdp.as_mut()
+            {
+                let control = client.clone();
+                client.resume_on_dialog = true;
+                Some(control)
+            } else {
+                None
+            };
+            {
+                let mut controls = run.tab_controls.lock().unwrap();
+                if run.closed.load(Ordering::Acquire) {
+                    return Err("This provider run ended.".into());
+                }
+                controls.insert(id.clone(), control);
+            }
             let backend = tab.backend();
             tabs.insert(id, tab);
             return Ok((value, Some(backend)));
@@ -317,6 +363,7 @@ impl Preview {
         let backend = tab.backend();
         let shown = matches!(tab, Tab::Visible);
         if tool == "t3_preview_close" {
+            run.tab_controls.lock().unwrap().remove(id);
             let tab = tabs.remove(id).unwrap();
             self.close(id, tab).await?;
             return Ok((json!({"tabId":id,"closed":true}), Some(backend)));
@@ -527,7 +574,10 @@ async fn resolve_dialog(cdp: &mut Cdp, args: &Value) -> Result<()> {
         .get("promptText")
         .map(|value| value.as_str().ok_or("promptText must be a string."))
         .transpose()?;
-    let dialog = cdp.dialog().ok_or("No dialog is pending.")?;
+    let Cdp::Obscura(client) = cdp else {
+        return Err("No dialog is pending.".into());
+    };
+    let (generation, dialog) = client.dialog();
     if dialog.is_null() {
         return Err("No dialog is pending.".into());
     }
@@ -536,17 +586,12 @@ async fn resolve_dialog(cdp: &mut Cdp, args: &Value) -> Result<()> {
             "The browser dialog has changed. Read its current status before responding.".into(),
         );
     }
-    let previous = dialog.clone();
     let command = HandleJavaScriptDialogParams {
         accept,
         prompt_text: prompt_text.filter(|_| accept).map(str::to_owned),
     };
-    engine::execute(cdp, command).await?;
-    if let Some(dialog) = cdp.dialog()
-        && *dialog == previous
-    {
-        *dialog = Value::Null;
-    }
+    client.execute(command).await?;
+    client.clear_dialog(generation);
     Ok(())
 }
 
@@ -672,7 +717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_a_pending_dialog_and_resolves_it_explicitly() {
+    async fn reports_a_pending_dialog_and_resumes_the_original_evaluation() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -707,7 +752,7 @@ mod tests {
             );
             for data in [
                 json!({"method":"Page.javascriptDialogClosed","params":{"result":true,"userInput":"yes"}}),
-                json!({"id":evaluation["id"],"result":{"result":{"value":null}}}),
+                json!({"id":evaluation["id"],"result":{"result":{"value":"yes"}}}),
                 json!({"id":response["id"],"result":{}}),
             ] {
                 socket
@@ -715,14 +760,66 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let status = socket.next().await.unwrap().unwrap();
+            let status: Value = serde_json::from_str(status.to_text().unwrap()).unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"id":status["id"],"result":{"result":{
+                        "value":{"url":"http://localhost:5173/","title":"","loading":false}
+                    }}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
         });
 
-        let mut cdp = Cdp::Obscura(
-            obscura_client::Client::test_connection(endpoint)
-                .await
-                .unwrap(),
+        let client = obscura_client::Client::test_connection(endpoint)
+            .await
+            .unwrap();
+        let run = Arc::new(Run::default());
+        run.tab_controls
+            .lock()
+            .unwrap()
+            .insert("tab".into(), Some(client.clone()));
+        let mut action_client = client.clone();
+        action_client.resume_on_dialog = true;
+        let state = headless_state();
+        run.tabs.lock().await.insert(
+            "tab".into(),
+            Tab::Headless {
+                cdp: Box::new(Cdp::Obscura(action_client)),
+                _slot: state.headless_slots.clone().try_acquire_owned().unwrap(),
+            },
         );
-        let pending = status("tab", &mut cdp, false).await.unwrap();
+        let action = tokio::spawn({
+            let run = run.clone();
+            let state = state.clone();
+            async move {
+                state
+                    .call(
+                        &run,
+                        &request(
+                            "preview_evaluate",
+                            json!({
+                                "tabId":"tab", "expression":"prompt('Delete row?', 'no')"
+                            }),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .0
+            }
+        });
+        tokio::time::timeout(BUDGET, client.wait_for_dialog())
+            .await
+            .unwrap();
+        let mut cdp = Cdp::Obscura(client);
+        let pending = state
+            .call(&run, &request("preview_status", json!({"tabId":"tab"})))
+            .await
+            .unwrap()
+            .0;
         assert_eq!(pending["title"], Value::Null);
         assert_eq!(
             pending["dialog"],
@@ -739,9 +836,14 @@ mod tests {
                 .to_string(),
             "The browser dialog has changed. Read its current status before responding."
         );
-        resolve_dialog(&mut cdp, &json!({"accept":true,"promptText":"yes"}))
-            .await
-            .unwrap();
+        let answer = request(
+            "preview_dialog",
+            json!({"tabId":"tab","accept":true,"promptText":"yes"}),
+        );
+        let reply = state.call(&run, &answer);
+        let (reply, action) = tokio::join!(reply, action);
+        assert!(reply.unwrap().0["dialog"].is_null());
+        assert_eq!(action.unwrap(), json!({"value":"yes"}));
         assert!(!cdp.has_dialog());
         assert_eq!(
             resolve_dialog(&mut cdp, &json!({"accept":false}))

@@ -1803,6 +1803,40 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if let Some(tag @ ("peerLinks.pairClient" | "peerLinks.pairLink")) = input["tag"].as_str()
+                    && input["payload"].is_object()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let client = tag == "peerLinks.pairClient";
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Handing out access takes holding it: the caller gets back a credential it can spend itself.
+                        let held = if client {
+                            Vec::new()
+                        } else {
+                            crate::environment_cli::pair::link_access(&payload)
+                                .and_then(crate::environment_cli::access)
+                                .unwrap_or_default()
+                        };
+                        if let Some(scope) = std::iter::once("access:write").chain(held).find(|scope| !a.has_scope(&session, scope)) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        let label = a.client_session_label(&session);
+                        let reply = if client {
+                            crate::environment_cli::pair::pair_client(a.dir(), &payload, &a.scopes(&session), &label)
+                        } else {
+                            crate::environment_cli::pair::pair_link(a.dir(), &payload, &label)
+                        };
+                        match reply {
+                            Some(Ok(value)) => exit(&request_id, Some(value)),
+                            Some(Err(error)) => failure(&request_id, error),
+                            None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
                     .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest"))

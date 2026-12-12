@@ -272,8 +272,6 @@
       "orchestration.stopWorkflow",
       "orchestration.subscribeCommandOutput",
       "orchestration.subscribePromptSuggestion",
-      "peerLinks.pairClient",
-      "peerLinks.pairLink",
       "preview.clearProfile",
       "preview.reportProfiles",
       "preview.stopLocalServer",

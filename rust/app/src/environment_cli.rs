@@ -15,6 +15,7 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 pub(crate) mod oauth;
+pub(crate) mod pair;
 pub(crate) mod rpc;
 pub(crate) mod thread;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

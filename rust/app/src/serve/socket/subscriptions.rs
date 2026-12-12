@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod desktop;
 mod relay;
 mod vcs;
-pub(super) use vcs::changed as repository_changed;
+pub(in crate::serve) use vcs::changed as repository_changed;
 
 #[derive(Clone, Copy)]
 enum Kind {

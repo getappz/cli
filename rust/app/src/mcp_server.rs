@@ -609,7 +609,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     if principal.thread_id.is_none() {
                         return Err("Access denied.".into());
                     }
-                    return html_render::preview(&dir, &principal, &args)
+                    let theme = principal.thread_id.as_deref().and_then(|thread| authority.html_preview_themes.latest(thread));
+                    return html_render::preview(&dir, &principal, &args, theme.as_ref())
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if matches!(tool.as_str(), "t3_project_read" | "t3_project_create" | "t3_project_update" | "t3_project_delete" | "t3_project_clone") {

@@ -1,5 +1,6 @@
 //! In-thread find runs Node's own `ProjectionStore` search in a long-lived Node child, so match
-//! positions are the ones clients highlight. Without Node it fails rather than approximating.
+//! positions are the ones clients highlight; a native subagent's child work is read there too.
+//! Without Node these fail rather than approximating.
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
@@ -113,6 +114,7 @@ impl Finder {
     pub(crate) fn search(
         &self,
         dir: &Path,
+        method: Option<&str>,
         input: &Value,
         sink: impl Fn(Frame) + Send + 'static,
     ) -> Result<Search, String> {
@@ -144,7 +146,10 @@ impl Finder {
             pending.sinks.insert(id, Box::new(sink));
         }
         let search = Search { id, worker };
-        if let Err(error) = search.worker.send(json!({"id":id,"input":input})) {
+        if let Err(error) = search.worker.send(match method {
+            Some(method) => json!({"id":id,"method":method,"input":input}),
+            None => json!({"id":id,"input":input}),
+        }) {
             *slot = None;
             return Err(format!("Thread search stopped: {error}"));
         }
@@ -173,10 +178,16 @@ impl Drop for Search {
     }
 }
 
-/// The wire form of Node's `OrchestrationV2SearchThreadError`.
-pub(super) fn error(message: &str) -> Value {
-    json!({
-        "_tag":"OrchestrationV2SearchThreadError",
-        "cause":{"name":"Error","message":message}
-    })
+/// The wire form of Node's `OrchestrationV2SearchThreadError`, or for a child work read of its
+/// `OrchestrationV2GetNativeChildWorkError`.
+pub(super) fn error(method: Option<&str>, input: &Value, message: &str) -> Value {
+    let cause = json!({"name":"Error","message":message});
+    match method {
+        None => json!({"_tag":"OrchestrationV2SearchThreadError","cause":cause}),
+        Some(_) => json!({
+            "_tag":"OrchestrationV2GetNativeChildWorkError",
+            "threadId":input["threadId"],
+            "cause":cause
+        }),
+    }
 }

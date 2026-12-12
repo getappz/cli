@@ -252,11 +252,23 @@ for (const [label, native] of [
         await success("server.updateSettings", {
           patch: { storageCleanup: { worktreeUnchanged: true } },
         });
-        // The rule change starts a sweep too; two more let the followed branch settle.
+        // The rule change starts a sweep too, at once in Node and within 5s in Rust. Two sweeps
+        // follow the moved branch and remove its worktree whichever way that fell, so only the
+        // kept entries of the third are sure to match.
+        await success("server.runStorageCleanup", {});
         await success("server.runStorageCleanup", {});
         const report = await success("server.runStorageCleanup", {});
         const seen = { left: {}, reasons: {} };
         for (const [name, path] of Object.entries(trees)) seen.left[name] = await exists(path);
+        // Alike is not enough: both servers removing too much must fail.
+        NodeAssert.deepEqual(seen.left, {
+          clean: false,
+          dirty: true,
+          ahead: true,
+          moved: false,
+          open: true,
+          outside: true,
+        });
         for (const entry of report.entries) {
           if (entry.kind === "worktree" && entry.threadId !== null) {
             seen.reasons[entry.threadId] = [entry.outcome, entry.reason];

@@ -14,6 +14,7 @@ use std::{
 use url::Url;
 
 mod manage;
+pub(crate) mod signin;
 pub(crate) use manage::{AUTHENTICATION, opaque, text as bounded_text, web_url};
 pub(super) use manage::{
     configure_provider, delete_session, import_session, list_providers, list_sessions, logout,

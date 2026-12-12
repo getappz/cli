@@ -163,6 +163,11 @@ impl Agent {
         Ok(agent)
     }
 
+    /// Gives later calls until `deadline` instead of the management timeout.
+    pub(crate) fn extend(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     /// Whether the agent advertises `capability`, a pointer into its `agentCapabilities`.
     pub(crate) fn supports(&self, capability: &str) -> bool {
         self.initialized["agentCapabilities"]

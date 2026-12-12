@@ -1,0 +1,368 @@
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+/// A fake ACP agent that logs each request and answers as `mode` says.
+const FAKE_AGENT: &str = r#"
+const fs = require("fs");
+const [log, mode] = process.argv.slice(2);
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  fs.appendFileSync(log, method + (method === "authenticate" ? " " + params.methodId : "") + "\n");
+  if (method === "authenticate" && mode === "hang") return;
+  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...result }) + "\n");
+  if (method === "authenticate" && mode === "reject") return reply({ error: { code: -32000, message: " Token expired " } });
+  const results = {
+    initialize: { protocolVersion: 1,
+      agentCapabilities: mode === "nologout" ? {} : { auth: { logout: {} } },
+      authMethods: [
+        { id: "login", name: " Sign in ", description: "Opens the agent's login" },
+        { id: "key", name: "API key", type: "env_var", vars: [{ name: "KEY" }] },
+        { id: "shell", name: "Terminal", type: "terminal" },
+        { id: " padded", name: "Bad id" },
+      ] },
+    authenticate: {}, "session/new": { sessionId: "s1" }, logout: {},
+  };
+  const result = results[method];
+  reply(result === undefined ? { error: { code: -32601, message: "Method not found" } } : { result });
+});
+"#;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    state: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+fn fixture(mode: &str, extra: Value) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("userdata");
+    std::fs::create_dir_all(&state).unwrap();
+    let script = dir.path().join("agent.cjs");
+    let log = dir.path().join("calls.log");
+    std::fs::write(&script, FAKE_AGENT).unwrap();
+    let mut instances = json!({"fake":{"driver":"acpRegistry","config":{"source":"local","commandPath":"node",
+        "commandArgs":[script.to_str().unwrap(), log.to_str().unwrap(), mode]}}});
+    if let (Value::Object(instances), Value::Object(extra)) = (&mut instances, extra) {
+        instances.extend(extra);
+    }
+    std::fs::write(
+        state.join("settings.json"),
+        json!({"providerInstances":instances}).to_string(),
+    )
+    .unwrap();
+    crate::migrations::startup::standalone(&state.join("statev2.sqlite"), |_| Ok(())).unwrap();
+    Fixture {
+        _dir: dir,
+        state,
+        log,
+    }
+}
+
+fn calls(log: &Path) -> Vec<String> {
+    let calls = std::fs::read_to_string(log).unwrap_or_default();
+    calls
+        .lines()
+        .filter(|call| *call != "initialize")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits for the flow thread to leave `phase`.
+fn settled(sign_in: &SignIn, instance: &str, owner: &str, phases: &[&str]) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = sign_in.view(instance, owner);
+        if !phases.contains(&state["phase"].as_str().unwrap_or_default())
+            || Instant::now() > deadline
+        {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn discovers_the_methods_node_offers() {
+    let fixture = fixture("ok", json!({}));
+    assert_eq!(
+        discover(&fixture.state, "fake").unwrap(),
+        vec![
+            json!({"id":"login","name":"Sign in","description":"Opens the agent's login","type":"agent"}),
+            json!({"id":"key","name":"API key","description":null,"type":"credentials"}),
+        ]
+    );
+}
+
+#[test]
+fn agent_sign_in_authenticates_then_verifies_a_session() {
+    let fixture = fixture("ok", json!({}));
+    let sign_in = Arc::new(SignIn::default());
+    let (stopped, changed) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let stop = {
+        let stopped = stopped.clone();
+        move |_: &str| stopped.fetch_add(1, Ordering::SeqCst) < usize::MAX
+    };
+    let on_changed = {
+        let changed = changed.clone();
+        move |_: &str| changed.store(true, Ordering::SeqCst)
+    };
+    let started = sign_in
+        .start(&fixture.state, "fake", "client", None, stop, on_changed)
+        .unwrap();
+    assert_eq!(
+        (
+            started["phase"].as_str(),
+            started["credentialOwner"].as_str()
+        ),
+        (Some("starting"), Some("provider"))
+    );
+    assert_eq!(
+        sign_in.view("fake", "other")["message"],
+        "Sign-in is in progress in another client."
+    );
+
+    let state = settled(&sign_in, "fake", "client", &["starting", "verifying"]);
+    assert_eq!(
+        (state["phase"].as_str(), state["message"].as_str()),
+        (Some("succeeded"), Some("Sign-in complete."))
+    );
+    assert_eq!(state["methods"].as_array().map(Vec::len), Some(2));
+    assert_eq!(calls(&fixture.log), ["authenticate login", "session/new"]);
+    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+    assert!(changed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn credential_methods_verify_without_authenticate() {
+    let fixture = fixture("ok", json!({}));
+    let sign_in = Arc::new(SignIn::default());
+    sign_in
+        .start(
+            &fixture.state,
+            "fake",
+            "client",
+            Some("key"),
+            |_: &str| true,
+            |_: &str| {},
+        )
+        .unwrap();
+    assert_eq!(
+        settled(&sign_in, "fake", "client", &["starting", "verifying"])["phase"],
+        "succeeded"
+    );
+    assert_eq!(calls(&fixture.log), ["session/new"]);
+}
+
+#[test]
+fn sign_in_failures_keep_the_agents_reason() {
+    let fixture = fixture("reject", json!({}));
+    let sign_in = Arc::new(SignIn::default());
+    sign_in
+        .start(
+            &fixture.state,
+            "fake",
+            "client",
+            Some("login"),
+            |_: &str| true,
+            |_: &str| unreachable!(),
+        )
+        .unwrap();
+    let state = settled(&sign_in, "fake", "client", &["starting", "verifying"]);
+    assert_eq!(
+        state["message"],
+        "The ACP agent could not complete sign-in. Token expired"
+    );
+
+    sign_in
+        .start(
+            &fixture.state,
+            "fake",
+            "client",
+            Some("shell"),
+            |_: &str| true,
+            |_: &str| unreachable!(),
+        )
+        .unwrap();
+    let state = settled(&sign_in, "fake", "client", &["starting", "verifying"]);
+    assert_eq!(
+        state["message"],
+        "The provider did not advertise this sign-in method."
+    );
+}
+
+#[test]
+fn cancelling_stops_a_pending_sign_in() {
+    let fixture = fixture("hang", json!({}));
+    let sign_in = Arc::new(SignIn::default());
+    let flow = sign_in
+        .start(
+            &fixture.state,
+            "fake",
+            "client",
+            None,
+            |_: &str| true,
+            |_: &str| unreachable!(),
+        )
+        .unwrap();
+    let flow = flow["flowId"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !calls(&fixture.log)
+        .iter()
+        .any(|call| call.starts_with("authenticate"))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        sign_in.cancel("fake", "other", &flow).unwrap_err(),
+        ("respond", INACTIVE.to_owned())
+    );
+    assert_eq!(
+        sign_in.cancel("fake", "client", &flow).unwrap()["phase"],
+        "cancelled"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(sign_in.view("fake", "client")["phase"], "cancelled");
+    assert!(
+        sign_in
+            .start(
+                &fixture.state,
+                "fake",
+                "client",
+                None,
+                |_: &str| true,
+                |_: &str| {}
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn logout_asks_the_agent_to_sign_out() {
+    let fixture = fixture("ok", json!({}));
+    let sign_in = SignIn::default();
+    let changed = AtomicBool::new(false);
+    let state = sign_in
+        .logout(
+            &fixture.state,
+            "fake",
+            |_: &str| true,
+            |_: &str| changed.store(true, Ordering::SeqCst),
+        )
+        .unwrap();
+    assert_eq!(
+        (state["phase"].as_str(), state["message"].as_str()),
+        (Some("idle"), Some("Signed out."))
+    );
+    assert!(changed.load(Ordering::SeqCst));
+    assert_eq!(calls(&fixture.log), ["logout"]);
+
+    assert_eq!(
+        sign_in
+            .logout(
+                &fixture.state,
+                "fake",
+                |_: &str| false,
+                |_: &str| unreachable!()
+            )
+            .unwrap_err(),
+        ("stopSessions", STOP_FAILED.to_owned())
+    );
+    assert_eq!(
+        sign_in.view("fake", "")["message"],
+        "Could not sign out. Try again."
+    );
+
+    let fixture = super::tests::fixture("nologout", json!({}));
+    assert_eq!(
+        sign_in
+            .logout(
+                &fixture.state,
+                "fake",
+                |_: &str| true,
+                |_: &str| unreachable!()
+            )
+            .unwrap_err()
+            .1,
+        "This ACP agent could not sign out. It may not advertise logout support. ACP agent does not advertise logout support"
+    );
+}
+
+#[test]
+fn instances_of_one_agent_refuse_concurrent_changes() {
+    let registry = |agent: &str| json!({"driver":"acpRegistry","config":{"source":"registry","agentId":agent}});
+    let fixture = fixture(
+        "ok",
+        json!({"a":registry("devin"),"b":registry(" devin "),"c":registry("other")}),
+    );
+    let sign_in = Arc::new(SignIn::default());
+    sign_in.with_slot("b", |slot| slot.operation = Operation::Auth);
+    let refused = |operation: &'static str| Err((operation, SHARED.to_owned()));
+    assert_eq!(
+        sign_in.start(
+            &fixture.state,
+            "a",
+            "client",
+            None,
+            |_: &str| true,
+            |_: &str| {}
+        ),
+        refused("start")
+    );
+    assert_eq!(
+        sign_in.logout(&fixture.state, "a", |_: &str| true, |_: &str| {}),
+        refused("logout")
+    );
+    assert_eq!(sign_in.view("a", "client")["phase"], "idle");
+
+    // Another agent, and a local command, are their own bindings.
+    let stopped = Mutex::new(Vec::new());
+    let stop = |id: &str| {
+        stopped.lock().unwrap().push(id.to_owned());
+        false
+    };
+    assert_eq!(
+        sign_in
+            .logout(&fixture.state, "c", stop, |_: &str| {})
+            .unwrap_err()
+            .0,
+        "stopSessions"
+    );
+    assert_eq!(*stopped.lock().unwrap(), ["c"]);
+    let settings = crate::serve::rpc_config::get_settings(&fixture.state);
+    assert_eq!(sharing(&settings, "fake"), ["fake"]);
+    let mut shared = sharing(&settings, "a");
+    shared.sort();
+    assert_eq!(shared, ["a", "b"]);
+}
+
+#[test]
+fn shared_sign_in_changes_reset_the_other_instances() {
+    let sign_in = SignIn::default();
+    sign_in.with_slot("b", |slot| {
+        slot.update(json!({"phase":"succeeded","message":"Sign-in complete.","methods":[1]}))
+    });
+    let shared = ["a".to_owned(), "b".to_owned()];
+    sign_in.stop_shared("a", &shared, &|_: &str| true).unwrap();
+    let state = sign_in.view("b", "");
+    assert_eq!(
+        (state["phase"].as_str(), state["message"].as_str()),
+        (
+            Some("idle"),
+            Some("This provider's shared sign-in changed.")
+        )
+    );
+    assert_eq!(state["methods"], json!([1]));
+}
+
+#[test]
+fn agent_reasons_are_appended_like_node() {
+    assert_eq!(append("Failed.", "  "), "Failed.");
+    assert_eq!(append("Failed", "why"), "Failed. why");
+    let long = append("Failed.", &"x".repeat(600));
+    assert!(long.ends_with('…') && long.chars().count() == "Failed. ".len() + MAX_REASON + 1);
+}

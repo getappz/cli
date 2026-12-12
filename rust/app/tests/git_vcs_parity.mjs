@@ -16,6 +16,7 @@ const scenarios = [
   "git-stacked-commit",
   "git-stacked-push",
   "git-stacked-branch",
+  "git-stacked-files",
 ];
 if (args[0] === "--compare") {
   NodeAssert.default.ok(args[1], "pass the path to the Rust t3 binary");
@@ -428,6 +429,92 @@ try {
         .replace(/[0-9a-f]{40}/g, "<sha>")
         .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
         .replace(/\[([^\]" ]+) [0-9a-f]{7}\]/g, "[$1 <short>]"),
+    );
+  } else if (scenario === "git-stacked-files") {
+    const git = (...args) =>
+      NodeChildProcess.execFileSync("git", args, {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    const run = async (filePaths, extra = {}) => {
+      const events = [];
+      const exit = await rpc(
+        "git.runStackedAction",
+        {
+          actionId: "action-1",
+          cwd: repoDir,
+          action: "commit",
+          commitMessage: "feat: chosen",
+          filePaths,
+          ...extra,
+        },
+        events,
+      );
+      // The native server does not name hooks yet; their output and timing are not compared.
+      const compared = events.filter((event) => !event.kind.startsWith("hook_"));
+      return { exit: exit._tag, error: exit.cause?.[0]?.error, events: compared };
+    };
+    const change = async (name, text = name) => {
+      await NodeFSP.mkdir(NodePath.dirname(NodePath.join(repoDir, name)), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(repoDir, name), `${text}\n`);
+    };
+    const state = () => ({
+      status: git("status", "--porcelain=v1", "--untracked-files=all"),
+      files: git("show", "--name-status", "--format=%s", "HEAD"),
+    });
+    const seen = {};
+    git("branch", "-M", "main");
+    for (const name of ["gone.txt", "kept.txt", "staged.txt"]) await change(name);
+    git("add", "-A");
+    git("commit", "-m", "base");
+
+    await change("kept.txt", "edited");
+    await change("staged.txt", "edited");
+    git("add", "staged.txt");
+    await change("dir/new [1].txt");
+    await change("other.txt");
+    git("rm", "--quiet", "gone.txt");
+    seen.chosen = [await run(["kept.txt", "dir/new [1].txt", "gone.txt"]), state()];
+    seen.unchanged = [await run(["kept.txt"]), state()];
+    // Node words a failed Git command generically, so only the failing step is compared.
+    const missing = await run(["absent.txt"]);
+    seen.missing = [missing.exit, missing.error?.operation, state()];
+    seen.featureNothing = [await run(["kept.txt"], { featureBranch: true }), state()];
+    seen.feature = [await run(["other.txt"], { featureBranch: true }), state()];
+
+    // A hook's own files join the commit; the index follows them unless they were staged already.
+    await NodeFSP.writeFile(
+      NodePath.join(repoDir, ".git", "hooks", "pre-commit"),
+      "#!/bin/sh\necho hooked > hooked.txt\ngit add hooked.txt\n",
+      { mode: 0o755 },
+    );
+    await change("kept.txt", "again");
+    seen.hooked = [await run(["kept.txt"]), state()];
+    await NodeFSP.rm(NodePath.join(repoDir, ".git", "hooks", "pre-commit"));
+
+    git("stash", "push", "--include-untracked", "--quiet");
+    git("switch", "--quiet", "-c", "side");
+    await change("kept.txt", "side");
+    git("commit", "-qam", "side");
+    git("switch", "--quiet", "main");
+    await change("kept.txt", "main");
+    git("commit", "-qam", "main");
+    try {
+      git("merge", "side");
+    } catch {}
+    await change("another.txt");
+    seen.merging = [await run(["another.txt"]), state()];
+
+    const forms = [base, base.replaceAll("\\", "/")].map((dir) => JSON.stringify(dir).slice(1, -1));
+    let text = JSON.stringify(seen);
+    for (const form of forms) text = text.replaceAll(form, "<base>");
+    output = JSON.parse(
+      text
+        .replace(/[0-9a-f]{40}/g, "<sha>")
+        .replace(/(Committed|Pushed) [0-9a-f]{7}/g, "$1 <short>")
+        .replace(/\[([^\]" ]+) [0-9a-f]{7,}\]/g, "[$1 <short>]"),
     );
   } else if (scenario === "vcs-worktree") {
     const wt = await rpc("vcs.createWorktree", {

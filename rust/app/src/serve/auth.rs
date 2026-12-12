@@ -702,6 +702,25 @@ impl Authority {
     pub(crate) fn close_preview_tab(&self, thread: &str, tab: &str) {
         self.previews.close(thread, Some(tab));
     }
+    /// The project a request is about: its thread's, the one it names, or its directory's.
+    pub(super) fn project_of(&self, input: &Value) -> Option<String> {
+        let db = db(&self.path).ok()?;
+        let find = |sql: &str, key: &str| -> Option<String> {
+            db.query_row(sql, [input[key].as_str()?], |row| row.get(0))
+                .ok()
+        };
+        find(
+            "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            "threadId",
+        )
+        .or_else(|| input["projectId"].as_str().map(str::to_owned))
+        .or_else(|| {
+            find(
+                "SELECT project_id FROM projection_projects WHERE workspace_root=?1 AND deleted_at IS NULL",
+                "cwd",
+            )
+        })
+    }
     /// The thread's `enableAgentBrowserAccess`; its project's override wins.
     pub(crate) fn agent_browser_access(&self, thread: &str) -> std::result::Result<bool, String> {
         let settings = super::rpc_config::effective_saved_settings(self.dir());

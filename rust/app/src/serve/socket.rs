@@ -454,10 +454,16 @@ fn git_action(
     frames: &tokio::sync::mpsc::UnboundedSender<(RpcId, Value, bool)>,
 ) {
     let reply = if authority.has_scope(session, OPERATE_SCOPE) {
-        let result = super::git_stacked::run(payload, &mut |event| {
-            let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
-            let _ = frames.send((id.clone(), frame, false));
-        });
+        let project = authority.project_of(payload);
+        let result = super::git_stacked::run(
+            authority.dir(),
+            project.as_deref(),
+            payload,
+            &mut |event| {
+                let frame = json!({"_tag":"Chunk","requestId":id,"values":[event]});
+                let _ = frames.send((id.clone(), frame, false));
+            },
+        );
         authority.git_refs.invalidate();
         subscriptions::repository_changed();
         match result {

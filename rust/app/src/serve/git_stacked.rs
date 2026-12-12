@@ -1,9 +1,10 @@
-//! `git.runStackedAction`. So far `commit`, `push` and `commit_push`, committing everything with
-//! the client's own message, on a new feature branch if asked; any other request fails before it
-//! changes the repository.
+//! `git.runStackedAction`. So far `commit`, `push` and `commit_push`, committing everything or the
+//! chosen files with the client's message or a generated one, on a new feature branch if asked; any
+//! other request fails before it changes the repository.
 
+use super::git_message::{self, Staged};
 use super::git_vcs::{
-    default_branch, git_cmd, git_cmd_env, git_cmd_timeout, git_error, vcs_refresh_status,
+    default_branch, git_cmd, git_cmd_env, git_cmd_input, git_error, git_run, vcs_refresh_status,
 };
 use super::{git_branch_name, git_pr, git_push};
 use serde_json::{Value, json};
@@ -13,6 +14,36 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const SHORT_SHA_LENGTH: usize = 7;
 const TOAST_DESCRIPTION_MAX: usize = 72;
 const PROGRESS_TEXT_MAX: usize = 500;
+const PATHSPEC_STDIN: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+const INDEX_SYNC_FAILED: &str =
+    "Git could not update its index after the commit. Check git status before your next commit.";
+
+/// The files the client chose to commit.
+struct Selection(Vec<String>);
+
+impl Selection {
+    /// Input for `PATHSPEC_STDIN`. Status paths are repository-relative, while the working
+    /// directory can be a subdirectory.
+    fn pathspecs<'a>(files: impl Iterator<Item = &'a String>) -> Vec<u8> {
+        files
+            .flat_map(|file| format!(":(top,literal){file}\0").into_bytes())
+            .collect()
+    }
+
+    fn stdin(&self) -> Vec<u8> {
+        Self::pathspecs(self.0.iter())
+    }
+
+    /// Whether `file` is chosen itself or sits under a chosen directory.
+    fn holds(&self, file: &str) -> bool {
+        let chosen = |path: &str| self.0.iter().any(|chosen| chosen == path);
+        chosen(file) || parents(file).any(chosen)
+    }
+}
+
+fn parents(file: &str) -> impl Iterator<Item = &str> {
+    file.match_indices('/').map(|(slash, _)| &file[..slash])
+}
 
 fn refused(cwd: &str, detail: &str) -> Value {
     json!({"_tag":"GitManagerError","operation":"runStackedAction","cwd":cwd,"detail":detail})
@@ -42,7 +73,12 @@ fn message_of(error: &Value) -> String {
 
 /// Runs the action, handing `publish` each progress event. An error returned here has already
 /// been reported as `action_failed`.
-pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(), Value> {
+pub(super) fn run(
+    state: &Path,
+    project: Option<&str>,
+    payload: &Value,
+    publish: &mut dyn FnMut(Value),
+) -> Result<(), Value> {
     let mut emit = |mut event: Value| {
         for key in ["actionId", "cwd", "action"] {
             event[key] = payload[key].clone();
@@ -51,7 +87,8 @@ pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(),
     };
     let mut phase = Value::Null;
     let mut created = None;
-    stacked(payload, &mut emit, &mut phase, &mut created).inspect_err(|error| {
+    let writer = Writer { state, project };
+    stacked(&writer, payload, &mut emit, &mut phase, &mut created).inspect_err(|error| {
         let mut event = json!({"kind":"action_failed","phase":phase,"message":message_of(error)});
         if let Some(branch) = &created {
             event["createdBranch"] = branch.as_str().into();
@@ -60,30 +97,42 @@ pub(super) fn run(payload: &Value, publish: &mut dyn FnMut(Value)) -> Result<(),
     })
 }
 
+/// Where generated messages get their settings.
+struct Writer<'a> {
+    state: &'a Path,
+    project: Option<&'a str>,
+}
+
 fn stacked(
+    writer: &Writer,
     payload: &Value,
     emit: &mut dyn FnMut(Value),
     phase: &mut Value,
     created: &mut Option<String>,
 ) -> Result<(), Value> {
     let cwd = payload["cwd"].as_str().map_or("", str::trim);
-    let message = payload["commitMessage"]
+    let mut message = payload["commitMessage"]
         .as_str()
         .map(|message| message.replace("\r\n", "\n").trim().to_owned())
         .unwrap_or_default();
     let action = payload["action"].as_str().unwrap_or("");
     let wants_commit = matches!(action, "commit" | "commit_push");
     let wants_push = matches!(action, "push" | "commit_push");
-    if !(wants_commit || wants_push)
-        || !payload["filePaths"].is_null()
-        || (wants_commit && message.is_empty())
-    {
+    if !(wants_commit || wants_push) {
         return Err(refused(
             cwd,
-            "This server can only commit all changes with a message you write, and push. Pull \
-             requests, chosen files and generated messages are not ported yet.",
+            "This server can only commit and push. Pull requests are not ported yet.",
         ));
     }
+    let selection = match &payload["filePaths"] {
+        Value::Null => None,
+        files => Some(Selection(
+            serde_json::from_value::<Vec<String>>(files.clone())
+                .ok()
+                .filter(|files| !files.is_empty() && files.iter().all(|file| !file.is_empty()))
+                .ok_or_else(|| refused(cwd, "Choose at least one file to commit."))?,
+        )),
+    };
     let dir = Path::new(cwd);
     let inside = git(
         dir,
@@ -122,20 +171,59 @@ fn stacked(
         emit(
             json!({"kind":"phase_started","phase":"branch","label":"Preparing feature branch..."}),
         );
-        let subject = message.lines().next().unwrap_or("").trim();
-        let name = feature_branch(dir, cwd, subject, created)?;
+        let generate = message.is_empty();
+        let mut suggest = |current: Option<&str>, staged: &Staged| -> Result<String, Value> {
+            if !generate {
+                return Ok(message.lines().next().unwrap_or("").trim().to_owned());
+            }
+            let Writer { state, project } = *writer;
+            let written = git_message::generate(state, project, dir, current, staged, true)?;
+            message = formatted(&written);
+            Ok(written.branch.unwrap_or(written.subject))
+        };
+        let name = feature_branch(
+            dir,
+            cwd,
+            selection.as_ref(),
+            generate,
+            &mut suggest,
+            created,
+        )?;
         branch = json!({"status":"created","name":name});
     }
     let mut committed = skipped.clone();
+    let mut sync_failed = false;
     if wants_commit {
         *phase = "commit".into();
-        emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
-        let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
-        let (subject, body) = (subject.trim(), body.trim());
-        committed = match commit(dir, cwd, expected, subject, body, emit)? {
-            Some(sha) => json!({"status":"created","commitSha":sha,"subject":subject}),
-            None => json!({"status":"skipped_no_changes"}),
-        };
+        let mut ready = true;
+        if message.is_empty() {
+            emit(json!({
+                "kind":"phase_started","phase":"commit","label":"Generating commit message...",
+            }));
+            match staged_changes(dir, cwd, selection.as_ref(), true)? {
+                Some(staged) => {
+                    let current = head(dir, "GitVcsDriver.statusDetails")?;
+                    let Writer { state, project } = *writer;
+                    let current = current.as_deref();
+                    let written =
+                        git_message::generate(state, project, dir, current, &staged, false)?;
+                    message = formatted(&written);
+                }
+                None => ready = false,
+            }
+        }
+        committed = json!({"status":"skipped_no_changes"});
+        if ready {
+            emit(json!({"kind":"phase_started","phase":"commit","label":"Committing..."}));
+            let (subject, body) = message.split_once('\n').unwrap_or((message.as_str(), ""));
+            let (subject, body) = (subject.trim(), body.trim());
+            let text = (subject, body);
+            if let Some((sha, failed)) = commit(dir, cwd, expected, text, selection.as_ref(), emit)?
+            {
+                sync_failed = failed;
+                committed = json!({"status":"created","commitSha":sha,"subject":subject});
+            }
+        }
     }
     let mut push = skipped.clone();
     if wants_push {
@@ -143,12 +231,23 @@ fn stacked(
         *phase = "push".into();
         push = git_push::push_current_branch(dir, expected)?;
     }
-    let toast = toast(dir, action, &committed, &push);
+    let mut toast = toast(dir, action, &committed, &push);
+    if sync_failed {
+        toast["description"] = INDEX_SYNC_FAILED.into();
+    }
     emit(json!({"kind":"action_finished","result":{
         "action":action,"branch":branch,"commit":committed,"push":push,"pr":skipped,
         "toast":toast,
     }}));
     Ok(())
+}
+
+fn formatted(message: &git_message::Message) -> String {
+    if message.body.is_empty() {
+        message.subject.clone()
+    } else {
+        format!("{}\n\n{}", message.subject, message.body)
+    }
 }
 
 /// Node's completion toast: what happened, and the next step to offer.
@@ -253,9 +352,19 @@ fn require_branch(dir: &Path, cwd: &str, expected: Option<&str>) -> Result<(), V
     ))
 }
 
-/// Stages everything; false when that leaves nothing to commit.
-fn stage(dir: &Path, cwd: &str) -> Result<bool, Value> {
+/// Stages the chosen files, or everything; false when that leaves nothing to commit.
+fn stage(dir: &Path, cwd: &str, selection: Option<&Selection>) -> Result<bool, Value> {
     const STAGE: &str = "GitVcsDriver.commit.addSelected";
+    let staged = |output: Output| output.0 != 0;
+    if let Some(selection) = selection {
+        // Staging an empty result would overwrite what is already staged, so try a scratch index.
+        if staged(git(dir, &["diff", "--cached", "--quiet"], STAGE)?)
+            && staged_changes(dir, cwd, Some(selection), false)?.is_none()
+        {
+            return Ok(false);
+        }
+        return stage_selected(dir, cwd, selection);
+    }
     let unmerged = git(dir, &["diff", "--name-only", "--diff-filter=U"], STAGE)?;
     if !unmerged.1.trim().is_empty() {
         // `add -A` would mark these resolved, conflict markers and all.
@@ -270,11 +379,10 @@ fn stage(dir: &Path, cwd: &str) -> Result<bool, Value> {
         STAGE,
     )?
     .0 == 0;
-    let staged = |output: Output| output.0 != 0;
     // Staging an empty result would overwrite what is already staged, so try a scratch index.
     if !merging
         && staged(git(dir, &["diff", "--cached", "--quiet"], STAGE)?)
-        && !stages_anything(dir, cwd)?
+        && staged_changes(dir, cwd, None, false)?.is_none()
     {
         return Ok(false);
     }
@@ -288,16 +396,93 @@ fn stage(dir: &Path, cwd: &str) -> Result<bool, Value> {
     Ok(true)
 }
 
-/// The new commit's id, or `None` when there was nothing to commit.
+/// Puts the chosen files' changes in the index; false when they hold none.
+fn stage_selected(dir: &Path, cwd: &str, selection: &Selection) -> Result<bool, Value> {
+    refuse_in_progress(dir, cwd)?;
+    let stdin = selection.stdin();
+    let run = |args: &[&str], operation: &str| {
+        git_cmd_input(dir, &[args, &PATHSPEC_STDIN].concat(), Some(&stdin))
+            .map_err(|e| git_error(operation, "git", cwd, &e, None))
+    };
+    // A deletion already staged no longer matches `git add` unless its index entry is restored.
+    for (args, operation) in [
+        (&["reset", "--quiet"][..], "GitVcsDriver.commit.reset"),
+        (&["add", "-A"][..], "GitVcsDriver.commit.addSelected"),
+    ] {
+        let output = run(args, operation)?;
+        if output.0 != 0 {
+            return Err(failed(operation, cwd, &output));
+        }
+    }
+    const STAGED: &str = "GitVcsDriver.commit.stagedChanges";
+    let dry_run = [
+        "commit",
+        "--dry-run",
+        "--short",
+        "--untracked-files=no",
+        "--only",
+    ];
+    let output = run(&dry_run, STAGED)?;
+    match output.0 {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(failed(STAGED, cwd, &output)),
+    }
+}
+
+/// Like `git commit --only`, refuses a partial commit before `reset` can discard the state of an
+/// unfinished merge, cherry-pick or revert.
+fn refuse_in_progress(dir: &Path, cwd: &str) -> Result<(), Value> {
+    const STEP: &str = "GitVcsDriver.commit.mergeHead";
+    for (head, operation) in [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        // A conflicted `cherry-pick --no-commit` of several commits writes only the sequencer.
+        ("sequencer", "cherry-pick or revert"),
+    ] {
+        let path = git(dir, &["rev-parse", "--git-path", head], STEP)?;
+        let mut found = dir.join(path.1.trim()).exists();
+        // Reftable keeps these two as refs, with no file of their own.
+        if !found && matches!(head, "CHERRY_PICK_HEAD" | "REVERT_HEAD") {
+            let args = [
+                "-c",
+                "core.warnAmbiguousRefs=false",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--symbolic-full-name",
+                head,
+            ];
+            found = git(dir, &args, STEP)?.1.trim() == head;
+        }
+        if found {
+            return Err(git_error(
+                "GitVcsDriver.commit",
+                "git commit",
+                cwd,
+                &format!(
+                    "Cannot commit selected files during a {operation}. Commit all files to \
+                     finish the {operation}."
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The new commit's id, and whether the index could not be brought up to date with it. `None`
+/// when there was nothing to commit.
 fn commit(
     dir: &Path,
     cwd: &str,
     expected: Option<&str>,
-    subject: &str,
-    body: &str,
+    (subject, body): (&str, &str),
+    selection: Option<&Selection>,
     emit: &mut dyn FnMut(Value),
-) -> Result<Option<String>, Value> {
-    if !stage(dir, cwd)? {
+) -> Result<Option<(String, bool)>, Value> {
+    if !stage(dir, cwd, selection)? {
         return Ok(None);
     }
     // Staging can take a while, and another client may switch the checkout meanwhile.
@@ -306,8 +491,14 @@ fn commit(
     if !body.is_empty() {
         args.extend(["-m", body]);
     }
+    let stdin = selection.map(Selection::stdin);
+    if selection.is_some() {
+        args.splice(0..0, ["-c", "core.abbrev=no"]);
+        args.push("--only");
+        args.extend(PATHSPEC_STDIN);
+    }
     const COMMIT: &str = "GitVcsDriver.commit.commit";
-    let committed = git_cmd_timeout(dir, &args, COMMIT_TIMEOUT)
+    let committed = git_run(dir, &args, stdin.as_deref(), None, COMMIT_TIMEOUT)
         .map_err(|e| git_error(COMMIT, "git commit", cwd, &e, None))?;
     // Node reports every line the commit prints, hooks' and Git's own alike.
     for (stream, output) in [("stderr", &committed.2), ("stdout", &committed.1)] {
@@ -323,18 +514,136 @@ fn commit(
     if committed.0 != 0 {
         return Err(failed(COMMIT, cwd, &committed));
     }
-    let head = git(dir, &["rev-parse", "--verify", "HEAD"], COMMIT)?;
+    // Git prints the commit it created even when a post-commit hook has already moved HEAD.
+    let mut printed = committed.1.lines().filter_map(printed_commit);
+    let created = selection
+        .and(printed.next())
+        .filter(|_| printed.next().is_none());
+    let args: &[&str] = match created {
+        Some(sha) => &["rev-list", "--parents", "-1", sha, "--"],
+        None => &["rev-parse", "--verify", "HEAD"],
+    };
+    let head = git(dir, args, COMMIT)?;
     if head.0 != 0 {
         return Err(failed(COMMIT, cwd, &head));
     }
-    Ok(Some(head.1.trim().to_owned()))
+    let mut ids = head.1.split_whitespace();
+    let sha = ids.next().unwrap_or("").to_owned();
+    let parent = ids.next();
+    // The commit is already recorded, so a failed sync is reported, not raised.
+    let sync_failed = selection.is_some_and(|selection| {
+        let created = created.map(|_| (sha.as_str(), parent));
+        sync_index(dir, cwd, selection, created).is_err()
+    });
+    Ok(Some((sha, sync_failed)))
+}
+
+/// The full id in a `[branch <id>] subject` line.
+fn printed_commit(line: &str) -> Option<&str> {
+    let line = line.strip_prefix('[')?;
+    line.match_indices(']').find_map(|(end, _)| {
+        let id = line[..end].rsplit_once(' ')?.1;
+        let rest = &line[end + 1..];
+        (matches!(id.len(), 40 | 64)
+            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && (rest.is_empty() || rest.starts_with(' ')))
+        .then_some(id)
+    })
+}
+
+/// `commit --only` commits from a temporary index, so the real one has to follow. A hook can add
+/// files of its own to the commit; those that did not already differ in the real index follow too.
+fn sync_index(
+    dir: &Path,
+    cwd: &str,
+    selection: &Selection,
+    created: Option<(&str, Option<&str>)>,
+) -> Result<(), Value> {
+    const SYNC: &str = "GitVcsDriver.commit.syncSelectedIndex";
+    let reset = |stdin: Vec<u8>| -> Result<(), Value> {
+        let args = [&["reset", "--quiet", "HEAD"][..], &PATHSPEC_STDIN].concat();
+        let output = git_cmd_input(dir, &args, Some(&stdin))
+            .map_err(|e| git_error(SYNC, "git", cwd, &e, None))?;
+        match output.0 {
+            0 => Ok(()),
+            _ => Err(failed(SYNC, cwd, &output)),
+        }
+    };
+    let Some((sha, parent)) = created else {
+        return reset(selection.stdin());
+    };
+    let checked = |args: &[&str]| -> Result<String, Value> {
+        let output = git(dir, args, SYNC)?;
+        match output.0 {
+            0 => Ok(output.1),
+            _ => Err(failed(SYNC, cwd, &output)),
+        }
+    };
+    let base = match parent {
+        Some(parent) => parent.to_owned(),
+        // `git` runs with no input, which is the empty tree.
+        None => checked(&["hash-object", "-t", "tree", "--stdin"])?
+            .trim()
+            .to_owned(),
+    };
+    // Paths that differ between `from` and `to`, or between `from` and the index.
+    let names = |from: &str, to: Option<&str>| -> Result<Vec<String>, Value> {
+        let mut args = vec![
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+        ];
+        if to.is_none() {
+            args.push("--cached");
+        }
+        args.push(from);
+        args.extend(to);
+        args.push("--");
+        Ok(checked(&args)?
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let mut extra = names(&base, Some(sha))?;
+    extra.retain(|file| !selection.holds(file));
+    if extra.is_empty() {
+        return reset(selection.stdin());
+    }
+    let current = checked(&["rev-parse", "--verify", "HEAD"])?;
+    let current = current.trim();
+    let mut excluded = Vec::new();
+    if current != sha {
+        if git(dir, &["merge-base", "--is-ancestor", sha, current], SYNC)?.0 != 0 {
+            return reset(selection.stdin());
+        }
+        excluded = names(sha, Some(current))?;
+    }
+    let staged = names(&base, None)?;
+    excluded.extend(staged.into_iter().filter(|file| !selection.holds(file)));
+    // A hook can replace a directory with a file, or the other way round.
+    let taken: Vec<&str> = excluded.iter().flat_map(|file| parents(file)).collect();
+    extra.retain(|file| {
+        !excluded.contains(file)
+            && !taken.contains(&file.as_str())
+            && !parents(file).any(|dir| excluded.iter().any(|other| other == dir))
+    });
+    reset(Selection::pathspecs(selection.0.iter().chain(&extra)))
 }
 
 /// Creates and checks out a branch named after the commit, from where the checkout stands.
 fn feature_branch(
     dir: &Path,
     cwd: &str,
-    subject: &str,
+    selection: Option<&Selection>,
+    describe: bool,
+    suggest: &mut dyn FnMut(Option<&str>, &Staged) -> Result<String, Value>,
     created: &mut Option<String>,
 ) -> Result<String, Value> {
     const STEP: &str = "GitVcsDriver.createRef";
@@ -351,11 +660,12 @@ fn feature_branch(
         Ok((branch, start))
     };
     let before = stands_at()?;
-    if !stage(dir, cwd)? {
+    let Some(staged) = staged_changes(dir, cwd, selection, describe)? else {
         return Err(step_refused(
             "Cannot create a feature branch because there are no changes to commit.".into(),
         ));
-    }
+    };
+    let subject = suggest(before.0.as_deref(), &staged)?;
     let listed = git(
         dir,
         &[
@@ -366,7 +676,7 @@ fn feature_branch(
         ],
         "GitVcsDriver.listLocalBranchNames",
     )?;
-    let name = git_branch_name::unused(listed.1.lines(), subject);
+    let name = git_branch_name::unused(listed.1.lines(), &subject);
     // Another client may switch the checkout while this one stages.
     if stands_at()? != before {
         let was = before.0.as_deref().unwrap_or("The starting commit");
@@ -392,30 +702,91 @@ fn feature_branch(
     Ok(name)
 }
 
-fn stages_anything(dir: &Path, cwd: &str) -> Result<bool, Value> {
+/// What a commit would hold, tried on a scratch index; `None` when it would hold nothing.
+/// `describe` asks for the summary and patch a message is written from.
+fn staged_changes(
+    dir: &Path,
+    cwd: &str,
+    selection: Option<&Selection>,
+    describe: bool,
+) -> Result<Option<Staged>, Value> {
     const SCRATCH: &str = "GitVcsDriver.prepareCommitContext";
     let io = |e: std::io::Error| git_error(SCRATCH, "git", cwd, &e.to_string(), None);
-    let path = git(dir, &["rev-parse", "--git-path", "index"], SCRATCH)?;
-    let index = dir.join(path.1.trim());
     let scratch = tempfile::tempdir().map_err(io)?;
     let copy = scratch.path().join("index");
-    fs::copy(&index, &copy).map_err(io)?;
-    // Git trusts file stats older than its index, so the copy keeps the original's time.
-    let modified = fs::metadata(&index)
-        .and_then(|m| m.modified())
-        .map_err(io)?;
-    fs::File::options()
-        .write(true)
-        .open(&copy)
-        .and_then(|file| file.set_modified(modified))
-        .map_err(io)?;
-    let run = |args: &[&str]| {
-        git_cmd_env(dir, args, None, Some(&copy))
+    let run = |args: &[&str], stdin: Option<&[u8]>| {
+        git_cmd_env(dir, args, stdin, Some(&copy))
             .map_err(|e| git_error(SCRATCH, "git", cwd, &e, None))
     };
-    let added = run(&["-c", "core.splitIndex=false", "add", "-A"])?;
-    if added.0 != 0 {
-        return Err(failed(SCRATCH, cwd, &added));
+    let checked = |args: &[&str], stdin: Option<&[u8]>| -> Result<(), Value> {
+        let args = [&["-c", "core.splitIndex=false"][..], args].concat();
+        let output = run(&args, stdin)?;
+        match output.0 {
+            0 => Ok(()),
+            _ => Err(failed(SCRATCH, cwd, &output)),
+        }
+    };
+    match selection {
+        None => {
+            let unmerged = git(dir, &["diff", "--name-only", "--diff-filter=U"], SCRATCH)?;
+            if !unmerged.1.trim().is_empty() {
+                return Err(refused(
+                    cwd,
+                    "Resolve and stage the conflicted files before committing.",
+                ));
+            }
+            let path = git(dir, &["rev-parse", "--git-path", "index"], SCRATCH)?;
+            let index = dir.join(path.1.trim());
+            // A new repository has no index yet.
+            if index.exists() {
+                fs::copy(&index, &copy).map_err(io)?;
+                // Git trusts file stats older than its index, so the copy keeps the original's time.
+                let modified = fs::metadata(&index)
+                    .and_then(|m| m.modified())
+                    .map_err(io)?;
+                fs::File::options()
+                    .write(true)
+                    .open(&copy)
+                    .and_then(|file| file.set_modified(modified))
+                    .map_err(io)?;
+            }
+            checked(&["add", "-A"], None)?;
+        }
+        // Only the chosen files count, so start from HEAD rather than the real index.
+        Some(selection) => {
+            let born = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], SCRATCH)?.0 == 0;
+            checked(&["read-tree", if born { "HEAD" } else { "--empty" }], None)?;
+            let add = [&["add", "-A"][..], &PATHSPEC_STDIN].concat();
+            let added = run(&add, Some(&selection.stdin()))?;
+            if added.0 != 0 {
+                return Err(failed("GitVcsDriver.commit.addSelected", cwd, &added));
+            }
+        }
     }
-    Ok(run(&["diff", "--cached", "--quiet"])?.0 != 0)
+    let diff = |args: &[&str]| -> Result<String, Value> {
+        let base = ["-c", "diff.relative=false", "diff", "--cached"];
+        let output = run(&[&base[..], args].concat(), None)?;
+        match output.0 {
+            0 => Ok(output.1),
+            _ => Err(failed(SCRATCH, cwd, &output)),
+        }
+    };
+    let summary = diff(&["--name-status"])?.trim().to_owned();
+    // Like `git commit`, a merge resolved to HEAD's tree still records its merge commit.
+    let merge_head = ["rev-parse", "--quiet", "--verify", "MERGE_HEAD"];
+    if summary.is_empty() && git(dir, &merge_head, SCRATCH)?.0 != 0 {
+        return Ok(None);
+    }
+    let patch = if describe {
+        diff(&[
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--patch",
+            "--minimal",
+        ])?
+    } else {
+        String::new()
+    };
+    Ok(Some(Staged { summary, patch }))
 }

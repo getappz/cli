@@ -340,6 +340,30 @@ fn homebrew_kegs_upgrade_through_the_brew_that_owns_them() {
 }
 
 #[test]
+fn vite_plus_globals_install_through_vp() {
+    let vp = resolved("codex", "/home/u/.vite-plus/bin/codex").unwrap();
+    assert_eq!((vp.lock_key.as_str(), vp.args.as_slice()), ("vite-plus-global", ["i".to_owned(), "-g".into(), "@openai/codex".into()].as_slice()));
+    assert_eq!(vp.command(), "vp i -g @openai/codex");
+    assert_eq!(targeted(&vp, "1.2.3").unwrap().args, ["i", "-g", "@openai/codex@1.2.3"]);
+    assert_eq!(npm_pack_version("openai-codex-0.5.0.tgz\n", "@openai/codex").as_deref(), Some("0.5.0"));
+    assert_eq!(npm_pack_version("other-0.5.0.tgz", "@openai/codex"), None);
+
+    // Under `vp env off` the shim runs the next codex on PATH, which owns the install.
+    let root = tempfile::tempdir().unwrap();
+    let (data, system) = (root.path().join(".vite-plus"), root.path().join(".bun/bin"));
+    for dir in [&data.join("bin"), &system] {
+        fs::create_dir_all(dir).unwrap();
+        fake_tool(dir, "codex", "exit /b 0", "exit 0");
+    }
+    let shim = data.join("bin").join(if cfg!(windows) { "codex.cmd" } else { "codex" });
+    let path = env::join_paths([data.join("bin"), system]).unwrap().to_string_lossy().into_owned();
+    let environment = [("PATH".to_owned(), path), ("VP_HOME".to_owned(), data.display().to_string())];
+    assert_eq!(resolve("codex", &shim, &shim, &environment).unwrap().lock_key, "vite-plus-global");
+    fs::write(data.join("config.json"), r#"{"shimMode":"system_first"}"#).unwrap();
+    assert_eq!(resolve("codex", &shim, &shim, &environment).unwrap().lock_key, "bun-global");
+}
+
+#[test]
 fn a_hung_probe_is_no_answer() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(probe_with(&fake_probe(dir.path(), 0), &[], &["--version"], &[0], &[], PROBE_TIMEOUT).as_deref().map(str::trim), Some("9.9.9"));

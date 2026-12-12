@@ -1,5 +1,5 @@
 //! Node's one-click provider update (`providerMaintenanceRunner`): the Claude and Codex native
-//! updaters, mise, Homebrew, and global npm, bun, pnpm, yarn and Volta installs. Vite+ and the
+//! updaters, mise, Homebrew, and global npm, Vite+, bun, pnpm, yarn and Volta installs. The
 //! other installers Node knows stay manual-only here.
 use super::{Key, version};
 use serde_json::{Value, json};
@@ -157,7 +157,6 @@ fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -
         || normalized.starts_with("/nix/store/")
         // MacPorts; Node asks `port provides`.
         || normalized.starts_with("/opt/local/")
-        || regex::Regex::new(r"/(?:\.vite-plus|\.local/share/vite-plus|appdata/local/vite-plus)/bin/").is_ok_and(|pattern| pattern.is_match(&normalized))
         || normalized.contains("/.bun/install/")
         || (normalized.contains("/pnpm/") && !pnpm_global(&normalized))
         || normalized.contains("/volta/tools/")
@@ -290,6 +289,65 @@ fn mise_latest(updater: &Updater, tool: &str) -> Option<String> {
     (!latest.is_empty() && !latest.contains(char::is_whitespace)).then(|| latest.to_owned())
 }
 
+/// `isVitePlusGlobalCommandPath`: shims in `<VP_HOME>/bin`, which is `~/.vite-plus`,
+/// `~/.local/share/vite-plus` with the XDG layout, or `%LOCALAPPDATA%\vite-plus`.
+fn vite_plus_path(path: &Path) -> bool {
+    regex::Regex::new(r"/(?:\.vite-plus|\.local/share/vite-plus|appdata/local/vite-plus)/bin/")
+        .is_ok_and(|pattern| pattern.is_match(&normalize(&path.display().to_string())))
+}
+
+/// `followVitePlusSystemFirstShim`: with `shimMode: "system_first"` (`vp env off`), a Vite+ shim
+/// runs the next same-named command on PATH, so that command is the install.
+fn follow_vite_plus(resolved: &Path, environment: &[(String, String)]) -> Option<(PathBuf, PathBuf)> {
+    if !vite_plus_path(resolved) {
+        return None;
+    }
+    let shims = resolved.parent()?;
+    let data = shims.parent()?;
+    let value = |name: &str| super::environment_value(environment, name).filter(|value| !value.is_empty());
+    // Without VP_HOME, the XDG layout keeps config in `$XDG_CONFIG_HOME/vite-plus`.
+    let home = value("VP_HOME").is_none().then(|| {
+        regex::Regex::new(r"^(.*)/\.local/share/vite-plus$").ok()?.captures(&data.display().to_string().replace('\\', "/")).map(|home| home[1].to_owned())
+    }).flatten();
+    let xdg = home.map(|home| value("XDG_CONFIG_HOME").map_or_else(|| Path::new(&home).join(".config"), PathBuf::from).join("vite-plus"));
+    let config = xdg.into_iter().chain([data.to_owned()]).find_map(|dir| fs::read_to_string(dir.join("config.json")).ok())?;
+    if serde_json::from_str::<Value>(&config).ok()?["shimMode"] != "system_first" {
+        return None;
+    }
+    let key = |dir: &Path| normalize(&dir.display().to_string()).trim_end_matches('/').to_owned();
+    let path = crate::provider_run::instance_path(environment).map(Into::into).or_else(|| env::var_os("PATH"))?;
+    let path = env::join_paths(env::split_paths(&path).filter(|dir| key(dir) != key(shims))).ok()?;
+    let mut lookup = environment.to_vec();
+    lookup.push(("PATH".into(), path.to_string_lossy().into_owned()));
+    let name = resolved.file_name()?.to_string_lossy();
+    let name = regex::Regex::new(r"(?i)\.(?:exe|cmd|bat|ps1)$").ok()?.replace(&name, "").into_owned();
+    let next = version::tool(&lookup, &name)?;
+    let next_real = fs::canonicalize(&next).map(|path| PathBuf::from(super::dunce_path(&path))).unwrap_or_else(|_| next.clone());
+    Some((next, next_real))
+}
+
+/// `resolveVitePlusInstallableLatestVersion`: `vp i -g` installs through the npm beside Vite+'s
+/// managed Node, which `vp env current` names unless it reports a system one. `npm pack` honours
+/// npm's release-age settings, which `npm view` ignores, and resolves `@latest` as install does.
+fn vite_plus_latest(package: &str, environment: &[(String, String)]) -> Option<String> {
+    let current: Value = serde_json::from_str(&probe(environment, "vp", &["env", "current", "--json"], &[0], &[])?).ok()?;
+    let node = &current["node"];
+    let bin = Path::new(node["bin_path"].as_str()?);
+    if node["installed"] != true || node["source"] == "system PATH" || !node["source"].is_string() || !bin.is_absolute() {
+        return None;
+    }
+    let npm = bin.parent()?.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+    let packed = probe_with(&npm, environment, &["pack", "--dry-run", "--json=false", "--global", &format!("{package}@latest")], &[0], &[], PROBE_TIMEOUT)?;
+    npm_pack_version(&packed, package)
+}
+
+/// npm names the tarball `<name>-<version>.tgz`, dropping a scope's `@` and its `/`.
+pub(super) fn npm_pack_version(stdout: &str, package: &str) -> Option<String> {
+    let prefix = format!("{}-", package.strip_prefix('@').unwrap_or(package).replacen('/', "-", 1));
+    let version = stdout.trim().strip_prefix(&prefix)?.strip_suffix(".tgz")?;
+    (!version.is_empty() && !version.contains(char::is_whitespace)).then(|| version.to_owned())
+}
+
 /// `isPnpmGlobalCommandPath`, on a normalized path.
 fn pnpm_global(normalized: &str) -> bool {
     ["/.local/share/pnpm/", "/library/pnpm/", "/local/share/pnpm/", "/appdata/local/pnpm/", "/pnpm/global/"]
@@ -319,6 +377,8 @@ fn volta_install(resolved: &Path, real: &Path, package: &str) -> bool {
 /// manual-only install. `resolved` is the executable found on PATH, `real` its target.
 pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &[(String, String)]) -> Option<Updater> {
     let package = version::package(driver)?;
+    let followed = follow_vite_plus(resolved, environment);
+    let (resolved, real) = followed.as_ref().map_or((resolved, real), |(resolved, real)| (resolved.as_path(), real.as_path()));
     let paths = [resolved.display().to_string(), real.display().to_string()];
     if let Some(mise) = mise(driver, resolved, real, environment) {
         return mise;
@@ -349,6 +409,9 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
         environment: environment.to_vec(),
         npm_prefix: None,
     };
+    if [resolved, real].into_iter().any(vite_plus_path) {
+        return Some(Updater { lock_key: "vite-plus-global".into(), ..global("vp", vec!["i".into(), "-g".into(), package.into()]) });
+    }
     if paths.iter().any(|path| normalize(path).contains("/.bun/bin/")) {
         return Some(global("bun", vec!["i".into(), "-g".into(), format!("{package}@latest")]));
     }
@@ -460,6 +523,7 @@ pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, enviro
     let installer: Option<Box<dyn FnOnce() -> Option<String> + '_>> = match updater.lock_key.as_str() {
         "bun-global" => Some(Box::new(move || bun_global_latest(package, environment))),
         "pnpm-global" => Some(Box::new(move || pnpm_global_latest(package, environment))),
+        "vite-plus-global" => Some(Box::new(move || vite_plus_latest(package, environment))),
         _ => None,
     };
     // `installerLatestVersionKey`; a missing answer from the others falls through to the registry.
@@ -642,12 +706,14 @@ pub(super) fn pinned(updater: &Updater, latest: Option<&str>) -> Updater {
 /// release install `version` instead of `@latest`.
 pub(super) fn targeted(updater: &Updater, version: &str) -> Option<Updater> {
     let exact = regex::Regex::new(r"^\d+\.\d+\.\d+$").is_ok_and(|pattern| pattern.is_match(version));
-    let installer = updater.lock_key.starts_with("npm-global:") || ["bun-global", "pnpm-global", "yarn-global", "volta"].contains(&updater.lock_key.as_str());
+    let vite = updater.lock_key == "vite-plus-global";
+    let installer = vite || updater.lock_key.starts_with("npm-global:") || ["bun-global", "pnpm-global", "yarn-global", "volta"].contains(&updater.lock_key.as_str());
     if !exact || !installer {
         return None;
     }
     let mut updater = updater.clone();
-    let arg = updater.args.iter_mut().rfind(|arg| arg.ends_with("@latest"))?;
+    // `vp i -g` names the bare package.
+    let arg = if vite { updater.args.last_mut()? } else { updater.args.iter_mut().rfind(|arg| arg.ends_with("@latest"))? };
     *arg = format!("{}@{version}", arg.trim_end_matches("@latest"));
     Some(updater)
 }

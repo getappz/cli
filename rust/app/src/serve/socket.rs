@@ -131,7 +131,9 @@ fn read_denied(id: &RpcId) -> Value {
 fn scope_denied(id: &RpcId, scope: &str) -> Value {
     let legacy_scope = match scope {
         "filesystem:read" | "diagnostics:read" => READ_SCOPE,
-        "settings:write" | "providers:manage" | "preview:operate" => OPERATE_SCOPE,
+        "settings:write" | "providers:manage" | "preview:operate" | "environment:maintain" => {
+            OPERATE_SCOPE
+        }
         "terminal:read" => "terminal:operate",
         _ => scope,
     };
@@ -823,7 +825,11 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some("server.updateServer" | "server.updateServerWithProgress")
+                    Some(
+                        "server.updateServer"
+                            | "server.updateServerWithProgress"
+                            | "server.commitDesktopUpdate"
+                    )
                 ) {
                     match update::Update::start(&authority, &sid, id, &input, updating.is_some())
                         .await
@@ -1173,6 +1179,7 @@ async fn process(
                             | "server.setAcpRegistryProvider"
                             | "server.disableAcpRegistryProvider"
                             | "server.logoutAcpRegistry"
+                            | "server.acceptAcpRegistryUrlAuth"
                     )
                 ) && input["payload"].is_object()
                 {
@@ -1212,6 +1219,9 @@ async fn process(
                                 acp_registry::configure_provider(a.dir(), &payload, true, stop_sessions, &permitted)
                             }
                             "server.logoutAcpRegistry" => acp_registry::logout(a.dir(), &payload, stop_sessions, &permitted),
+                            "server.acceptAcpRegistryUrlAuth" => {
+                                crate::provider_status::accept_url_auth(a.dir(), &payload)
+                            }
                             "server.searchAcpRegistry" => {
                                 acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
                             }

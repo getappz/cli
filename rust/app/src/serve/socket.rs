@@ -172,6 +172,14 @@ fn launch_thread(authority: &auth::Authority, session: &str, id: &RpcId, payload
     else {
         return exit(id, None);
     };
+    // Node answers its clients with this text, whatever stopped the launch.
+    if super::project_clones::refusal(authority.dir(), project_id).is_some() {
+        return failure(
+            id,
+            json!({"_tag":"OrchestrationV2ThreadLaunchError","commandId":command_id,
+                "projectId":project_id,"message":"Failed to launch thread"}),
+        );
+    }
     let launched = crate::provider_jobs::launch_browser(authority.dir(), payload, || {
         authority.has_scope(session, OPERATE_SCOPE) && authority.has_scope(session, READ_SCOPE)
     });
@@ -368,6 +376,20 @@ fn force_stop_thread(
             failure(id, error)
         }
     }
+}
+
+fn stop_workflow(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
+    if !authority.has_scope(session, OPERATE_SCOPE) {
+        return scope_denied(id, OPERATE_SCOPE);
+    }
+    let (Some(thread), Some(subagent)) = (payload["threadId"].as_str(), payload["subagentId"].as_str()) else {
+        return exit(id, None);
+    };
+    let reason = crate::provider_jobs::stop_workflow::stop_workflow(authority.dir(), thread, subagent);
+    failure(
+        id,
+        json!({"_tag":"OrchestrationV2StopWorkflowError","threadId":thread,"subagentId":subagent,"reason":reason}),
+    )
 }
 
 fn workflow_read(authority: &auth::Authority, sid: &str, id: &RpcId, input: &Value) -> Value {
@@ -784,6 +806,7 @@ async fn process(
                     | "server.discoverSourceControl"
                     | "server.upsertKeybinding"
                     | "server.removeKeybinding"
+                    | "server.runStorageCleanup"
                     | "agentSessions.scan"
                     | "agentSessions.import"),
                 ) = input["tag"].as_str()
@@ -797,7 +820,7 @@ async fn process(
                             | "workspace.taskFolder"
                     ) {
                         "filesystem:read"
-                    } else if method.ends_with("Keybinding") {
+                    } else if method.ends_with("Keybinding") || method == "server.runStorageCleanup" {
                         "settings:write"
                     } else if method == "agentSessions.import" {
                         OPERATE_SCOPE
@@ -852,7 +875,29 @@ async fn process(
                                 &agent_sessions::Host::current(a.dir()),
                                 &payload,
                             ),
+                            "server.runStorageCleanup" => Ok(super::storage_cleanup::sweep(a.dir(), "manual")),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
+                        };
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        match result {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(Value::Null) => exit(&request_id, None),
+                            Err(error) => failure(&request_id, error),
+                        }
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("workspace.layoutCommands" | "workspace.approveLayoutCommands")) = input["tag"].as_str() {
+                    let scope = if method == "workspace.layoutCommands" { "filesystem:read" } else { "terminal:operate" };
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let payload = input["payload"].clone();
+                    let approve = method == "workspace.approveLayoutCommands";
+                    let request_id = id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
+                        let result = if approve {
+                            layout_commands::approve(a.dir(), &payload)
+                        } else {
+                            layout_commands::read(a.dir(), &payload)
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         match result {
@@ -896,20 +941,24 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint")
+                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint" | "server.prepareTriage")
                 ) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
                     let payload = input["payload"].clone();
-                    let npm = input["tag"] == "server.getNpmRelease";
+                    let tag = input["tag"].as_str().unwrap_or_default().to_owned();
                     tokio::task::spawn_blocking(move || {
-                        let scope = if npm { READ_SCOPE } else { "settings:write" };
+                        let scope = match tag.as_str() {
+                            "server.getNpmRelease" => READ_SCOPE,
+                            "server.prepareTriage" => "orchestration:operate",
+                            _ => "settings:write",
+                        };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
-                        let result = if npm {
-                            npm_release::get(&payload)
-                        } else {
-                            otlp_check::check(&payload)
+                        let result = match tag.as_str() {
+                            "server.getNpmRelease" => npm_release::get(&payload),
+                            "server.prepareTriage" => super::triage::prepare(a.dir(), &payload),
+                            _ => otlp_check::check(&payload),
                         };
                         if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         match result {
@@ -1050,6 +1099,14 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "orchestration.stopWorkflow" {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || stop_workflow(&a, &session, &request_id, &payload))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getWorkflowScript" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1736,6 +1793,31 @@ async fn process(
                         .ok()
                         .flatten();
                     exit(id, result)
+                } else if let Some(
+                    tag @ ("projects.ensureScratch"
+                    | "projects.createNew"
+                    | "projects.createFromThread"),
+                ) = input["tag"].as_str()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match super::managed_projects::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(message) => failure(
+                                &request_id,
+                                json!({"_tag":"OrchestrationDispatchCommandError","message":message}),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
                     .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest"))
@@ -1763,6 +1845,26 @@ async fn process(
                             Some(Ok(value)) => exit(&request_id, Some(value)),
                             Some(Err(error)) => failure(&request_id, error),
                             None => exit(&request_id, None),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag @ ("projectClone.start"
+                | "projectClone.cancel"
+                | "projectClone.retry")) = input["tag"].as_str()
+                {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        if !a.has_scope(&session, OPERATE_SCOPE) {
+                            return scope_denied(&request_id, OPERATE_SCOPE);
+                        }
+                        match super::project_clones::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
                         }
                     })
                     .await
@@ -1882,8 +1984,16 @@ async fn process(
                             | "sourceControl.publishRepository"
                             | "sourceControl.star"
                     );
+                    let signs_in = matches!(
+                        tag.as_str(),
+                        "sourceControl.signInStart"
+                            | "sourceControl.signInWait"
+                            | "sourceControl.signInCancel"
+                    );
                     tokio::task::spawn_blocking(move || {
-                        let scope = if needs_operate {
+                        let scope = if signs_in {
+                            "settings:write"
+                        } else if needs_operate {
                             OPERATE_SCOPE
                         } else {
                             READ_SCOPE

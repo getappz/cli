@@ -999,21 +999,16 @@ setInterval(() => {}, 1000);
     });
     fs::write(&selection, state.to_string()).unwrap();
     let record = f.base.join("userdata/server-runtime.json");
+    // The stub's write is not atomic, so wait for the content rather than the file.
+    let published = |status: &str| fs::read_to_string(&record).is_ok_and(|value| value == status);
     let mut launcher = launch(&f);
-    // writeFileSync creates the record before it writes it, so wait for the contents.
-    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || {
-        fs::read_to_string(&record).is_ok_and(|text| !text.is_empty())
-    });
-    assert_eq!(fs::read_to_string(&record).unwrap(), "pending");
+    await_launch_within(&f, &mut launcher, Duration::from_secs(60), || published("pending"));
     drop(launcher);
     fs::remove_file(&record).unwrap();
     fs::remove_file(&companion).unwrap();
 
     let mut restarted = launch(&f);
-    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || {
-        fs::read_to_string(&record).is_ok_and(|text| !text.is_empty())
-    });
-    assert_eq!(fs::read_to_string(&record).unwrap(), "committed");
+    await_launch_within(&f, &mut restarted, Duration::from_secs(60), || published("committed"));
     drop(restarted);
     fs::remove_file(&record).unwrap();
     f.native_candidate("999.0.0", "std::process::exit(17);");
@@ -1023,9 +1018,7 @@ setInterval(() => {}, 1000);
                     "fromVersion": "2.0.0", "targetVersion": "999.0.0" },
     }).to_string()).unwrap();
     let mut fallback = launch(&f);
-    await_launch_within(&f, &mut fallback, Duration::from_secs(60), || {
-        fs::read_to_string(&record).ok().as_deref() == Some("rolled-back")
-    });
+    await_launch_within(&f, &mut fallback, Duration::from_secs(60), || published("rolled-back"));
     let restored: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
     assert_eq!(restored["activeVersion"], "2.0.0");
     assert_eq!(restored["update"]["reason"], "candidate-exited:17");

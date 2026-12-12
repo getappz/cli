@@ -161,8 +161,9 @@ fn a_refusal_is_the_status_it_names_and_is_recorded_unless_the_thread_is_gone() 
     let read = |cursor: &str| history(dir.path(), &input(json!({"cursor":cursor}))).unwrap().unwrap_err();
 
     assert_eq!(read("gone"), error("thread_not_found", Some("Peer"), "That thread is no longer on Peer."));
+    // A missing thread is still an answer, so Node records the peer as reached.
     assert_eq!(column(dir.path(), "last_error"), None);
-    assert_eq!(column(dir.path(), "last_reached_at"), None);
+    assert!(column(dir.path(), "last_reached_at").is_some());
 
     let off = "Peer has Linked environments turned off. Turn it on in its Settings → Labs.";
     assert_eq!(read("off"), error("rejected", Some("Peer"), off));

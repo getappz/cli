@@ -440,14 +440,14 @@ async fn process(
             }
         }
         let message = tokio::select! {
-            changed = streams.lifecycle_changed() => {
-                if !changed { break; }
-                continue;
-            }
-            frame = streams.relayed() => {
-                if socket.send(reply_frame(frame)).await.is_err() { break; }
-                continue;
-            }
+            wake = streams.wake() => match wake {
+                None => break,
+                Some(None) => continue,
+                Some(Some(frame)) => {
+                    if socket.send(reply_frame(frame)).await.is_err() { break; }
+                    continue;
+                }
+            },
             commit=commits.recv(), if streams.has_threads()=> {
                 match commit {
                     Ok(thread) => streams.mark_dirty(Some(&thread)),

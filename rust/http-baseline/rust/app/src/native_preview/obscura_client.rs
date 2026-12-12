@@ -60,6 +60,7 @@ pub(crate) fn find_executable(
 #[derive(Clone)]
 pub(crate) struct Client {
     commands: mpsc::Sender<Request>,
+    actor: tokio::task::AbortHandle,
     session: Option<String>,
     dialog: watch::Sender<(u64, Value)>,
     pub(crate) resume_on_dialog: bool,
@@ -81,7 +82,7 @@ impl Client {
         let (commands, mut requests) = mpsc::channel::<Request>(8);
         let (dialog, _) = watch::channel((0, Value::Null));
         let state = dialog.clone();
-        tokio::spawn(async move {
+        let actor = tokio::spawn(async move {
             let _child = child;
             let mut sequence = 0u64;
             let mut target_session = None;
@@ -156,6 +157,7 @@ impl Client {
         });
         Self {
             commands,
+            actor: actor.abort_handle(),
             session: None,
             dialog,
             resume_on_dialog: false,
@@ -258,6 +260,10 @@ impl Client {
             Ok(result) => result,
             Err(_) => Err("The Obscura connection closed.".into()),
         }
+    }
+
+    pub(crate) fn close(&self) {
+        self.actor.abort();
     }
 
     pub(crate) fn dialog(&self) -> (u64, Value) {

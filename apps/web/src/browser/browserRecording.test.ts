@@ -50,7 +50,7 @@ vi.mock(import("~/components/preview/previewBridge"), async (original) => {
       preview: {
         captureScreenshot,
         recording: {
-          onFrame: vi.fn(),
+          onInput: vi.fn(),
           save,
           startScreencast: async (tabId: string) => {
             const result = await startScreencast(tabId);
@@ -90,6 +90,7 @@ import {
   startBrowserRecording,
   stopBrowserRecording,
 } from "./browserRecording";
+import { previewBridge } from "~/components/preview/previewBridge";
 import { useBrowserSurfaceStore } from "./browserSurfaceStore";
 import { previewRuntimeTabId } from "./previewRuntimeTabId";
 
@@ -141,6 +142,7 @@ describe("browser recording", () => {
 
   beforeEach(() => {
     events.length = 0;
+    previewBridge!.recording.captureFrame = undefined;
     vi.clearAllMocks();
     FakeMediaRecorder.instances.length = 0;
     FakeMediaRecorder.supportedTypes = new Set(["video/webm;codecs=vp9"]);
@@ -173,6 +175,60 @@ describe("browser recording", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("clears recording state if the native preview cannot capture a frame", async () => {
+    const capture = vi.fn(async () => {
+      throw new Error("preview closed");
+    });
+    previewBridge!.recording.captureFrame = capture;
+    vi.stubGlobal("createImageBitmap", vi.fn());
+    vi.stubGlobal("document", { createElement: () => ({ getContext: () => ({}) }) });
+
+    await expect(startBrowserRecording("native-tab")).rejects.toMatchObject({
+      operation: "capture-media-stream",
+    });
+    expect(readActiveBrowserRecordingTabIds()).toEqual(new Set());
+  });
+
+  it("records a native preview frame without requesting screen sharing", async () => {
+    const capture = vi.fn(async () => new ArrayBuffer(8));
+    previewBridge!.recording.captureFrame = capture;
+    const track = {
+      readyState: "live",
+      getSettings: () => ({ width: 640, height: 360, frameRate: 30 }),
+      stop: vi.fn(() => {
+        track.readyState = "ended";
+      }),
+    };
+    const stream = { getVideoTracks: () => [track], getTracks: () => [track] };
+    const drawImage = vi.fn();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({
+        width: 640,
+        height: 360,
+        close: vi.fn(),
+      })),
+    );
+    vi.stubGlobal("document", {
+      createElement: () => ({
+        getContext: () => ({ drawImage }),
+        captureStream: () => stream,
+      }),
+    });
+
+    await startBrowserRecording("native-tab");
+    try {
+      expect(capture).toHaveBeenCalledWith("native-tab");
+      expect(drawImage).toHaveBeenCalledOnce();
+      expect(getDisplayMedia).not.toHaveBeenCalled();
+      expect(FakeMediaRecorder.instances[0]?.stream).toBe(stream);
+    } finally {
+      await stopBrowserRecording("native-tab");
+    }
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledOnce();
   });
 
   it("stops the native stream when MediaRecorder cleanup fails", async () => {

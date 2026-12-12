@@ -557,7 +557,10 @@ pub fn preview_cancel_pick_element(_tab_id: String) -> Result<(), String> {
     Ok(())
 }
 #[cfg(windows)]
-async fn capture_webview_png(webview: tauri::Webview) -> Result<Vec<u8>, String> {
+async fn capture_webview_image(
+    webview: tauri::Webview,
+    recording: bool,
+) -> Result<Vec<u8>, String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use windows_core::w;
@@ -580,12 +583,13 @@ async fn capture_webview_png(webview: tauri::Webview) -> Result<Vec<u8>, String>
                 },
             ));
             // A failed dispatch drops the callback and closes the channel.
+            let params = if recording {
+                w!(r#"{"format":"jpeg","quality":65,"captureBeyondViewport":false}"#)
+            } else {
+                w!(r#"{"format":"png","captureBeyondViewport":false}"#)
+            };
             let _ = unsafe {
-                webview.CallDevToolsProtocolMethod(
-                    w!("Page.captureScreenshot"),
-                    w!(r#"{"format":"png","captureBeyondViewport":false}"#),
-                    &callback,
-                )
+                webview.CallDevToolsProtocolMethod(w!("Page.captureScreenshot"), params, &callback)
             };
         })
         .map_err(|error| error.to_string())?;
@@ -597,7 +601,7 @@ async fn capture_webview_png(webview: tauri::Webview) -> Result<Vec<u8>, String>
     let result: Value = serde_json::from_str(&response).map_err(|error| error.to_string())?;
     let data = result["data"]
         .as_str()
-        .ok_or("Preview screenshot returned no PNG")?;
+        .ok_or("Preview screenshot returned no image")?;
     STANDARD.decode(data).map_err(|error| error.to_string())
 }
 
@@ -610,49 +614,70 @@ pub async fn preview_capture_screenshot(app: AppHandle, tab_id: String) -> Resul
     }
     #[cfg(windows)]
     {
-        use std::io::Write;
-        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
-        let state = app.state::<PreviewState>();
-        let web_contents_id = state
-            .tabs
-            .lock()
-            .map_err(|_| "preview lock poisoned")?
-            .get(&tab_id)
-            .and_then(|tab| tab.web_contents_id)
-            .ok_or("Preview tab has no webview")?;
-        let webview = app
-            .get_webview(&format!("pv-{web_contents_id}"))
-            .ok_or("Preview webview is closed")?;
-        let bytes = capture_webview_png(webview).await?;
-        let created_at = OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .map_err(|error| error.to_string())?;
-        let mut random = [0_u8; 16];
-        getrandom::fill(&mut random).map_err(|error| error.to_string())?;
-        let id = format!("{:032x}", u128::from_be_bytes(random));
-        let directory = app
-            .state::<crate::DesktopState>()
-            .home
-            .join("tauri-preview-captures");
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let path = directory.join(format!("{id}.png"));
-        let mut file = std::fs::File::create_new(&path).map_err(|error| error.to_string())?;
-        if let Err(error) = file.write_all(&bytes) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(error.to_string());
-        }
-        Ok(json!({
-            "id": id,
-            "tabId": tab_id,
-            "path": path,
-            "mimeType": "image/png",
-            "sizeBytes": bytes.len(),
-            "createdAt": created_at,
-        }))
+        let bytes = capture_tab_image(&app, &tab_id, false).await?;
+        save_preview_artifact(&app, &tab_id, "image/png", "png", &bytes)
     }
 }
+
+#[cfg(windows)]
+async fn capture_tab_image(
+    app: &AppHandle,
+    tab_id: &str,
+    recording: bool,
+) -> Result<Vec<u8>, String> {
+    let state = app.state::<PreviewState>();
+    let web_contents_id = state
+        .tabs
+        .lock()
+        .map_err(|_| "preview lock poisoned")?
+        .get(tab_id)
+        .and_then(|tab| tab.web_contents_id)
+        .ok_or("Preview tab has no webview")?;
+    let webview = app
+        .get_webview(&format!("pv-{web_contents_id}"))
+        .ok_or("Preview webview is closed")?;
+    capture_webview_image(webview, recording).await
+}
+
+#[cfg(windows)]
+fn save_preview_artifact(
+    app: &AppHandle,
+    tab_id: &str,
+    mime_type: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    use std::io::Write;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let created_at = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| error.to_string())?;
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+    let mut id = format!("{:032x}", u128::from_be_bytes(random));
+    if extension != "png" {
+        id.push('-');
+        id.push_str(extension);
+    }
+    let directory = app
+        .state::<crate::DesktopState>()
+        .home
+        .join("tauri-preview-captures");
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let path = directory.join(artifact_filename(&id)?);
+    let mut file = std::fs::File::create_new(&path).map_err(|error| error.to_string())?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error.to_string());
+    }
+    Ok(json!({
+        "id": id, "tabId": tab_id, "path": path, "mimeType": mime_type,
+        "sizeBytes": bytes.len(), "createdAt": created_at,
+    }))
+}
+
 #[tauri::command]
 pub fn preview_reveal_artifact(_path: String) -> Result<(), String> {
     Ok(())
@@ -710,26 +735,72 @@ pub fn preview_picture_in_picture_close(_tab_id: String) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-pub fn preview_recording_start(_tab_id: String) -> Result<(), String> {
-    Err("not ported".into())
+pub async fn preview_recording_start(
+    app: AppHandle,
+    tab_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    #[cfg(windows)]
+    {
+        capture_tab_image(&app, &tab_id, true)
+            .await
+            .map(tauri::ipc::Response::new)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, tab_id);
+        Err("Preview recording is currently available on Windows".into())
+    }
 }
 #[tauri::command]
 pub fn preview_recording_stop(_tab_id: String) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-pub fn preview_recording_save(
-    _tab_id: String,
-    _mime_type: String,
-    _data: Value,
+pub async fn preview_recording_save(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Value, String> {
-    Err("not ported".into())
-}
-fn artifact_filename(id: &str) -> Result<String, String> {
-    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Invalid preview screenshot ID".into());
+    #[cfg(not(windows))]
+    {
+        let _ = (app, request);
+        Err("Preview recording is currently available on Windows".into())
     }
-    Ok(format!("{id}.png"))
+    #[cfg(windows)]
+    {
+        let header = |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .ok_or("Missing preview recording metadata")
+        };
+        let tab_id = header("x-t3-preview-tab-id")?;
+        let mime_type = header("x-t3-preview-mime-type")?;
+        let extension = match mime_type.split(';').next() {
+            Some("video/webm") => "webm",
+            Some("video/mp4") => "mp4",
+            _ => return Err("Unsupported preview recording format".into()),
+        };
+        let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+            return Err("Expected preview recording bytes".into());
+        };
+        if bytes.is_empty() || bytes.len() > 50 * 1024 * 1024 {
+            return Err("Preview recording must contain between 1 byte and 50 MiB".into());
+        }
+        save_preview_artifact(&app, tab_id, mime_type, extension, bytes)
+    }
+}
+
+fn artifact_filename(id: &str) -> Result<String, String> {
+    let (hex, extension) = match id.rsplit_once('-') {
+        Some((hex, "webm")) => (hex, "webm"),
+        Some((hex, "mp4")) => (hex, "mp4"),
+        _ => (id, "png"),
+    };
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid preview artifact ID".into());
+    }
+    Ok(format!("{id}.{extension}"))
 }
 
 #[tauri::command]
@@ -747,9 +818,10 @@ pub fn preview_read_artifact(
         .map_err(|error| error.to_string())?;
     let path = directory.join(filename);
     if path.canonicalize().map_err(|error| error.to_string())? != path {
-        return Err("Preview screenshot path changed".into());
+        return Err("Preview artifact path changed".into());
     }
-    let limit = max_bytes.unwrap_or(32 * 1024 * 1024).min(32 * 1024 * 1024);
+    let cap = if artifact_id.contains('-') { 50 } else { 32 } * 1024 * 1024;
+    let limit = max_bytes.unwrap_or(cap).min(cap);
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .map_err(|error| error.to_string())?
@@ -757,7 +829,7 @@ pub fn preview_read_artifact(
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > limit {
-        return Err("Preview screenshot exceeds the requested size limit".into());
+        return Err("Preview artifact exceeds the requested size limit".into());
     }
     Ok(tauri::ipc::Response::new(bytes))
 }
@@ -794,6 +866,21 @@ mod tests {
             can_go_back: true,
             can_go_forward: false,
         }
+    }
+
+    #[test]
+    fn recording_ids_only_address_supported_video_extensions() {
+        use super::artifact_filename;
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            artifact_filename(&format!("{id}-webm")).unwrap(),
+            format!("{id}-webm.webm")
+        );
+        assert_eq!(
+            artifact_filename(&format!("{id}-mp4")).unwrap(),
+            format!("{id}-mp4.mp4")
+        );
+        assert!(artifact_filename(&format!("{id}-exe")).is_err());
     }
 
     #[test]

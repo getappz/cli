@@ -193,7 +193,7 @@ fn resolve_instance(item: &Value, instance: &str, listed_if_disabled: bool) -> R
     let executable = cfg[key].as_str().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(default);
     Ok((provider, crate::serve::provider_configuration::expand_home_path(executable).into()))
 }
-pub(crate) use control::{force_stop, stop_instance_sessions};
+pub(crate) use control::{force_stop, stop_instance_sessions, stop_thread};
 pub(crate) use organize::{adopt_folder, unfinished_work};
 pub(crate) use worker::{acp_launch, prepare, settled_epoch, wait_settled};
 

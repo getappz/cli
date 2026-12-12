@@ -1473,7 +1473,8 @@ fn cli_persists_native_provider_turns_and_recovers_queue(){
         fs::remove_file(reject).unwrap();
         let compact_run = compact();
         wait(&db, &compact_run, "completed");
-        assert_eq!(native(), "12345678-1234-4abc-8123-123456789abd");
+        // Codex compacts its session in place; Claude moves to a fresh one.
+        assert_eq!(native(), if instance == "codex" { old_session } else { "12345678-1234-4abc-8123-123456789abd".into() });
         let compacted: i64 = db.query_row(
             "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE run_id=?1 AND type='compaction'",
             [&compact_run], |row| row.get(0),

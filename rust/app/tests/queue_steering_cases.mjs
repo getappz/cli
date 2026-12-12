@@ -407,7 +407,7 @@ export async function checkQueuePromotion(context) {
     console.log("Promotion into a restarting turn passed");
 
     // A queued attachment and model pick go with the message.
-    const rich = await running("attachment target");
+    const rich = await running("[finish:rich] attachment target");
     const bytes = "queued attachment bytes\n";
     const upload = {
       type: "file",
@@ -441,10 +441,11 @@ export async function checkQueuePromotion(context) {
       ),
       "gpt-5.6-sol",
     );
+    release("rich");
     console.log("Attachment and model pick promotion passed");
 
     // A command is never steered; promoting one only moves it first.
-    const commands = await running("command target");
+    const commands = await running("[finish:commands] command target");
     const plain = send(commands, "plain waiting");
     const slash = send(commands, "/status please");
     changed(await promote(commands, slash));
@@ -452,8 +453,10 @@ export async function checkQueuePromotion(context) {
     denied(await promote(commands, slash));
     changed(await queue(commands, "cancel", { queuedRunId: slash.runId }));
     changed(await queue(commands, "cancel", { queuedRunId: plain.runId }));
+    release("commands");
     console.log("Command promotion passed");
 
+    // Rust caps concurrent turns; finished targets keep this one from waiting out the load gate.
     // A compacting turn takes no input, so promoting skips the compaction.
     const compaction = start("[finish:history] compaction target");
     release("history");

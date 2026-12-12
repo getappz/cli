@@ -53,11 +53,7 @@ impl Remote {
             _ => return Err("OpenCode server password is unavailable".into()),
         };
         let options = selection["options"].as_array().map(Vec::as_slice);
-        Ok(Some(Self::new(
-            url,
-            password,
-            variant(options.unwrap_or_default()),
-        )))
+        Ok(Some(Self::new(url, password, variant(options.unwrap_or_default()))))
     }
 
     fn new(url: Url, password: &str, variant: Option<String>) -> Self {

@@ -256,8 +256,7 @@ fn run(args: &[OsString]) -> Result<()> {
                 bytes(shortfall.needed),
                 shortfall.directory.display(),
                 bytes(shortfall.available)
-            )
-            .into());
+            ).into());
         }
         println!("\nReclaiming database space. Each step is shown as it starts.");
         crate::service_cli::with_stopped(dir.parent().ok_or("Missing T3 home")?, || {

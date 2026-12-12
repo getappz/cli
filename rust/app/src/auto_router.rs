@@ -267,12 +267,7 @@ impl CooldownRegistry {
         );
     }
 
-    pub(crate) fn mark_until_reset(
-        &self,
-        instance_id: &str,
-        resets_at_ms: Option<i64>,
-        reason: impl Into<String>,
-    ) {
+    pub(crate) fn mark_until_reset(&self, instance_id: &str, resets_at_ms: Option<i64>, reason: impl Into<String>) {
         let ttl = resets_at_ms
             .and_then(|reset| reset.checked_sub(now_ms()))
             .filter(|delta| *delta > 0)
@@ -479,9 +474,7 @@ pub(crate) fn failover_next(
     cooldowns().mark_until_reset(failed_instance, resets_at_ms, reason);
     plan.candidates
         .iter()
-        .find(|c| {
-            c.instance_id != failed_instance && cooldowns().active_reason(&c.instance_id).is_none()
-        })
+        .find(|c| c.instance_id != failed_instance && cooldowns().active_reason(&c.instance_id).is_none())
         .cloned()
 }
 
@@ -498,16 +491,9 @@ fn selection_for_provider(
         (Provider::Antigravity, Tier::Fast) => default_model.unwrap_or("gemini-2.5-flash"),
         (Provider::Antigravity, Tier::Balanced) => default_model.unwrap_or("gemini-2.5-pro"),
         (Provider::Antigravity, Tier::Deep) => default_model.unwrap_or("gemini-2.5-pro"),
-        (
-            Provider::OpenCode
-            | Provider::Cursor
-            | Provider::Kiro
-            | Provider::LocalAcp
-            | Provider::Pi
-            | Provider::Muse
-            | Provider::Fx,
-            _,
-        ) => default_model.unwrap_or("default"),
+        (Provider::OpenCode | Provider::Cursor | Provider::Kiro | Provider::LocalAcp | Provider::Pi | Provider::Muse | Provider::Fx, _) => {
+            default_model.unwrap_or("default")
+        }
         (Provider::Codex | Provider::Claude, _) => return None,
     };
     Some(json!({"instanceId": instance, "model": model, "options": []}))
@@ -517,22 +503,8 @@ fn provider_tier_fit(provider: Provider, tier: Tier) -> i32 {
     match (provider, tier) {
         (Provider::Claude | Provider::Codex, Tier::Deep) => 40,
         (Provider::Antigravity, Tier::Deep) => 35,
-        (
-            Provider::Claude
-            | Provider::Codex
-            | Provider::Antigravity
-            | Provider::Cursor
-            | Provider::OpenCode,
-            Tier::Balanced,
-        ) => 30,
-        (
-            Provider::Claude
-            | Provider::Codex
-            | Provider::Antigravity
-            | Provider::OpenCode
-            | Provider::Kiro,
-            Tier::Fast,
-        ) => 25,
+        (Provider::Claude | Provider::Codex | Provider::Antigravity | Provider::Cursor | Provider::OpenCode, Tier::Balanced) => 30,
+        (Provider::Claude | Provider::Codex | Provider::Antigravity | Provider::OpenCode | Provider::Kiro, Tier::Fast) => 25,
         _ => 15,
     }
 }

@@ -207,13 +207,7 @@ impl Broker {
             }
             listener.as_ref().unwrap().endpoint.clone()
         };
-        let profile = account::access(
-            &account::slot(dir, id),
-            None,
-            account::renew,
-            remember(dir, id),
-        )?
-        .profile_key();
+        let profile = account::access(&account::slot(dir, id), None, account::renew, remember(dir, id))?.profile_key();
         let home = crate::serve::provider_configuration::managed_codex_home(dir, id, instance)?;
         environment.retain(|(name, _)| name != "CODEX_HOME" && !reserved_environment(name));
         environment.push(("CODEX_HOME".into(), home));
@@ -264,18 +258,9 @@ fn remember<'a>(dir: &'a Path, instance: &'a str) -> impl FnOnce(&account::Accou
     }
 }
 
-pub(crate) fn access_token(
-    dir: &Path,
-    instance: &str,
-    profile: &str,
-) -> Result<String, &'static str> {
-    account::access(
-        &account::slot(dir, instance),
-        Some(profile),
-        account::renew,
-        remember(dir, instance),
-    )
-    .map(|account| account.access_token)
+pub(crate) fn access_token(dir: &Path, instance: &str, profile: &str) -> Result<String, &'static str> {
+    account::access(&account::slot(dir, instance), Some(profile), account::renew, remember(dir, instance))
+        .map(|account| account.access_token)
 }
 
 pub(crate) fn auth(dir: &Path, instance: &str) -> Result<(Value, String), &'static str> {

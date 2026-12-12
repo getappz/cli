@@ -1,45 +1,45 @@
-mod auth_cli;
-mod auto_router;
-mod browser_cli;
 #[cfg(target_os = "linux")]
 mod claude_watch;
 mod cli;
-mod codex_install;
-mod codex_managed;
 mod connect_cli;
+mod host_label;
+mod auth_cli;
+mod browser_cli;
+mod codex_install;
+mod desktop_app;
 mod design;
 mod design_cli;
 mod design_import;
-mod desktop_app;
 mod dev_install;
-mod doctor_cli;
-mod environment_cli;
-mod environment_id;
-mod feedback_cli;
-mod forge_urls;
-mod host_label;
-mod install_cli;
 mod launcher_watch;
 mod legacy_history;
+mod doctor_cli;
+mod environment_cli;
+mod codex_managed;
+mod environment_id;
+mod forge_urls;
+mod feedback_cli;
+mod install_cli;
 mod mcp_client;
 mod mcp_server;
 mod migrations;
+mod auto_router;
 mod model_router;
 mod model_selection;
-mod observability;
 mod orchestration_replay;
+mod observability;
 mod ownership;
 mod peer_names;
 mod policy_cli;
 mod preflight;
+mod project_cli;
+mod project_scripts;
+mod project_coordination;
+mod provider_run;
+mod provider_jobs;
+mod provider_status;
 #[cfg(target_os = "linux")]
 mod process_proxy;
-mod project_cli;
-mod project_coordination;
-mod project_scripts;
-mod provider_jobs;
-mod provider_run;
-mod provider_status;
 mod serve;
 mod serve_port;
 mod service_cli;
@@ -95,10 +95,7 @@ fn main() -> ExitCode {
     if let [command, dir, run] = &argv[1..]
         && command == "__deliver-files-mcp"
     {
-        return match run
-            .to_str()
-            .and_then(|run| serve::attachments::delivery::run(dir.as_ref(), run).ok())
-        {
+        return match run.to_str().and_then(|run| serve::attachments::delivery::run(dir.as_ref(), run).ok()) {
             Some(()) => ExitCode::SUCCESS,
             None => ExitCode::FAILURE,
         };
@@ -349,11 +346,7 @@ fn run_skills(args: &[OsString]) -> Result<(), String> {
     let state = serve::skills_state_dir(base).map_err(|error| error.to_string())?;
     let args = args
         .iter()
-        .map(|arg| {
-            arg.clone()
-                .into_string()
-                .map_err(|_| "Invalid skills argument")
-        })
+        .map(|arg| arg.clone().into_string().map_err(|_| "Invalid skills argument"))
         .collect::<Result<Vec<_>, _>>()?;
     skills_cli::run(&state, &args)
 }
@@ -369,9 +362,7 @@ fn is_version_request(args: &[OsString]) -> bool {
         match arg {
             "--version" | "-v" | "--version=true" if !version => version = true,
             "--log-level"
-                if remaining
-                    .peek()
-                    .and_then(|level| level.to_str())
+                if remaining.peek().and_then(|level| level.to_str())
                     .is_some_and(|level| !level.starts_with('-')) =>
             {
                 remaining.next();

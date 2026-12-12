@@ -18,32 +18,29 @@ pub(crate) mod claude_input;
 mod claude_tools;
 mod codex_fork;
 mod codex_turn;
-pub(crate) mod cursor;
-mod fx;
-mod kiro;
-mod local_acp;
 pub(crate) mod muse_title;
-mod opencode_remote;
 pub(crate) mod opencode_title;
 pub(crate) mod pi_title;
 pub(crate) mod title_launch;
+mod fx;
+mod kiro;
+mod local_acp;
+pub(crate) mod cursor;
+mod opencode_remote;
 pub(crate) use opencode_remote::server_url as open_code_url;
 mod muse;
 mod pi;
-pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
-pub(crate) use codex_fork::{
-    APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex,
-    run_initialized,
-};
-pub(crate) use codex_turn::Pool as CodexPool;
 pub(crate) use local_acp::{
     Agent as AcpAgent, Options as LocalAcpOptions, extract_release_archive,
     registry as acp_registry,
 };
-#[cfg(unix)]
-mod unix;
+pub(crate) use codex_fork::{APP_SERVER_TIMED_OUT, codex_consume_credit, codex_limits, fork_codex, rewind_codex, run_initialized};
+pub(crate) use claude_input::check_image_budget as check_claude_image_budget;
+pub(crate) use codex_turn::Pool as CodexPool;
 #[cfg(windows)]
 pub(crate) mod windows;
+#[cfg(unix)]
+mod unix;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Provider {
@@ -80,20 +77,9 @@ impl Provider {
     }
 
     pub(crate) fn from_driver(driver: &str) -> Option<Self> {
-        [
-            Self::Codex,
-            Self::Claude,
-            Self::Kiro,
-            Self::Fx,
-            Self::Antigravity,
-            Self::LocalAcp,
-            Self::Cursor,
-            Self::OpenCode,
-            Self::Pi,
-            Self::Muse,
-        ]
-        .into_iter()
-        .find(|provider| provider.driver() == driver)
+        [Self::Codex, Self::Claude, Self::Kiro, Self::Fx, Self::Antigravity, Self::LocalAcp, Self::Cursor, Self::OpenCode, Self::Pi, Self::Muse]
+            .into_iter()
+            .find(|provider| provider.driver() == driver)
     }
 }
 pub(crate) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
@@ -138,23 +124,12 @@ pub(crate) struct AntigravityLaunch {
 pub(crate) enum Event {
     Started(String),
     AssistantText(String),
-    AssistantOutput {
-        id: String,
-        text: String,
-        streaming: bool,
-    },
+    AssistantOutput { id: String, text: String, streaming: bool },
     /// A Codex work item (command, reasoning, file change, tool call, search or plan) or a
     /// Claude tool call as it starts, updates or completes.
     Item(Value),
-    SteerFinished {
-        id: String,
-        error: Option<String>,
-    },
-    Request {
-        id: String,
-        kind: &'static str,
-        params: Value,
-    },
+    SteerFinished { id: String, error: Option<String> },
+    Request { id: String, kind: &'static str, params: Value },
 }
 fn approve(
     turn: &Turn,
@@ -173,11 +148,7 @@ fn approve_with_warning(
     warning: Option<&str>,
     active: &impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
-    let prompt: String = prompt
-        .chars()
-        .filter(|c| !c.is_control() || *c == '\n')
-        .take(2048)
-        .collect();
+    let prompt: String = prompt.chars().filter(|c| !c.is_control() || *c == '\n').take(2048).collect();
     let warning = warning.map(|text| text.chars().filter(|c| !c.is_control()).collect::<String>());
     let options: Vec<Value> = choices.iter().map(|(decision, label, _)| {
         let label: String = label.chars().filter(|c| !c.is_control()).take(120).collect();
@@ -188,18 +159,10 @@ fn approve_with_warning(
         option
     }).collect();
     let decision = crate::provider_jobs::approvals::ask(
-        turn.delivery_scope.as_ref(),
-        turn.provider,
-        &prompt,
-        &options,
-        active,
-    )
-    .map_err(|_| "Could not process provider approval")?;
-    if !active() {
-        return Err(CANCELED.into());
-    }
-    Ok(decision
-        .and_then(|decision| choices.iter().find(|choice| choice.0 == decision))
+        turn.delivery_scope.as_ref(), turn.provider, &prompt, &options, active,
+    ).map_err(|_| "Could not process provider approval")?;
+    if !active() { return Err(CANCELED.into()); }
+    Ok(decision.and_then(|decision| choices.iter().find(|choice| choice.0 == decision))
         .map(|choice| choice.2.to_owned()))
 }
 
@@ -225,9 +188,7 @@ struct CachedBinary {
 static BINARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBinary>>> = OnceLock::new();
 
 pub(crate) fn instance_path(environment: &[(String, String)]) -> Option<&str> {
-    environment
-        .iter()
-        .rev()
+    environment.iter().rev()
         .find(|(key, _)| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH")))
         .map(|(_, path)| path.as_str())
 }
@@ -254,10 +215,7 @@ pub(crate) fn binary_on_instance_path(
     env::split_paths(path)
         .filter(|directory| directory.is_absolute())
         .find_map(|directory| {
-            names
-                .iter()
-                .map(|name| directory.join(name))
-                .find(|path| path.is_file())
+            names.iter().map(|name| directory.join(name)).find(|path| path.is_file())
         })
         .ok_or_else(|| "Provider executable was not found on the instance PATH".into())
 }
@@ -304,7 +262,9 @@ pub(crate) fn binary(name: &Path) -> Result<PathBuf, String> {
         .get(&path)
         .and_then(|entry| {
             let meta = fs::metadata(&entry.path).ok()?;
-            (meta.is_file() && meta.len() == entry.len && meta.modified().ok() == entry.modified)
+            (meta.is_file()
+                && meta.len() == entry.len
+                && meta.modified().ok() == entry.modified)
                 .then(|| entry.path.clone())
         })
     {
@@ -346,9 +306,7 @@ pub(crate) fn launch_args(
 ) -> Result<Vec<String>, String> {
     let configured = config["launchArgs"].as_str().unwrap_or_default();
     let override_args = || {
-        environment
-            .iter()
-            .rev()
+        environment.iter().rev()
             .find(|(key, _)| key == "T3CODE_CODEX_LAUNCH_ARGS")
             .map(|(_, value)| value.clone())
             .or_else(|| env::var("T3CODE_CODEX_LAUNCH_ARGS").ok())
@@ -364,39 +322,28 @@ pub(crate) fn launch_args(
         Provider::Codex => {
             let mut result = Vec::new();
             if override_value.is_none()
-                && config["shadowHomePath"]
-                    .as_str()
-                    .is_some_and(|path| !path.trim().is_empty())
-                && let Some((_, home)) = environment
-                    .iter()
-                    .rev()
-                    .find(|(name, _)| name == "CODEX_HOME")
+                && config["shadowHomePath"].as_str().is_some_and(|path| !path.trim().is_empty())
+                && let Some((_, home)) = environment.iter().rev().find(|(name, _)| name == "CODEX_HOME")
             {
                 let source = Path::new(home).join(".tmp/bundled-marketplaces/openai-bundled");
-                result.extend([
-                    "-c".into(),
-                    format!("marketplaces.openai-bundled.source={}", json!(source)),
-                ]);
+                result.extend(["-c".into(), format!(
+                    "marketplaces.openai-bundled.source={}", json!(source)
+                )]);
             }
             let mut args = pi::tokenize_args(input).into_iter();
             while let Some(arg) = args.next() {
-                let inline = arg.split_once('=').or_else(|| {
-                    ["-c", "-p"].into_iter().find_map(|flag| {
-                        arg.strip_prefix(flag)
-                            .filter(|value| !value.is_empty())
+                let inline = arg.split_once('=')
+                    .or_else(|| ["-c", "-p"].into_iter().find_map(|flag| {
+                        arg.strip_prefix(flag).filter(|value| !value.is_empty())
                             .map(|value| (flag, value))
-                    })
-                });
+                    }));
                 let flag = inline.map_or(arg.as_str(), |(flag, _)| flag);
                 match flag {
                     "--strict-config" | "--oss" if inline.is_none() => result.push(arg),
-                    "-c" | "--config" | "--enable" | "--disable" | "-p" | "--profile"
-                    | "--local-provider" => {
+                    "-c" | "--config" | "--enable" | "--disable" | "-p" | "--profile" | "--local-provider" => {
                         let value = match inline {
                             Some((_, value)) => value.to_owned(),
-                            None => args
-                                .next()
-                                .filter(|value| !value.starts_with('-'))
+                            None => args.next().filter(|value| !value.starts_with('-'))
                                 .ok_or("Codex launch option requires a value")?,
                         };
                         result.extend([flag.to_owned(), value]);
@@ -412,30 +359,14 @@ pub(crate) fn launch_args(
             for arg in &args {
                 if arg.starts_with('-') {
                     let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-                    if !flag.starts_with("--")
-                        || matches!(
-                            flag,
-                            "--" | "--print"
-                                | "--input-format"
-                                | "--output-format"
-                                | "--verbose"
-                                | "--permission-mode"
-                                | "--dangerously-skip-permissions"
-                                | "--allow-dangerously-skip-permissions"
-                                | "--permission-prompt-tool"
-                                | "--resume"
-                                | "--continue"
-                                | "--session-id"
-                                | "--fork-session"
-                                | "--resume-session-at"
-                                | "--model"
-                                | "--effort"
-                                | "--mcp-config"
-                                | "--allowedTools"
-                                | "--allowed-tools"
-                                | "--no-session-persistence"
-                        )
-                    {
+                    if !flag.starts_with("--") || matches!(flag,
+                        "--" | "--print" | "--input-format" | "--output-format" | "--verbose"
+                        | "--permission-mode" | "--dangerously-skip-permissions"
+                        | "--allow-dangerously-skip-permissions" | "--permission-prompt-tool"
+                        | "--resume" | "--continue" | "--session-id" | "--fork-session"
+                        | "--resume-session-at" | "--model" | "--effort" | "--mcp-config"
+                        | "--allowedTools" | "--allowed-tools" | "--no-session-persistence"
+                    ) {
                         return Err("Claude launch arguments cannot change T3's session or permission settings".into());
                     }
                     has_flag = true;
@@ -477,30 +408,21 @@ impl Turn {
         if self.delivery_scope.is_some() || self.skill_state_dir.is_some() {
             let exe = env::current_exe().map_err(|error| error.to_string())?;
             if let Some((dir, run)) = &self.delivery_scope {
-                mcp_servers.insert(
-                    "t3_delivered_files".into(),
-                    json!({
-                        "command": exe,
-                        "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
-                    }),
-                );
-                mcp_servers.insert(
-                    "t3-code".into(),
-                    json!({
-                        "command": exe,
-                        "args": ["__agent-mcp", &dir.to_string_lossy(), run],
-                    }),
-                );
+                mcp_servers.insert("t3_delivered_files".into(), json!({
+                    "command": exe,
+                    "args": ["__deliver-files-mcp", &dir.to_string_lossy(), run],
+                }));
+                mcp_servers.insert("t3-code".into(), json!({
+                    "command": exe,
+                    "args": ["__agent-mcp", &dir.to_string_lossy(), run],
+                }));
             }
             if let Some(dir) = &self.skill_state_dir {
                 let dir = std::path::absolute(dir).map_err(|error| error.to_string())?;
-                mcp_servers.insert(
-                    "t3_skills".into(),
-                    json!({
-                        "command": exe,
-                        "args": ["__skills-mcp", &dir.to_string_lossy()],
-                    }),
-                );
+                mcp_servers.insert("t3_skills".into(), json!({
+                    "command": exe,
+                    "args": ["__skills-mcp", &dir.to_string_lossy()],
+                }));
             }
         }
         Ok(mcp_servers)
@@ -511,9 +433,7 @@ impl Turn {
     }
 
     fn command(&self, app_server: bool) -> Result<(Command, Option<tempfile::TempDir>), String> {
-        if (self.prompt.trim().is_empty() && self.images.is_empty())
-            || self.prompt.len() > MAX_PROMPT_BYTES
-        {
+        if (self.prompt.trim().is_empty() && self.images.is_empty()) || self.prompt.len() > MAX_PROMPT_BYTES {
             return Err("Invalid provider prompt".into());
         }
         if let Some(id) = &self.resume
@@ -552,14 +472,7 @@ impl Turn {
         let mut mcp_servers = self.mcp_servers()?;
         let mut image_dir = None;
         match self.provider {
-            Provider::Kiro
-            | Provider::Fx
-            | Provider::Antigravity
-            | Provider::LocalAcp
-            | Provider::Cursor
-            | Provider::OpenCode
-            | Provider::Pi
-            | Provider::Muse => {
+            Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => {
                 return Err("ACP turns run through their own client".into());
             }
             Provider::Codex => {
@@ -569,12 +482,8 @@ impl Turn {
                     "full-access" => "danger-full-access",
                     _ => return Err("Unknown runtime mode".into()),
                 };
-                cmd.arg("exec").args(&self.launch_args).args([
-                    "--sandbox",
-                    sandbox,
-                    "-c",
-                    "approval_policy=\"never\"",
-                ]);
+                cmd.arg("exec").args(&self.launch_args)
+                    .args(["--sandbox", sandbox, "-c", "approval_policy=\"never\""]);
                 if let Some(id) = &self.resume {
                     cmd.args(["resume", id]);
                 }
@@ -583,31 +492,20 @@ impl Turn {
                     cmd.args(["--model", model]);
                 }
                 for (name, config) in &mcp_servers {
-                    cmd.arg("-c")
-                        .arg(format!("mcp_servers.{name}.command={}", config["command"]))
-                        .arg("-c")
-                        .arg(format!("mcp_servers.{name}.args={}", config["args"]));
+                    cmd.arg("-c").arg(format!("mcp_servers.{name}.command={}", config["command"]))
+                        .arg("-c").arg(format!("mcp_servers.{name}.args={}", config["args"]));
                 }
                 if let Some(effort) = &self.effort {
-                    cmd.arg("-c")
-                        .arg(format!("model_reasoning_effort=\"{effort}\""));
+                    cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
                 }
-                if let Some(tier) = self
-                    .service_tier
-                    .as_deref()
-                    .filter(|tier| *tier != "default")
-                {
+                if let Some(tier) = self.service_tier.as_deref().filter(|tier| *tier != "default") {
                     cmd.arg("-c").arg(format!("service_tier=\"{tier}\""));
                 }
                 if let Some(preview) = &self.preview {
                     preview.configure_codex(&mut cmd);
                 }
                 // An explicit empty prompt keeps image-only turns out of the CLI's required stdin path.
-                cmd.arg(if self.prompt.trim().is_empty() {
-                    ""
-                } else {
-                    "-"
-                });
+                cmd.arg(if self.prompt.trim().is_empty() { "" } else { "-" });
                 for (index, image) in self.images.iter().enumerate() {
                     if !image.to_string_lossy().contains(',') {
                         cmd.arg("--image").arg(image);
@@ -615,22 +513,14 @@ impl Turn {
                     }
                     // Codex treats commas as separators within --image values.
                     if image_dir.is_none() {
-                        let dir =
-                            tempfile::tempdir().map_err(|err| format!("Image staging: {err}"))?;
+                        let dir = tempfile::tempdir().map_err(|err| format!("Image staging: {err}"))?;
                         if dir.path().to_string_lossy().contains(',') {
-                            return Err(
-                                "Codex images require a temporary directory without commas".into(),
-                            );
+                            return Err("Codex images require a temporary directory without commas".into());
                         }
                         image_dir = Some(dir);
                     }
                     let ext = image.extension().ok_or("Missing image extension")?;
-                    let alias = image_dir
-                        .as_ref()
-                        .unwrap()
-                        .path()
-                        .join(index.to_string())
-                        .with_extension(ext);
+                    let alias = image_dir.as_ref().unwrap().path().join(index.to_string()).with_extension(ext);
                     fs::copy(image, &alias).map_err(|err| format!("Image staging: {err}"))?;
                     cmd.arg("--image").arg(alias);
                 }
@@ -650,11 +540,7 @@ impl Turn {
                     "--output-format",
                     "stream-json",
                     "--input-format",
-                    if self.images.is_empty() {
-                        "text"
-                    } else {
-                        "stream-json"
-                    },
+                    if self.images.is_empty() { "text" } else { "stream-json" },
                     "--permission-mode",
                     mode,
                 ]);
@@ -681,8 +567,7 @@ impl Turn {
                     mcp_servers.insert("t3-preview".into(), preview.claude_server(&mut cmd));
                 }
                 if !mcp_servers.is_empty() {
-                    cmd.arg("--mcp-config")
-                        .arg(json!({"mcpServers": mcp_servers}).to_string());
+                    cmd.arg("--mcp-config").arg(json!({"mcpServers": mcp_servers}).to_string());
                 }
                 if self.skill_state_dir.is_some() {
                     // Print mode has no approval prompt for read-only skill tools.
@@ -704,7 +589,7 @@ pub(crate) struct Tree {
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     #[cfg(unix)]
-    control: Option<std::os::unix::net::UnixStream>,
+    control:Option<std::os::unix::net::UnixStream>,
 }
 impl Tree {
     pub(crate) fn new(cmd: &mut Command) -> io::Result<Self> {
@@ -728,11 +613,8 @@ impl Tree {
         {
             // The converter applies its own Linux limit before parsing.
             let _ = memory_limit;
-            let (child, control) = unix::spawn(cmd)?;
-            Ok(Self {
-                child,
-                control: Some(control),
-            })
+            let(child,control)=unix::spawn(cmd)?;
+            Ok(Self{child,control:Some(control)})
         }
     }
 
@@ -809,18 +691,13 @@ impl Transcript {
             .ok_or("Provider returned an invalid event")?;
         let claude_root = provider == Provider::Claude
             && row["parent_tool_use_id"].is_null()
-            && self
-                .session
-                .as_deref()
-                .is_some_and(|session| row["session_id"] == session);
+            && self.session.as_deref().is_some_and(|session| row["session_id"] == session);
         if claude_root && kind == "stream_event" && row["event"]["type"] == "message_start" {
             self.claude_request_at = SystemTime::now();
         }
         let usage = match (provider, kind) {
             (Provider::Codex, "turn.completed") => &row["usage"],
-            (Provider::Claude, "assistant") if row["parent_tool_use_id"].is_null() => {
-                &row["message"]["usage"]
-            }
+            (Provider::Claude, "assistant") if row["parent_tool_use_id"].is_null() => &row["message"]["usage"],
             (Provider::Claude, "result") if self.context_tokens.is_none() => &row["usage"],
             _ => &Value::Null,
         };
@@ -833,27 +710,20 @@ impl Transcript {
             } else {
                 None
             };
-            self.prompt_cache_expires_at =
-                ttl.and_then(|ttl| self.claude_request_at.checked_add(ttl));
+            self.prompt_cache_expires_at = ttl.and_then(|ttl| self.claude_request_at.checked_add(ttl));
         }
-        let sample = usage["iterations"]
-            .as_array()
+        let sample = usage["iterations"].as_array()
             .and_then(|rows| rows.iter().rfind(|row| row["type"] == "message"))
             .unwrap_or(usage);
         if let Some(input) = sample["input_tokens"].as_u64() {
             let cache = if provider == Provider::Claude {
-                sample["cache_read_input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0)
+                sample["cache_read_input_tokens"].as_u64().unwrap_or(0)
                     .saturating_add(sample["cache_creation_input_tokens"].as_u64().unwrap_or(0))
             } else {
                 0
             };
-            self.context_tokens = Some(
-                input
-                    .saturating_add(cache)
-                    .saturating_add(sample["output_tokens"].as_u64().unwrap_or(0)),
-            );
+            self.context_tokens = Some(input.saturating_add(cache)
+                .saturating_add(sample["output_tokens"].as_u64().unwrap_or(0)));
         }
         let id = match (provider, kind) {
             (Provider::Codex, "thread.started") => Some(&row["thread_id"]),
@@ -875,13 +745,9 @@ impl Transcript {
         if provider == Provider::Claude
             && kind == "assistant"
             && row["parent_tool_use_id"].is_null()
-            && self
-                .session
-                .as_deref()
-                .is_some_and(|session| row["session_id"] == session)
+            && self.session.as_deref().is_some_and(|session| row["session_id"] == session)
         {
-            self.cursor = row["uuid"]
-                .as_str()
+            self.cursor = row["uuid"].as_str()
                 .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                 .map(str::to_owned);
         }
@@ -892,17 +758,8 @@ impl Transcript {
         }
         if provider == Provider::Codex
             && matches!(kind, "item.started" | "item.updated" | "item.completed")
-            && matches!(
-                row["item"]["type"].as_str(),
-                Some(
-                    "reasoning"
-                        | "command_execution"
-                        | "file_change"
-                        | "mcp_tool_call"
-                        | "web_search"
-                        | "todo_list"
-                )
-            )
+            && matches!(row["item"]["type"].as_str(), Some("reasoning" | "command_execution" | "file_change"
+                | "mcp_tool_call" | "web_search" | "todo_list"))
         {
             let mut item = row["item"].clone();
             if kind == "item.completed" && item["status"].is_null() {
@@ -931,20 +788,14 @@ impl Transcript {
             (Provider::Codex, "turn.completed") => self.complete = true,
             (Provider::Codex, "turn.failed") => return Err("Codex reported a failed turn".into()),
             (Provider::Claude, "result") => {
-                if !self.started
-                    && row["errors"].as_array().is_some_and(|errors| {
-                        errors
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|e| e.starts_with("No message found with message.uuid of:"))
-                    })
-                {
+                if !self.started && row["errors"].as_array().is_some_and(|errors| {
+                    errors.iter().filter_map(Value::as_str)
+                        .any(|e| e.starts_with("No message found with message.uuid of:"))
+                }) {
                     return Err(FORK_CURSOR_UNAVAILABLE.into());
                 }
                 if row["errors"].as_array().is_some_and(|errors| {
-                    errors
-                        .iter()
-                        .filter_map(Value::as_str)
+                    errors.iter().filter_map(Value::as_str)
                         .any(|e| e.starts_with("No conversation found with session ID:"))
                 }) && row["subtype"] != "success"
                 {
@@ -977,15 +828,7 @@ pub(crate) fn run(
     steer: impl FnMut() -> Result<Option<Steer>, String>,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    run_with_transport(
-        turn,
-        Some(codex),
-        active,
-        force_stopped,
-        response,
-        steer,
-        emit,
-    )
+    run_with_transport(turn, Some(codex), active, force_stopped, response, steer, emit)
 }
 
 pub(crate) fn run_exec(
@@ -993,15 +836,7 @@ pub(crate) fn run_exec(
     active: impl FnMut() -> bool,
     emit: impl FnMut(&Event) -> Result<(), String>,
 ) -> Result<Completed, String> {
-    run_with_transport(
-        turn,
-        None,
-        active,
-        || false,
-        |_| Ok(None),
-        || Ok(None),
-        emit,
-    )
+    run_with_transport(turn, None, active, || false, |_| Ok(None), || Ok(None), emit)
 }
 
 fn run_with_transport(
@@ -1017,9 +852,7 @@ fn run_with_transport(
     let (name, driver) = match turn.provider {
         Provider::Codex => ("CodexAdapterV2.startNativeTurn", "codex"),
         Provider::Claude => ("ClaudeAdapterV2.startTurn", "claudeAgent"),
-        Provider::Kiro | Provider::Fx | Provider::LocalAcp | Provider::OpenCode => {
-            ("AcpAdapterV2.startTurn", turn.provider.driver())
-        }
+        Provider::Kiro | Provider::Fx | Provider::LocalAcp | Provider::OpenCode => ("AcpAdapterV2.startTurn", turn.provider.driver()),
         Provider::Cursor => ("CursorAdapterV2.startTurn", "cursor"),
         Provider::Pi => ("PiRpcAdapter.startTurn", "pi"),
         Provider::Muse => ("MuseMspAdapter.startTurn", "muse"),
@@ -1034,24 +867,11 @@ fn run_with_transport(
     // Node gates every session open; a Codex turn reuses its pooled app-server, so it only
     // waits for an update of its installation to finish.
     if turn.provider == Provider::Codex {
-        drop(
-            turn.instance
-                .as_deref()
-                .map(crate::provider_status::update::enter),
-        );
+        drop(turn.instance.as_deref().map(crate::provider_status::update::enter));
     }
     let result = match codex {
         Some((pool, instance, thread_id, ordinal)) if turn.provider == Provider::Codex => {
-            codex_turn::run(
-                pool,
-                (instance, thread_id, ordinal),
-                turn,
-                active,
-                force_stopped,
-                response,
-                steer,
-                emit,
-            )
+            codex_turn::run(pool, (instance, thread_id, ordinal), turn, active, force_stopped, response, steer, emit)
         }
         _ if turn.plan && turn.provider != Provider::Claude => {
             Err("Plan mode requires a provider transport that supports it".into())
@@ -1062,11 +882,7 @@ fn run_with_transport(
         Ok(_) => span.finish(Exit::Success),
         Err(error) if error == CANCELED => span.finish(Exit::Interrupted(error.clone())),
         Err(error) => {
-            span.log(
-                Level::Error,
-                "Provider turn failed",
-                json!({"error": error}),
-            );
+            span.log(Level::Error, "Provider turn failed", json!({"error": error}));
             span.finish(Exit::Failure(error.clone()));
         }
     }
@@ -1100,19 +916,11 @@ fn run_turn(
     if !active() {
         return Err("Provider turn canceled".into());
     }
-    let epoch_seconds = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|time| time.as_secs())
-    };
+    let epoch_seconds = || SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs());
     let started_at = epoch_seconds();
     let claude_request_at = SystemTime::now();
     // As Node's Claude adapter, starting the CLI waits for an update of its installation.
-    let starting = turn
-        .instance
-        .as_deref()
-        .map(crate::provider_status::update::enter);
+    let starting = turn.instance.as_deref().map(crate::provider_status::update::enter);
     let mut tree = Tree::new(&mut cmd).map_err(|e| format!("Could not start provider: {e}"))?;
     drop(starting);
     let mut stdin = tree.child.stdin.take().unwrap();
@@ -1127,9 +935,8 @@ fn run_turn(
         if historical_resume {
             let mut prefix = Vec::new();
             let _ = (&mut stderr).take(4096).read_to_end(&mut prefix);
-            let has_unknown_option = String::from_utf8_lossy(&prefix).lines().any(|line| {
-                line.contains("unknown option") && line.contains("--resume-session-at")
-            });
+            let has_unknown_option = String::from_utf8_lossy(&prefix).lines()
+                .any(|line| line.contains("unknown option") && line.contains("--resume-session-at"));
             let _ = stderr_result.send(has_unknown_option);
         }
         let _ = io::copy(&mut stderr, &mut io::sink());
@@ -1168,11 +975,7 @@ fn run_turn(
     });
     let mut total = 0;
     let mut state = Transcript {
-        session: if turn.fork_session {
-            None
-        } else {
-            turn.resume.clone()
-        },
+        session: if turn.fork_session { None } else { turn.resume.clone() },
         started: false,
         cursor: None,
         messages: vec![],
@@ -1196,8 +999,7 @@ fn run_turn(
         if closed {
             if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
                 if !status.success() {
-                    if historical_resume
-                        && !state.started
+                    if historical_resume && !state.started
                         && stderr_rx.recv_timeout(Duration::from_millis(100)) == Ok(true)
                     {
                         return Err(FORK_CURSOR_UNAVAILABLE.into());
@@ -1240,18 +1042,9 @@ fn run_turn(
     }
     let session_id = state.session.ok_or("Missing native session id")?;
     let cursor = match turn.provider {
-        Provider::Kiro
-        | Provider::Fx
-        | Provider::Antigravity
-        | Provider::LocalAcp
-        | Provider::Cursor
-        | Provider::OpenCode
-        | Provider::Pi
-        | Provider::Muse => None,
+        Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => None,
         Provider::Claude => state.cursor,
-        Provider::Codex => started_at
-            .zip(epoch_seconds())
-            .zip(state.messages.last())
+        Provider::Codex => started_at.zip(epoch_seconds()).zip(state.messages.last())
             .and_then(|((started, finished), reply)| {
                 codex_fork::exec_cursor(turn, &session_id, reply, started, finished, active)
             }),
@@ -1288,39 +1081,21 @@ mod tests {
             }
             let path_override = env::join_paths([directory]).unwrap().into_string().unwrap();
             let command = binary_on_instance_path(
-                Provider::Codex,
-                command_name.clone().into(),
-                &[("PATH".into(), path_override)],
-            )
-            .unwrap();
+                Provider::Codex, command_name.clone().into(), &[("PATH".into(), path_override)],
+            ).unwrap();
             assert_eq!(binary(&command).unwrap(), path.canonicalize().unwrap());
         }
     }
 
     #[test]
     fn provider_launch_arguments_keep_quoting_and_protect_the_session() {
-        let codex = launch_args(
-            Provider::Codex,
-            &json!({
-                "launchArgs": r#"-c 'model_provider="local"' --enable fixture"#,
-            }),
-            &[("T3CODE_CODEX_LAUNCH_ARGS".into(), "".into())],
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            codex,
-            ["-c", r#"model_provider="local""#, "--enable", "fixture"]
-        );
-        let claude = launch_args(
-            Provider::Claude,
-            &json!({
-                "launchArgs": r#"--add-dir "fixture directory" --chrome"#,
-            }),
-            &[],
-            true,
-        )
-        .unwrap();
+        let codex = launch_args(Provider::Codex, &json!({
+            "launchArgs": r#"-c 'model_provider="local"' --enable fixture"#,
+        }), &[("T3CODE_CODEX_LAUNCH_ARGS".into(), "".into())], true).unwrap();
+        assert_eq!(codex, ["-c", r#"model_provider="local""#, "--enable", "fixture"]);
+        let claude = launch_args(Provider::Claude, &json!({
+            "launchArgs": r#"--add-dir "fixture directory" --chrome"#,
+        }), &[], true).unwrap();
         assert_eq!(claude, ["--add-dir", "fixture directory", "--chrome"]);
         for (provider, args) in [
             (Provider::Codex, "--listen ws://127.0.0.1:1234"),
@@ -1334,10 +1109,7 @@ mod tests {
     #[ignore = "requires the provider fixture executable and Node"]
     fn remaining_adapter_subprocesses() {
         let exe = std::env::var_os("T3_TEST_PROVIDER_FIXTURE").expect("T3_TEST_PROVIDER_FIXTURE");
-        let fixture = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/remaining_provider_fixture.cjs"
-        );
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/remaining_provider_fixture.cjs");
         for (provider, mode) in [
             (Provider::Cursor, "approval-required"),
             (Provider::OpenCode, "approval-required"),
@@ -1352,64 +1124,35 @@ mod tests {
             if provider == Provider::LocalAcp {
                 let cache = workspace.path().join("caches/acp-registry");
                 fs::create_dir_all(&cache).unwrap();
-                fs::write(
-                    cache.join("registry.json"),
-                    json!({"agents":[{
-                        "id":"fixture","version":"1.2.3",
-                        "distribution":{"npx":{"package":"fixture@1.2.3","args":["acp"]}}
-                    }]})
-                    .to_string(),
-                )
-                .unwrap();
-                options = options.with_registry(
-                    &workspace.path().join("userdata"),
-                    &json!({
-                        "source":"registry","agentId":"fixture","distribution":"npx",
-                    }),
-                );
+                fs::write(cache.join("registry.json"), json!({"agents":[{
+                    "id":"fixture","version":"1.2.3",
+                    "distribution":{"npx":{"package":"fixture@1.2.3","args":["acp"]}}
+                }]}).to_string()).unwrap();
+                options = options.with_registry(&workspace.path().join("userdata"), &json!({
+                    "source":"registry","agentId":"fixture","distribution":"npx",
+                }));
             }
             let mut turn = Turn {
-                provider,
-                executable: exe.clone().into(),
+                provider, executable: exe.clone().into(),
                 environment: vec![
                     ("T3_PARITY_PROVIDER".into(), provider.driver().into()),
                     ("T3_PARITY_SCRIPT".into(), fixture.into()),
                 ],
                 launch_args: if provider == Provider::Pi {
-                    pi::launch_args(
-                        r#"--skill="fixture skill" --offline"#,
-                        mode != "full-access",
-                    )
-                    .unwrap()
-                } else {
-                    Vec::new()
-                },
+                    pi::launch_args(r#"--skill="fixture skill" --offline"#, mode != "full-access").unwrap()
+                } else { Vec::new() },
                 local_acp: Some(options),
                 cwd: workspace.path().to_owned(),
                 model: (provider == Provider::Pi).then(|| "provider/model".into()),
-                effort: None,
-                service_tier: None,
-                runtime_mode: mode.into(),
-                plan: false,
-                prompt: "question".into(),
-                resume: None,
-                fork_session: false,
-                resume_cursor: None,
-                images: Vec::new(),
-                preview_thread_id: None,
-                delivery_scope: None,
-                preview: None,
-                skill_state_dir: None,
-                antigravity: None,
-                instance: None,
-                cursor: None,
+                effort: None, service_tier: None, runtime_mode: mode.into(), plan: false,
+                prompt: "question".into(), resume: None, fork_session: false, resume_cursor: None,
+                images: Vec::new(), preview_thread_id: None, delivery_scope: None, preview: None,
+                skill_state_dir: None, antigravity: None, instance: None, cursor: None,
             };
-            let first = run_turn(&turn, || true, |_| Ok(()))
-                .unwrap_or_else(|error| panic!("{provider:?}: {error}"));
+            let first = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
             assert_eq!(first.text, "answer", "{provider:?}");
             turn.resume = Some(first.session_id.clone());
-            let resumed = run_turn(&turn, || true, |_| Ok(()))
-                .unwrap_or_else(|error| panic!("{provider:?}: {error}"));
+            let resumed = run_turn(&turn, || true, |_| Ok(())).unwrap_or_else(|error| panic!("{provider:?}: {error}"));
             assert_eq!(resumed.text, "answer", "{provider:?}");
             assert_eq!(resumed.session_id, first.session_id);
             if provider == Provider::OpenCode {
@@ -1420,19 +1163,13 @@ mod tests {
                 assert_eq!(legacy.session_id, first.session_id);
             }
             if provider == Provider::Pi && mode == "full-access" {
-                turn.environment
-                    .push(("T3_PARITY_CANCEL".into(), "yes".into()));
-                let result = run_turn(
-                    &turn,
-                    || !workspace.path().join("ready").exists(),
-                    |_| Ok(()),
-                );
+                turn.environment.push(("T3_PARITY_CANCEL".into(), "yes".into()));
+                let result = run_turn(&turn, || !workspace.path().join("ready").exists(), |_| Ok(()));
                 assert!(matches!(result, Err(error) if error == CANCELED));
                 assert!(workspace.path().join("aborted").is_file());
             }
             if provider == Provider::Pi && mode == "approval-required" {
-                turn.environment
-                    .push(("T3_PARITY_NO_EXTENSION".into(), "yes".into()));
+                turn.environment.push(("T3_PARITY_NO_EXTENSION".into(), "yes".into()));
                 let result = run_turn(&turn, || true, |_| Ok(()));
                 assert!(matches!(result, Err(error) if error.contains("could not load")));
             }
@@ -1487,9 +1224,7 @@ mod tests {
                 "type":"assistant", "uuid":uuid, "session_id":session,
                 "parent_tool_use_id":parent_tool, "message":{"id":"msg_not_the_cursor"}
             });
-            state
-                .record(Provider::Claude, row, &mut |_| Ok(()))
-                .unwrap();
+            state.record(Provider::Claude, row, &mut |_| Ok(())).unwrap();
         }
         assert_eq!(state.cursor.as_deref(), Some(cursor));
     }
@@ -1524,10 +1259,7 @@ mod tests {
                 }}
             }), &mut |_| Ok(())).unwrap();
             assert_eq!(state.context_tokens, Some(240_001));
-            assert_eq!(
-                state.prompt_cache_expires_at,
-                expected.map(|ttl| requested + Duration::from_secs(ttl))
-            );
+            assert_eq!(state.prompt_cache_expires_at, expected.map(|ttl| requested + Duration::from_secs(ttl)));
         }
     }
 
@@ -1556,8 +1288,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
-            antigravity: None,
-            instance: None,
+            antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
             images: Vec::new(),
@@ -1652,8 +1383,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
-            antigravity: None,
-            instance: None,
+            antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
             images: Vec::new(),
@@ -1698,18 +1428,10 @@ mod tests {
         );
         let first = log();
         // fx loads the user's MCP servers when asked, and starts on the backend the model names.
+        assert!(first.contains(r#""_meta":{"fx":{"profileMcpServers":true}}"#), "{first}");
+        let at = |needle: &str| first.find(needle).unwrap_or_else(|| panic!("{needle} in {first}"));
         assert!(
-            first.contains(r#""_meta":{"fx":{"profileMcpServers":true}}"#),
-            "{first}"
-        );
-        let at = |needle: &str| {
-            first
-                .find(needle)
-                .unwrap_or_else(|| panic!("{needle} in {first}"))
-        };
-        assert!(
-            at(r#""configId":"provider","value":"codex""#)
-                < at(r#""configId":"model","value":"cx-model""#)
+            at(r#""configId":"provider","value":"codex""#) < at(r#""configId":"model","value":"cx-model""#)
                 && at(r#""configId":"model","value":"cx-model""#)
                     < at(r#""configId":"effort","value":"high""#)
                 && at(r#""configId":"effort","value":"high""#)
@@ -1726,24 +1448,15 @@ mod tests {
         run_exec(&turn, || true, |_| Ok(())).unwrap();
         let second = log();
         assert!(second.contains(r#""method":"session/load""#), "{second}");
-        assert!(
-            second.contains(r#""configId":"effort","value":"medium""#),
-            "{second}"
-        );
-        assert!(
-            second.contains(r#""configId":"mode","value":"ask""#),
-            "{second}"
-        );
+        assert!(second.contains(r#""configId":"effort","value":"medium""#), "{second}");
+        assert!(second.contains(r#""configId":"mode","value":"ask""#), "{second}");
         assert!(!second.contains(r#""configId":"model""#), "{second}");
         assert!(second.contains(r#""optionId":"no""#), "{second}");
         // Auto runs the mode fx 0.0.13 calls `code`, and asks about everything.
         turn.runtime_mode = "auto".into();
         run_exec(&turn, || true, |_| Ok(())).unwrap();
         let third = log();
-        assert!(
-            third.contains(r#""configId":"mode","value":"code""#),
-            "{third}"
-        );
+        assert!(third.contains(r#""configId":"mode","value":"code""#), "{third}");
         assert!(third.contains(r#""optionId":"no""#), "{third}");
         // A stopped turn cancels its prompt and waits for fx to answer it.
         turn.prompt = "fixture hold".into();
@@ -1793,8 +1506,7 @@ mod tests {
             preview_thread_id: None,
             delivery_scope: None,
             skill_state_dir: None,
-            antigravity: None,
-            instance: None,
+            antigravity: None, instance: None,
             cursor: None,
             resume_cursor: None,
             images: Vec::new(),
@@ -1811,19 +1523,10 @@ mod tests {
                 Provider::Claude => "--add-dir 'fixture directory'",
                 _ => unreachable!(),
             };
-            turn.launch_args = launch_args(
-                provider,
-                &json!({"launchArgs":option}),
-                &[("T3CODE_CODEX_LAUNCH_ARGS".into(), "".into())],
-                true,
-            )
-            .unwrap();
+            turn.launch_args = launch_args(provider, &json!({"launchArgs":option}),
+                &[("T3CODE_CODEX_LAUNCH_ARGS".into(), "".into())], true).unwrap();
             let command = turn.command(false).unwrap().0;
-            assert!(
-                command
-                    .get_args()
-                    .any(|arg| arg == turn.launch_args[0].as_str())
-            );
+            assert!(command.get_args().any(|arg| arg == turn.launch_args[0].as_str()));
             let mut prompts = vec!["fixture first", "fixture continuation"];
             if provider == Provider::Codex {
                 prompts.push("fixture large Codex output");
@@ -1838,10 +1541,7 @@ mod tests {
                         match e {
                             Event::Started(id) => events.push(id.clone()),
                             Event::AssistantText(text) => events.push(text.clone()),
-                            Event::Item(_)
-                            | Event::AssistantOutput { .. }
-                            | Event::Request { .. }
-                            | Event::SteerFinished { .. } => {}
+                            Event::Item(_) | Event::AssistantOutput { .. } | Event::Request { .. } | Event::SteerFinished { .. } => {}
                         }
                         Ok(())
                     },
@@ -1870,70 +1570,30 @@ mod tests {
         turn.prompt = "fixture large Codex output".into();
         let pool = CodexPool::default();
         let mut large_items = 0;
-        let completed = run(
-            &turn,
-            (&pool, "codex", "fixture", 1),
-            || true,
-            || false,
-            |_| Ok(None),
-            || Ok(None),
-            |event| {
-                if let Event::Item(item) = event {
-                    assert_eq!(
-                        item["aggregated_output"].as_str().unwrap().len(),
-                        2 * 1024 * 1024
-                    );
-                    large_items += 1;
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
+        let completed = run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(None), || Ok(None), |event| {
+            if let Event::Item(item) = event {
+                assert_eq!(item["aggregated_output"].as_str().unwrap().len(), 2 * 1024 * 1024);
+                large_items += 1;
+            }
+            Ok(())
+        }).unwrap();
         assert_eq!(large_items, 17);
         assert_eq!(completed.text, "Codex response");
         turn.prompt = "fixture malformed".into();
         assert_eq!(
-            run(
-                &turn,
-                (&pool, "codex", "fixture", 1),
-                || true,
-                || false,
-                |_| Ok(None),
-                || Ok(None),
-                |_| Ok(())
-            )
-            .err()
-            .as_deref(),
+            run(&turn, (&pool, "codex", "fixture", 1), || true, || false, |_| Ok(None), || Ok(None), |_| Ok(())).err().as_deref(),
             Some(CODEX_JSON_ERROR)
         );
         let fixture_mode = dir.path().join("codex-app-server-fixture");
         let session = "12345678-1234-4abc-8123-123456789abc";
         fs::write(&fixture_mode, "large").unwrap();
         assert_eq!(
-            fork_codex(
-                &turn.executable,
-                &turn.cwd,
-                &turn.environment,
-                &turn.launch_args,
-                session,
-                None,
-                || true
-            )
-            .unwrap(),
+            fork_codex(&turn.executable, &turn.cwd, &turn.environment, &turn.launch_args, session, None, || true).unwrap(),
             "12345678-1234-4abc-8123-123456789abd"
         );
         fs::write(&fixture_mode, "malformed").unwrap();
         assert_eq!(
-            fork_codex(
-                &turn.executable,
-                &turn.cwd,
-                &turn.environment,
-                &turn.launch_args,
-                session,
-                None,
-                || true
-            )
-            .unwrap_err(),
+            fork_codex(&turn.executable, &turn.cwd, &turn.environment, &turn.launch_args, session, None, || true).unwrap_err(),
             "Codex App Server protocol operation 'decode-wire-message' failed."
         );
         fs::remove_file(fixture_mode).unwrap();
@@ -1953,10 +1613,7 @@ mod tests {
 pub(crate) fn title_command(binary: &Path, environment: &[(String, String)]) -> Command {
     let mut command = Command::new(binary);
     command.envs(environment.iter().map(|(key, value)| (key, value)));
-    for key in std::env::vars_os()
-        .map(|(key, _)| key)
-        .chain(environment.iter().map(|(key, _)| key.into()))
-    {
+    for key in std::env::vars_os().map(|(key, _)| key).chain(environment.iter().map(|(key, _)| key.into())) {
         if title_forbidden_env(&key.to_string_lossy()) {
             command.env_remove(key);
         }
@@ -1965,21 +1622,16 @@ pub(crate) fn title_command(binary: &Path, environment: &[(String, String)]) -> 
 }
 
 fn title_forbidden_env(key: &str) -> bool {
-    crate::serve::preview::RELAY_ENV
-        .into_iter()
-        .chain([
-            crate::serve::preview::TOKEN_ENV,
-            "T3_MCP_URL",
-            "T3_MCP_BEARER_TOKEN",
-            "T3_PI_MCP_EXTENSION_PATH",
-        ])
-        .any(|name| key.eq_ignore_ascii_case(name))
+    crate::serve::preview::RELAY_ENV.into_iter().chain([
+        crate::serve::preview::TOKEN_ENV,
+        "T3_MCP_URL",
+        "T3_MCP_BEARER_TOKEN",
+        "T3_PI_MCP_EXTENSION_PATH",
+    ]).any(|name| key.eq_ignore_ascii_case(name))
 }
 
 fn title_json(text: &str) -> Result<Value, String> {
-    let start = text
-        .find('{')
-        .ok_or("The provider returned no JSON title")?;
+    let start = text.find('{').ok_or("The provider returned no JSON title")?;
     serde_json::Deserializer::from_str(&text[start..])
         .into_iter()
         .next()

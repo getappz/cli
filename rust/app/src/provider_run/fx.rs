@@ -53,8 +53,8 @@ pub(super) fn run(
     command.args(ARGS).current_dir(&turn.cwd);
     turn.apply_environment(&mut command);
     turn.mark_preview_owner(&mut command);
-    let agent =
-        Connection::start(&mut command).map_err(|error| format!("fx could not start: {error}"))?;
+    let agent = Connection::start(&mut command)
+        .map_err(|error| format!("fx could not start: {error}"))?;
     let mut session = Session {
         agent,
         setup: Setup::default(),
@@ -115,12 +115,7 @@ pub(super) fn run(
     Ok(Completed {
         session_id: session_id.clone(),
         cursor: None,
-        text: turn_state
-            .state
-            .messages
-            .last()
-            .cloned()
-            .unwrap_or_default(),
+        text: turn_state.state.messages.last().cloned().unwrap_or_default(),
         completed_at: None,
         context_tokens: None,
         prompt_cache_expires_at: None,
@@ -297,11 +292,7 @@ impl Session<'_> {
     /// and model, its effort, then its mode.
     fn configure(&mut self, turn: &Turn) -> Result<(), String> {
         let selected = turn.model.as_deref().map_or("", str::trim);
-        let shown = if selected.is_empty() {
-            "default"
-        } else {
-            selected
-        };
+        let shown = if selected.is_empty() { "default" } else { selected };
         let rejected = |error: Failure| match error {
             Failure::Error(error) if error["code"] == INVALID_PARAMS => format!(
                 "The agent did not accept the model \"{shown}\". Choose another model for this provider, then retry."
@@ -309,20 +300,14 @@ impl Session<'_> {
             other => failure_text("session/set_config_option", &other),
         };
         self.model(turn).map_err(rejected)?;
-        let effort = turn
-            .effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty());
+        let effort = turn.effort.as_deref().map(str::trim).filter(|e| !e.is_empty());
         if let Some(option) = self.setup.select("effort") {
             let listed = select_values(&option);
             match effort {
                 // A thread without an effort starts at medium.
                 None => {
-                    if listed.contains(&DEFAULT_EFFORT) && option["currentValue"] != DEFAULT_EFFORT
-                    {
-                        self.set_option("effort", DEFAULT_EFFORT)
-                            .map_err(rejected)?;
+                    if listed.contains(&DEFAULT_EFFORT) && option["currentValue"] != DEFAULT_EFFORT {
+                        self.set_option("effort", DEFAULT_EFFORT).map_err(rejected)?;
                     }
                 }
                 // The thread's, when fx lists it; a refused one keeps fx's.
@@ -360,12 +345,7 @@ impl Session<'_> {
         let original_model = current(&self.setup.select("model"));
         let backends: Vec<String> = backend_option
             .as_ref()
-            .map(|option| {
-                select_values(option)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect()
-            })
+            .map(|option| select_values(option).into_iter().map(str::to_owned).collect())
             .unwrap_or_default();
         let selected = turn.model.as_deref().map_or("", str::trim);
         let is_default = selected.is_empty() || selected == "default";
@@ -399,10 +379,7 @@ impl Session<'_> {
             is_default,
             can_select,
         );
-        if applied.is_err()
-            && changing
-            && let Some(backend) = &original_backend
-        {
+        if applied.is_err() && changing && let Some(backend) = &original_backend {
             // Errors switching back are not the turn's.
             if self.set_option("provider", backend).is_ok() {
                 let restored = current(&self.setup.select("model"));
@@ -471,12 +448,7 @@ impl Session<'_> {
         let advertised: Vec<String> = if self.setup.modes.is_empty() {
             mode_option
                 .as_ref()
-                .map(|option| {
-                    select_values(option)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect()
-                })
+                .map(|option| select_values(option).into_iter().map(str::to_owned).collect())
                 .unwrap_or_default()
         } else {
             self.setup.modes.clone()
@@ -508,7 +480,8 @@ impl Session<'_> {
         });
         if current.as_deref() == Some(target.as_str()) {
             // A plain request: its result does not replace the options.
-            let params = json!({"sessionId":self.setup.session,"configId":"mode","value":target});
+            let params =
+                json!({"sessionId":self.setup.session,"configId":"mode","value":target});
             self.call("session/set_config_option", params, false)?;
             return Ok(());
         }
@@ -570,12 +543,7 @@ impl Prompt<'_> {
                 let answer = if self.stopping || params["sessionId"] != self.session {
                     json!({"outcome":{"outcome":"cancelled"}})
                 } else {
-                    approval_outcome(
-                        self.turn,
-                        &params,
-                        allows(&self.turn.runtime_mode, kind),
-                        self.active,
-                    )?
+                    approval_outcome(self.turn, &params, allows(&self.turn.runtime_mode, kind), self.active)?
                 };
                 connection.respond(id, Ok(answer))
             }
@@ -627,22 +595,15 @@ mod tests {
         let mut setup = Setup::default();
         setup.note(&json!({"configOptions":[{"id":"mode","type":"select"}],
             "modes":{"currentModeId":"ask","availableModes":[{"id":"ask"},{"id":"code"}]}}));
-        assert_eq!(
-            (setup.current_mode.as_deref(), setup.modes.len()),
-            (Some("ask"), 2)
-        );
+        assert_eq!((setup.current_mode.as_deref(), setup.modes.len()), (Some("ask"), 2));
         setup.session = "s".into();
         // A replayed or other session's update is not the session's.
-        setup.pushed(
-            &json!({"sessionId":"s","update":{"sessionUpdate":"current_mode_update",
-            "currentModeId":"code","_meta":{"isReplay":true}}}),
-        );
+        setup.pushed(&json!({"sessionId":"s","update":{"sessionUpdate":"current_mode_update",
+            "currentModeId":"code","_meta":{"isReplay":true}}}));
         setup.pushed(&json!({"sessionId":"other","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}));
         assert_eq!(setup.current_mode.as_deref(), Some("ask"));
-        setup.pushed(
-            &json!({"sessionId":"s","update":{"sessionUpdate":"config_option_update",
-            "configOptions":[{"id":"effort","type":"select"}]}}),
-        );
+        setup.pushed(&json!({"sessionId":"s","update":{"sessionUpdate":"config_option_update",
+            "configOptions":[{"id":"effort","type":"select"}]}}));
         assert!(setup.select("effort").is_some() && setup.select("mode").is_none());
     }
 }

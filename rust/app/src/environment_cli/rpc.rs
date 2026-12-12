@@ -50,17 +50,11 @@ pub(crate) fn link(dir: &Path, input: &Value) -> Reply {
     let mut urls = vec![url.to_owned()];
     if let Some(more) = input.get("alternateUrls") {
         for u in more.as_array()? {
-            urls.push(
-                u.as_str()
-                    .filter(|s| !s.is_empty() && s.trim() == *s)?
-                    .to_owned(),
-            );
+            urls.push(u.as_str().filter(|s| !s.is_empty() && s.trim() == *s)?.to_owned());
         }
     }
     let code = text(input, "pairingCode")?;
-    let access = input["access"]
-        .as_str()
-        .filter(|a| super::access(a).is_some())?;
+    let access = input["access"].as_str().filter(|a| super::access(a).is_some())?;
     let expected = match input.get("expectedEnvironmentId") {
         None => None,
         Some(id) => {
@@ -72,11 +66,9 @@ pub(crate) fn link(dir: &Path, input: &Value) -> Reply {
             Some((id, name))
         }
     };
-    reply(
-        open(dir).and_then(|mut db| {
-            Ok(super::link(&mut db, dir, &urls, code, access, false, expected)?.0)
-        }),
-    )
+    reply(open(dir).and_then(|mut db| {
+        Ok(super::link(&mut db, dir, &urls, code, access, false, expected)?.0)
+    }))
 }
 
 pub(crate) fn unlink(dir: &Path, input: &Value) -> Reply {

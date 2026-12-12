@@ -17,11 +17,7 @@ pub(super) struct RebaseWait {
 
 impl std::fmt::Display for RebaseWait {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "The rebase has conflicts against {}. Resolve and stage the conflicts, then run git rebase --continue. This turn will resume automatically. Run git rebase --abort to restore the original branch and stop this turn.",
-            self.base
-        )
+        write!(formatter, "The rebase has conflicts against {}. Resolve and stage the conflicts, then run git rebase --continue. This turn will resume automatically. Run git rebase --abort to restore the original branch and stop this turn.", self.base)
     }
 }
 
@@ -149,13 +145,9 @@ fn ensure_fresh_inner(
     if let Some(base) = config(&format!("branch.{branch}.t3-project-base"))? {
         if !matches!(base.len(), 40 | 64)
             || !base.bytes().all(|b| b.is_ascii_hexdigit())
-            || !git(&["merge-base", "--is-ancestor", &base, "HEAD"])?
-                .status
-                .success()
+            || !git(&["merge-base", "--is-ancestor", &base, "HEAD"])?.status.success()
         {
-            return Err(
-                "The project worker branch no longer contains its approved base commit.".into(),
-            );
+            return Err("The project worker branch no longer contains its approved base commit.".into());
         }
         return Ok(());
     }
@@ -315,8 +307,7 @@ fn ensure_fresh_inner(
                     branch: head,
                     target,
                     base,
-                }
-                .into());
+                }.into());
             }
         }
         ("rebase", result)

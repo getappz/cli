@@ -137,10 +137,7 @@ fn pi(row: &Value, session: &mut String) -> Option<Record> {
         let provider = trimmed(&source["provider"])?;
         let model = trimmed(&source["model"])?;
         let rate_model = trimmed(&source["responseModel"]).unwrap_or(model);
-        (
-            format!("{provider}/{rate_model}"),
-            Some(rate_model.to_owned()),
-        )
+        (format!("{provider}/{rate_model}"), Some(rate_model.to_owned()))
     } else {
         ("Tools/summaries".to_owned(), None)
     };

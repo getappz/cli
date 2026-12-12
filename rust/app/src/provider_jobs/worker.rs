@@ -132,25 +132,18 @@ pub(crate) fn prepare(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-    for (column, definition) in [
-        ("after_ordinal", "INTEGER"),
-        ("rejected", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
+    for (column, definition) in [("after_ordinal", "INTEGER"), ("rejected", "INTEGER NOT NULL DEFAULT 0")] {
         let exists = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_provider_steers') WHERE name=?1)",
             [column], |row| row.get::<_, bool>(0),
         ).map_err(|e| e.to_string())?;
         if !exists {
-            tx.execute_batch(&format!(
-                "ALTER TABLE native_provider_steers ADD COLUMN {column} {definition}"
-            ))
-            .map_err(|e| e.to_string())?;
+            tx.execute_batch(&format!("ALTER TABLE native_provider_steers ADD COLUMN {column} {definition}"))
+                .map_err(|e| e.to_string())?;
         }
     }
-    tx.execute_batch(queue_steer::SCHEMA)
-        .map_err(|e| e.to_string())?;
-    tx.execute_batch(super::setup_script::SCHEMA)
-        .map_err(|e| e.to_string())?;
+    tx.execute_batch(queue_steer::SCHEMA).map_err(|e| e.to_string())?;
+    tx.execute_batch(super::setup_script::SCHEMA).map_err(|e| e.to_string())?;
     super::setup_script::recover(&tx).map_err(|e| e.to_string())?;
     let active = tx
         .prepare("SELECT run_id FROM native_provider_jobs WHERE state='running'")
@@ -450,10 +443,7 @@ fn run_turn(
         eprintln!("Mid-turn rate limit on {rid}; failing over same turn to {next_instance}");
         result = execute(dir, rid, tid, stop, preview, codex);
     }
-    let rebase = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<RebaseWait>());
+    let rebase = result.as_ref().err().and_then(|error| error.downcast_ref::<RebaseWait>());
     let status = if stop.load(Ordering::Acquire) {
         "interrupted"
     } else if rebase.is_some() {
@@ -467,34 +457,21 @@ fn run_turn(
         Ok(execution) => (Some(execution), None),
         Err(error) => (None, Some(error.to_string())),
     };
-    let capture = (status == "completed")
-        .then(|| {
-            checkpoint::capture(dir, rid).unwrap_or_else(|error| {
-                eprintln!("Could not capture checkpoint for {rid}: {error}");
-                None
-            })
+    let capture = (status == "completed").then(|| {
+        checkpoint::capture(dir, rid).unwrap_or_else(|error| {
+            eprintln!("Could not capture checkpoint for {rid}: {error}");
+            None
         })
-        .flatten();
+    }).flatten();
     // Never rerun a provider to repair a failed final database write.
     loop {
         let saved = (|| -> Result<Option<idle_compaction::Timer>> {
             let mut db = open(dir)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            end(
-                &tx,
-                rid,
-                status,
-                error.as_deref(),
-                execution,
-                capture.as_ref(),
-                rebase,
-                !stop.load(Ordering::Acquire),
-            )?;
-            let timer = execution
-                .filter(|_| status == "completed")
-                .and_then(|execution| {
-                    idle_compaction::Timer::for_completion(&tx, tid, rid, &execution.result)
-                });
+            end(&tx, rid, status, error.as_deref(), execution, capture.as_ref(), rebase,
+                    !stop.load(Ordering::Acquire))?;
+            let timer = execution.filter(|_| status == "completed")
+                .and_then(|execution| idle_compaction::Timer::for_completion(&tx, tid, rid, &execution.result));
             tx.commit()?;
             publish_projection(tid);
             Ok(timer)
@@ -533,8 +510,7 @@ fn check_rebases(dir: &Path) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (rid, details, thread_id, current_path) in waits {
         let waiting: RebaseWait = serde_json::from_str(&details)?;
-        let progress = if current_path.as_deref().map(Path::new) != Some(waiting.worktree.as_path())
-        {
+        let progress = if current_path.as_deref().map(Path::new) != Some(waiting.worktree.as_path()) {
             RebaseProgress::Aborted
         } else {
             match waiting.progress() {
@@ -577,18 +553,11 @@ fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
         AND NOT EXISTS(SELECT 1 FROM native_provider_setup_waits s WHERE s.thread_id=j.thread_id)
         AND NOT EXISTS(SELECT 1 FROM native_provider_jobs k WHERE k.thread_id=j.thread_id AND k.state='running')
         ORDER BY j.rowid LIMIT 1";
-    if db
-        .query_row(NEXT_THREAD, [], |_| Ok(()))
-        .optional()?
-        .is_none()
-    {
+    if db.query_row(NEXT_THREAD, [], |_| Ok(())).optional()?.is_none() {
         return Ok(None);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(tid) = tx
-        .query_row(NEXT_THREAD, [], |row| row.get::<_, String>(0))
-        .optional()?
-    else {
+    let Some(tid) = tx.query_row(NEXT_THREAD, [], |row| row.get::<_, String>(0)).optional()? else {
         return Ok(None);
     };
     let (rid, generate_title): (String, bool) = tx.query_row(
@@ -608,14 +577,10 @@ fn take(dir: &Path) -> Result<Option<(String, String, bool)>> {
     let fresh: bool = tx.query_row(
         "SELECT json_extract(payload_json,'$.freshContext') IS 1
          FROM orchestration_v2_projection_runs WHERE run_id=?1",
-        [&rid],
-        |row| row.get(0),
+        [&rid], |row| row.get(0),
     )?;
     if fresh {
-        tx.execute(
-            "UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1",
-            [&tid],
-        )?;
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [&tid])?;
         if let Some(mut transfer) = fork::pending(&tx, &tid)? {
             transfer["status"] = "superseded".into();
             transfer["error"] = "Superseded by a fresh session.".into();
@@ -641,11 +606,8 @@ struct Replacement {
 }
 
 fn force_stopped(db: &Connection, run_id: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT error IS ?2 FROM native_provider_jobs WHERE run_id=?1",
-        params![run_id, control::FORCE_STOP_REASON],
-        |row| row.get(0),
-    )
+    db.query_row("SELECT error IS ?2 FROM native_provider_jobs WHERE run_id=?1",
+        params![run_id, control::FORCE_STOP_REASON], |row| row.get(0))
 }
 
 /// What starting an ACP Registry instance's agent needs, resolved as a turn resolves it: the
@@ -653,11 +615,7 @@ fn force_stopped(db: &Connection, run_id: &str) -> rusqlite::Result<bool> {
 pub(crate) fn acp_launch(
     dir: &Path,
     instance: &str,
-) -> Result<(
-    PathBuf,
-    Vec<(String, String)>,
-    provider_run::LocalAcpOptions,
-)> {
+) -> Result<(PathBuf, Vec<(String, String)>, provider_run::LocalAcpOptions)> {
     use crate::serve::provider_configuration;
     let _settings = provider_configuration::lock_settings();
     let policy = ExecutionPolicy::read(dir)?;
@@ -716,9 +674,7 @@ fn execute(
         policy.check_mode(&mode)?;
         let (provider, executable, item) = policy.driver(instance)?;
         if plan && !matches!(provider, Provider::Codex | Provider::Claude) {
-            return Err(
-                "The selected provider does not support plan mode in the native server".into(),
-            );
+            return Err("The selected provider does not support plan mode in the native server".into());
         }
         let environment = provider_configuration::environment(dir, instance, &item)?;
         let executable = if matches!(provider, Provider::Antigravity | Provider::Cursor)
@@ -729,46 +685,21 @@ fn execute(
             provider_run::binary_on_instance_path(provider, executable, &environment)?
         };
         let antigravity = (provider == Provider::Antigravity)
-            .then(|| {
-                provider_configuration::launch_config(
-                    dir,
-                    instance,
-                    "antigravity",
-                    item["config"].clone(),
-                )
-            })
+            .then(|| provider_configuration::launch_config(dir, instance, "antigravity", item["config"].clone()))
             .transpose()?;
         let local_acp = matches!(provider, Provider::LocalAcp | Provider::OpenCode)
             .then(|| {
                 let config = if provider == Provider::OpenCode {
-                    provider_configuration::launch_config(
-                        dir,
-                        instance,
-                        "opencode",
-                        item["config"].clone(),
-                    )?
+                    provider_configuration::launch_config(dir, instance, "opencode", item["config"].clone())?
                 } else {
                     item["config"].clone()
                 };
                 provider_run::LocalAcpOptions::new(&config, &selection).map(|options| {
                     let options = options.with_registry(dir, &config);
-                    if provider == Provider::LocalAcp {
-                        options.with_url_auth(dir, instance)
-                    } else {
-                        options
-                    }
+                    if provider == Provider::LocalAcp { options.with_url_auth(dir, instance) } else { options }
                 })
-            })
-            .transpose()?;
-        (
-            policy,
-            provider,
-            executable,
-            item,
-            environment,
-            antigravity,
-            local_acp,
-        )
+            }).transpose()?;
+        (policy, provider, executable, item, environment, antigravity, local_acp)
     };
     let cfg = &policy.settings;
     if check_worktree {
@@ -779,48 +710,31 @@ fn execute(
           (SELECT json_extract(selection,'$.instanceId') FROM native_provider_jobs
             WHERE thread_id=?1 AND state='completed' ORDER BY rowid DESC LIMIT 1),
           provider_instance_id) FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-        [tid],
-        |row| row.get(0),
-    )?;
+        [tid], |row| row.get(0))?;
     let switching = !fresh && owner != instance;
-    let input: Option<(Option<String>, bool)> = db
-        .query_row(
-            "SELECT json_extract(message.payload_json,'$.attachments'),
+    let input: Option<(Option<String>, bool)> = db.query_row(
+        "SELECT json_extract(message.payload_json,'$.attachments'),
                 json_extract(message.payload_json,'$.idleCompaction') IS 'beforeCacheExpires'
          FROM orchestration_v2_projection_runs AS run
          JOIN orchestration_v2_projection_messages AS message
            ON message.message_id=json_extract(run.payload_json,'$.userMessageId')
          WHERE run.run_id=?1 AND message.run_id=run.run_id AND message.role='user'",
-            [rid],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+        [rid], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
     let (raw_attachments, timed_compaction) = input.unwrap_or_default();
-    let attachments = raw_attachments
-        .as_deref()
-        .map(serde_json::from_str::<Vec<Value>>)
-        .transpose()?
-        .unwrap_or_default();
+    let attachments = raw_attachments.as_deref().map(serde_json::from_str::<Vec<Value>>)
+        .transpose()?.unwrap_or_default();
     let design = design.filter(|_| !prompt.trim_start().starts_with('/'));
     let compact = attachments.is_empty() && prompt.trim().eq_ignore_ascii_case("/compact");
     if timed_compaction && (provider != Provider::Claude || switching || resume.is_none()) {
         return Err("The Claude session has changed since idle compaction was scheduled.".into());
     }
     let portable_compact = compact && !timed_compaction;
-    let merge = (!fresh)
-        .then(|| merge_back::pending(&db, tid))
-        .transpose()?
-        .flatten()
-        .map(|transfer| {
-            let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
-        })
-        .transpose()?;
-    let fork = if fresh {
-        None
-    } else {
-        fork::pending(&db, tid)?
-    };
+    let merge = (!fresh).then(|| merge_back::pending(&db, tid)).transpose()?.flatten().map(|transfer| {
+        let handoff = merge_back::prepare(&db, &transfer, tid, rid)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((transfer, handoff))
+    }).transpose()?;
+    let fork = if fresh { None } else { fork::pending(&db, tid)? };
     if (merge.is_some() || fork.is_some()) && prompt.trim_start().starts_with('/') {
         return Err("Send an ordinary message to apply the pending handoff.".into());
     }
@@ -856,17 +770,11 @@ fn execute(
         active_cache.set(Some((now, is_active)));
         is_active
     };
-    let excerpt =
-        if ordinal == 1 && resume.is_none() && fork.is_none() && merge.is_none() && !switching {
-            lean_ctx::compose(
-                Path::new(&workspace),
-                &prompt,
-                &cfg["leanCtxWorkspaces"],
-                &active,
-            )
-        } else {
-            None
-        };
+    let excerpt = if ordinal == 1 && resume.is_none() && fork.is_none() && merge.is_none() && !switching {
+        lean_ctx::compose(Path::new(&workspace), &prompt, &cfg["leanCtxWorkspaces"], &active)
+    } else {
+        None
+    };
     let (mut prompt, images) = if portable_compact {
         (handoff::prepare(&db, tid, rid)?, Vec::new())
     } else if attachments.is_empty() {
@@ -874,13 +782,7 @@ fn execute(
     } else {
         // A busy read should skip optional extraction without delaying the child deadline.
         db.busy_timeout(Duration::ZERO)?;
-        let inputs = crate::serve::attachments::provider_inputs(
-            dir,
-            tid,
-            prompt,
-            &attachments,
-            Some(&active),
-        );
+        let inputs = crate::serve::attachments::provider_inputs(dir, tid, prompt, &attachments, Some(&active));
         db.busy_timeout(DB_BUSY_TIMEOUT)?;
         inputs?
     };
@@ -889,32 +791,19 @@ fn execute(
     }
     // The policy-adjusted instance, so launch arguments the policy strips stay stripped.
     let item = &item;
-    let (executable, environment, launch_args, _runtime_lease) =
-        if provider == Provider::Codex && crate::codex_managed::managed(item) {
-            let launch = codex.managed.prepare(dir, instance, item, environment)?;
-            (
-                launch.executable,
-                launch.environment,
-                launch.launch_args,
-                Some(launch.runtime_lease),
-            )
-        } else {
-            let args = provider_run::launch_args(
-                provider,
-                &item["config"],
-                &environment,
-                compact || mode != "full-access",
-            )?;
-            (executable, environment, args, None)
-        };
+    let (executable, environment, launch_args, _runtime_lease) = if provider == Provider::Codex && crate::codex_managed::managed(item) {
+        let launch = codex.managed.prepare(dir, instance, item, environment)?;
+        (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
+    } else {
+        let args = provider_run::launch_args(provider, &item["config"], &environment, compact || mode != "full-access")?;
+        (executable, environment, args, None)
+    };
     let mut turn = Turn {
         provider,
         executable,
         local_acp,
         cursor: (provider == Provider::Cursor)
-            .then(|| {
-                provider_run::cursor::Launch::new(dir, instance, tid, &selection, &environment)
-            })
+            .then(|| provider_run::cursor::Launch::new(dir, instance, tid, &selection, &environment))
             .transpose()?,
         launch_args,
         environment,
@@ -927,21 +816,11 @@ fn execute(
             // Not ported: Kiro's reasoning effort. Antigravity's thinking level rides in its launch.
             Provider::Pi => super::model_option(&selection, "thinking"),
             Provider::Muse => super::model_option(&selection, "reasoningEffort"),
-            Provider::Kiro
-            | Provider::Antigravity
-            | Provider::LocalAcp
-            | Provider::Cursor
-            | Provider::OpenCode => None,
-        }
-        .map(str::to_owned),
+            Provider::Kiro | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode => None,
+        }.map(str::to_owned),
         service_tier: (provider == Provider::Codex)
-            .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned))
-            .flatten(),
-        runtime_mode: if compact {
-            "approval-required".into()
-        } else {
-            mode
-        },
+            .then(|| super::model_option(&selection, "serviceTier").map(str::to_owned)).flatten(),
+        runtime_mode: if compact { "approval-required".into() } else { mode },
         plan,
         prompt,
         resume: None,
@@ -964,10 +843,7 @@ fn execute(
                 .into_iter()
                 .flatten()
                 .filter_map(|option| {
-                    Some((
-                        option["id"].as_str()?.to_owned(),
-                        option["value"].as_str()?.to_owned(),
-                    ))
+                    Some((option["id"].as_str()?.to_owned(), option["value"].as_str()?.to_owned()))
                 })
                 .collect(),
         }),
@@ -977,13 +853,8 @@ fn execute(
         let context = selected.context(&turn.cwd)?;
         turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
     }
-    if provider == Provider::Claude
-        && !compact
-        && idle_compaction == "beforeCacheExpires"
-        && !turn
-            .launch_args
-            .iter()
-            .any(|arg| arg == "--include-partial-messages")
+    if provider == Provider::Claude && !compact && idle_compaction == "beforeCacheExpires"
+        && !turn.launch_args.iter().any(|arg| arg == "--include-partial-messages")
     {
         turn.launch_args.push("--include-partial-messages".into());
     }
@@ -1032,14 +903,7 @@ fn execute(
                 }
                 // Not ported: native forks over ACP (`session/fork` at a prompt); the fork hands
                 // over the transcript instead.
-                Provider::Kiro
-                | Provider::Fx
-                | Provider::Antigravity
-                | Provider::LocalAcp
-                | Provider::Cursor
-                | Provider::OpenCode
-                | Provider::Pi
-                | Provider::Muse => None,
+                Provider::Kiro | Provider::Fx | Provider::Antigravity | Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => None,
             };
         }
         if turn.resume.is_some() {
@@ -1051,18 +915,11 @@ fn execute(
             if let Some(provider_thread) = fork["sourcePoint"]["providerThreadId"].as_str() {
                 handoff["fromProviderThreadIds"] = json!([provider_thread]);
             }
-            let mut context = handoff["summaryText"]
-                .as_str()
-                .ok_or("Missing fork context")?
-                .to_owned();
+            let mut context = handoff["summaryText"].as_str().ok_or("Missing fork context")?.to_owned();
             transfers.push((fork, handoff));
             if let Some((transfer, handoff)) = merge {
                 context.push_str("\n\n");
-                context.push_str(
-                    handoff["summaryText"]
-                        .as_str()
-                        .ok_or("Missing merge-back context")?,
-                );
+                context.push_str(handoff["summaryText"].as_str().ok_or("Missing merge-back context")?);
                 transfers.push((transfer, handoff));
             }
             turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
@@ -1071,11 +928,7 @@ fn execute(
         let mut context = handoff::provider_context_optional(&db, tid, rid)?.unwrap_or_default();
         if let Some((transfer, handoff)) = merge {
             context.push_str("\n\n");
-            context.push_str(
-                handoff["summaryText"]
-                    .as_str()
-                    .ok_or("Missing merge-back context")?,
-            );
+            context.push_str(handoff["summaryText"].as_str().ok_or("Missing merge-back context")?);
             transfers.push((transfer, handoff));
         }
         if !context.is_empty() {
@@ -1083,16 +936,12 @@ fn execute(
         }
     } else if !compact && !fresh && resume.is_none() && !turn.prompt.trim_start().starts_with('/') {
         if let Some(context) = handoff::bootstrap_context(&db, tid, rid)? {
-            let context = context["summaryText"]
-                .as_str()
-                .ok_or("Missing handoff context")?;
+            let context = context["summaryText"].as_str().ok_or("Missing handoff context")?;
             turn.prompt = format!("{context}\n\nCurrent user request:\n{}", turn.prompt);
         }
     }
     turn.fork_session = native_fork.is_some() && provider == Provider::Claude;
-    if turn.resume.is_none()
-        && !(portable_compact || automatic || switching || !transfers.is_empty())
-    {
+    if turn.resume.is_none() && !(portable_compact || automatic || switching || !transfers.is_empty()) {
         turn.resume = resume.clone();
         if provider == Provider::Claude && turn.resume.is_some() && !timed_compaction {
             turn.resume_cursor = db.query_row(
@@ -1102,8 +951,7 @@ fn execute(
             ).optional()?;
         }
     }
-    if portable_compact || automatic || switching || !transfers.is_empty() || native_fork.is_some()
-    {
+    if portable_compact || automatic || switching || !transfers.is_empty() || native_fork.is_some() {
         // Keep the original session until the replacement and its run commit together.
         // Show the work while it runs; the session and the reply commit with the run.
         let mut native: Option<provider_turn::Native> = None;
@@ -1118,17 +966,8 @@ fn execute(
                             if native.is_none() {
                                 let session = session.clone();
                                 writer.write(move |tx| {
-                                    if force_stopped(tx, &rid_owned)? {
-                                        return Ok(None);
-                                    }
-                                    Ok(Some(provider_turn::start(
-                                        tx,
-                                        &rid_owned,
-                                        provider,
-                                        &instance_owned,
-                                        &session,
-                                        &now(),
-                                    )?))
+                                    if force_stopped(tx, &rid_owned)? { return Ok(None); }
+                                    Ok(Some(provider_turn::start(tx, &rid_owned, provider, &instance_owned, &session, &now())?))
                                 })?
                             } else {
                                 None
@@ -1139,23 +978,15 @@ fn execute(
                                 let item = item.clone();
                                 writer.write(move |tx| {
                                     if !force_stopped(tx, &rid_owned)? {
-                                        provider_turn::item(
-                                            tx,
-                                            &rid_owned,
-                                            &native_ref,
-                                            &item,
-                                            &now(),
-                                        )?;
+                                        provider_turn::item(tx, &rid_owned, &native_ref, &item, &now())?;
                                     }
                                     Ok(())
                                 })?;
                             }
                             None
                         }
-                        provider_run::Event::AssistantText(_)
-                        | provider_run::Event::AssistantOutput { .. }
-                        | provider_run::Event::Request { .. }
-                        | provider_run::Event::SteerFinished { .. } => None,
+                        provider_run::Event::AssistantText(_) | provider_run::Event::AssistantOutput { .. }
+                        | provider_run::Event::Request { .. } | provider_run::Event::SteerFinished { .. } => None,
                     };
                     if let Some(started) = started_native {
                         native = Some(started);
@@ -1170,9 +1001,7 @@ fn execute(
                     retry_busy(stop, &mut apply)
                 };
                 match result {
-                    Err(error) if !matches!(event, provider_run::Event::Item(_)) => {
-                        Err(error.to_string())
-                    }
+                    Err(error) if !matches!(event, provider_run::Event::Item(_)) => Err(error.to_string()),
                     _ => Ok(()),
                 }
             })?,
@@ -1216,44 +1045,31 @@ fn execute(
                 Some(row) => Some(row),
                 None => queue_steer::next(&db, rid)?,
             };
-            let Some((id, prompt, raw)) = row else {
-                return Ok(None);
-            };
+            let Some((id, prompt, raw)) = row else { return Ok(None) };
             let message: Value = serde_json::from_str(&raw)?;
-            let attachments = message["attachments"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
+            let attachments = message["attachments"].as_array().map_or(&[][..], Vec::as_slice);
             let (prompt, images) = provider_inputs(dir, tid, prompt, attachments, None)?;
             let mut input = Vec::new();
             if !prompt.trim().is_empty() {
                 input.push(json!({"type":"text","text":prompt,"text_elements":[]}));
             }
-            input.extend(
-                images
-                    .into_iter()
-                    .map(|path| json!({"type":"localImage","path":path})),
-            );
+            input.extend(images.into_iter().map(|path| json!({"type":"localImage","path":path})));
             Ok(Some((id, input)))
         })();
         next.map_err(|error| error.to_string())
     };
-    let result = provider_run::run(
-        &turn,
-        (codex, instance, tid, ordinal),
-        active,
-        || force_stopped(&db, rid).unwrap_or(false),
-        response,
-        steer,
-        |event| {
-            let mut apply = || -> Result<()> {
-                let rid_owned = rid.to_owned();
-                let tid_owned = tid.to_owned();
-                let instance_owned = instance.to_owned();
-                match event {
-                    provider_run::Event::Started(session) => {
-                        let session = session.clone();
-                        let need_native = native.is_none();
-                        let started_native = writer.write(move |tx| {
+    let result = provider_run::run(&turn, (codex, instance, tid, ordinal), active, || {
+        force_stopped(&db, rid).unwrap_or(false)
+    }, response, steer, |event| {
+        let mut apply = || -> Result<()> {
+            let rid_owned = rid.to_owned();
+            let tid_owned = tid.to_owned();
+            let instance_owned = instance.to_owned();
+            match event {
+                provider_run::Event::Started(session) => {
+                    let session = session.clone();
+                    let need_native = native.is_none();
+                    let started_native = writer.write(move |tx| {
                         if force_stopped(tx, &rid_owned)? { return Ok(None); }
                         tx.execute(
                             "UPDATE native_provider_threads SET native_session=?1 WHERE thread_id=?2",
@@ -1266,36 +1082,27 @@ fn execute(
                             Ok(None)
                         }
                     })?;
-                        if let Some(started) = started_native {
-                            native = Some(started);
+                    if let Some(started) = started_native {
+                        native = Some(started);
+                    }
+                }
+                provider_run::Event::AssistantText(text) => {
+                    let text = text.clone();
+                    let native_ref = native.clone();
+                    writer.write(move |tx| {
+                        if force_stopped(tx, &rid_owned)? { return Ok(()); }
+                        if let (Some(mid), Some(native_ref)) = (save_response(tx, &tid_owned, &rid_owned, &text)?, &native_ref) {
+                            provider_turn::claim(tx, native_ref, &mid, &now())?;
                         }
-                    }
-                    provider_run::Event::AssistantText(text) => {
-                        let text = text.clone();
-                        let native_ref = native.clone();
-                        writer.write(move |tx| {
-                            if force_stopped(tx, &rid_owned)? {
-                                return Ok(());
-                            }
-                            if let (Some(mid), Some(native_ref)) = (
-                                save_response(tx, &tid_owned, &rid_owned, &text)?,
-                                &native_ref,
-                            ) {
-                                provider_turn::claim(tx, native_ref, &mid, &now())?;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    provider_run::Event::AssistantOutput {
-                        id: native_id,
-                        text,
-                        streaming,
-                    } => {
-                        let text = text.clone();
-                        let streaming = *streaming;
-                        let existing_mid = assistant_messages.get(native_id).cloned();
-                        let native_ref = native.clone();
-                        let inserted_mid = writer.write(move |tx| {
+                        Ok(())
+                    })?;
+                }
+                provider_run::Event::AssistantOutput { id: native_id, text, streaming } => {
+                    let text = text.clone();
+                    let streaming = *streaming;
+                    let existing_mid = assistant_messages.get(native_id).cloned();
+                    let native_ref = native.clone();
+                    let inserted_mid = writer.write(move |tx| {
                         let mut inserted = None;
                         if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
                             [&rid_owned], |row| row.get::<_, bool>(0)).optional()? == Some(true)
@@ -1314,18 +1121,15 @@ fn execute(
                         }
                         Ok(inserted)
                     })?;
-                        if let Some(mid) = inserted_mid {
-                            assistant_messages.insert(native_id.clone(), mid);
-                        }
+                    if let Some(mid) = inserted_mid {
+                        assistant_messages.insert(native_id.clone(), mid);
                     }
-                    provider_run::Event::SteerFinished {
-                        id: steer_id,
-                        error,
-                    } => {
-                        let steer_id = steer_id.clone();
-                        let accepted = error.is_none();
-                        let native_ref = native.clone();
-                        writer.write(move |tx| {
+                }
+                provider_run::Event::SteerFinished { id: steer_id, error } => {
+                    let steer_id = steer_id.clone();
+                    let accepted = error.is_none();
+                    let native_ref = native.clone();
+                    writer.write(move |tx| {
                         if force_stopped(tx, &rid_owned)? { return Ok(()); }
                         let direct: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM native_provider_steers WHERE message_id=?1 AND run_id=?2)",
@@ -1346,85 +1150,55 @@ fn execute(
                         }
                         Ok(())
                     })?;
-                    }
-                    provider_run::Event::Request {
-                        id: request_id,
-                        kind,
-                        params,
-                    } => {
-                        let native_ref = native
-                            .clone()
-                            .ok_or("Codex requested input before starting")?;
-                        let request_id = request_id.clone();
-                        let kind = *kind;
-                        let params = params.clone();
+                }
+                provider_run::Event::Request { id: request_id, kind, params } => {
+                    let native_ref = native.clone().ok_or("Codex requested input before starting")?;
+                    let request_id = request_id.clone();
+                    let kind = *kind;
+                    let params = params.clone();
+                    writer.write(move |tx| {
+                        if !force_stopped(tx, &rid_owned)? {
+                            provider_turn::request(tx, &tid_owned, &rid_owned, &native_ref, &request_id, kind, &params, &now())?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                provider_run::Event::Item(item) => {
+                    if let Some(native_ref) = native.clone() {
+                        let item = item.clone();
                         writer.write(move |tx| {
                             if !force_stopped(tx, &rid_owned)? {
-                                provider_turn::request(
-                                    tx,
-                                    &tid_owned,
-                                    &rid_owned,
-                                    &native_ref,
-                                    &request_id,
-                                    kind,
-                                    &params,
-                                    &now(),
-                                )?;
+                                provider_turn::item(tx, &rid_owned, &native_ref, &item, &now())?;
                             }
                             Ok(())
                         })?;
                     }
-                    provider_run::Event::Item(item) => {
-                        if let Some(native_ref) = native.clone() {
-                            let item = item.clone();
-                            writer.write(move |tx| {
-                                if !force_stopped(tx, &rid_owned)? {
-                                    provider_turn::item(
-                                        tx,
-                                        &rid_owned,
-                                        &native_ref,
-                                        &item,
-                                        &now(),
-                                    )?;
-                                }
-                                Ok(())
-                            })?;
-                        }
-                    }
                 }
-                publish_projection(tid);
-                Ok(())
-            };
-            let is_progress = matches!(
-                event,
-                provider_run::Event::Item(_)
-                    | provider_run::Event::AssistantOutput {
-                        streaming: true,
-                        ..
-                    }
-            );
-            // Work items and streaming output deltas only show progress: a failed write must not fail the provider turn.
-            let write_result = if is_progress {
-                apply()
-            } else {
-                retry_busy(stop, &mut apply)
-            };
-            match write_result {
-                Err(error) if !is_progress => return Err(error.to_string()),
-                _ => {}
             }
-            if let provider_run::Event::AssistantText(text)
-            | provider_run::Event::AssistantOutput { text, .. } = event
-            {
-                seen = text.clone();
-            }
+            publish_projection(tid);
             Ok(())
-        },
-    );
-    if result
-        .as_ref()
-        .is_err_and(|error| error == provider_run::CONVERSATION_LOST)
-    {
+        };
+        let is_progress = matches!(
+            event,
+            provider_run::Event::Item(_)
+                | provider_run::Event::AssistantOutput { streaming: true, .. }
+        );
+        // Work items and streaming output deltas only show progress: a failed write must not fail the provider turn.
+        let write_result = if is_progress {
+            apply()
+        } else {
+            retry_busy(stop, &mut apply)
+        };
+        match write_result {
+            Err(error) if !is_progress => return Err(error.to_string()),
+            _ => {}
+        }
+        if let provider_run::Event::AssistantText(text) | provider_run::Event::AssistantOutput { text, .. } = event {
+            seen = text.clone();
+        }
+        Ok(())
+    });
+    if result.as_ref().is_err_and(|error| error == provider_run::CONVERSATION_LOST) {
         if turn.resume_cursor.is_some() {
             return Err("Claude no longer has the session for the selected checkpoint".into());
         }
@@ -1432,10 +1206,7 @@ fn execute(
         retry_busy(stop, || {
             let tid_owned = tid_owned.clone();
             writer.write(move |tx| {
-                tx.execute(
-                    "UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1",
-                    [tid_owned],
-                )?;
+                tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [tid_owned])?;
                 Ok(())
             })
         })?;
@@ -1463,59 +1234,30 @@ fn execute(
 }
 
 fn save_owner(tx: &Transaction, tid: &str, instance: &str) -> Result<()> {
-    tx.execute(
-        "INSERT INTO native_provider_owner(thread_id,instance) VALUES (?1,?2)
-      ON CONFLICT(thread_id) DO UPDATE SET instance=excluded.instance",
-        params![tid, instance],
-    )?;
+    tx.execute("INSERT INTO native_provider_owner(thread_id,instance) VALUES (?1,?2)
+      ON CONFLICT(thread_id) DO UPDATE SET instance=excluded.instance", params![tid,instance])?;
     Ok(())
 }
 
 fn save_context(tx: &Transaction, tid: &str, result: &provider_run::Completed) -> Result<()> {
-    if let Some(tokens) = result
-        .context_tokens
-        .and_then(|value| i64::try_from(value).ok())
-    {
+    if let Some(tokens) = result.context_tokens.and_then(|value| i64::try_from(value).ok()) {
         tx.execute(
             "INSERT INTO native_provider_context(thread_id,session,tokens) VALUES (?1,?2,?3)
              ON CONFLICT(thread_id) DO UPDATE SET session=excluded.session,tokens=excluded.tokens",
             params![tid, result.session_id, tokens],
         )?;
     } else {
-        tx.execute(
-            "DELETE FROM native_provider_context WHERE thread_id=?1",
-            [tid],
-        )?;
+        tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [tid])?;
     }
     Ok(())
 }
 fn save_response(tx: &Transaction, tid: &str, rid: &str, text: &str) -> Result<Option<String>> {
-    if tx
-        .query_row(
-            "SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
-            [rid],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?
-        != Some(true)
-    {
+    if tx.query_row("SELECT status='running' FROM orchestration_v2_projection_runs WHERE run_id=?1",
+        [rid], |row| row.get::<_, bool>(0)).optional()? != Some(true) {
         return Ok(None);
     }
     let mid = id();
-    projection::message(
-        tx,
-        tid,
-        rid,
-        &mid,
-        "assistant",
-        "provider",
-        text,
-        &[],
-        None,
-        None,
-        None,
-        &now(),
-    )?;
+    projection::message(tx, tid, rid, &mid, "assistant", "provider", text, &[], None, None, None, &now())?;
     Ok(Some(mid))
 }
 
@@ -1550,25 +1292,16 @@ fn end(
     if changed != 1 {
         return Ok(());
     }
-    let open_messages = tx
-        .prepare(
-            "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
+    let open_messages = tx.prepare(
+        "SELECT thread_id,message_id,json_extract(payload_json,'$.text')
          FROM orchestration_v2_projection_messages WHERE run_id=?1 AND streaming=1",
-        )?
-        .query_map([rid], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
+    )?.query_map([rid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (tid, mid, text) in open_messages {
         projection::update_assistant(tx, &tid, rid, &mid, &text, false, &at)?;
     }
     let started_at = run.as_ref().and_then(|(_, start)| start.as_deref());
-    let completed_at = execution
-        .filter(|_| status == "completed")
+    let completed_at = execution.filter(|_| status == "completed")
         .and_then(|execution| execution.result.completed_at.as_deref())
         .zip(started_at)
         // Codex reports whole seconds, so a quick turn can round down before its start.
@@ -1578,20 +1311,12 @@ fn end(
     // A stopped run is already terminal; its attempt, provider turn and open items still end.
     let tid: String = tx.query_row(
         "SELECT thread_id FROM native_provider_jobs WHERE run_id=?1",
-        [rid],
-        |row| row.get(0),
+        [rid], |row| row.get(0),
     )?;
     interactive::cancel(tx, &tid, rid, completed_at)?;
     if current == Some("interrupted") {
         for text in control::cancel_steers(tx, &tid, rid, completed_at)? {
-            notice(
-                tx,
-                rid,
-                &format!(
-                    "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: {text:?}"
-                ),
-                completed_at,
-            )?;
+            notice(tx, rid, &format!("The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: {text:?}"), completed_at)?;
         }
     } else {
         control::recover_steers(tx, &tid, rid, completed_at)?;
@@ -1600,39 +1325,22 @@ fn end(
         "DELETE FROM native_provider_restarts WHERE run_id=?1 RETURNING message_id,prompt,selection",
         [rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    if allow_restart
-        && current == Some("running")
-        && let Some((mid, prompt, selection)) = restart
-    {
+    if allow_restart && current == Some("running") && let Some((mid, prompt, selection)) = restart {
         provider_turn::end(tx, rid, "superseded", completed_at, None)?;
         let raw: String = tx.query_row(
             "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,
                 '$.userMessageId',?2,'$.activeAttemptId',NULL,'$.modelSelection',json(?3))
              WHERE run_id=?1 RETURNING payload_json",
-            params![rid, mid, selection],
-            |row| row.get(0),
+            params![rid, mid, selection], |row| row.get(0),
         )?;
-        projection::event(
-            tx,
-            &tid,
-            Some(rid),
-            "run.updated",
-            &serde_json::from_str(&raw)?,
-            &at,
-        )?;
+        projection::event(tx, &tid, Some(rid), "run.updated", &serde_json::from_str(&raw)?, &at)?;
         tx.execute("UPDATE native_provider_jobs SET state='queued',error=NULL,prompt=?2,selection=?3 WHERE run_id=?1",
             params![rid, prompt, selection])?;
-        tx.execute(
-            "DELETE FROM native_provider_fresh_sessions WHERE run_id=?1",
-            [rid],
-        )?;
+        tx.execute("DELETE FROM native_provider_fresh_sessions WHERE run_id=?1", [rid])?;
         // Messages parked on this run wait for the replacement turn.
         return projection::status(tx, rid, "preparing", &at);
     }
-    tx.execute(
-        "DELETE FROM native_queued_steers WHERE target_run_id=?1",
-        [rid],
-    )?;
+    tx.execute("DELETE FROM native_queued_steers WHERE target_run_id=?1", [rid])?;
     let cache_usage = execution.filter(|_| status == "completed").and_then(|execution| {
         let result = &execution.result;
         let tokens = result.context_tokens?;
@@ -1644,9 +1352,7 @@ fn end(
     if current != Some("running") {
         return Ok(());
     }
-    if status == "queued"
-        && let Some(rebase) = rebase
-    {
+    if status == "queued" && let Some(rebase) = rebase {
         tx.execute(
             "INSERT INTO native_provider_rebase_waits(run_id,details) VALUES(?1,?2)",
             params![rid, serde_json::to_string(rebase)?],
@@ -1664,42 +1370,21 @@ fn end(
             params![result.session_id, tid],
         )?;
         save_context(tx, &tid, result)?;
-        tx.execute(
-            "DELETE FROM native_provider_resume_cursors WHERE thread_id=?1",
-            [&tid],
-        )?;
+        tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [&tid])?;
         checkpoint::record_boundary(tx, rid, result)?;
         if let Some(replacement) = &execution.replacement {
-            let instance = replacement.selection["instanceId"]
-                .as_str()
-                .ok_or("Missing provider instance")?;
-            let provider =
-                Provider::from_driver(replacement.driver).ok_or("Unknown provider driver")?;
+            let instance = replacement.selection["instanceId"].as_str().ok_or("Missing provider instance")?;
+            let provider = Provider::from_driver(replacement.driver).ok_or("Unknown provider driver")?;
             projection::select_model(tx, &tid, &replacement.selection, provider, &at)?;
             save_owner(tx, &tid, instance)?;
             if replacement.compacted {
                 projection::compacted(tx, &tid, rid, replacement.driver, &at)?;
             }
             for (transfer, handoff) in &replacement.transfers {
-                merge_back::consume(
-                    tx,
-                    transfer.clone(),
-                    handoff.clone(),
-                    &result.session_id,
-                    instance,
-                    &at,
-                )?;
+                merge_back::consume(tx, transfer.clone(), handoff.clone(), &result.session_id, instance, &at)?;
             }
             if let Some(transfer) = &replacement.native_fork {
-                fork::consume_native(
-                    tx,
-                    transfer.clone(),
-                    rid,
-                    &result.session_id,
-                    instance,
-                    replacement.driver,
-                    &at,
-                )?;
+                fork::consume_native(tx, transfer.clone(), rid, &result.session_id, instance, replacement.driver, &at)?;
             }
             if replacement.show_reply && !result.text.trim().is_empty() {
                 save_response(tx, &tid, rid, &result.text)?;

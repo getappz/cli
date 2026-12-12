@@ -250,8 +250,8 @@ mod tests {
             "claudeAgent",
             "running",
             false,
-            None,
-            &at,
+        None,
+        &at,
         )
         .unwrap();
         projection::message(

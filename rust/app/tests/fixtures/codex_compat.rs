@@ -34,34 +34,21 @@ pub fn run(args: &[String]) {
                 let mut turn = json!({"id":TURN,"status":"inProgress","items":[]});
                 if snapshot_reads > 1 {
                     let seconds = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs()
-                        - 15;
+                        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 15;
                     turn = json!({"id":TURN,"status":"completed","completedAt":seconds,
                         "items":[{"type":"agentMessage","id":"answer","text":"Recovered answer"}]});
-                    std::fs::write(
-                        std::path::Path::new(&std::env::var_os("T3CODE_HOME").unwrap())
-                            .join("fixture-completed-at"),
-                        seconds.to_string(),
-                    )
-                    .unwrap();
+                    std::fs::write(std::path::Path::new(&std::env::var_os("T3CODE_HOME").unwrap())
+                        .join("fixture-completed-at"), seconds.to_string()).unwrap();
                 }
-                println!(
-                    "{}",
-                    json!({"id":id,"result":{"thread":{"id":session,"turns":[
-                    {"id":"older","status":"completed","items":[]},turn]}}})
-                );
+                println!("{}", json!({"id":id,"result":{"thread":{"id":session,"turns":[
+                    {"id":"older","status":"completed","items":[]},turn]}}}));
             }
             Some("turn/start") => {
                 if params["input"][0]["text"] == "fixture missing completion" {
                     missing_completion = true;
                     println!("{}", json!({"id":id,"result":{"turn":{"id":TURN}}}));
-                    notification(
-                        "item/agentMessage/delta",
-                        &session,
-                        json!({"itemId":"answer","delta":"Recovered"}),
-                    );
+                    notification("item/agentMessage/delta", &session,
+                        json!({"itemId":"answer","delta":"Recovered"}));
                     continue;
                 }
                 let (sandbox, approval_policy) = match params["sandboxPolicy"]["type"].as_str() {
@@ -215,33 +202,15 @@ pub fn run(args: &[String]) {
 }
 
 fn managed_token(args: &[String]) {
-    for key in [
-        "ACCESS_TOKEN",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "T3CODE_CODEX_LAUNCH_ARGS",
-    ] {
-        assert!(
-            std::env::var_os(key).is_none(),
-            "managed override leaked: {key}"
-        );
+    for key in ["ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "T3CODE_CODEX_LAUNCH_ARGS"] {
+        assert!(std::env::var_os(key).is_none(), "managed override leaked: {key}");
     }
-    assert!(
-        args.iter()
-            .any(|arg| arg == "model_provider=\"openai_token_sharing\"")
-    );
-    assert!(
-        !args
-            .iter()
-            .any(|arg| arg == "--oss" || arg.contains("fixture-access"))
-    );
+    assert!(args.iter().any(|arg| arg == "model_provider=\"openai_token_sharing\""));
+    assert!(!args.iter().any(|arg| arg == "--oss" || arg.contains("fixture-access")));
     let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
     assert!(home.ends_with("providers/codex/codex-managed/shadow"));
     assert!(!home.join("auth.json").exists());
-    let config = args
-        .iter()
-        .find(|arg| arg.starts_with("model_providers.openai_token_sharing="))
-        .unwrap();
+    let config = args.iter().find(|arg| arg.starts_with("model_providers.openai_token_sharing=")).unwrap();
     let auth = config.split_once("auth={command=").unwrap().1;
     let (command, auth) = auth.split_once(",args=").unwrap();
     let (args, _) = auth.split_once(",timeout_ms=").unwrap();
@@ -250,11 +219,7 @@ fn managed_token(args: &[String]) {
     assert_eq!(args[0], "__managed-chatgpt-token");
     assert_eq!(args[2], "codex-managed");
     let token = Command::new(&command).args(&args).output().unwrap();
-    assert!(
-        token.status.success(),
-        "{}",
-        String::from_utf8_lossy(&token.stderr)
-    );
+    assert!(token.status.success(), "{}", String::from_utf8_lossy(&token.stderr));
     assert!(token.stdout == b"fixture-access");
     let mut wrong_profile = args;
     wrong_profile[4] = "0".repeat(64);

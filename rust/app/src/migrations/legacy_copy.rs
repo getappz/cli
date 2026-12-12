@@ -82,7 +82,8 @@ fn has_ids_beyond(
 
 // `t3 project` archives, renames and deletes imported projects in place.
 fn has_edited_projects(source: &Connection, copy: &Connection) -> rusqlite::Result<bool> {
-    let query = "SELECT CAST(project_id AS TEXT), COALESCE(CAST(updated_at AS TEXT), '') FROM projection_projects";
+    let query =
+        "SELECT CAST(project_id AS TEXT), COALESCE(CAST(updated_at AS TEXT), '') FROM projection_projects";
     let original: HashMap<String, String> = source
         .prepare(query)?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

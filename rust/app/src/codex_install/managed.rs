@@ -26,8 +26,7 @@ const STORAGE: &str =
     "Could not write the managed Codex installation. Check disk space and directory access.";
 const PACKAGE: &str = "The Codex package does not match the expected runtime.";
 const MISSING: &str = "Set up managed Codex before starting a session.";
-const RUNTIME_IN_USE: &str =
-    "Stop Codex sessions and sign-in flows before removing its managed runtime.";
+const RUNTIME_IN_USE: &str = "Stop Codex sessions and sign-in flows before removing its managed runtime.";
 
 #[derive(Clone)]
 struct Release {
@@ -95,13 +94,8 @@ fn root(dir: &Path) -> PathBuf {
 fn lifecycle_lock(dir: &Path, name: &str) -> Result<File, &'static str> {
     let tools = dir.parent().unwrap_or(dir).join("tools");
     fs::create_dir_all(&tools).map_err(|_| STORAGE)?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(tools.join(name))
-        .map_err(|_| STORAGE)
+    OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(tools.join(name)).map_err(|_| STORAGE)
 }
 
 pub(crate) fn lease(dir: &Path) -> Result<File, &'static str> {
@@ -109,8 +103,7 @@ pub(crate) fn lease(dir: &Path) -> Result<File, &'static str> {
 }
 
 fn shared_lease(lock: File) -> Result<File, &'static str> {
-    lock.try_lock_shared()
-        .map_err(|_| "Managed Codex is being cleaned up. Retry the session.")?;
+    lock.try_lock_shared().map_err(|_| "Managed Codex is being cleaned up. Retry the session.")?;
     Ok(lock)
 }
 
@@ -123,11 +116,7 @@ pub(crate) fn executable_lease(executable: &Path) -> Result<Option<File>, &'stat
     }) else {
         return Ok(None);
     };
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(tools.join(".codex-runtime.lock"))
-    {
+    match OpenOptions::new().read(true).write(true).open(tools.join(".codex-runtime.lock")) {
         Ok(lock) => shared_lease(lock).map(Some),
         Err(_) => Ok(None),
     }
@@ -156,16 +145,8 @@ fn install_lock(dir: &Path) -> Result<File, &'static str> {
 fn protected_paths(dir: &Path) -> Result<Vec<PathBuf>, &'static str> {
     let settings = crate::provider_jobs::settings(dir).map_err(|_| STORAGE)?;
     let mut paths = Vec::new();
-    for (id, instance) in settings["providerInstances"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        let Some(binary) = instance["config"]["binaryPath"]
-            .as_str()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        else {
+    for (id, instance) in settings["providerInstances"].as_object().into_iter().flatten() {
+        let Some(binary) = instance["config"]["binaryPath"].as_str().map(str::trim).filter(|p| !p.is_empty()) else {
             continue;
         };
         let path = PathBuf::from(binary);
@@ -181,9 +162,9 @@ fn protected_paths(dir: &Path) -> Result<Vec<PathBuf>, &'static str> {
         } else {
             provider_run::Provider::Codex
         };
-        if let Ok(candidate) = provider_run::binary_on_instance_path(provider, path, env.as_slice())
-            && let Ok(resolved) = provider_run::binary(&candidate)
-        {
+        if let Ok(candidate) = provider_run::binary_on_instance_path(
+            provider, path, env.as_slice(),
+        ) && let Ok(resolved) = provider_run::binary(&candidate) {
             paths.push(resolved);
         }
     }
@@ -192,68 +173,35 @@ fn protected_paths(dir: &Path) -> Result<Vec<PathBuf>, &'static str> {
 
 fn contains_path(directory: &Path, paths: &[PathBuf]) -> bool {
     paths.iter().any(|path| {
-        let candidate = path
-            .ancestors()
-            .find_map(|ancestor| {
-                let real = ancestor.canonicalize().ok()?;
-                let relative = path.strip_prefix(ancestor).ok()?;
-                Some(real.join(relative))
+        let candidate = path.ancestors().find_map(|ancestor| {
+            let real = ancestor.canonicalize().ok()?;
+            let relative = path.strip_prefix(ancestor).ok()?;
+            Some(real.join(relative))
+        }).unwrap_or_else(|| path.clone());
+        candidate.starts_with(directory) || (cfg!(windows)
+            && candidate.components().zip(directory.components()).all(|(a, b)| {
+                a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
             })
-            .unwrap_or_else(|| path.clone());
-        candidate.starts_with(directory)
-            || (cfg!(windows)
-                && candidate
-                    .components()
-                    .zip(directory.components())
-                    .all(|(a, b)| {
-                        a.as_os_str()
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-                    })
-                && candidate.components().count() >= directory.components().count())
+            && candidate.components().count() >= directory.components().count())
     })
 }
 
 fn prune(dir: &Path) {
     let _settings = crate::serve::provider_configuration::lock_settings();
-    let Ok(lock) = lifecycle_lock(dir, ".codex-runtime.lock") else {
-        return;
-    };
-    if lock.try_lock().is_err() {
-        return;
-    }
+    let Ok(lock) = lifecycle_lock(dir, ".codex-runtime.lock") else { return };
+    if lock.try_lock().is_err() { return; }
     let directory = root(dir);
-    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
-        return;
-    }
-    let Some(active) = read_record(&directory.join("active.json")) else {
-        return;
-    };
-    let Some(version) = active["version"]
-        .as_str()
-        .filter(|version| valid_version(version))
-    else {
-        return;
-    };
-    let Ok(paths) = protected_paths(dir) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(&directory) else {
-        return;
-    };
+    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) { return; }
+    let Some(active) = read_record(&directory.join("active.json")) else { return };
+    let Some(version) = active["version"].as_str().filter(|version| valid_version(version)) else { return };
+    let Ok(paths) = protected_paths(dir) else { return };
+    let Ok(entries) = fs::read_dir(&directory) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| valid_version(name)) else {
-            continue;
-        };
-        if name == version || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
+        let Some(name) = name.to_str().filter(|name| valid_version(name)) else { continue };
+        if name == version || !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
         let path = entry.path();
-        if path
-            .canonicalize()
-            .is_ok_and(|real| !contains_path(&real, &paths))
-        {
+        if path.canonicalize().is_ok_and(|real| !contains_path(&real, &paths)) {
             let _ = fs::remove_dir_all(path);
         }
     }
@@ -706,7 +654,7 @@ fn outdated(active: Option<&Runtime>, pin: Option<&Release>) -> bool {
         .is_some_and(|(active, pin)| semver(&active.version) < semver(&pin.version))
 }
 
-fn offered(state: &mut Value, installed: Option<&Runtime>, release: Option<&Release>) {
+fn offered(state:&mut Value, installed: Option<&Runtime>, release: Option<&Release>) {
     state["version"] = json!(
         release
             .map(|release| release.version.as_str())
@@ -753,9 +701,7 @@ impl Manager {
         }
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            if root(&dir).is_dir()
-                && let Ok(_lock) = install_lock(&dir)
-            {
+            if root(&dir).is_dir() && let Ok(_lock) = install_lock(&dir) {
                 prune(&dir);
             }
             let local = local(&dir);
@@ -958,16 +904,14 @@ impl Manager {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(STORAGE),
                 Ok(metadata) => {
-                    if !metadata.is_dir() {
-                        return Err(STORAGE);
-                    }
-                    let real = directory.canonicalize().map_err(|_| STORAGE)?;
-                    if contains_path(&real, &protected_paths(dir)?) {
-                        return Err(
-                            "A provider instance uses a custom path inside managed Codex. Clear that path before removing it.",
-                        );
-                    }
-                    fs::remove_dir_all(directory).map_err(|_| {
+                if !metadata.is_dir() {
+                    return Err(STORAGE);
+                }
+                let real = directory.canonicalize().map_err(|_| STORAGE)?;
+                if contains_path(&real, &protected_paths(dir)?) {
+                    return Err("A provider instance uses a custom path inside managed Codex. Clear that path before removing it.");
+                }
+                fs::remove_dir_all(directory).map_err(|_| {
                     "Could not remove the managed Codex runtime. Check for open processes and try again."
                 })?;
                 }
@@ -984,8 +928,7 @@ impl Manager {
 // Matches Node: an existing root is removable when it has entries or cannot be read.
 fn can_remove(dir: &Path) -> bool {
     let directory = root(dir);
-    directory.exists()
-        && fs::read_dir(directory).map_or(true, |mut entries| entries.next().is_some())
+    directory.exists() && fs::read_dir(directory).map_or(true, |mut entries| entries.next().is_some())
 }
 
 fn activate(dir: &Path, version: &str) -> Result<(), &'static str> {

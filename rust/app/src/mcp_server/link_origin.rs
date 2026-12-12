@@ -41,12 +41,8 @@ pub(crate) fn caller(db: &Connection, principal: &McpPrincipal) -> rusqlite::Res
 }
 
 /// The link that fences a caller: one paired below full access that its user here has not adopted.
-pub(crate) fn fencing(
-    db: &Connection,
-    principal: &McpPrincipal,
-) -> rusqlite::Result<Option<Value>> {
-    Ok(caller(db, principal)?
-        .filter(|origin| origin["access"] != "full-access" && origin["adopted"] != true))
+pub(crate) fn fencing(db: &Connection, principal: &McpPrincipal) -> rusqlite::Result<Option<Value>> {
+    Ok(caller(db, principal)?.filter(|origin| origin["access"] != "full-access" && origin["adopted"] != true))
 }
 
 /// Node's `assertSameLink`, as the coded refusal the MCP layer returns.
@@ -125,9 +121,7 @@ mod tests {
             Some(json!({"sessionId":"link-session","label":"Laptop","access":"approval-required"}))
         );
         assert!(assert_same_link(&db, &link, "link-thread").is_ok());
-        let refused: Value =
-            serde_json::from_str(&assert_same_link(&db, &link, "user-thread").unwrap_err())
-                .unwrap();
+        let refused: Value = serde_json::from_str(&assert_same_link(&db, &link, "user-thread").unwrap_err()).unwrap();
         assert_eq!(refused["code"], "capability_denied");
         assert_eq!(
             refused["message"],
@@ -142,9 +136,7 @@ mod tests {
     #[test]
     fn full_access_links_and_local_callers_are_not_fenced() {
         let db = db();
-        assert!(
-            assert_same_link(&db, &principal(true, "full-access", None), "user-thread").is_ok()
-        );
+        assert!(assert_same_link(&db, &principal(true, "full-access", None), "user-thread").is_ok());
         let local = principal(false, "approval-required", None);
         assert_eq!(caller(&db, &local).unwrap(), None);
         assert!(assert_same_link(&db, &local, "user-thread").is_ok());
@@ -154,10 +146,7 @@ mod tests {
     fn an_agent_in_a_thread_a_link_started_acts_for_that_link() {
         let db = db();
         let agent = principal(false, "approval-required", Some("link-thread"));
-        assert_eq!(
-            caller(&db, &agent).unwrap().unwrap()["sessionId"],
-            "link-session"
-        );
+        assert_eq!(caller(&db, &agent).unwrap().unwrap()["sessionId"], "link-session");
         assert!(assert_same_link(&db, &agent, "user-thread").is_err());
         assert!(assert_same_link(&db, &agent, "link-thread").is_ok());
         let local_agent = principal(false, "approval-required", Some("user-thread"));

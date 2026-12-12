@@ -95,19 +95,9 @@ impl Schedule {
             (Self::Webhook, Self::Webhook) => true,
             (Self::Once(a), Self::Once(b)) => a.timestamp_millis() == b.timestamp_millis(),
             (
-                Self::FixedTime {
-                    hour,
-                    minute,
-                    weekdays,
-                },
-                Self::FixedTime {
-                    hour: other_hour,
-                    minute: other_minute,
-                    weekdays: other_days,
-                },
-            ) => {
-                hour == other_hour && minute == other_minute && daily(weekdays) == daily(other_days)
-            }
+                Self::FixedTime { hour, minute, weekdays },
+                Self::FixedTime { hour: other_hour, minute: other_minute, weekdays: other_days },
+            ) => hour == other_hour && minute == other_minute && daily(weekdays) == daily(other_days),
             _ => false,
         }
     }

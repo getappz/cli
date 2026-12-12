@@ -348,7 +348,8 @@ fn message_matches(
     // An exact query's words sit together, so the index reads only hits that hold them that close.
     let matching = if search.exact && search.long.len() > 1 {
         let distance = search.words.join(" ").encode_utf16().count()
-            + (search.words.len() - 1) * (message::EXACT_PHRASE_GAP + message::PHRASE_WORD_ACCENTS);
+            + (search.words.len() - 1)
+                * (message::EXACT_PHRASE_GAP + message::PHRASE_WORD_ACCENTS);
         format!("NEAR({phrases}, {distance})")
     } else {
         phrases

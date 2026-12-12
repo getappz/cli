@@ -31,6 +31,15 @@ use std::{
     time::Duration,
 };
 
+pub(crate) use claude::{
+    Status as ClaudeStatus, supports as claude_supports, usage_limits as claude_limits,
+};
+pub(crate) use codex::Status;
+pub(crate) use kiro::{
+    RUNTIME_MODES as KIRO_RUNTIME_MODES, Status as KiroStatus, acp_command as kiro_acp_command,
+    slash_commands as kiro_slash_commands,
+};
+pub(crate) use fx::{Status as FxStatus, default_choice as fx_default_choice};
 pub(crate) use antigravity::{
     Auth as AntigravityAuth, DEFAULT_MODEL_ALIAS as ANTIGRAVITY_DEFAULT_MODEL,
     Executable as AntigravityExecutable, SECRET_REDACTED as ANTIGRAVITY_SECRET_REDACTED,
@@ -40,42 +49,21 @@ pub(crate) use antigravity::{
     session_update as antigravity_session_update, sign_in_required as antigravity_sign_in_required,
     usage_limits as antigravity_limits,
 };
-pub(crate) use claude::{
-    Status as ClaudeStatus, supports as claude_supports, usage_limits as claude_limits,
-};
-use claude::{cli_version, drain};
-pub(crate) use codex::Status;
-pub(crate) use fx::{Status as FxStatus, default_choice as fx_default_choice};
-pub(crate) use kiro::{
-    RUNTIME_MODES as KIRO_RUNTIME_MODES, Status as KiroStatus, acp_command as kiro_acp_command,
-    slash_commands as kiro_slash_commands,
-};
 pub(crate) use url_auth::{
     accept as accept_url_auth, action as url_auth_action, is_elicitation,
     request as request_url_auth,
 };
+use claude::{cli_version, drain};
 
 pub(crate) fn supports_managed_codex(version: &str) -> bool {
-    let catalog: Value =
-        serde_json::from_str(crate::provider_jobs::MODEL_MANIFEST).unwrap_or_default();
-    catalog["compatibility"]
-        .as_array()
-        .and_then(|policies| {
-            policies.iter().find(|policy| {
-                policy["driver"] == "codex"
-                    && policy["t3CodeRange"].as_str().is_some_and(|range| {
-                        semver::satisfies_range(env!("CARGO_PKG_VERSION"), range)
-                    })
-            })
-        })
-        .and_then(|policy| {
-            policy["ranges"].as_array()?.iter().find(|entry| {
-                entry["range"]
-                    .as_str()
-                    .is_some_and(|range| semver::satisfies_range(version, range))
-            })
-        })
-        .is_some_and(|entry| entry["status"] == "supported")
+    let catalog: Value = serde_json::from_str(crate::provider_jobs::MODEL_MANIFEST).unwrap_or_default();
+    catalog["compatibility"].as_array().and_then(|policies| {
+        policies.iter().find(|policy| policy["driver"] == "codex"
+            && policy["t3CodeRange"].as_str().is_some_and(|range| semver::satisfies_range(env!("CARGO_PKG_VERSION"), range)))
+    }).and_then(|policy| {
+        policy["ranges"].as_array()?.iter().find(|entry| entry["range"].as_str()
+            .is_some_and(|range| semver::satisfies_range(version, range)))
+    }).is_some_and(|entry| entry["status"] == "supported")
 }
 
 /// What a probe found.
@@ -107,17 +95,12 @@ pub(crate) fn generation() -> u64 {
 
 pub(crate) fn managed_codex_install_changed(dir: &Path) {
     let instances = crate::provider_jobs::instances(dir);
-    STATUSES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .retain(|(path, id), _| {
-            path != dir
-                || !instances.iter().any(|instance| {
-                    instance.id == *id
-                        && instance.provider == Provider::Codex
-                        && crate::codex_managed::managed(&instance.settings)
-                })
-        });
+    STATUSES.lock().unwrap_or_else(|error| error.into_inner()).retain(|(path, id), _| {
+        path != dir || !instances.iter().any(|instance| {
+            instance.id == *id && instance.provider == Provider::Codex
+                && crate::codex_managed::managed(&instance.settings)
+        })
+    });
     changed();
 }
 
@@ -276,11 +259,7 @@ pub(crate) fn refresh(dir: &Path, selected: Option<&str>) {
             .filter(|i| {
                 matches!(
                     i.provider,
-                    Provider::Codex
-                        | Provider::Claude
-                        | Provider::Kiro
-                        | Provider::Fx
-                        | Provider::Antigravity
+                    Provider::Codex | Provider::Claude | Provider::Kiro | Provider::Fx | Provider::Antigravity
                         | Provider::LocalAcp
                 )
             })
@@ -343,10 +322,7 @@ fn latest_lookup(
     environment: Vec<(String, String)>,
 ) -> Option<impl FnOnce() + Send + 'static> {
     let key = (dir.to_owned(), instance.id.clone());
-    LATEST
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(&key);
+    LATEST.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
     let driver = instance.provider.driver();
     version::package(driver)?;
     // Node offers the update action whether or not update checks are on.
@@ -363,9 +339,7 @@ fn latest_lookup(
         Probed::Claude(status) => status.fields(true, ""),
         _ => return None,
     };
-    let current = fields["version"]
-        .as_str()
-        .filter(|_| fields["installed"] == true)?;
+    let current = fields["version"].as_str().filter(|_| fields["installed"] == true)?;
     let checks = crate::serve::rpc_config::get_settings(dir)["enableProviderUpdateChecks"] != false;
     if !checks || current.is_empty() || crate::codex_managed::managed(&instance.settings) {
         return None;
@@ -386,14 +360,7 @@ fn latest_lookup(
         LATEST
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                key,
-                version::Latest {
-                    version,
-                    checked_at,
-                    install_path,
-                },
-            );
+            .insert(key, version::Latest { version, checked_at, install_path });
         changed();
     })
 }
@@ -401,8 +368,7 @@ fn latest_lookup(
 /// A canonical path as the user would write it, without Windows' verbatim prefix.
 fn dunce_path(path: &Path) -> String {
     let text = path.display().to_string();
-    text.strip_prefix(r"\\?\")
-        .map_or(text.clone(), str::to_owned)
+    text.strip_prefix(r"\\?\").map_or(text.clone(), str::to_owned)
 }
 
 fn probe_instance(
@@ -414,19 +380,12 @@ fn probe_instance(
 
     if instance.provider == Provider::Codex && crate::codex_managed::managed(&instance.settings) {
         return Ok(Probed::Codex(codex::probe_managed(
-            dir,
-            &instance.id,
-            &instance.settings,
-            environment.to_vec(),
+            dir, &instance.id, &instance.settings, environment.to_vec(),
         )));
     }
     if instance.provider == Provider::LocalAcp {
         let config = &instance.settings["config"];
-        return Ok(Probed::AcpRegistry(acp_registry::probe(
-            dir,
-            &instance.id,
-            config,
-        )));
+        return Ok(Probed::AcpRegistry(acp_registry::probe(dir, &instance.id, config)));
     }
     if instance.provider == Provider::Antigravity {
         let config = provider_configuration::antigravity_config(
@@ -434,11 +393,7 @@ fn probe_instance(
             &instance.id,
             instance.settings["config"].clone(),
         )?;
-        return Ok(Probed::Antigravity(AntigravityStatus::probe(
-            dir,
-            &config,
-            environment,
-        )));
+        return Ok(Probed::Antigravity(AntigravityStatus::probe(dir, &config, environment)));
     }
     let executable = provider_run::binary_on_instance_path(
         instance.provider,
@@ -451,10 +406,7 @@ fn probe_instance(
     Ok(match instance.provider {
         Provider::Codex => {
             let args = provider_run::launch_args(
-                instance.provider,
-                &instance.settings["config"],
-                environment,
-                true,
+                instance.provider, &instance.settings["config"], environment, true,
             )?;
             Probed::Codex(codex::probe(binary, environment, &args))
         }
@@ -510,8 +462,12 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
             (Some("claudeAgent"), Probed::Claude(status)) => {
                 let required = status.update_required(&claude_catalog);
                 let listing = status.listing().map(|(version, commands)| {
-                    let models =
-                        crate::provider_jobs::claude_models_for(dir, id, &claude_catalog, version);
+                    let models = crate::provider_jobs::claude_models_for(
+                        dir,
+                        id,
+                        &claude_catalog,
+                        version,
+                    );
                     // The pending models are what the registry had before the probe.
                     let models = claude::merge_models(&provider["models"], models, &required);
                     (models, commands)
@@ -574,16 +530,8 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
         let Some(entry) = provider.as_object_mut() else {
             continue;
         };
-        if entry
-            .get("driver")
-            .and_then(Value::as_str)
-            .and_then(version::package)
-            .is_some()
-        {
-            let current = entry
-                .get("version")
-                .and_then(Value::as_str)
-                .filter(|_| entry.get("installed") == Some(&Value::Bool(true)));
+        if entry.get("driver").and_then(Value::as_str).and_then(version::package).is_some() {
+            let current = entry.get("version").and_then(Value::as_str).filter(|_| entry.get("installed") == Some(&Value::Bool(true)));
             let mut advisory = version::advisory(current, latest.get(&key), checked_at);
             update::apply_to_advisory(&mut advisory, updaters.get(&key));
             entry.insert("versionAdvisory".into(), advisory);
@@ -592,13 +540,8 @@ pub(crate) fn overlay(dir: &Path, providers: &mut [Value]) {
     }
     drop(statuses);
     // Only a live request shows, as Node's `applyAcpRegistryUrlAuthAction` does.
-    for provider in providers
-        .iter_mut()
-        .filter(|p| p["enabled"] == true && p["driver"] == "acpRegistry")
-    {
-        let action = provider["instanceId"]
-            .as_str()
-            .and_then(|id| url_auth::current(dir, id));
+    for provider in providers.iter_mut().filter(|p| p["enabled"] == true && p["driver"] == "acpRegistry") {
+        let action = provider["instanceId"].as_str().and_then(|id| url_auth::current(dir, id));
         if let Some(auth) = provider["auth"].as_object_mut() {
             match action {
                 Some(action) => auth.insert("action".into(), action),
@@ -679,11 +622,7 @@ mod tests {
         assert!(providers[1].get("versionAdvisory").is_none());
         LATEST.lock().unwrap().insert(
             (dir.to_owned(), "probed".into()),
-            version::Latest {
-                version: Some("1.3.0".into()),
-                checked_at: "later".into(),
-                install_path: None,
-            },
+            version::Latest { version: Some("1.3.0".into()), checked_at: "later".into(), install_path: None },
         );
         overlay(dir, &mut providers[..1]);
         assert_eq!(providers[0]["versionAdvisory"]["status"], "behind_latest");
@@ -699,31 +638,16 @@ mod tests {
     fn update_checks_off_or_no_installed_version_looks_nothing_up() {
         let dir = tempfile::tempdir().unwrap();
         let instance = |id: &str| crate::provider_jobs::Instance {
-            id: id.into(),
-            provider: Provider::Codex,
-            enabled: true,
-            binary: "codex".into(),
-            settings: json!({}),
+            id: id.into(), provider: Provider::Codex, enabled: true, binary: "codex".into(), settings: json!({}),
         };
         let ready = Probed::Codex(codex::ready_for_tests());
         assert!(latest_lookup(dir.path(), &instance("on"), &ready, Vec::new()).is_some());
         let missing = Probed::Claude(claude::missing_for_tests());
         assert!(latest_lookup(dir.path(), &instance("missing"), &missing, Vec::new()).is_none());
-        std::fs::write(
-            dir.path().join("settings.json"),
-            r#"{"enableProviderUpdateChecks":false}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"enableProviderUpdateChecks":false}"#).unwrap();
         // A stale answer goes with the setting.
         let key = (dir.path().to_owned(), "on".to_owned());
-        LATEST.lock().unwrap().insert(
-            key.clone(),
-            version::Latest {
-                version: None,
-                checked_at: "then".into(),
-                install_path: None,
-            },
-        );
+        LATEST.lock().unwrap().insert(key.clone(), version::Latest { version: None, checked_at: "then".into(), install_path: None });
         assert!(latest_lookup(dir.path(), &instance("on"), &ready, Vec::new()).is_none());
         assert!(!LATEST.lock().unwrap().contains_key(&key));
     }
@@ -737,10 +661,7 @@ mod tests {
             "models":[{"slug":"claude-opus-5-5","isDefault":true},
                 {"slug":"claude-opus-4-8","isLegacy":true}],
             "slashCommands":[],"skills":[]});
-        entry
-            .as_object_mut()
-            .unwrap()
-            .extend(pending.as_object().cloned().unwrap());
+        entry.as_object_mut().unwrap().extend(pending.as_object().cloned().unwrap());
         let mut providers = [entry.clone(), entry.clone()];
         providers[1]["instanceId"] = json!("claude-missing");
         let insert = |id: &str, status: ClaudeStatus| {
@@ -756,12 +677,7 @@ mod tests {
         assert_eq!(ready["status"], "ready");
         assert_eq!(ready["version"], "2.1.150");
         assert_eq!(ready["checkedAt"], "now");
-        assert!(
-            ready["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("Claude Code v2.1.150 is too old for ")
-        );
+        assert!(ready["message"].as_str().unwrap().starts_with("Claude Code v2.1.150 is too old for "));
         let slugs: Vec<_> = ready["models"]
             .as_array()
             .unwrap()
@@ -775,11 +691,7 @@ mod tests {
         assert_eq!(slugs.last(), Some(&"claude-opus-4-8"));
         assert_eq!(ready["modelsIncomplete"], true);
         let required = ready["updateRequiredModels"].as_array().unwrap();
-        assert!(
-            required
-                .iter()
-                .any(|m| m["slug"] == "claude-opus-5-5" && m["minVersion"] == "2.1.280")
-        );
+        assert!(required.iter().any(|m| m["slug"] == "claude-opus-5-5" && m["minVersion"] == "2.1.280"));
         assert_eq!(ready["slashCommands"][0]["name"], "compact");
         assert_eq!(ready["skills"], json!([]));
         // A probe that never reached a version keeps the pending lists.

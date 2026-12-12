@@ -79,10 +79,7 @@ impl Options {
         client: &'static str,
         ask: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
     ) -> Self {
-        self.url_auth = Some(UrlConsent {
-            client,
-            ask: std::sync::Arc::new(ask),
-        });
+        self.url_auth = Some(UrlConsent { client, ask: std::sync::Arc::new(ask) });
         self
     }
 
@@ -119,9 +116,7 @@ fn answer(
     active: &dyn Fn() -> bool,
 ) -> Result<(), Failure> {
     match incoming {
-        Incoming::Request { id, method, params }
-            if crate::provider_status::is_elicitation(&method) =>
-        {
+        Incoming::Request { id, method, params } if crate::provider_status::is_elicitation(&method) => {
             let accepted = url_auth.is_some_and(|consent| (consent.ask)(&params, active));
             let action = if accepted { "accept" } else { "decline" };
             connection.respond(id, Ok(json!({"action":action})))
@@ -223,12 +218,7 @@ impl Agent {
         params: Value,
         active: &impl Fn() -> bool,
     ) -> Result<Value, Failure> {
-        let Self {
-            connection,
-            deadline,
-            url_auth,
-            ..
-        } = self;
+        let Self { connection, deadline, url_auth, .. } = self;
         let deadline = *deadline;
         // Node's probe deadline also ends a sign-in still waiting for the user.
         let waiting = || active() && Instant::now() < deadline;
@@ -249,35 +239,21 @@ impl Agent {
         cwd: &Path,
         active: &impl Fn() -> bool,
     ) -> Result<Vec<(&'static str, String)>, Failure> {
-        let Self {
-            connection,
-            deadline,
-            url_auth,
-            ..
-        } = self;
+        let Self { connection, deadline, url_auth, .. } = self;
         let deadline = *deadline;
         let waiting = || active() && Instant::now() < deadline;
         let mut history: Vec<(&'static str, Option<String>, String)> = Vec::new();
         let params = json!({"sessionId":session,"cwd":cwd,"mcpServers":[]});
-        connection.request_while(
-            "session/load",
-            params,
-            deadline,
-            active,
-            |connection, incoming| {
-                if let Incoming::Notification { method, params } = &incoming
-                    && method == "session/update"
-                    && params["sessionId"] == session
-                {
-                    replayed(&mut history, &params["update"]);
-                }
-                answer(connection, incoming, url_auth.as_ref(), &waiting)
-            },
-        )?;
-        Ok(history
-            .into_iter()
-            .map(|(role, _, text)| (role, text))
-            .collect())
+        connection.request_while("session/load", params, deadline, active, |connection, incoming| {
+            if let Incoming::Notification { method, params } = &incoming
+                && method == "session/update"
+                && params["sessionId"] == session
+            {
+                replayed(&mut history, &params["update"]);
+            }
+            answer(connection, incoming, url_auth.as_ref(), &waiting)
+        })?;
+        Ok(history.into_iter().map(|(role, _, text)| (role, text)).collect())
     }
 }
 

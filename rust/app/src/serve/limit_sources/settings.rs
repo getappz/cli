@@ -29,8 +29,7 @@ impl SecretChanges {
 
     pub(in crate::serve) fn contains_case_alias(&self, path: &Path) -> bool {
         self.0.iter().any(|(other, _)| {
-            other.as_os_str() != path.as_os_str()
-                && other.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+            other.as_os_str() != path.as_os_str() && other.as_os_str().eq_ignore_ascii_case(path.as_os_str())
         })
     }
 

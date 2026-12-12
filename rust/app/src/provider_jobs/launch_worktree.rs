@@ -1,7 +1,7 @@
 use super::*;
-use crate::serve::layout_commands::Asked;
-use std::io::{Read, Seek};
 use std::process::{Command, Stdio};
+use std::io::{Read, Seek};
+use crate::serve::layout_commands::Asked;
 use std::time::Instant;
 
 mod task_folder;
@@ -308,15 +308,9 @@ pub(super) fn asked(
         .ok()
         .flatten()
         .is_some_and(|(_, policy)| {
-            policy["limits"]["maxRuntimeMode"]
-                .as_str()
-                .is_some_and(|max| max != "full-access")
+            policy["limits"]["maxRuntimeMode"].as_str().is_some_and(|max| max != "full-access")
         });
-    Ok(if full_access && !limited {
-        Asked::Permitted
-    } else {
-        Asked::AgentBelowFullAccess
-    })
+    Ok(if full_access && !limited { Asked::Permitted } else { Asked::AgentBelowFullAccess })
 }
 
 pub(super) struct Checkout {
@@ -504,11 +498,7 @@ impl Worktree {
     }
 
     /// `worktree add` leaves submodules empty, so they are filled the way the Node server does.
-    fn update_submodules(
-        &self,
-        setting: Option<&str>,
-        authorized: &dyn Fn() -> bool,
-    ) -> Result<()> {
+    fn update_submodules(&self, setting: Option<&str>, authorized: &dyn Fn() -> bool) -> Result<()> {
         const MODES: [&str; 3] = ["recursive", "top-level", "none"];
         // HEAD, not the working tree: sparse patterns can leave .gitmodules and t3.json out.
         let Ok(listed) = git_project_value(&self.path, &["ls-tree", "HEAD", "--", ".gitmodules"])
@@ -531,21 +521,11 @@ impl Worktree {
             return Ok(());
         }
         let mut command = checkpoint::git(&self.path);
-        command.args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "submodule",
-            "update",
-            "--init",
-        ]);
+        command.args(["-c", "core.hooksPath=/dev/null", "submodule", "update", "--init"]);
         if mode == "recursive" {
             command.arg("--recursive");
         }
-        checked_git(
-            &mut command,
-            "Could not initialize the thread worktree's submodules",
-            authorized,
-        )
+        checked_git(&mut command, "Could not initialize the thread worktree's submodules", authorized)
     }
 
     fn cleanup(&self) -> bool {
@@ -553,14 +533,7 @@ impl Worktree {
             return true;
         }
         let removed = checkpoint::git(&self.root)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "worktree",
-                "remove",
-                "--force",
-                "--",
-            ])
+            .args(["-c", "core.hooksPath=/dev/null", "worktree", "remove", "--force", "--"])
             .arg(&self.path)
             .output()
             .is_ok_and(|output| output.status.success());

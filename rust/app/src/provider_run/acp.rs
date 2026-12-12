@@ -226,11 +226,7 @@ impl Connection {
         self.write(&json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
 
-    pub(super) fn receive(
-        &self,
-        deadline: Instant,
-        active: impl Fn() -> bool,
-    ) -> Result<Value, Failure> {
+    pub(super) fn receive(&self, deadline: Instant, active: impl Fn() -> bool) -> Result<Value, Failure> {
         loop {
             if !active() {
                 return Err(Failure::Stopped("canceled".into()));
@@ -239,10 +235,7 @@ impl Connection {
             if wait.is_zero() {
                 return Err(Failure::TimedOut);
             }
-            match self
-                .messages
-                .recv_timeout(wait.min(Duration::from_millis(100)))
-            {
+            match self.messages.recv_timeout(wait.min(Duration::from_millis(100))) {
                 Ok(message) => return Ok(message),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(Failure::Closed),

@@ -16,8 +16,7 @@ const MAX_NAME_LENGTH: usize = 160;
 /// The entry's fields once `instance`'s agent answered, or `None` when it could not be launched,
 /// which its pending entry already reports.
 pub(super) fn probe(dir: &Path, instance: &str, config: &Value) -> Option<Value> {
-    let (executable, environment, options) =
-        crate::provider_jobs::acp_launch(dir, instance).ok()?;
+    let (executable, environment, options) = crate::provider_jobs::acp_launch(dir, instance).ok()?;
     let options = options.with_url_auth(dir, instance);
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_owned());
     let active = || true;
@@ -26,20 +25,18 @@ pub(super) fn probe(dir: &Path, instance: &str, config: &Value) -> Option<Value>
         Err(failure) => return Some(failed(config, failure, &[])),
     };
     let methods = auth_methods(&agent.initialized);
-    Some(
-        match agent.call("session/new", json!({"cwd":cwd,"mcpServers":[]}), &active) {
-            Ok(session) => {
-                // Agents that persist sessions would otherwise keep one empty session per probe.
-                if agent.supports("/sessionCapabilities/delete")
-                    && let Some(id) = session["sessionId"].as_str()
-                {
-                    let _ = agent.call("session/delete", json!({"sessionId":id}), &active);
-                }
-                ready(config, &agent.initialized, &methods)
+    Some(match agent.call("session/new", json!({"cwd":cwd,"mcpServers":[]}), &active) {
+        Ok(session) => {
+            // Agents that persist sessions would otherwise keep one empty session per probe.
+            if agent.supports("/sessionCapabilities/delete")
+                && let Some(id) = session["sessionId"].as_str()
+            {
+                let _ = agent.call("session/delete", json!({"sessionId":id}), &active);
             }
-            Err(failure) => failed(config, failure, &methods),
-        },
-    )
+            ready(config, &agent.initialized, &methods)
+        }
+        Err(failure) => failed(config, failure, &methods),
+    })
 }
 
 /// `normalizeAcpRegistryAuthMethods`, without the terminal command Node only shows.
@@ -58,10 +55,8 @@ fn auth_methods(initialized: &Value) -> Vec<Value> {
                 _ => Vec::new(),
             };
             let name = bounded_text(&method["name"], MAX_NAME_LENGTH);
-            Some(
-                json!({"id":id,"name":if name.is_null() { id.into() } else { name },
-                "type":kind,"envVarNames":names}),
-            )
+            Some(json!({"id":id,"name":if name.is_null() { id.into() } else { name },
+                "type":kind,"envVarNames":names}))
         })
         .take(MAX_AUTH_METHODS)
         .collect()
@@ -115,20 +110,11 @@ fn failed(config: &Value, failure: Failure, methods: &[Value]) -> Value {
         .or(methods.first());
     let Some(method) = method else {
         let message = "The ACP agent could not complete authentication.".into();
-        return warning(
-            config,
-            methods,
-            json!({"status":"unauthenticated"}),
-            message,
-        );
+        return warning(config, methods, json!({"status":"unauthenticated"}), message);
     };
     let name = method["name"].as_str().unwrap_or_default();
-    let names: Vec<&str> = method["envVarNames"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+    let names: Vec<&str> = method["envVarNames"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
     let message = match method["type"].as_str() {
         Some("terminal") => format!(
             "Sign in in provider settings using \"{name}\". The login terminal runs on this environment."
@@ -213,22 +199,16 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 .to_string(),
         )
         .unwrap();
-        let accepting = (mode == "url").then(|| {
-            std::thread::spawn({
-                let state = state.clone();
-                move || loop {
-                    if let Some(action) = super::super::url_auth::current(&state, "fake") {
-                        let payload =
-                            json!({"instanceId":"fake","elicitationId":action["elicitationId"]});
-                        return (
-                            action,
-                            super::super::accept_url_auth(&state, &payload).unwrap(),
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+        let accepting = (mode == "url").then(|| std::thread::spawn({
+            let state = state.clone();
+            move || loop {
+                if let Some(action) = super::super::url_auth::current(&state, "fake") {
+                    let payload = json!({"instanceId":"fake","elicitationId":action["elicitationId"]});
+                    return (action, super::super::accept_url_auth(&state, &payload).unwrap());
                 }
-            })
-        });
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }));
         let probed = probe(&state, "fake", &config).unwrap();
         if let Some(accepting) = accepting {
             let (action, accepted) = accepting.join().unwrap();
@@ -275,13 +255,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             "Set FAKE_KEY under this instance's environment variables in provider settings. T3 Code will detect it on the next provider refresh."
         );
         let failed = probed("broken", None);
-        assert_eq!(
-            failed["auth"],
-            json!({"status":"unknown","canLogout":false})
-        );
-        assert_eq!(
-            failed["message"],
-            "The ACP agent could not create a test session."
-        );
+        assert_eq!(failed["auth"], json!({"status":"unknown","canLogout":false}));
+        assert_eq!(failed["message"], "The ACP agent could not create a test session.");
     }
 }

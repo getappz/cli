@@ -138,15 +138,11 @@ fn snapshot_sources(
     for suffix in ["", "-wal", "-shm"] {
         let source = with_suffix(database, suffix);
         if source.starts_with(runtime) {
-            return Err(io::Error::other(
-                "A database file points into service metadata",
-            ));
+            return Err(io::Error::other("A database file points into service metadata"));
         }
         if let Some(identity) = regular_file(&source, suffix.is_empty())? {
             if protected.contains(&Some(identity)) {
-                return Err(io::Error::other(
-                    "A database file points into service metadata",
-                ));
+                return Err(io::Error::other("A database file points into service metadata"));
             }
             needed = needed.saturating_add(fs::metadata(&source)?.len());
             sources.push((source, format!("database{suffix}")));
@@ -157,9 +153,7 @@ fn snapshot_sources(
 
 fn require_snapshot_capacity(path: &Path, needed: u64) -> io::Result<()> {
     if super::space::available_bytes(path)? < needed {
-        return Err(io::Error::other(format!(
-            "The database snapshot needs {needed} bytes free"
-        )));
+        return Err(io::Error::other(format!("The database snapshot needs {needed} bytes free")));
     }
     Ok(())
 }

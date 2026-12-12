@@ -59,9 +59,8 @@ pub(super) async fn upgrade(
         return deny;
     }
     let ticket = ticket.into_owned();
-    let mut query_proofs =
-        url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-            .filter_map(|(key, value)| (key == "dpop").then_some(value.into_owned()));
+    let mut query_proofs = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .filter_map(|(key, value)| (key == "dpop").then_some(value.into_owned()));
     let query_proof = query_proofs.next();
     if query_proofs.next().is_some() {
         return deny;
@@ -76,11 +75,7 @@ pub(super) async fn upgrade(
     let local = same_origin(headers, &authority.origin);
     let url = auth::connect_exchange::proof_url(&request);
     let a = authority.clone();
-    let sid = match tokio::task::spawn_blocking(move || {
-        a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)
-    })
-    .await
-    {
+    let sid = match tokio::task::spawn_blocking(move || a.rpc_session(&ticket, proof.as_deref(), url.as_ref(), local)).await {
         Ok(Ok(sid)) => sid,
         Ok(Err(reason)) => return auth_rejection(&request, Some(reason)),
         Err(_) => return deny,
@@ -271,12 +266,7 @@ fn dispatch_command(
     }
 }
 
-fn workflow_cancel(
-    authority: &auth::Authority,
-    session: &str,
-    id: &RpcId,
-    payload: &Value,
-) -> Value {
+fn workflow_cancel(authority: &auth::Authority, session: &str, id: &RpcId, payload: &Value) -> Value {
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
@@ -287,23 +277,13 @@ fn workflow_cancel(
     if reason.is_none() && payload.get("reason").is_some() {
         return exit(id, None);
     }
-    match crate::mcp_server::workflow_cancel(
-        authority.dir(),
-        run,
-        reason,
-        Some(&authority.workflows),
-    ) {
+    match crate::mcp_server::workflow_cancel(authority.dir(), run, reason, Some(&authority.workflows)) {
         Ok(()) => exit(id, Some(Value::Null)),
         Err(message) => failure(id, json!({"_tag":"WorkflowRequestError","message":message})),
     }
 }
 
-fn workflow_definitions(
-    authority: &auth::Authority,
-    session: &str,
-    id: &RpcId,
-    input: &Value,
-) -> Value {
+fn workflow_definitions(authority: &auth::Authority, session: &str, id: &RpcId, input: &Value) -> Value {
     use crate::workflow_host::definitions;
     let (dir, payload) = (authority.dir(), &input["payload"]);
     if input["tag"] == "workflows.getDefinition" {
@@ -341,8 +321,7 @@ fn workflow_act(authority: &auth::Authority, session: &str, id: &RpcId, request:
     let call = if request["tag"] == "workflows.resume" {
         json!({"action": "resume", "runId": run})
     } else {
-        let (Some(name), Some(choice)) = (payload["name"].as_str(), payload["choice"].as_str())
-        else {
+        let (Some(name), Some(choice)) = (payload["name"].as_str(), payload["choice"].as_str()) else {
             return exit(id, None);
         };
         let mut value = json!({"choice": choice});
@@ -403,13 +382,10 @@ fn stop_workflow(authority: &auth::Authority, session: &str, id: &RpcId, payload
     if !authority.has_scope(session, OPERATE_SCOPE) {
         return scope_denied(id, OPERATE_SCOPE);
     }
-    let (Some(thread), Some(subagent)) =
-        (payload["threadId"].as_str(), payload["subagentId"].as_str())
-    else {
+    let (Some(thread), Some(subagent)) = (payload["threadId"].as_str(), payload["subagentId"].as_str()) else {
         return exit(id, None);
     };
-    let reason =
-        crate::provider_jobs::stop_workflow::stop_workflow(authority.dir(), thread, subagent);
+    let reason = crate::provider_jobs::stop_workflow::stop_workflow(authority.dir(), thread, subagent);
     failure(
         id,
         json!({"_tag":"OrchestrationV2StopWorkflowError","threadId":thread,"subagentId":subagent,"reason":reason}),
@@ -677,15 +653,7 @@ async fn process(
                     });
                     continue;
                 }
-                if let Some(
-                    method @ ("provider.auth.logout"
-                    | "provider.auth.removeMethod"
-                    | "provider.auth.start"
-                    | "provider.auth.complete"
-                    | "provider.auth.cancel"
-                    | "provider.auth.respond"),
-                ) = input["tag"].as_str()
-                {
+                if let Some(method @ ("provider.auth.logout" | "provider.auth.removeMethod" | "provider.auth.start" | "provider.auth.complete" | "provider.auth.cancel" | "provider.auth.respond")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
@@ -694,14 +662,8 @@ async fn process(
                     let codex = codex.clone();
                     tokio::task::spawn_blocking(move || {
                         provider_auth::mutate(&a, &session, &request_id, &payload, &method, &codex)
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
-                } else if let Some(
-                    method @ ("provider.chatgpt.reconnect-profile"
-                    | "provider.chatgpt.import-profile"),
-                ) = input["tag"].as_str()
-                {
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(method @ ("provider.chatgpt.reconnect-profile" | "provider.chatgpt.import-profile")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
@@ -709,17 +671,8 @@ async fn process(
                     let method = method.to_owned();
                     let codex = codex.clone();
                     tokio::task::spawn_blocking(move || {
-                        provider_auth::transfer(
-                            &a,
-                            &session,
-                            &request_id,
-                            &payload,
-                            &method,
-                            &codex,
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
+                        provider_auth::transfer(&a, &session, &request_id, &payload, &method, &codex)
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some(
@@ -739,10 +692,9 @@ async fn process(
                             .then_some("nativeChildWork");
                         let refusal = thread_find::error(method, &input["payload"], "");
                         let search = tokio::task::spawn_blocking(move || {
-                            a.thread_find
-                                .search(a.dir(), method, &payload, move |frame| {
-                                    let _ = frames.send((key.clone(), frame));
-                                })
+                            a.thread_find.search(a.dir(), method, &payload, move |frame| {
+                                let _ = frames.send((key.clone(), frame));
+                            })
                         });
                         match search.await {
                             Ok(Ok(search)) => {
@@ -764,11 +716,7 @@ async fn process(
                         let a = authority.clone();
                         let session = sid.clone();
                         let payload = input["payload"].clone();
-                        match tokio::task::spawn_blocking(move || {
-                            provider_auth::handoff(&a, &session, &payload)
-                        })
-                        .await
-                        {
+                        match tokio::task::spawn_blocking(move || provider_auth::handoff(&a, &session, &payload)).await {
                             Ok(Ok(handoff)) => {
                                 streams.start_handoff(id, handoff);
                                 rpc.finish(Exit::Success);
@@ -778,12 +726,7 @@ async fn process(
                             _ => exit(id, None),
                         }
                     }
-                } else if let Some(
-                    method @ ("provider.install.start"
-                    | "provider.install.cancel"
-                    | "provider.install.remove"),
-                ) = input["tag"].as_str()
-                {
+                } else if let Some(method @ ("provider.install.start" | "provider.install.cancel" | "provider.install.remove")) = input["tag"].as_str() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.clone();
@@ -795,9 +738,7 @@ async fn process(
                     };
                     tokio::task::spawn_blocking(move || {
                         provider_install::mutate(&a, &session, &request_id, &payload, operation)
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
+                    }).await.unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "server.reportClientActivity" {
                     if !authority.has_scope(&sid, READ_SCOPE) {
                         read_denied(id)
@@ -879,8 +820,7 @@ async fn process(
                             | "workspace.taskFolder"
                     ) {
                         "filesystem:read"
-                    } else if method.ends_with("Keybinding") || method == "server.runStorageCleanup"
-                    {
+                    } else if method.ends_with("Keybinding") || method == "server.runStorageCleanup" {
                         "settings:write"
                     } else if method == "agentSessions.import" {
                         OPERATE_SCOPE
@@ -945,48 +885,33 @@ async fn process(
                             Err(error) => failure(&request_id, error),
                         }
                     }).await.unwrap_or_else(|_| exit(id, None))
-                } else if let Some(
-                    method @ ("workspace.layoutCommands" | "workspace.approveLayoutCommands"),
-                ) = input["tag"].as_str()
-                {
-                    let scope = if method == "workspace.layoutCommands" {
-                        "filesystem:read"
-                    } else {
-                        "terminal:operate"
-                    };
+                } else if let Some(method @ ("workspace.layoutCommands" | "workspace.approveLayoutCommands")) = input["tag"].as_str() {
+                    let scope = if method == "workspace.layoutCommands" { "filesystem:read" } else { "terminal:operate" };
                     let a = authority.clone();
                     let session = sid.clone();
                     let payload = input["payload"].clone();
                     let approve = method == "workspace.approveLayoutCommands";
                     let request_id = id.clone();
                     tokio::task::spawn_blocking(move || {
-                        if !a.has_scope(&session, scope) {
-                            return scope_denied(&request_id, scope);
-                        }
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         let result = if approve {
                             layout_commands::approve(a.dir(), &payload)
                         } else {
                             layout_commands::read(a.dir(), &payload)
                         };
-                        if !a.has_scope(&session, scope) {
-                            return scope_denied(&request_id, scope);
-                        }
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
                             Err(error) => failure(&request_id, error),
                         }
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
-                } else if let Some(
-                    tag @ ("filesystem.browse"
-                    | "projects.listEntries"
-                    | "projects.listIgnoredFiles"
-                    | "projects.searchContents"
-                    | "projects.searchEntries"
-                    | "projects.writeFile"),
-                ) = input["tag"].as_str()
+                    }).await.unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag @ ("filesystem.browse"
+                | "projects.listEntries"
+                | "projects.listIgnoredFiles"
+                | "projects.searchContents"
+                | "projects.searchEntries"
+                | "projects.writeFile")) = input["tag"].as_str()
                 {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1016,11 +941,7 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
-                    Some(
-                        "server.getNpmRelease"
-                            | "server.checkOtlpEndpoint"
-                            | "server.prepareTriage"
-                    )
+                    Some("server.getNpmRelease" | "server.checkOtlpEndpoint" | "server.prepareTriage")
                 ) {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1033,17 +954,13 @@ async fn process(
                             "server.prepareTriage" => "orchestration:operate",
                             _ => "settings:write",
                         };
-                        if !a.has_scope(&session, scope) {
-                            return scope_denied(&request_id, scope);
-                        }
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         let result = match tag.as_str() {
                             "server.getNpmRelease" => npm_release::get(&payload),
                             "server.prepareTriage" => super::triage::prepare(a.dir(), &payload),
                             _ => otlp_check::check(&payload),
                         };
-                        if !a.has_scope(&session, scope) {
-                            return scope_denied(&request_id, scope);
-                        }
+                        if !a.has_scope(&session, scope) { return scope_denied(&request_id, scope); }
                         match result {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(Value::Null) => exit(&request_id, None),
@@ -1187,11 +1104,9 @@ async fn process(
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let payload = input["payload"].clone();
-                    tokio::task::spawn_blocking(move || {
-                        stop_workflow(&a, &session, &request_id, &payload)
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
+                    tokio::task::spawn_blocking(move || stop_workflow(&a, &session, &request_id, &payload))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
                 } else if input["tag"] == "orchestration.getWorkflowScript" {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -1467,75 +1382,40 @@ async fn process(
                             "server.searchAcpRegistry"
                             | "server.listAcpRegistrySessions"
                             | "server.listAcpRegistryProviders" => READ_SCOPE,
-                            "server.deleteAcpRegistrySession"
-                            | "server.importAcpRegistrySession" => OPERATE_SCOPE,
+                            "server.deleteAcpRegistrySession" | "server.importAcpRegistrySession" => OPERATE_SCOPE,
                             _ => "providers:manage",
                         };
                         let permitted = || a.has_scope(&session, scope);
                         if !permitted() {
                             return scope_denied(&request_id, scope);
                         }
-                        let runner = |kind: &str| {
-                            crate::provider_run::acp_registry::runner_available(kind, &[])
-                        };
+                        let runner = |kind: &str| crate::provider_run::acp_registry::runner_available(kind, &[]);
                         // Node's `providerSessionManager.closeInstance` before a credential change.
                         let stop_sessions = || {
                             payload["instanceId"].as_str().is_some_and(|instance| {
-                                crate::provider_jobs::stop_instance_sessions(
-                                    a.dir(),
-                                    instance,
-                                    &codex,
-                                )
-                                .is_ok()
+                                crate::provider_jobs::stop_instance_sessions(a.dir(), instance, &codex).is_ok()
                             })
                         };
                         let reply = match tag.as_str() {
-                            "server.listAcpRegistrySessions" => {
-                                acp_registry::list_sessions(a.dir(), &payload, &permitted)
+                            "server.listAcpRegistrySessions" => acp_registry::list_sessions(a.dir(), &payload, &permitted),
+                            "server.deleteAcpRegistrySession" => acp_registry::delete_session(a.dir(), &payload, &permitted),
+                            "server.importAcpRegistrySession" => acp_registry::import_session(a.dir(), &payload, &permitted),
+                            "server.listAcpRegistryProviders" => acp_registry::list_providers(a.dir(), &payload, &permitted),
+                            "server.setAcpRegistryProvider" => {
+                                acp_registry::configure_provider(a.dir(), &payload, false, stop_sessions, &permitted)
                             }
-                            "server.deleteAcpRegistrySession" => {
-                                acp_registry::delete_session(a.dir(), &payload, &permitted)
-                            }
-                            "server.importAcpRegistrySession" => {
-                                acp_registry::import_session(a.dir(), &payload, &permitted)
-                            }
-                            "server.listAcpRegistryProviders" => {
-                                acp_registry::list_providers(a.dir(), &payload, &permitted)
-                            }
-                            "server.setAcpRegistryProvider" => acp_registry::configure_provider(
-                                a.dir(),
-                                &payload,
-                                false,
-                                stop_sessions,
-                                &permitted,
-                            ),
                             "server.disableAcpRegistryProvider" => {
-                                acp_registry::configure_provider(
-                                    a.dir(),
-                                    &payload,
-                                    true,
-                                    stop_sessions,
-                                    &permitted,
-                                )
+                                acp_registry::configure_provider(a.dir(), &payload, true, stop_sessions, &permitted)
                             }
-                            "server.logoutAcpRegistry" => {
-                                acp_registry::logout(a.dir(), &payload, stop_sessions, &permitted)
-                            }
+                            "server.logoutAcpRegistry" => acp_registry::logout(a.dir(), &payload, stop_sessions, &permitted),
                             "server.acceptAcpRegistryUrlAuth" => {
                                 crate::provider_status::accept_url_auth(a.dir(), &payload)
                             }
-                            "server.searchAcpRegistry" => acp_registry::search(
-                                a.dir(),
-                                &payload,
-                                &acp_registry::fetch_live,
-                                &runner,
-                            ),
+                            "server.searchAcpRegistry" => {
+                                acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
+                            }
                             "server.prepareAcpRegistryAgent" => acp_registry::prepare(
-                                a.dir(),
-                                &payload,
-                                &acp_registry::fetch_live,
-                                &runner,
-                                &permitted,
+                                a.dir(), &payload, &acp_registry::fetch_live, &runner, &permitted,
                             ),
                             _ => acp_registry::uninstall(a.dir(), &payload),
                         };
@@ -1560,21 +1440,12 @@ async fn process(
                         if !a.has_scope(&session, SCOPE) {
                             return scope_denied(&request_id, SCOPE);
                         }
-                        if let Err(error) =
-                            crate::provider_status::update::update_provider(a.dir(), &payload)
-                        {
+                        if let Err(error) = crate::provider_status::update::update_provider(a.dir(), &payload) {
                             return failure(&request_id, error);
                         }
                         let diagnostics = a.has_scope(&session, "diagnostics:read");
-                        let mut snapshot = rpc_config::snapshot(
-                            a.dir(),
-                            &base,
-                            rpc_config::state(a.dir(), diagnostics),
-                        );
-                        exit(
-                            &request_id,
-                            Some(json!({"providers":snapshot["providers"].take()})),
-                        )
+                        let mut snapshot = rpc_config::snapshot(a.dir(), &base, rpc_config::state(a.dir(), diagnostics));
+                        exit(&request_id, Some(json!({"providers":snapshot["providers"].take()})))
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
@@ -1596,23 +1467,14 @@ async fn process(
                             "server.manageVault" => &["providers:manage"],
                             _ => &["settings:write", "providers:manage"],
                         };
-                        if let Some(scope) =
-                            scopes.iter().find(|scope| !a.has_scope(&session, scope))
-                        {
+                        if let Some(scope) = scopes.iter().find(|scope| !a.has_scope(&session, scope)) {
                             return scope_denied(&request_id, scope);
                         }
                         let result = if tag == "server.manageVault" {
-                            super::provider_secret_reference::manage_vault_and_refresh(
-                                a.dir(),
-                                &payload,
-                            )
-                            .ok()
+                            super::provider_secret_reference::manage_vault_and_refresh(a.dir(), &payload).ok()
                         } else {
                             payload["source"]["provider"].is_string().then(|| {
-                                super::provider_secret_reference::check_source(
-                                    a.dir(),
-                                    &payload["source"],
-                                )
+                                super::provider_secret_reference::check_source(a.dir(), &payload["source"])
                             })
                         };
                         exit(&request_id, result)
@@ -1800,14 +1662,10 @@ async fn process(
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let payload = input["payload"].clone();
-                    tokio::task::spawn_blocking(move || {
-                        workflow_cancel(&a, &session, &request_id, &payload)
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
-                } else if input["tag"] == "server.reclaimDatabaseSpace"
-                    && input["payload"].is_object()
-                {
+                    tokio::task::spawn_blocking(move || workflow_cancel(&a, &session, &request_id, &payload))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
+                } else if input["tag"] == "server.reclaimDatabaseSpace" && input["payload"].is_object() {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
@@ -1855,11 +1713,9 @@ async fn process(
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let request = input.clone();
-                    tokio::task::spawn_blocking(move || {
-                        workflow_act(&a, &session, &request_id, &request)
-                    })
-                    .await
-                    .unwrap_or_else(|_| exit(id, None))
+                    tokio::task::spawn_blocking(move || workflow_act(&a, &session, &request_id, &request))
+                        .await
+                        .unwrap_or_else(|_| exit(id, None))
                 } else if matches!(
                     input["tag"].as_str(),
                     Some("workflows.get" | "workflows.about")
@@ -1964,15 +1820,7 @@ async fn process(
                     .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"]
                     .as_str()
-                    .filter(|t| {
-                        matches!(
-                            *t,
-                            "peerLinks.list"
-                                | "peerLinks.link"
-                                | "peerLinks.unlink"
-                                | "peerLinks.answerRequest"
-                        )
-                    })
+                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest"))
                     .filter(|_| input["payload"].is_object())
                 {
                     let a = authority.clone();
@@ -1983,22 +1831,14 @@ async fn process(
                     tokio::task::spawn_blocking(move || {
                         // Listing shows who may reach this environment's agents; changing it
                         // hands that access out, as a pairing link does.
-                        let scope = if tag == "peerLinks.list" {
-                            "access:read"
-                        } else {
-                            "access:write"
-                        };
+                        let scope = if tag == "peerLinks.list" { "access:read" } else { "access:write" };
                         if !a.has_scope(&session, scope) {
                             return scope_denied(&request_id, scope);
                         }
                         let reply = match tag.as_str() {
                             "peerLinks.list" => crate::environment_cli::rpc::list(a.dir()),
-                            "peerLinks.link" => {
-                                crate::environment_cli::rpc::link(a.dir(), &payload)
-                            }
-                            "peerLinks.answerRequest" => {
-                                crate::provider_jobs::link_request::answer(a.dir(), &payload)
-                            }
+                            "peerLinks.link" => crate::environment_cli::rpc::link(a.dir(), &payload),
+                            "peerLinks.answerRequest" => crate::provider_jobs::link_request::answer(a.dir(), &payload),
                             _ => crate::environment_cli::rpc::unlink(a.dir(), &payload),
                         };
                         match reply {
@@ -2009,9 +1849,9 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if let Some(
-                    tag @ ("projectClone.start" | "projectClone.cancel" | "projectClone.retry"),
-                ) = input["tag"].as_str()
+                } else if let Some(tag @ ("projectClone.start"
+                | "projectClone.cancel"
+                | "projectClone.retry")) = input["tag"].as_str()
                 {
                     let a = authority.clone();
                     let session = sid.clone();
@@ -2168,18 +2008,13 @@ async fn process(
                     })
                     .await
                     .unwrap_or_else(|_| exit(id, None))
-                } else if let Some(tag) =
-                    input["tag"].as_str().filter(|t| t.starts_with("mcpApps."))
-                {
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| t.starts_with("mcpApps.")) {
                     let a = authority.clone();
                     let session = sid.clone();
                     let request_id = id.to_owned();
                     let tag = tag.to_owned();
                     let payload = input["payload"].clone();
-                    let scope = if matches!(
-                        tag.as_str(),
-                        "mcpApps.callTool" | "mcpApps.updateModelContext"
-                    ) {
+                    let scope = if matches!(tag.as_str(), "mcpApps.callTool" | "mcpApps.updateModelContext") {
                         OPERATE_SCOPE
                     } else {
                         READ_SCOPE

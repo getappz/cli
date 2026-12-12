@@ -219,12 +219,7 @@ impl Loaded {
 /// Runs the engine, and starts it again when a definition file or a file it imports changes,
 /// as Node's `WorkflowRuntime` does. A set that does not start leaves the last one that did
 /// running from the sources it was loaded from, until the files change again.
-fn serve(
-    dir: &Path,
-    mut root: PathBuf,
-    mut files: Vec<PathBuf>,
-    requests: &mpsc::Receiver<Request>,
-) {
+fn serve(dir: &Path, mut root: PathBuf, mut files: Vec<PathBuf>, requests: &mpsc::Receiver<Request>) {
     let mut good: Option<(PathBuf, Loaded)> = None;
     let mut pinned: Option<Sources> = None;
     // The files a set that did not start was read from, which the restored set is watched by.
@@ -264,13 +259,7 @@ fn serve(
         match outcome {
             Ok(false) => return,
             Ok(true) if !restoring => {
-                good = Some((
-                    root.clone(),
-                    Loaded {
-                        files: files.clone(),
-                        sources: read,
-                    },
-                ));
+                good = Some((root.clone(), Loaded { files: files.clone(), sources: read }));
             }
             Ok(true) => {}
             Err(error) => {
@@ -289,10 +278,7 @@ fn serve(
                                 sources.insert(path.clone(), source);
                             }
                         }
-                        failed = Some(Loaded {
-                            files: files.clone(),
-                            sources,
-                        });
+                        failed = Some(Loaded { files: files.clone(), sources });
                         root = good_root.clone();
                         files = loaded.files.clone();
                         pinned = Some(loaded.sources.clone());
@@ -346,12 +332,7 @@ type Started = (Runtime, Context, Rc<Cell<Instant>>, String);
 
 /// The bundle loaded for `files`. With `db` it boots the engine; without, it only checks what
 /// each file defines, and the check's report is the returned text.
-fn start(
-    dir: &Path,
-    root: PathBuf,
-    files: &[PathBuf],
-    db: Option<Connection>,
-) -> Result<Started, String> {
+fn start(dir: &Path, root: PathBuf, files: &[PathBuf], db: Option<Connection>) -> Result<Started, String> {
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(128 * 1024 * 1024);
     runtime.set_max_stack_size(4 * 1024 * 1024);

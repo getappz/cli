@@ -1,4 +1,3 @@
-use crate::observability::{self, Exit, Handoff, Kind, Span};
 use axum::{
     Json, Router,
     body::Body,
@@ -20,51 +19,52 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
+use crate::observability::{self, Exit, Handoff, Kind, Span};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
-pub(crate) mod acp_registry;
-mod activity;
-mod agent_sessions;
 pub(crate) mod attachments;
 pub(crate) mod auth;
+pub(crate) mod acp_registry;
+mod agent_sessions;
+mod activity;
 mod connect_activity;
 mod database_storage;
 mod desktop_providers;
+pub(crate) mod layout_commands;
+mod workspace_entries;
+pub(crate) mod workspace_files;
+mod workspace_search;
 mod development;
 pub(crate) mod diagnostics;
 pub(crate) mod editors;
 mod gc;
 pub(crate) mod git_vcs;
 mod keybindings;
-pub(crate) mod layout_commands;
 mod lifecycle;
 mod limit_sources;
 mod link_thread;
-mod workspace_entries;
-pub(crate) mod workspace_files;
-mod workspace_search;
 pub(crate) use keybindings::parse_lenient_json;
-pub(crate) mod managed_projects;
-mod mcp_apps;
 mod models;
 mod npm_release;
 mod otlp_check;
+mod triage;
 pub(crate) mod preview;
-mod preview_sessions;
-pub(crate) mod project_clones;
 pub(crate) mod pull_request_ci;
 pub(crate) mod pull_request_inbox;
 pub(crate) mod pull_request_list;
-pub(crate) mod pull_request_merge;
 pub(crate) mod pull_request_options;
+pub(crate) mod pull_request_merge;
 pub(crate) mod pull_request_read;
 pub(crate) mod pull_request_respond;
 pub(crate) mod pull_request_review;
 pub(crate) mod pull_request_update;
+mod preview_sessions;
 mod pull_requests;
+pub(crate) mod managed_projects;
+mod mcp_apps;
+pub(crate) mod project_clones;
 mod source_control;
-mod triage;
 pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
@@ -72,8 +72,8 @@ pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
-mod socket;
 mod storage_cleanup;
+mod socket;
 mod terminal;
 mod thread_detail;
 mod thread_find;
@@ -138,24 +138,13 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
             "--host" => host = value()?.into_string().map_err(|_| "Invalid host")?,
             "--port" => port = Some(parse_port(value()?.to_str().ok_or("Invalid port")?)?),
             "--base-dir" => base = Some(value()?),
-            "--dev-url" => {
-                dev_url = Some(url::Url::parse(
-                    value()?.to_str().ok_or("Invalid dev URL")?,
-                )?)
-            }
+            "--dev-url" => dev_url = Some(url::Url::parse(value()?.to_str().ok_or("Invalid dev URL")?)?),
             "--no-browser" | "--no-no-browser" => {
-                let following = args
-                    .peek()
-                    .and_then(|arg| arg.to_str())
-                    .and_then(boolean_literal);
+                let following = args.peek().and_then(|arg| arg.to_str()).and_then(boolean_literal);
                 no_browser = match (name, inline, following) {
                     ("--no-no-browser", None, None) => false,
-                    ("--no-no-browser", _, _) => {
-                        return Err("Negated --no-no-browser does not accept a value".into());
-                    }
-                    (_, Some(literal), _) => {
-                        boolean_literal(literal).ok_or("Invalid --no-browser value")?
-                    }
+                    ("--no-no-browser", _, _) => return Err("Negated --no-no-browser does not accept a value".into()),
+                    (_, Some(literal), _) => boolean_literal(literal).ok_or("Invalid --no-browser value")?,
                     (_, None, Some(literal)) => {
                         args.next();
                         literal
@@ -193,11 +182,7 @@ pub(crate) fn skills_state_dir(base: Option<OsString>) -> Result<PathBuf> {
 
 fn state_directory(base: Option<OsString>, development: bool) -> Result<PathBuf> {
     let base = base.filter(|path| !path.to_string_lossy().trim().is_empty());
-    let state = if development && base.is_none() {
-        "dev"
-    } else {
-        "userdata"
-    };
+    let state = if development && base.is_none() { "dev" } else { "userdata" };
     let base = match base {
         Some(base) => match base.to_str() {
             Some(base) => crate::policy_cli::expand(base.trim()),
@@ -227,10 +212,7 @@ fn normalize_cwd(cwd: &str) -> PathBuf {
     if trimmed == cwd
         || matches!(trimmed, "." | "..")
         || resolved.has_root()
-        || matches!(
-            resolved.components().next(),
-            Some(std::path::Component::Prefix(_))
-        )
+        || matches!(resolved.components().next(), Some(std::path::Component::Prefix(_)))
     {
         resolved
     } else {
@@ -239,12 +221,8 @@ fn normalize_cwd(cwd: &str) -> PathBuf {
 }
 
 fn parse_port(text: &str) -> Result<u16> {
-    if !text
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b"+-.Ee".contains(&b))
-        || text
-            .split_once('.')
-            .is_some_and(|(_, tail)| !tail.starts_with(|c: char| c.is_ascii_digit()))
+    if !text.bytes().all(|b| b.is_ascii_digit() || b"+-.Ee".contains(&b))
+        || text.split_once('.').is_some_and(|(_, tail)| !tail.starts_with(|c: char| c.is_ascii_digit()))
     {
         return Err("Invalid port".into());
     }
@@ -308,10 +286,9 @@ fn auth_rejection(request: &Request, failure: Option<&str>) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     if dpop_authorization(request.headers()).is_some() {
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            header::HeaderValue::from_static("DPoP"),
-        );
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("DPoP"));
     }
     response
 }
@@ -393,10 +370,7 @@ fn mcp_rejection(oauth_origin: Option<&str>, invalid_token: bool) -> Response {
     }
     (
         StatusCode::UNAUTHORIZED,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::WWW_AUTHENTICATE, &challenge),
-        ],
+        [(header::CACHE_CONTROL, "no-store"), (header::WWW_AUTHENTICATE, &challenge)],
         Json(json!({
             "error": "invalid_mcp_credential",
             "message": "A valid T3 Code MCP credential is required.",
@@ -448,12 +422,7 @@ fn traced_http(method: &Method, path: &str) -> bool {
 /// redacted by the trace sink.
 fn http_attributes(request: &Request) -> Value {
     let uri = request.uri();
-    let header = |name| {
-        request
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-    };
+    let header = |name| request.headers().get(name).and_then(|value| value.to_str().ok());
     let host = header(header::HOST).unwrap_or_default();
     let (address, port) = match host.rsplit_once(':') {
         Some((address, port)) if port.parse::<u16>().is_ok() && !address.ends_with(':') => {
@@ -477,18 +446,13 @@ fn http_attributes(request: &Request) -> Value {
     });
     let extra = attributes.as_object_mut().unwrap();
     // Missing when the router runs without connect info.
-    if let Some(peer) = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-    {
+    if let Some(peer) = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
         extra.insert("client.address".into(), peer.0.ip().to_string().into());
     }
     if let Some(port) = port {
         extra.insert("server.port".into(), port.into());
     }
-    if uri.path() != "/ws"
-        && let Some(query) = uri.query()
-    {
+    if uri.path() != "/ws" && let Some(query) = uri.query() {
         extra.insert("url.query".into(), query.into());
     }
     if let Some(agent) = header(header::USER_AGENT) {
@@ -527,10 +491,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
     };
     let path = request.uri().path();
     if request.method() == Method::POST
-        && matches!(
-            path,
-            "/api/t3-connect/health" | "/api/t3-connect/mint-credential"
-        )
+        && matches!(path, "/api/t3-connect/health" | "/api/t3-connect/mint-credential")
     {
         let mint = path.ends_with("/mint-credential");
         return connect_request(&ready.connect_dir, &ready.descriptor, request, mint).await;
@@ -561,8 +522,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         }
         let headers = request.headers();
         let local = same_origin(headers, &authority.origin) && !headers.contains_key("dpop");
-        if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX)
-        {
+        if local && request.method() == Method::POST && path.starts_with(attachments::UPLOAD_PREFIX) {
             return attachments::receive(authority.clone(), request).await;
         }
         if local && read && path.starts_with(attachments::VIEW_PREFIX) {
@@ -571,10 +531,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if local && read && path.starts_with(crate::project_coordination::references::PREFIX) {
             return attachments::reference_view(authority.clone(), request).await;
         }
-        if local
-            && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
-                || request.method() == Method::POST && path.starts_with("/oauth/mcp/"))
-        {
+        if local && (request.method() == Method::GET && path == "/oauth/mcp/authorize"
+            || request.method() == Method::POST && path.starts_with("/oauth/mcp/")) {
             return crate::environment_cli::oauth::handle(authority.clone(), request).await;
         }
         if local && path == "/mcp" {
@@ -590,9 +548,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 return mcp_rejection(mcp_public_origin(headers).as_deref(), false);
             };
             if token.starts_with(preview::TOKEN_PREFIX) {
-                if !headers.contains_key(header::ORIGIN)
-                    && let Some(preview) = &ready.preview
-                {
+                if !headers.contains_key(header::ORIGIN) && let Some(preview) = &ready.preview {
                     return preview.handle(&token, request).await;
                 }
                 return rejection(&request);
@@ -637,13 +593,8 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 }
             }
             let expires = principal.link_expires_at.take();
-            let mut response = crate::mcp_server::handle(
-                authority.clone(),
-                principal,
-                ready.descriptor.clone(),
-                request,
-            )
-            .await;
+            let mut response =
+                crate::mcp_server::handle(authority.clone(), principal, ready.descriptor.clone(), request).await;
             if let Some(expires) = expires.and_then(|at| at.parse().ok()) {
                 response.headers_mut().insert("t3-link-expires-at", expires);
             }
@@ -689,16 +640,10 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             let a = authority.clone();
             if path == crate::design::PATH || path == "/api/design/turn" {
                 let turn = path == "/api/design/turn";
-                return match tokio::task::spawn_blocking(move || {
-                    a.design_request(&token, &payload, turn)
-                })
-                .await
-                {
+                return match tokio::task::spawn_blocking(move || a.design_request(&token, &payload, turn)).await {
                     Ok(Ok(value)) => Json(value).into_response(),
                     Ok(Err((StatusCode::UNAUTHORIZED, _))) => deny,
-                    Ok(Err((status, message))) => {
-                        (status, Json(json!({"error":message}))).into_response()
-                    }
+                    Ok(Err((status, message))) => (status, Json(json!({"error":message}))).into_response(),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
@@ -718,8 +663,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                             "error": "Complete the task prerequisites before launching.",
                             "blockedBy": blockers,
                         })),
-                    )
-                        .into_response(),
+                    ).into_response(),
                     Ok(Err((status, _))) => status.into_response(),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
@@ -741,15 +685,15 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }
-            return match tokio::task::spawn_blocking(move || match path.as_str() {
-                "/api/projects/mutate" => a.mutate_project(&token, &payload),
-                crate::project_coordination::linked::PATH => {
-                    let principal = a
-                        .mcp_principal(&token)
-                        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                    crate::project_coordination::linked::peer(a.dir(), &principal, payload)
+            return match tokio::task::spawn_blocking(move || {
+                match path.as_str() {
+                    "/api/projects/mutate" => a.mutate_project(&token, &payload),
+                    crate::project_coordination::linked::PATH => {
+                        let principal = a.mcp_principal(&token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+                        crate::project_coordination::linked::peer(a.dir(), &principal, payload)
+                    }
+                    _ => a.manage_access(&token, &path, &payload),
                 }
-                _ => a.manage_access(&token, &path, &payload),
             })
             .await
             {
@@ -761,18 +705,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         }
         let shell_snapshot = request.method() == Method::GET && path == "/api/orchestration/shell";
         let thread_snapshot = (request.method() == Method::GET)
-            .then(|| thread_detail::http_route(path))
-            .flatten();
+            .then(|| thread_detail::http_route(path)).flatten();
         let delivered_files = request.method() == Method::GET && path == "/api/delivered-files";
         let reachability = request.method() == Method::POST && path == "/api/connect/reachability";
         let dpop_token = dpop_authorization(headers);
-        if (local || dpop_token.is_some())
-            && (path.starts_with("/api/auth/")
-                || shell_snapshot
-                || thread_snapshot.is_some()
-                || delivered_files
-                || reachability)
-        {
+        if (local || dpop_token.is_some()) && (path.starts_with("/api/auth/") || shell_snapshot || thread_snapshot.is_some() || delivered_files || reachability) {
             let authorization = headers.get(header::AUTHORIZATION);
             let token = headers
                 .get(header::COOKIE)
@@ -841,12 +778,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
             } else {
                 token
             };
-            let proof = dpop_token.and_then(|_| {
-                headers
-                    .get("dpop")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            });
+            let proof = dpop_token.and_then(|_| headers.get("dpop").and_then(|value| value.to_str().ok()).map(str::to_owned));
             let url = dpop_token.and_then(|_| auth::connect_exchange::proof_url(&request));
             let method = request.method().clone();
             let uses_dpop = dpop_token.is_some();
@@ -860,34 +792,23 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 }
             };
             if reachability {
-                let Some(token) = token else {
-                    return rejection(&request);
-                };
+                let Some(token) = token else { return rejection(&request) };
                 let a = authority.clone();
                 let authorization = tokio::task::spawn_blocking(move || {
                     let session = authenticate(&a, &token)?;
-                    Ok::<_, &str>(
-                        session["sessionId"]
-                            .as_str()
-                            .is_some_and(|sid| a.has_scope(sid, "relay:read")),
-                    )
-                })
-                .await;
+                    Ok::<_, &str>(session["sessionId"].as_str().is_some_and(|sid| a.has_scope(sid, "relay:read")))
+                }).await;
                 return match authorization {
                     Ok(Ok(true)) => {
                         let result = ready.connector.check(&ready.connect_dir).await;
                         ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
                     }
-                    Ok(Ok(false)) => (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "_tag": "EnvironmentScopeRequiredError",
-                            "code": "insufficient_scope",
-                            "requiredScope": "relay:read",
-                            "traceId": Uuid::new_v4().simple().to_string()
-                        })),
-                    )
-                        .into_response(),
+                    Ok(Ok(false)) => (StatusCode::FORBIDDEN, Json(json!({
+                        "_tag": "EnvironmentScopeRequiredError",
+                        "code": "insufficient_scope",
+                        "requiredScope": "relay:read",
+                        "traceId": Uuid::new_v4().simple().to_string()
+                    }))).into_response(),
                     Ok(Err(reason)) => auth_rejection(&request, Some(reason)),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
@@ -899,14 +820,11 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let reply = tokio::task::spawn_blocking(move || {
                     let session = authenticate(&a, &token)
                         .map_err(|reason| (StatusCode::UNAUTHORIZED, Some(reason)))?;
-                    let sid = session["sessionId"]
-                        .as_str()
-                        .ok_or((StatusCode::UNAUTHORIZED, None))?;
+                    let sid = session["sessionId"].as_str().ok_or((StatusCode::UNAUTHORIZED, None))?;
                     if !a.has_scope(sid, "access:read") {
                         return Err((StatusCode::FORBIDDEN, None));
                     }
-                    a.clients(sid)
-                        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, None))
+                    a.clients(sid).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, None))
                 })
                 .await;
                 return match reply {
@@ -924,42 +842,27 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 let query = request.uri().query().unwrap_or_default().to_owned();
                 let a = authority.clone();
                 let reply = tokio::task::spawn_blocking(move || {
-                    let session = authenticate(&a, &token).map_err(|reason| {
-                        if reason == "replay_store" {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        } else {
-                            StatusCode::UNAUTHORIZED
-                        }
-                    })?;
-                    let sid = session["sessionId"]
-                        .as_str()
-                        .ok_or(StatusCode::UNAUTHORIZED)?;
+                    let session = authenticate(&a, &token)
+                        .map_err(|reason| if reason == "replay_store" { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::UNAUTHORIZED })?;
+                    let sid = session["sessionId"].as_str().ok_or(StatusCode::UNAUTHORIZED)?;
                     if !a.has_scope(sid, "orchestration:read") {
                         return Err(StatusCode::FORBIDDEN);
                     }
                     let snapshot = match thread_snapshot {
-                        Some((id, view)) => {
-                            thread_detail::http_snapshot(a.dir(), &id, view, &query)
-                        }
+                        Some((id, view)) => thread_detail::http_snapshot(a.dir(), &id, view, &query),
                         None if delivered_files => {
                             let thread = url::form_urlencoded::parse(query.as_bytes())
-                                .find_map(|(key, value)| {
-                                    (key == "threadId" && !value.is_empty() && value.len() <= 512)
-                                        .then_some(value)
-                                })
+                                .find_map(|(key, value)| (key == "threadId" && !value.is_empty() && value.len() <= 512).then_some(value))
                                 .ok_or(StatusCode::BAD_REQUEST)?;
-                            attachments::delivery::list(&a, sid, &thread)
-                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                            attachments::delivery::list(&a, sid, &thread).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                         }
-                        None => shell::snapshot(a.dir(), false)
-                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+                        None => shell::snapshot(a.dir(), false).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
                     };
                     if !a.has_scope(sid, "orchestration:read") {
                         return Err(StatusCode::FORBIDDEN);
                     }
                     snapshot
-                })
-                .await;
+                }).await;
                 return match reply {
                     Ok(Ok(snapshot)) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
                     Ok(Err(StatusCode::UNAUTHORIZED)) => deny,
@@ -991,10 +894,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
                 match tokio::task::spawn_blocking(move || authenticate(&a, &token)).await {
                     Ok(Ok(mut session)) => {
                         if read {
-                            session
-                                .as_object_mut()
-                                .unwrap()
-                                .remove("proofKeyThumbprint");
+                            session.as_object_mut().unwrap().remove("proofKeyThumbprint");
                             session["auth"] = ready.session["auth"].clone();
                         } else if let Ok(ticket) = authority
                             .ticket(&session, path.strip_prefix("/api/auth/websocket-ticket/"))
@@ -1069,11 +969,7 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
         if ready.development.is_some() {
             return development::waiting_for_build();
         }
-        return (
-            StatusCode::NOT_FOUND,
-            "Appz Studio web client is not installed",
-        )
-            .into_response();
+        return (StatusCode::NOT_FOUND, "Appz Studio web client is not installed").into_response();
     };
     let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1131,57 +1027,28 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some(proof) = payload["proof"]
-        .as_str()
-        .map(str::trim)
-        .filter(|proof| !proof.is_empty())
-    else {
+    let Some(proof) = payload["proof"].as_str().map(str::trim).filter(|proof| !proof.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let dir = dir.to_path_buf();
     let mut descriptor = descriptor.clone();
     let proof = proof.to_owned();
     let outcome = tokio::task::spawn_blocking(move || {
-        let require_approval =
-            rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
-        descriptor["capabilities"]["agentActivityPublishing"] = relay::ActivityLink::load(&dir)
-            .is_ok_and(|link| link.is_some())
-            .into();
+        let require_approval = rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
+        descriptor["capabilities"]["agentActivityPublishing"] =
+            relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some()).into();
         relay::signed_request(&dir, &descriptor, &proof, mint, require_approval).map_err(|_| ())
-    })
-    .await;
+    }).await;
     let operation = if mint { "mint" } else { "health" };
     let (status, tag, message) = match outcome {
-        Ok(Ok(Reply::Ok(body))) => {
-            return (
-                [
-                    (header::CACHE_CONTROL, "no-store"),
-                    (header::PRAGMA, "no-cache"),
-                ],
-                Json(body),
-            )
-                .into_response();
-        }
-        Ok(Ok(Reply::Rejected)) => (
-            StatusCode::UNAUTHORIZED,
-            "EnvironmentHttpUnauthorizedError",
-            format!("Invalid cloud {operation} request."),
-        ),
-        Ok(Ok(Reply::Replayed)) => (
-            StatusCode::CONFLICT,
-            "EnvironmentHttpConflictError",
-            format!("Cloud {operation} request was already consumed."),
-        ),
-        Ok(Ok(Reply::Unlinked)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "EnvironmentHttpInternalServerError",
-            "T3 Connect is not linked.".into(),
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "EnvironmentHttpInternalServerError",
-            "Could not process the T3 Connect request.".into(),
-        ),
+        Ok(Ok(Reply::Ok(body))) => return (
+            [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+            Json(body),
+        ).into_response(),
+        Ok(Ok(Reply::Rejected)) => (StatusCode::UNAUTHORIZED, "EnvironmentHttpUnauthorizedError", format!("Invalid cloud {operation} request.")),
+        Ok(Ok(Reply::Replayed)) => (StatusCode::CONFLICT, "EnvironmentHttpConflictError", format!("Cloud {operation} request was already consumed.")),
+        Ok(Ok(Reply::Unlinked)) => (StatusCode::INTERNAL_SERVER_ERROR, "EnvironmentHttpInternalServerError", "T3 Connect is not linked.".into()),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "EnvironmentHttpInternalServerError", "Could not process the T3 Connect request.".into()),
     };
     (status, Json(json!({"_tag":tag,"message":message}))).into_response()
 }
@@ -1189,9 +1056,7 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
 fn assets() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     [
-        env::var_os("T3CODE_DESKTOP_CLIENT_DIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from),
+        env::var_os("T3CODE_DESKTOP_CLIENT_DIR").filter(|path| !path.is_empty()).map(PathBuf::from),
         Some(exe.parent()?.join("client")),
         Some(exe.parent()?.join("dist/client")),
         Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/server/dist/client")),
@@ -1244,11 +1109,12 @@ fn bootstrap_before_reconcile(
 
 pub(crate) fn ownership(dir: &Path) -> Result<Connection> {
     fs::create_dir_all(dir)?;
-    match crate::ownership::acquire(&dir.join("server-owner.sqlite"), Duration::from_millis(250)) {
+    match crate::ownership::acquire(
+        &dir.join("server-owner.sqlite"),
+        Duration::from_millis(250),
+    ) {
         Ok(db) => Ok(db),
-        Err(error) if crate::ownership::busy(&error) => {
-            Err(StateDirOwned(dir.to_path_buf()).into())
-        }
+        Err(error) if crate::ownership::busy(&error) => Err(StateDirOwned(dir.to_path_buf()).into()),
         Err(error) => Err(format!(
             "Could not acquire server ownership for {}: {error}",
             dir.display()
@@ -1262,11 +1128,7 @@ pub(crate) struct StateDirOwned(PathBuf);
 
 impl std::fmt::Display for StateDirOwned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "A Appz Studio server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.",
-            self.0.display()
-        )
+        write!(f, "A Appz Studio server already owns {}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.", self.0.display())
     }
 }
 
@@ -1335,22 +1197,15 @@ async fn run(config: Config) -> Result<()> {
     }
     let origin = format!("http://{local_address}");
     let shared = Shared::default();
-    let development = config
-        .dev_url
-        .map(development::Development::new)
-        .map(Arc::new);
+    let development = config.dev_url.map(development::Development::new).map(Arc::new);
     let app = Router::new().fallback(handle).with_state(shared.clone());
     let app = if let Some(development) = &development {
-        app.layer(axum::middleware::from_fn_with_state(
-            development.clone(),
-            development::cors,
-        ))
+        app.layer(axum::middleware::from_fn_with_state(development.clone(), development::cors))
     } else {
         app
     };
     let staged = trial.is_some();
-    let (allow_http, http_allowed) =
-        tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
+    let (allow_http, http_allowed) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
     let (stop_notice, mut stop_requested) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut stopping = Box::pin(async move {
@@ -1372,42 +1227,31 @@ async fn run(config: Config) -> Result<()> {
             };
             let _ = accepted.send(());
         }
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(stopping)
-        .await
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(stopping)
+            .await
     });
     let data = dir.clone();
     let lifecycle = lifecycle::Lifecycle::default();
     let startup_lifecycle = lifecycle.clone();
-    let (id, head, legacy_thread_count) = tokio::task::spawn_blocking(move || {
-        crate::migrations::replace_stale(&data);
-        crate::codex_managed::signin::remove_stale_handoffs(&data);
-        let mut count = 0;
-        let (id, head) = bootstrap_before_reconcile(
-            &data,
-            |_| Ok(()),
-            |db| {
-                count =
-                    crate::legacy_history::pending_thread_count(db).map_err(|e| e.to_string())?;
+    let (id, head, legacy_thread_count) =
+        tokio::task::spawn_blocking(move || {
+            crate::migrations::replace_stale(&data);
+            crate::codex_managed::signin::remove_stale_handoffs(&data);
+            let mut count = 0;
+            let (id, head) = bootstrap_before_reconcile(&data, |_| Ok(()), |db| {
+                count = crate::legacy_history::pending_thread_count(db).map_err(|e| e.to_string())?;
                 if count != 0 {
-                    startup_lifecycle.publish(
-                        "legacyThreadMigration",
-                        json!({
-                            "status": "running",
-                            "totalThreadCount": count,
-                        }),
-                    );
+                    startup_lifecycle.publish("legacyThreadMigration", json!({
+                        "status": "running",
+                        "totalThreadCount": count,
+                    }));
                 }
                 Ok(())
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        Ok::<_, String>((id, head, count))
-    })
-    .await??;
+            }).map_err(|e| e.to_string())?;
+            Ok::<_, String>((id, head, count))
+        })
+        .await??;
     let remote = !address.ip().is_loopback();
     let identity = if remote {
         id.as_str()
@@ -1435,8 +1279,7 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["attachmentUploads"] = true.into();
         descriptor["capabilities"]["triage"] = true.into();
         descriptor["capabilities"]["databaseStorage"] = true.into();
-        descriptor["capabilities"]["fileAttachments"] =
-            json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
+        descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {
             descriptor["capabilities"]["serverSelfUpdate"] = "boot-service".into();
             descriptor["capabilities"]["serverSelfUpdateProgress"] = true.into();
@@ -1480,12 +1323,7 @@ async fn run(config: Config) -> Result<()> {
         &json!({"version":1,"pid":std::process::id(),"ownerId":Uuid::new_v4().to_string(),"host":host,"port":address.port(),"origin":origin,"nativeLocalPairing":local_pairing,"startedAt":start,"serverVersion":env!("CARGO_PKG_VERSION")}),
     )?;
     tmp.as_file_mut().flush()?;
-    let rpc_config = Arc::new(rpc_config::base(
-        &dir,
-        &descriptor,
-        &session["auth"],
-        local_pairing,
-    )?);
+    let rpc_config = Arc::new(rpc_config::base(&dir, &descriptor, &session["auth"], local_pairing)?);
     let client = assets();
     let cwd = env::current_dir()?;
     if let Some(trial) = trial {
@@ -1511,12 +1349,9 @@ async fn run(config: Config) -> Result<()> {
     let project = cwd
         .file_name()
         .map_or_else(|| "project".into(), |name| name.to_string_lossy());
-    lifecycle.publish(
-        "welcome",
-        json!({
-            "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
-        }),
-    );
+    lifecycle.publish("welcome", json!({
+        "environment": descriptor, "cwd": cwd.to_string_lossy(), "projectName": project,
+    }));
     lifecycle.publish("ready", ready_payload);
     let ready = Ready {
         connect_dir: dir.clone(),
@@ -1528,9 +1363,7 @@ async fn run(config: Config) -> Result<()> {
         client,
         development,
         authority: authority.clone(),
-        codex: provider_workers
-            .as_ref()
-            .map(|workers| workers.codex.clone()),
+        codex: provider_workers.as_ref().map(|workers| workers.codex.clone()),
         preview,
     };
     shared.set(ready).map_err(|_| "Server ready twice")?;
@@ -1625,10 +1458,7 @@ async fn run(config: Config) -> Result<()> {
         } => Ok(()),
     };
     if let Some(connector) = connector {
-        let release = tokio::task::spawn_blocking(move || {
-            connector.release(&dir).map_err(|error| error.to_string())
-        })
-        .await;
+        let release = tokio::task::spawn_blocking(move || connector.release(&dir).map_err(|error| error.to_string())).await;
         if let Ok(Err(error)) = release {
             eprintln!("T3 Connect shutdown failed: {error}");
         }
@@ -1708,12 +1538,10 @@ async fn run_with_owner(config: Config) -> Result<()> {
         return run(config).await;
     }
     let (closed, owner_closed) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("desktop-owner-pipe".into())
-        .spawn(move || {
-            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
-            let _ = closed.send(());
-        })?;
+    std::thread::Builder::new().name("desktop-owner-pipe".into()).spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        let _ = closed.send(());
+    })?;
     // The OS closes the desktop's pipe even when the desktop is force-terminated.
     tokio::select! {
         biased;

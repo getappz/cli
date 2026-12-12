@@ -16,168 +16,66 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
+mod html_render;
 pub(crate) mod access;
 mod environment;
-mod forward;
-mod html_render;
-pub(crate) mod link_origin;
 mod links;
 mod mcp_servers;
+mod forward;
+pub(crate) mod link_origin;
 mod preview_tabs;
-mod project;
 mod pull_requests;
 mod queue;
 mod search;
 mod threads;
+mod project;
 mod worktree;
 
 pub(crate) use search::client as client_thread_search;
 
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
-    (
-        "t3_project_read",
-        "Read one project: workspace and saved scripts.",
-    ),
-    (
-        "t3_project_create",
-        "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README, icon, first commit (`commitError` on failure; project still exists). Clone first with `t3_project_clone` if needed.",
-    ),
-    (
-        "t3_project_update",
-        "Update one project's settings. Omitted fields are unchanged.",
-    ),
-    (
-        "t3_project_delete",
-        "Delete one project. Nonempty needs `force: true`. Folder on disk stays.",
-    ),
-    (
-        "t3_project_clone",
-        "Clone a repository (`destinationPath` new or empty). Register after with `t3_project_create`, with the same `environmentId`.",
-    ),
+    ("t3_project_read", "Read one project: workspace and saved scripts."),
+    ("t3_project_create", "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README, icon, first commit (`commitError` on failure; project still exists). Clone first with `t3_project_clone` if needed."),
+    ("t3_project_update", "Update one project's settings. Omitted fields are unchanged."),
+    ("t3_project_delete", "Delete one project. Nonempty needs `force: true`. Folder on disk stays."),
+    ("t3_project_clone", "Clone a repository (`destinationPath` new or empty). Register after with `t3_project_create`, with the same `environmentId`."),
     ("t3_thread_list", "List threads in a project."),
     ("t3_thread_read", "Read a thread and its timeline."),
-    (
-        "t3_thread_search",
-        "Search active threads by metadata and message text.",
-    ),
-    (
-        "t3_queue",
-        "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn.",
-    ),
+    ("t3_thread_search", "Search active threads by metadata and message text."),
+    ("t3_queue", "List, read, edit, cancel, reorder, or promote a queued message to steer an active turn."),
     ("t3_thread_wait", "Wait for a thread or a specific run."),
-    (
-        "t3_worktree_status",
-        "Report this thread's worktree: attached or not, path, branch, project root, and the `startFromOrigin` default. Check before `t3_worktree_handoff`.",
-    ),
-    (
-        "t3_worktree_list",
-        "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out.",
-    ),
-    ("t3_thread_launch", "Start a thread in a project."),
-    ("t3_thread_send", "Send a message to a thread."),
-    (
-        "t3_thread_interrupt",
-        "Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`.",
-    ),
-    (
-        "t3_workflow_stop",
-        "Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread.",
-    ),
-    (
-        "t3_thread_organize",
-        "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",
-    ),
-    (
-        "t3_submit_output",
-        "Submit JSON matching the output schema requested for your current run.",
-    ),
-    (
-        "html_render",
-        "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font.",
-    ),
-    (
-        "t3_attachment_prepare_upload",
-        "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`.",
-    ),
-    (
-        "t3_attachment_discard",
-        "Discard a pending upload prepared by this caller.",
-    ),
-    (
-        "t3_thread_send_attachments",
-        "Send uploaded attachments as a new message to a thread. No retry key. Target modes cannot exceed yours. Success does not mean the provider read them or finished.",
-    ),
+    ("t3_worktree_status", "Report this thread's worktree: attached or not, path, branch, project root, and the `startFromOrigin` default. Check before `t3_worktree_handoff`."),
+    ("t3_worktree_list", "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out."),
+    ("t3_thread_launch","Start a thread in a project."),
+    ("t3_thread_send","Send a message to a thread."),
+    ("t3_thread_interrupt","Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`."),
+    ("t3_workflow_stop","Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread."),
+    ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
+    ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
+    ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
+    ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
+    ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
+    ("t3_thread_send_attachments", "Send uploaded attachments as a new message to a thread. No retry key. Target modes cannot exceed yours. Success does not mean the provider read them or finished."),
     ("t3_workflow", "Read and change durable workflows."),
-    (
-        "schedule_task",
-        "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields.",
-    ),
-    (
-        "list_scheduled_tasks",
-        "List scheduled tasks in this thread's project, or all projects for an outside client.",
-    ),
-    (
-        "delete_scheduled_task",
-        "Delete a scheduled task by scheduledTaskId.",
-    ),
-    (
-        "run_scheduled_task_now",
-        "Run a scheduled task now with full access.",
-    ),
-    (
-        "t3_theme_read",
-        "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`.",
-    ),
-    (
-        "t3_environment_read",
-        "Read this server's identity and preferences.",
-    ),
-    (
-        "t3_environment_preferences_update",
-        "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it.",
-    ),
-    (
-        "t3_environment_links",
-        "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`.",
-    ),
-    (
-        "t3_environment_link",
-        "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat.",
-    ),
-    (
-        "t3_environment_unlink",
-        "Forget a linked environment. Its session on that machine ends too when the machine answers.",
-    ),
-    (
-        "t3_mcp_servers_read",
-        "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`.",
-    ),
-    (
-        "t3_mcp_server_update",
-        "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server.",
-    ),
-    (
-        "t3_theme_set",
-        "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only.",
-    ),
+    ("schedule_task", "Create or update scheduled agent work. Supply prompt and schedule to create; scheduledTaskId edits only supplied fields."),
+    ("list_scheduled_tasks", "List scheduled tasks in this thread's project, or all projects for an outside client."),
+    ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
+    ("run_scheduled_task_now", "Run a scheduled task now with full access."),
+    ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
+    ("t3_environment_read", "Read this server's identity and preferences."),
+    ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
+    ("t3_environment_links", "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`."),
+    ("t3_environment_link", "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat."),
+    ("t3_environment_unlink", "Forget a linked environment. Its session on that machine ends too when the machine answers."),
+    ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
+    ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
+    ("t3_theme_set", "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only."),
 ];
 fn tool_schema(name: &str) -> Value {
-    if pull_requests::serves(name) {
-        return pull_requests::schema(name);
-    }
-    if preview_tabs::serves(name) {
-        return preview_tabs::schema(name);
-    }
-    if matches!(
-        name,
-        "schedule_task"
-            | "list_scheduled_tasks"
-            | "delete_scheduled_task"
-            | "run_scheduled_task_now"
-    ) {
-        return crate::serve::scheduled_tasks::mcp::schema(name);
-    }
+    if pull_requests::serves(name) {return pull_requests::schema(name)}
+    if preview_tabs::serves(name) {return preview_tabs::schema(name)}
+    if matches!(name,"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {return crate::serve::scheduled_tasks::mcp::schema(name)}
     let integer = json!({"type":"integer"});
     let string = json!({"type":"string"});
     let mut props = json!({});
@@ -210,23 +108,15 @@ fn tool_schema(name: &str) -> Value {
                 props["autoPull"] = json!({"type":"boolean"});
                 props["projectIcon"] = json!({"type":["object","null"]});
                 props["faviconPath"] = json!({"type":["string","null"]});
-                props["defaultThreadEnvMode"] =
-                    json!({"type":["string","null"],"enum":["local","worktree",null]});
+                props["defaultThreadEnvMode"] = json!({"type":["string","null"],"enum":["local","worktree",null]});
                 props["pinned"] = json!({"type":"boolean"});
-                props["archived"] =
-                    json!({"type":"boolean","description":"Threads and files are kept."});
-                props["trackedFolders"]["description"] =
-                    "Extra folders by absolute path. Replaces the whole list.".into();
+                props["archived"] = json!({"type":"boolean","description":"Threads and files are kept."});
+                props["trackedFolders"]["description"] = "Extra folders by absolute path. Replaces the whole list.".into();
                 required.push("projectId");
             }
         }
         "t3_project_clone" => {
-            for key in [
-                "environmentId",
-                "repository",
-                "remoteUrl",
-                "destinationPath",
-            ] {
+            for key in ["environmentId", "repository", "remoteUrl", "destinationPath"] {
                 props[key] = string.clone();
             }
             props["provider"] = string.clone();
@@ -244,22 +134,20 @@ fn tool_schema(name: &str) -> Value {
             });
         }
         "t3_attachment_prepare_upload" => {
-            let upload = |kind, mime, max| {
-                json!({
-                    "type":"object",
-                    "properties":{
-                        "type":{"const":kind},
-                        "name":{"type":"string","minLength":1,"maxLength":255},
-                        "mimeType":mime,
-                        "sizeBytes":{"type":"integer","minimum":1,"maximum":max}
-                    },
-                    "required":if kind == "file" {
-                        vec!["type", "name", "mimeType", "sizeBytes"]
-                    } else {
-                        vec!["name", "mimeType", "sizeBytes"]
-                    }
-                })
-            };
+            let upload = |kind, mime, max| json!({
+                "type":"object",
+                "properties":{
+                    "type":{"const":kind},
+                    "name":{"type":"string","minLength":1,"maxLength":255},
+                    "mimeType":mime,
+                    "sizeBytes":{"type":"integer","minimum":1,"maximum":max}
+                },
+                "required":if kind == "file" {
+                    vec!["type", "name", "mimeType", "sizeBytes"]
+                } else {
+                    vec!["name", "mimeType", "sizeBytes"]
+                }
+            });
             props["upload"] = json!({"oneOf":[
                 upload("image", json!({"enum":["image/gif","image/jpeg","image/png","image/webp"]}), attachments::MAX_IMAGE_BYTES),
                 upload("file", json!({"type":"string","minLength":1,"maxLength":100}), attachments::MAX_FILE_BYTES)
@@ -321,28 +209,16 @@ fn tool_schema(name: &str) -> Value {
             }
             required.push("threadId");
         }
-        "t3_thread_launch" | "t3_thread_send" => {
-            let key = if name == "t3_thread_launch" {
-                "projectId"
-            } else {
-                "threadId"
-            };
-            props[key] = string.clone();
-            props["message"] = string.clone();
-            props["design"] = json!({"type":"boolean"});
-            props["clientRequestId"] = string.clone();
-            props["outputSchema"] = json!({"type":"object"});
-            if name == "t3_thread_launch" {
-                props["title"] = string.clone();
-                props["modelSelection"] = json!({"type":"object"});
-                props["workspaceStrategy"] = json!({"type":"object"});
-                props["generateTitle"] = json!({"type":"boolean"});
+        "t3_thread_launch"|"t3_thread_send"=>{
+            let key=if name=="t3_thread_launch"{"projectId"}else{"threadId"};
+            props[key]=string.clone();props["message"]=string.clone();props["design"]=json!({"type":"boolean"});
+            props["clientRequestId"]=string.clone();props["outputSchema"]=json!({"type":"object"});
+            if name=="t3_thread_launch"{
+                props["title"]=string.clone();props["modelSelection"]=json!({"type":"object"});props["workspaceStrategy"]=json!({"type":"object"});props["generateTitle"]=json!({"type":"boolean"});
                 props["routingTier"] = json!({"type":"string","enum":["fast","balanced","deep"]});
-            } else {
-                props["mode"] = string.clone();
-                props["freshContext"] = json!({"type":"boolean"});
             }
-            required.extend([key, "message"]);
+            else{props["mode"]=string.clone();props["freshContext"]=json!({"type":"boolean"});}
+            required.extend([key,"message"]);
         }
         "t3_thread_interrupt" => {
             for k in ["threadId", "runId", "reason", "clientRequestId"] {
@@ -397,8 +273,7 @@ fn tool_schema(name: &str) -> Value {
                     {"type":"object","properties":{"secretRef":{"type":"string"},"prefix":{"type":"string"}},"required":["secretRef"]},
                     {"type":"object","properties":{"stored":{"type":"boolean","enum":[true]}},"required":["stored"]}]});
                 let record = json!({"type":"object","additionalProperties":value});
-                props["name"] =
-                    json!({"type":"string","maxLength":48,"pattern":"^[a-z][a-z0-9_-]*$"});
+                props["name"] = json!({"type":"string","maxLength":48,"pattern":"^[a-z][a-z0-9_-]*$"});
                 props["server"] = json!({"anyOf":[{"type":"object","properties":{
                     "enabled":{"type":"boolean"},
                     "command":{"type":"string"},
@@ -440,8 +315,7 @@ fn tool_schema(name: &str) -> Value {
             props["path"] = json!({"type":"string","description":"Absolute .html file path."});
             props["html"] = json!({"type":"string","minLength":1,"maxLength":512000,"description":"Inline HTML."});
             props["title"] = json!({"type":"string","minLength":1,"maxLength":200});
-            props["height"] =
-                json!({"type":"integer","description":"Frame height in CSS pixels, 80 to 2000."});
+            props["height"] = json!({"type":"integer","description":"Frame height in CSS pixels, 80 to 2000."});
             required.extend(["title", "height"]);
         }
         "t3_thread_search" => {
@@ -489,12 +363,7 @@ const READ_ONLY_ATTACHMENT: &str =
     "This tool changes the environment, and this MCP client was approved for read-only access.";
 
 /// `environment` is this server's descriptor.
-pub(crate) async fn handle(
-    authority: Arc<Authority>,
-    principal: McpPrincipal,
-    environment: Value,
-    request: Request,
-) -> Response {
+pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, environment: Value, request: Request) -> Response {
     let dir = authority.dir();
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -529,8 +398,7 @@ pub(crate) async fn handle(
         "initialize" => {
             let result = json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t3-code","version":env!("CARGO_PKG_VERSION")}});
             if principal.peer_link {
-                let mut response =
-                    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
+                let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
                 if let Ok(session) = principal.session_id.parse() {
                     response.headers_mut().insert("mcp-session-id", session);
                 }
@@ -552,8 +420,7 @@ pub(crate) async fn handle(
             let tool = params["name"].as_str().unwrap_or("").to_owned();
             // Node hides these from a client outside a thread, so it cannot find them, and does
             // not register a thread's own status for such a client.
-            if (!TOOLS.iter().any(|(name, _)| *name == tool)
-                && !pull_requests::serves(&tool)
+            if (!TOOLS.iter().any(|(name, _)| *name == tool) && !pull_requests::serves(&tool)
                 && !(preview_tabs::serves(&tool) && principal.thread_id.is_some()))
                 || (links::TOOLS.contains(&tool.as_str()) && !crate::environment_cli::enabled(dir))
                 || (tool == "t3_worktree_status" && principal.thread_id.is_none())
@@ -805,22 +672,14 @@ pub(crate) async fn handle(
                 // Node refuses an upload its schema rejects as invalid parameters.
                 Ok(Err(e)) if e == attachments::INVALID_UPLOAD => return rpc_error(id, -32602, &e),
                 Ok(Err(e)) => {
-                    let code = if e == READ_ONLY_ATTACHMENT {
-                        "capability_denied"
-                    } else {
-                        "invalid_request"
-                    };
+                    let code = if e == READ_ONLY_ATTACHMENT { "capability_denied" } else { "invalid_request" };
                     let error = coded
                         .then(|| serde_json::from_str::<Value>(&e).ok())
                         .flatten()
                         .filter(|error| error["code"].is_string())
                         .unwrap_or_else(|| json!({"code":code,"message":e}));
                     if error["code"] == "invalid_params" {
-                        return rpc_error(
-                            id,
-                            -32602,
-                            error["message"].as_str().unwrap_or_default(),
-                        );
+                        return rpc_error(id, -32602, error["message"].as_str().unwrap_or_default());
                     }
                     // Node's pull request tools answer with the message alone.
                     let text = match error["message"].as_str() {
@@ -845,12 +704,7 @@ pub(crate) const WORKFLOWS_OFF: &str = "Workflows are off on this server. Turn t
 fn workflow(dir: &Path, user: &McpPrincipal, args: &Value) -> Result<Value, String> {
     workflow_call(dir, user, args, None)
 }
-fn workflow_call(
-    dir: &Path,
-    user: &McpPrincipal,
-    args: &Value,
-    host: Option<&Host>,
-) -> Result<Value, String> {
+fn workflow_call(dir: &Path, user: &McpPrincipal, args: &Value, host: Option<&Host>) -> Result<Value, String> {
     let action = args["action"].as_str().ok_or("Missing workflow action")?;
     let read = matches!(action, "store" | "read" | "list" | "questions");
     if !user.scopes.iter().any(|s| s == "orchestration:read")
@@ -879,15 +733,9 @@ fn workflow_call(
         return list_workflow_runs(&db, args);
     }
     if action == "questions" {
-        let kind = args
-            .get("kind")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("Invalid workflow question kind")
-            })
-            .transpose()?;
+        let kind = args.get("kind").map(|value| {
+            value.as_str().filter(|s| !s.trim().is_empty()).ok_or("Invalid workflow question kind")
+        }).transpose()?;
         return workflow_questions(&db, kind, None);
     }
     if action == "withdraw" {
@@ -916,29 +764,23 @@ fn workflow_call(
         if open {
             drop(tx);
             if let Some(host) = host
-                && let Some(result) = host.call(
-                    dir,
-                    json!({
-                        "action": action, "runId": id, "wait": wait,
-                        "reason": args.get("reason"), "by": "a person",
-                    }),
-                )?
+                && let Some(result) = host.call(dir, json!({
+                    "action": action, "runId": id, "wait": wait,
+                    "reason": args.get("reason"), "by": "a person",
+                }))?
             {
                 let mut detail = workflow_run_detail(dir, id)?;
                 detail["withdrawal"] = result["withdrawal"].clone();
                 return Ok(detail);
             }
-            return Err(
-                "Withdrawing an open question requires the workflow engine to wake its run.".into(),
-            );
+            return Err("Withdrawing an open question requires the workflow engine to wake its run.".into());
         }
         detail["withdrawal"] = "not_open".into();
         return Ok(detail);
     }
     if let Some(host) = host {
         let required = |key: &str, trim: bool| {
-            args[key]
-                .as_str()
+            args[key].as_str()
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| if trim { value.trim() } else { value })
                 .ok_or_else(|| format!("This action needs `{key}`."))
@@ -951,10 +793,7 @@ fn workflow_call(
             })),
             "cancel" | "resume" => {
                 let id = required("runId", true)?;
-                let reason = args
-                    .get("reason")
-                    .map(|value| value.as_str().ok_or("Invalid workflow reason"))
-                    .transpose()?;
+                let reason = args.get("reason").map(|value| value.as_str().ok_or("Invalid workflow reason")).transpose()?;
                 Some(json!({"action": action, "runId": id, "reason": reason}))
             }
             "signal" => {
@@ -970,10 +809,8 @@ fn workflow_call(
                 } else {
                     uuid::Uuid::new_v4().to_string()
                 };
-                Some(
-                    json!({"action": action, "address": address, "signalId": signal_id,
-                    "value": args.get("value").ok_or("This action needs `value`.")?}),
-                )
+                Some(json!({"action": action, "address": address, "signalId": signal_id,
+                    "value": args.get("value").ok_or("This action needs `value`.")?}))
             }
             "hooks" => Some(json!({"action": action})),
             _ => None,
@@ -984,9 +821,7 @@ fn workflow_call(
             if matches!(action, "signal" | "hooks") {
                 return Ok(result);
             }
-            let id = result["runId"]
-                .as_str()
-                .or_else(|| call["runId"].as_str())
+            let id = result["runId"].as_str().or_else(|| call["runId"].as_str())
                 .ok_or("Workflow engine returned no run ID")?;
             return workflow_run_detail(dir, id);
         }
@@ -1009,12 +844,7 @@ fn workflow_call(
         cancel_workflow_tree(&mut db, id, reason)?;
         return workflow_run_detail(dir, id);
     }
-    if !kept
-        && crate::workflow_host::definitions(dir)
-            .map_err(|e| e.to_string())?
-            .1
-            .is_empty()
-    {
+    if !kept && crate::workflow_host::definitions(dir).map_err(|e| e.to_string())?.1.is_empty() {
         return match action {
             "store" => Ok(json!({"entries": []})),
             "hooks" => Ok(json!({"hooks": []})),
@@ -1068,12 +898,7 @@ pub(crate) fn workflow_cancel(
     host: Option<&Host>,
 ) -> Result<(), String> {
     if let Some(host) = host
-        && host
-            .call(
-                dir,
-                json!({"action": "cancel", "runId": id, "reason": reason}),
-            )?
-            .is_some()
+        && host.call(dir, json!({"action": "cancel", "runId": id, "reason": reason}))?.is_some()
     {
         return Ok(());
     }
@@ -1087,19 +912,14 @@ fn cancel_workflow_tree(db: &mut Connection, id: &str, reason: Option<&str>) -> 
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let exists: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id = ?1)",
-            [id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id = ?1)", [id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if !exists {
         return Err(format!("Workflow run {id} was not found."));
     }
     let runs = {
-        let mut statement = tx
-            .prepare(
-                "WITH RECURSIVE tree(run_id, engine_tag) AS (
+        let mut statement = tx.prepare(
+            "WITH RECURSIVE tree(run_id, engine_tag) AS (
                 SELECT run_id, engine_tag FROM workflow_runs WHERE run_id = ?1 AND ended_at IS NULL
                 UNION
                 SELECT child.run_id, child.engine_tag FROM workflow_runs child
@@ -1109,24 +929,15 @@ fn cancel_workflow_tree(db: &mut Connection, id: &str, reason: Option<&str>) -> 
                 SELECT 1 FROM workflow_steps s WHERE s.run_id = tree.run_id
                 AND s.status = 'running' AND s.thread_id IS NOT NULL
              ) FROM tree",
-            )
-            .map_err(|e| e.to_string())?;
+        ).map_err(|e| e.to_string())?;
         statement
-            .query_map([id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            })
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?
     };
     if runs.iter().any(|(_, _, has_agent)| *has_agent) {
-        return Err(
-            "Workflow cancellation needs the workflow engine to stop an active agent turn.".into(),
-        );
+        return Err("Workflow cancellation needs the workflow engine to stop an active agent turn.".into());
     }
     if !runs.is_empty() {
         let has_journal_table: bool = tx
@@ -1154,34 +965,26 @@ fn cancel_workflow_tree(db: &mut Connection, id: &str, reason: Option<&str>) -> 
             }
         }
     }
-    let at: String = tx
-        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
-            r.get(0)
-        })
+    let at: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     for (run, _, _) in runs {
         tx.execute(
             "UPDATE workflow_runs SET status = 'cancelled', detail = ?2, result_json = 'null',
              pauses = 0, updated_at = ?3, ended_at = ?3 WHERE run_id = ?1",
             params![run, reason, at],
-        )
-        .map_err(|e| e.to_string())?;
+        ).map_err(|e| e.to_string())?;
         // Leave the original input and onEnd checkpoint for a compatible executor's cleanup.
         tx.execute(
             "UPDATE workflow_steps SET status = 'failed', detail = 'cancelled', ended_at = ?2
              WHERE run_id = ?1 AND status = 'running' AND name != 'onEnd'",
             params![run, at],
-        )
-        .map_err(|e| e.to_string())?;
+        ).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM workflow_waits WHERE run_id = ?1", [&run])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM workflow_pool_places WHERE run_id = ?1", [&run])
             .map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM workflow_run_result_previews WHERE run_id = ?1",
-            [&run],
-        )
-        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM workflow_run_result_previews WHERE run_id = ?1", [&run])
+            .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1203,8 +1006,7 @@ fn workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> {
 fn open_workflow_db(dir: &Path, flags: OpenFlags) -> Result<Connection, String> {
     let db = Connection::open_with_flags(dir.join("statev2.sqlite"), flags)
         .map_err(|e| e.to_string())?;
-    db.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
     db.set_prepared_statement_cache_capacity(200);
     db.execute_batch(
         "PRAGMA temp_store = MEMORY;
@@ -1235,12 +1037,7 @@ impl WorkflowFeed {
             if self.db.is_none() {
                 self.db = Some(open_workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?);
             }
-            let db = self
-                .db
-                .as_ref()
-                .unwrap()
-                .unchecked_transaction()
-                .map_err(|e| e.to_string())?;
+            let db = self.db.as_ref().unwrap().unchecked_transaction().map_err(|e| e.to_string())?;
             // shortcut: unrelated commits can refresh the list until workflows publish change events.
             let version = db
                 .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -1250,28 +1047,18 @@ impl WorkflowFeed {
             self.db = None;
             // A reopened connection can reuse a previous data_version number.
             self.runs = self.runs.take().filter(|(version, _)| *version == DISABLED);
-            self.counts = self
-                .counts
-                .take()
-                .filter(|(version, _)| *version == DISABLED);
+            self.counts = self.counts.take().filter(|(version, _)| *version == DISABLED);
             (None, DISABLED)
         };
         if runs && self.runs.as_ref().is_none_or(|(seen, _)| *seen != version) {
             let value = match &db {
-                Some(db) => {
-                    json!({"workflows":[],"runs":query_workflow_runs(db, None, None, None, None, true)?["runs"],
-                                    "questions":workflow_questions(db, None, None)?["questions"]})
-                }
+                Some(db) => json!({"workflows":[],"runs":query_workflow_runs(db, None, None, None, None, true)?["runs"],
+                                    "questions":workflow_questions(db, None, None)?["questions"]}),
                 None => json!({"workflows":[],"runs":[],"questions":[]}),
             };
             self.runs = Some((version, Arc::new(value)));
         }
-        if counts
-            && self
-                .counts
-                .as_ref()
-                .is_none_or(|(seen, _)| *seen != version)
-        {
+        if counts && self.counts.as_ref().is_none_or(|(seen, _)| *seen != version) {
             let (needs_you, active, total) = match &db {
                 Some(db) => db.query_row(
                     "SELECT
@@ -1301,11 +1088,7 @@ impl WorkflowFeed {
     }
 }
 
-fn workflow_questions(
-    db: &Connection,
-    kind: Option<&str>,
-    run_ids: Option<&str>,
-) -> Result<Value, String> {
+fn workflow_questions(db: &Connection, kind: Option<&str>, run_ids: Option<&str>) -> Result<Value, String> {
     let mut query = db.prepare(
         "WITH questions AS (
             SELECT w.*, CASE WHEN json_type(w.request_json, '$.kind') = 'text'
@@ -1327,12 +1110,10 @@ fn workflow_questions(
         WHERE ?1 IS NULL OR w.kind = ?1
         ORDER BY w.opened_at"
     ).map_err(|e| e.to_string())?;
-    let rows = query
-        .query_map(params![kind, run_ids], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
-    let questions: Vec<Value> = rows
-        .map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
+    let rows = query.query_map(params![kind, run_ids], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let questions: Vec<Value> = rows.map(|r| {
+        serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }).collect::<Result<_, _>>()?;
     Ok(json!({"questions": questions}))
 }
 
@@ -1347,10 +1128,7 @@ fn list_workflow_runs(db: &Connection, args: &Value) -> Result<Value, String> {
     };
     let status = filter("status")?;
     if status.is_some_and(|s| {
-        !matches!(
-            s,
-            "running" | "waiting" | "paused" | "completed" | "stopped" | "skipped" | "cancelled"
-        )
+        !matches!(s, "running" | "waiting" | "paused" | "completed" | "stopped" | "skipped" | "cancelled")
     }) {
         return Err("Invalid workflow status".into());
     }
@@ -1373,9 +1151,8 @@ fn query_workflow_runs(
     } else {
         "r.result_json"
     };
-    let mut query = db
-        .prepare(&format!(
-            "WITH filtered AS NOT MATERIALIZED (
+    let mut query = db.prepare(&format!(
+        "WITH filtered AS NOT MATERIALIZED (
             SELECT r.rowid AS ordinal, run_id, workflow, version, title, status, detail,
                 {result} AS result_json, pauses, parent_run_id, parent_wait, started_at, updated_at,
                 ended_at, tags_json, subject_json,
@@ -1401,8 +1178,7 @@ fn query_workflow_runs(
                                            WHERE request_json IS NOT NULL AND signalled_at IS NULL)
         )
         ORDER BY started_at DESC, ordinal DESC"
-        ))
-        .map_err(|e| e.to_string())?;
+    )).map_err(|e| e.to_string())?;
     let mut rows = query
         .query(params![status, tag, subject, kind, key])
         .map_err(|e| e.to_string())?;
@@ -1418,23 +1194,15 @@ pub(crate) const INVALID_WORKFLOW_SUBJECT: &str = "Invalid workflow subject.";
 pub(crate) fn workflows_about(dir: &Path, input: &Value) -> Result<Value, String> {
     let subject = input["subject"].as_str().ok_or(INVALID_WORKFLOW_SUBJECT)?;
     let issue = input.get("issue").map(issue_key).transpose()?;
-    let pull_request = input
-        .get("pullRequest")
+    let pull_request = input.get("pullRequest")
         .map(|reference| pull_request_key(reference, subject))
         .transpose()?;
-    let identity = issue
-        .as_deref()
-        .map(|key| ("issue", key))
+    let identity = issue.as_deref().map(|key| ("issue", key))
         .or_else(|| pull_request.as_deref().map(|key| ("pullRequest", key)));
     let db = workflow_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut matches = query_workflow_runs(&tx, None, None, Some(subject), identity, false)?;
-    let run_ids: Vec<_> = matches["runs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| &r["runId"])
-        .collect();
+    let run_ids: Vec<_> = matches["runs"].as_array().unwrap().iter().map(|r| &r["runId"]).collect();
     let mut questions = workflow_questions(&tx, None, Some(&json!(run_ids).to_string()))?;
     matches["questions"] = questions["questions"].take();
     tx.commit().map_err(|e| e.to_string())?;
@@ -1442,46 +1210,30 @@ pub(crate) fn workflows_about(dir: &Path, input: &Value) -> Result<Value, String
 }
 
 fn reference_field<'a>(reference: &'a Value, field: &str) -> Result<&'a str, &'static str> {
-    reference[field]
-        .as_str()
-        .filter(|value| !value.is_empty() && value.trim() == *value)
+    reference[field].as_str().filter(|value| !value.is_empty() && value.trim() == *value)
         .ok_or(INVALID_WORKFLOW_SUBJECT)
 }
 
 fn reference_host(reference: &Value) -> Result<&str, &'static str> {
-    if reference.get("host").is_some() {
-        reference_field(reference, "host")
-    } else {
-        Ok("")
-    }
+    if reference.get("host").is_some() { reference_field(reference, "host") } else { Ok("") }
 }
 
 fn issue_key(issue: &Value) -> Result<String, &'static str> {
     reference_field(issue, "projectId")?;
     let tracker = reference_field(issue, "tracker")?;
-    if tracker.len() > 64
-        || !tracker.as_bytes()[0].is_ascii_lowercase()
-        || !tracker
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    if tracker.len() > 64 || !tracker.as_bytes()[0].is_ascii_lowercase()
+        || !tracker.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
     {
         return Err(INVALID_WORKFLOW_SUBJECT);
     }
-    Ok(json!([
-        tracker,
-        reference_host(issue)?,
-        reference_field(issue, "scope")?.to_lowercase(),
-        reference_field(issue, "key")?
-    ])
-    .to_string())
+    Ok(json!([tracker, reference_host(issue)?, reference_field(issue, "scope")?.to_lowercase(),
+        reference_field(issue, "key")?]).to_string())
 }
 
 fn pull_request_key(pull_request: &Value, subject: &str) -> Result<String, &'static str> {
     reference_field(pull_request, "projectId")?;
     let host = reference_host(pull_request)?.to_lowercase();
-    let number = pull_request["number"]
-        .as_u64()
-        .filter(|n| (1..(1 << 53)).contains(n))
+    let number = pull_request["number"].as_u64().filter(|n| (1..(1 << 53)).contains(n))
         .ok_or(INVALID_WORKFLOW_SUBJECT)?;
     let repository = canonical_repository_path(reference_field(pull_request, "repository")?);
     let authority = url::Url::parse(subject).ok().and_then(|url| {
@@ -1493,9 +1245,7 @@ fn pull_request_key(pull_request: &Value, subject: &str) -> Result<String, &'sta
         let hostname = url.host_str()?;
         let forgejo = route == "pulls" && !matches!(hostname, "git.cafe" | "staging.git.cafe");
         let azure = route == "pullrequest" && repo.contains("/_git/") && url.port().is_some();
-        if !(forgejo || azure)
-            || !repo.contains('/')
-            || id.parse::<u64>().ok() != Some(number)
+        if !(forgejo || azure) || !repo.contains('/') || id.parse::<u64>().ok() != Some(number)
             || canonical_repository_path(repo) != repository
         {
             return None;
@@ -1547,9 +1297,7 @@ fn shorten_workflow_result(result: Value) -> Value {
             let (label, value) = object
                 .iter()
                 .min_by_key(|(label, _)| {
-                    label
-                        .parse::<u32>()
-                        .ok()
+                    label.parse::<u32>().ok()
                         .filter(|n| n.to_string() == **label)
                         .unwrap_or(u32::MAX)
                 })
@@ -1570,13 +1318,11 @@ fn shorten_workflow_result(result: Value) -> Value {
 }
 
 fn workflow_summary(row: &rusqlite::Row<'_>, preview: bool) -> Result<Value, String> {
-    let text = |field| {
-        row.get::<_, Option<String>>(field)
-            .map_err(|e| e.to_string())
-    };
+    let text = |field| row.get::<_, Option<String>>(field).map_err(|e| e.to_string());
     let number = |field| row.get::<_, i64>(field).map_err(|e| e.to_string());
     let decode_json = |raw: Option<&str>| -> Result<Value, String> {
-        raw.map(serde_json::from_str)
+        raw
+            .map(serde_json::from_str)
             .transpose()
             .map(|value| value.unwrap_or(Value::Null))
             .map_err(|e| e.to_string())
@@ -1619,29 +1365,23 @@ pub(crate) fn workflow_run_detail(dir: &Path, id: &str) -> Result<Value, String>
 
 fn query_workflow_run_detail(db: &Connection, id: &str) -> Result<Value, String> {
     let run = {
-        let mut query = db
-            .prepare(
-                "SELECT run_id, workflow, version, title, status, detail, result_json, pauses,
+        let mut query = db.prepare(
+            "SELECT run_id, workflow, version, title, status, detail, result_json, pauses,
                     parent_run_id, parent_wait, started_at, updated_at, ended_at, tags_json,
-                    subject_json FROM workflow_runs WHERE run_id = ?1",
-            )
-            .map_err(|e| e.to_string())?;
+                    subject_json FROM workflow_runs WHERE run_id = ?1"
+        ).map_err(|e| e.to_string())?;
         let mut rows = query.query([id]).map_err(|e| e.to_string())?;
-        let row = rows
-            .next()
-            .map_err(|e| e.to_string())?
+        let row = rows.next().map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Workflow run {id} was not found."))?;
         workflow_summary(row, false)?
     };
     let query_json = |sql| -> Result<Vec<Value>, String> {
         let mut query = db.prepare(sql).map_err(|e| e.to_string())?;
-        let rows = query
-            .query_map([id], |row| row.get::<_, String>(0))
+        let rows = query.query_map([id], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         rows.map(|row| {
             serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
-        })
-        .collect()
+        }).collect()
     };
     let steps = query_json(
         "WITH steps AS (
@@ -1677,18 +1417,16 @@ fn query_workflow_run_detail(db: &Connection, id: &str) -> Result<Value, String>
         "SELECT json_object('kind', kind, 'key', key, 'address', json(address_json),
                             'title', title, 'url', url, 'state', state,
                             'steps', json(steps_json), 'origin', origin)
-         FROM workflow_run_references WHERE run_id = ?1 ORDER BY rowid",
+         FROM workflow_run_references WHERE run_id = ?1 ORDER BY rowid"
     )?;
     // The runs it directly invoked, including ones the list leaves out.
     let children = {
-        let mut query = db
-            .prepare(
-                "SELECT run_id, workflow, version, title, status, detail, result_json, pauses,
+        let mut query = db.prepare(
+            "SELECT run_id, workflow, version, title, status, detail, result_json, pauses,
                     parent_run_id, parent_wait, started_at, updated_at, ended_at, tags_json,
                     subject_json FROM workflow_runs WHERE parent_run_id = ?1
-             ORDER BY started_at, rowid",
-            )
-            .map_err(|e| e.to_string())?;
+             ORDER BY started_at, rowid"
+        ).map_err(|e| e.to_string())?;
         let mut rows = query.query([id]).map_err(|e| e.to_string())?;
         let mut children = Vec::new();
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -1710,11 +1448,7 @@ mod workflow_tests {
     fn state() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         crate::serve::bootstrap(dir.path()).unwrap();
-        fs::write(
-            dir.path().join("settings.json"),
-            r#"{"workflowsEnabled":true}"#,
-        )
-        .unwrap();
+        fs::write(dir.path().join("settings.json"), r#"{"workflowsEnabled":true}"#).unwrap();
         let db = Connection::open(dir.path().join("statev2.sqlite")).unwrap();
         (dir, db)
     }
@@ -1726,31 +1460,11 @@ mod workflow_tests {
         fs::write(dir.path().join(".draft.ts"), "").unwrap();
         fs::write(dir.path().join("draft copy.js"), "").unwrap();
         fs::create_dir(dir.path().join("folder.ts")).unwrap();
-        assert!(
-            crate::workflow_host::definition_files(dir.path())
-                .unwrap()
-                .1
-                .is_empty()
-        );
-        assert!(
-            crate::workflow_host::definition_files(&definition)
-                .unwrap()
-                .1
-                .is_empty()
-        );
+        assert!(crate::workflow_host::definition_files(dir.path()).unwrap().1.is_empty());
+        assert!(crate::workflow_host::definition_files(&definition).unwrap().1.is_empty());
         fs::write(&definition, "").unwrap();
-        assert!(
-            !crate::workflow_host::definition_files(dir.path())
-                .unwrap()
-                .1
-                .is_empty()
-        );
-        assert!(
-            !crate::workflow_host::definition_files(&definition)
-                .unwrap()
-                .1
-                .is_empty()
-        );
+        assert!(!crate::workflow_host::definition_files(dir.path()).unwrap().1.is_empty());
+        assert!(!crate::workflow_host::definition_files(&definition).unwrap().1.is_empty());
     }
 
     fn add(db: &Connection, id: &str, status: &str, parent: Option<&str>, started: &str) {
@@ -1805,14 +1519,9 @@ mod workflow_tests {
         let child = workflow_run_detail(dir.path(), "child").unwrap();
         assert_eq!(child["run"]["status"], "cancelled");
         assert_eq!(child["steps"][0]["status"], "failed");
-        assert_eq!(
-            workflow_run_detail(dir.path(), "unrelated").unwrap()["run"]["status"],
-            "running"
-        );
+        assert_eq!(workflow_run_detail(dir.path(), "unrelated").unwrap()["run"]["status"], "running");
         for table in ["workflow_waits", "workflow_pool_places"] {
-            let count: i64 = db
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
             assert_eq!(count, 0);
         }
         assert_eq!(workflow(dir.path(), &operator(), &request).unwrap(), result);
@@ -1830,19 +1539,9 @@ mod workflow_tests {
         let request = json!({"action":"cancel","runId":"parent"});
         let mut user = operator();
         user.scopes.pop();
-        assert_eq!(
-            workflow(dir.path(), &user, &request).unwrap_err(),
-            "Access denied."
-        );
-        assert!(
-            workflow(dir.path(), &operator(), &request)
-                .unwrap_err()
-                .contains("active agent")
-        );
-        assert_eq!(
-            workflow_run_detail(dir.path(), "parent").unwrap()["run"]["status"],
-            "paused"
-        );
+        assert_eq!(workflow(dir.path(), &user, &request).unwrap_err(), "Access denied.");
+        assert!(workflow(dir.path(), &operator(), &request).unwrap_err().contains("active agent"));
+        assert_eq!(workflow_run_detail(dir.path(), "parent").unwrap()["run"]["status"], "paused");
     }
 
     #[test]
@@ -1859,34 +1558,17 @@ mod workflow_tests {
         ).unwrap();
 
         let request = json!({"action":"cancel","runId":"parent"});
-        assert!(
-            workflow(dir.path(), &operator(), &request)
-                .unwrap_err()
-                .contains("journal")
-        );
-        assert!(
-            workflow_cancel(dir.path(), "parent", Some("obsolete"), None)
-                .unwrap_err()
-                .contains("journal")
-        );
+        assert!(workflow(dir.path(), &operator(), &request).unwrap_err().contains("journal"));
+        assert!(workflow_cancel(dir.path(), "parent", Some("obsolete"), None).unwrap_err().contains("journal"));
         for run_id in ["parent", "child"] {
-            assert_eq!(
-                workflow_run_detail(dir.path(), run_id).unwrap()["run"]["status"],
-                "waiting"
-            );
+            assert_eq!(workflow_run_detail(dir.path(), run_id).unwrap()["run"]["status"], "waiting");
         }
-        assert_eq!(
-            workflow_questions(&db, None, None).unwrap()["questions"][0]["runId"],
-            "child"
-        );
+        assert_eq!(workflow_questions(&db, None, None).unwrap()["questions"][0]["runId"], "child");
 
         // Other journal entities must not break cancellation of projection-only runs.
         add(&db, "other", "paused", None, "2026-01-01");
         workflow_cancel(dir.path(), "other", None, None).unwrap();
-        assert_eq!(
-            workflow_run_detail(dir.path(), "other").unwrap()["run"]["status"],
-            "cancelled"
-        );
+        assert_eq!(workflow_run_detail(dir.path(), "other").unwrap()["run"]["status"], "cancelled");
     }
 
     #[test]
@@ -1908,19 +1590,9 @@ mod workflow_tests {
         let request = json!({"action":"withdraw","runId":"run","wait":"open"});
         let mut reader = operator();
         reader.scopes.pop();
-        assert_eq!(
-            workflow(dir.path(), &reader, &request).unwrap_err(),
-            "Access denied."
-        );
-        assert!(
-            workflow(dir.path(), &operator(), &request)
-                .unwrap_err()
-                .contains("workflow engine")
-        );
-        assert_eq!(
-            workflow_questions(&db, None, None).unwrap()["questions"][0]["name"],
-            "open"
-        );
+        assert_eq!(workflow(dir.path(), &reader, &request).unwrap_err(), "Access denied.");
+        assert!(workflow(dir.path(), &operator(), &request).unwrap_err().contains("workflow engine"));
+        assert_eq!(workflow_questions(&db, None, None).unwrap()["questions"][0]["name"], "open");
     }
 
     #[tokio::test]
@@ -1938,19 +1610,14 @@ mod workflow_tests {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
-        let authority =
-            Arc::new(Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap());
+        let authority = Arc::new(
+            Authority::new(dir.path(), "test".into(), "http://127.0.0.1".into()).unwrap(),
+        );
         let response = handle(authority, operator(), json!({}), request).await;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            response["result"]["structuredContent"]["run"]["status"], "cancelled",
-            "{response}"
-        );
-        assert_eq!(
-            workflow_run_detail(dir.path(), "run").unwrap()["run"]["detail"],
-            "superseded"
-        );
+        assert_eq!(response["result"]["structuredContent"]["run"]["status"], "cancelled", "{response}");
+        assert_eq!(workflow_run_detail(dir.path(), "run").unwrap()["run"]["detail"], "superseded");
     }
 
     fn ids(value: &Value) -> Vec<&str> {
@@ -1998,38 +1665,21 @@ mod workflow_tests {
             [large.to_string()],
         ).unwrap();
         let small = json!("é".repeat(999));
-        db.execute(
-            "UPDATE workflow_runs SET result_json = ?1 WHERE run_id = 'small'",
-            [small.to_string()],
-        )
-        .unwrap();
+        db.execute("UPDATE workflow_runs SET result_json = ?1 WHERE run_id = 'small'", [small.to_string()]).unwrap();
         db.execute(
             "INSERT INTO workflow_run_result_previews (run_id, preview_json) VALUES ('cached', ?1)",
             [json!("already cached").to_string()],
-        )
-        .unwrap();
+        ).unwrap();
 
-        let [feed, _] = WorkflowFeed::default()
-            .read(dir.path(), true, false)
-            .unwrap();
+        let [feed, _] = WorkflowFeed::default().read(dir.path(), true, false).unwrap();
         let feed = feed.unwrap();
         assert_eq!(feed["runs"][0]["result"], "already cached");
-        assert_eq!(
-            feed["runs"][1]["result"],
-            json!({"summary": format!("{}…", "x".repeat(289))})
-        );
+        assert_eq!(feed["runs"][1]["result"], json!({"summary": format!("{}…", "x".repeat(289))}));
         assert_eq!(feed["runs"][2]["result"], small);
+        assert_eq!(list_workflow_runs(&db, &json!({})).unwrap()["runs"][0]["result"], large);
+        assert_eq!(workflow_run_detail(dir.path(), "legacy").unwrap()["run"]["result"], large);
         assert_eq!(
-            list_workflow_runs(&db, &json!({})).unwrap()["runs"][0]["result"],
-            large
-        );
-        assert_eq!(
-            workflow_run_detail(dir.path(), "legacy").unwrap()["run"]["result"],
-            large
-        );
-        assert_eq!(
-            workflows_about(dir.path(), &json!({"subject": "https://example.com"})).unwrap()["runs"]
-                [0]["result"],
+            workflows_about(dir.path(), &json!({"subject": "https://example.com"})).unwrap()["runs"][0]["result"],
             large,
         );
     }

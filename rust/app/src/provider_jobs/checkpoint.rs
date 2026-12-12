@@ -20,12 +20,7 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 /// Runs Git, also accepting the exit codes in `allowed` (such as `add --ignore-errors`'s 1).
 fn run_allowing(command: &mut Command, allowed: &[i32]) -> Result<Vec<u8>> {
     let output = command.output()?;
-    if !output.status.success()
-        && !output
-            .status
-            .code()
-            .is_some_and(|code| allowed.contains(&code))
-    {
+    if !output.status.success() && !output.status.code().is_some_and(|code| allowed.contains(&code)) {
         let detail = failure_detail(&String::from_utf8_lossy(&output.stderr));
         return Err(format!("Git checkpoint operation failed: {detail}").into());
     }
@@ -40,11 +35,7 @@ fn failure_detail(stderr: &str) -> String {
         .filter(|line| !line.starts_with("warning:") && !line.starts_with("hint:"))
         .collect::<Vec<_>>()
         .join("\n");
-    let detail = if errors.trim().is_empty() {
-        stderr
-    } else {
-        &errors
-    };
+    let detail = if errors.trim().is_empty() { stderr } else { &errors };
     detail.trim().chars().take(500).collect()
 }
 
@@ -103,20 +94,9 @@ fn uncommitted_nested_repositories(
     private_git: &dyn Fn() -> Command,
 ) -> Option<Vec<String>> {
     const MAX_CANDIDATES: usize = 64;
-    let untracked = run(private_git().args([
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        ".",
-    ]))
-    .ok()?;
+    let untracked = run(private_git().args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])).ok()?;
     let untracked = String::from_utf8_lossy(&untracked);
-    let candidates: Vec<&str> = untracked
-        .split('\0')
-        .filter(|entry| entry.ends_with('/'))
-        .collect();
+    let candidates: Vec<&str> = untracked.split('\0').filter(|entry| entry.ends_with('/')).collect();
     if candidates.len() > MAX_CANDIDATES {
         return None;
     }
@@ -262,11 +242,7 @@ pub(super) fn capture(dir: &Path, rid: &str) -> Result<Option<Capture>> {
     Ok(Some(Capture { root, reference }))
 }
 
-pub(super) fn record_boundary(
-    tx: &Transaction,
-    rid: &str,
-    turn: &provider_run::Completed,
-) -> Result<()> {
+pub(super) fn record_boundary(tx: &Transaction, rid: &str, turn: &provider_run::Completed) -> Result<()> {
     if let Some(cursor) = &turn.cursor {
         tx.execute(
             "INSERT INTO native_provider_boundaries(run_id,session,cursor) VALUES (?1,?2,?3)",
@@ -426,10 +402,9 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         && rewind_conversation(&tx, dir, thread, Path::new(&workspace), run_id.as_deref())?;
     let mut restore_error = None;
     if let Some((root, patch)) = files {
-        if let Err(error) = run(git(&root)
-            .args(["apply", "--binary", "--"])
-            .arg(patch.path().join("restore.patch")))
-        {
+        if let Err(error) = run(
+            git(&root).args(["apply", "--binary", "--"]).arg(patch.path().join("restore.patch")),
+        ) {
             if !codex_rewound {
                 return Err(error);
             }
@@ -442,9 +417,7 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     if let Some(error) = restore_error {
         // Codex already discarded those turns. Keep the projection aligned and allow retrying files.
         tx.commit()?;
-        return Err(
-            format!("Conversation rolled back; files could not be restored: {error}").into(),
-        );
+        return Err(format!("Conversation rolled back; files could not be restored: {error}").into());
     }
     let result = command_result(&tx, thread)?;
     save_receipt(&tx, &key, input, &result)?;
@@ -469,14 +442,8 @@ fn rewind_conversation(
         params![thread, run],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    tx.execute(
-        "DELETE FROM native_provider_resume_cursors WHERE thread_id=?1",
-        [thread],
-    )?;
-    tx.execute(
-        "DELETE FROM native_provider_context WHERE thread_id=?1",
-        [thread],
-    )?;
+    tx.execute("DELETE FROM native_provider_resume_cursors WHERE thread_id=?1", [thread])?;
+    tx.execute("DELETE FROM native_provider_context WHERE thread_id=?1", [thread])?;
     if let Some((session, cursor, instance)) = boundary {
         let settings_lock = crate::serve::provider_configuration::lock_settings();
         // Node resolves the thread's runtime policy and opens the instance as the registry hydrates
@@ -492,54 +459,26 @@ fn rewind_conversation(
             .map_err(|error| format!("{error} Switch this thread's mode to continue."))?;
         let (provider, executable, item) = policy.driver(&instance)?;
         match provider {
-            Provider::LocalAcp
-            | Provider::Cursor
-            | Provider::OpenCode
-            | Provider::Pi
-            | Provider::Muse => {
-                return Err("Conversation rollback is unavailable for this provider".into());
-            }
+            Provider::LocalAcp | Provider::Cursor | Provider::OpenCode | Provider::Pi | Provider::Muse => return Err("Conversation rollback is unavailable for this provider".into()),
             Provider::Codex => {
                 let item = &item;
-                let environment =
-                    crate::serve::provider_configuration::environment(dir, &instance, item)?;
+                let environment = crate::serve::provider_configuration::environment(dir, &instance, item)?;
                 drop(settings_lock);
                 let broker = crate::codex_managed::Broker::default();
-                let (executable, environment, launch_args, _runtime_lease) =
-                    if crate::codex_managed::managed(item) {
-                        let launch = broker.prepare(dir, &instance, item, environment)?;
-                        (
-                            launch.executable,
-                            launch.environment,
-                            launch.launch_args,
-                            Some(launch.runtime_lease),
-                        )
-                    } else {
-                        let args = provider_run::launch_args(
-                            provider,
-                            &item["config"],
-                            &environment,
-                            true,
-                        )?;
-                        (executable, environment, args, None)
-                    };
-                provider_run::rewind_codex(
-                    &executable,
-                    workspace,
-                    &environment,
-                    &launch_args,
-                    &session,
-                    &cursor,
-                )?;
+                let (executable, environment, launch_args, _runtime_lease) = if crate::codex_managed::managed(item) {
+                    let launch = broker.prepare(dir, &instance, item, environment)?;
+                    (launch.executable, launch.environment, launch.launch_args, Some(launch.runtime_lease))
+                } else {
+                    let args = provider_run::launch_args(provider, &item["config"], &environment, true)?;
+                    (executable, environment, args, None)
+                };
+                provider_run::rewind_codex(&executable, workspace, &environment, &launch_args, &session, &cursor)?;
                 return Ok(true);
             }
             // Node replaces an ACP session on rollback (`startReplacementAcpRuntime`): the next
             // turn starts a new one.
             Provider::Kiro | Provider::Fx | Provider::Antigravity => {
-                tx.execute(
-                    "UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1",
-                    [thread],
-                )?;
+                tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
             }
             Provider::Claude => {
                 // Claude retains the transcript and opens a new branch on the next same-session resume.
@@ -550,10 +489,7 @@ fn rewind_conversation(
             }
         }
     } else {
-        tx.execute(
-            "UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1",
-            [thread],
-        )?;
+        tx.execute("UPDATE native_provider_threads SET native_session=NULL WHERE thread_id=?1", [thread])?;
     }
     Ok(false)
 }
@@ -581,34 +517,14 @@ mod tests {
             VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
         let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
         projection::create_thread(
-            &tx,
-            "thread",
-            "project",
-            "Thread",
-            &selection,
-            "codex",
-            "full-access",
-            "default",
-            "web",
-            None,
-            None,
-            None,
-            None,
-            &at,
+            &tx, "thread", "project", "Thread", &selection, "codex", "full-access",
+            "default", "web", None, None, None, None, &at,
         )
         .unwrap();
         for run in ["first", "second"] {
             projection::create_run(
-                &tx,
-                "thread",
-                run,
-                &format!("{run}-message"),
-                &selection,
-                "codex",
-                "completed",
-                false,
-                None,
-                &at,
+                &tx, "thread", run, &format!("{run}-message"), &selection, "codex", "completed",
+                false, None, &at,
             )
             .unwrap();
         }
@@ -621,57 +537,30 @@ mod tests {
                    json_object('ref','refs/t3/orchestration-v2/checkpoints/rust/test','cwd',?2)
             FROM orchestration_v2_projection_runs WHERE run_id='first'", params![at, dir.to_str()]).unwrap();
         tx.execute("UPDATE orchestration_v2_projection_checkpoint_scopes SET payload_json=json_object('cwd',?1)", [dir.to_str()]).unwrap();
-        tx.execute(
-            "INSERT INTO native_provider_threads VALUES('thread','session')",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO native_provider_owner VALUES('thread','codex')",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO native_provider_boundaries VALUES('first','session','cursor')",
-            [],
-        )
-        .unwrap();
+        tx.execute("INSERT INTO native_provider_threads VALUES('thread','session')", []).unwrap();
+        tx.execute("INSERT INTO native_provider_owner VALUES('thread','codex')", []).unwrap();
+        tx.execute("INSERT INTO native_provider_boundaries VALUES('first','session','cursor')", []).unwrap();
         tx.commit().unwrap();
         drop(db);
 
         let rollback_under = |policy: Value, command: &str| {
             crate::policy_cli::with_test_policy(Some(policy), || {
-                rollback(
-                    dir,
-                    &json!({"threadId":"thread","scopeId":"scope","checkpointId":"checkpoint",
-                    "commandId":command,"restoreFiles":false}),
-                    || true,
-                )
+                rollback(dir, &json!({"threadId":"thread","scopeId":"scope","checkpointId":"checkpoint",
+                    "commandId":command,"restoreFiles":false}), || true)
             })
             .unwrap_err()
             .to_string()
         };
         assert_eq!(
-            rollback_under(
-                json!({"organization":"Corp","limits":{"maxRuntimeMode":"approval-required"}}),
-                "mode"
-            ),
+            rollback_under(json!({"organization":"Corp","limits":{"maxRuntimeMode":"approval-required"}}), "mode"),
             "Corp limits threads to Supervised. Switch this thread's mode to continue."
         );
         assert_eq!(
-            rollback_under(
-                json!({"organization":"Corp","limits":{"providers":{"allowedDrivers":["claudeAgent"]}}}),
-                "driver"
-            ),
+            rollback_under(json!({"organization":"Corp","limits":{"providers":{"allowedDrivers":["claudeAgent"]}}}), "driver"),
             "Corp's policy does not allow the codex provider."
         );
-        let status: String = open(dir)
-            .unwrap()
-            .query_row(
-                "SELECT status FROM orchestration_v2_projection_runs WHERE run_id='second'",
-                [],
-                |row| row.get(0),
-            )
+        let status: String = open(dir).unwrap()
+            .query_row("SELECT status FROM orchestration_v2_projection_runs WHERE run_id='second'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(status, "completed");
     }
@@ -694,10 +583,7 @@ mod tests {
         fs::write(path.join("added"), "new\n").unwrap();
         fs::write(path.join("ignored"), "keep\n").unwrap();
         let patch = prepare_restore(path, reference).unwrap().unwrap();
-        run(git(path)
-            .args(["apply", "--binary", "--"])
-            .arg(patch.path().join("restore.patch")))
-        .unwrap();
+        run(git(path).args(["apply", "--binary", "--"]).arg(patch.path().join("restore.patch"))).unwrap();
         assert_eq!(fs::read_to_string(path.join("marker")).unwrap(), "first\n");
         assert!(!path.join("added").exists());
         assert_eq!(fs::read_to_string(path.join("ignored")).unwrap(), "keep\n");
@@ -722,12 +608,7 @@ mod tests {
     #[test]
     fn failure_detail_keeps_the_error_past_git_warnings() {
         let noise = "warning: in the working copy of 'a', CRLF will be replaced by LF\n".repeat(20);
-        let detail = failure_detail(&format!(
-            "{noise}hint: x\nerror: 'child/' does not have a commit checked out\nfatal: adding files failed\n"
-        ));
-        assert_eq!(
-            detail,
-            "error: 'child/' does not have a commit checked out\nfatal: adding files failed"
-        );
+        let detail = failure_detail(&format!("{noise}hint: x\nerror: 'child/' does not have a commit checked out\nfatal: adding files failed\n"));
+        assert_eq!(detail, "error: 'child/' does not have a commit checked out\nfatal: adding files failed");
     }
 }

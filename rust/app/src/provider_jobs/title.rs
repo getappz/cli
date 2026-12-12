@@ -56,12 +56,7 @@ pub(super) fn run(dir: &Path, tid: &str, rid: &str, stop: &AtomicBool) -> Result
     let (tid_owned, rid_owned) = (tid.to_owned(), rid.to_owned());
     let writer = SqliteWriter::for_dir(dir)?;
     let changed = retry_busy(stop, || {
-        let (tid, rid, seed, generated) = (
-            tid_owned.clone(),
-            rid_owned.clone(),
-            seed.clone(),
-            generated.clone(),
-        );
+        let (tid, rid, seed, generated) = (tid_owned.clone(), rid_owned.clone(), seed.clone(), generated.clone());
         writer.write(move |tx| finish(tx, &tid, &rid, &seed, generated))
     })?;
     if changed {

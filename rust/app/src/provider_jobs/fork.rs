@@ -34,8 +34,10 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
     let command: Fork = serde_json::from_value(input.clone())?;
     let (source, target) = (&command.source_thread_id, &command.target_thread_id);
     if command.kind != "thread.fork"
-        || command.created_by != "user"
-        || !matches!(command.creation_source.as_str(), "web" | "mobile")
+        || !matches!(
+            (command.created_by.as_str(), command.creation_source.as_str()),
+            ("user", "web" | "mobile") | ("agent", "mcp")
+        )
         || [source, target, &command.command_id]
             .iter()
             .any(|id| !valid_browser_id(id))

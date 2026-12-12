@@ -32,6 +32,7 @@ mod queue;
 mod requests;
 mod search;
 mod threads;
+mod transfer;
 mod project;
 mod worktree;
 
@@ -57,6 +58,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_workflow_stop","Stop a running Claude workflow in a thread. `subagentId`: coordinator from `t3_thread_read` 'activity'. Stops only the workflow, not the thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_pending_request", "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request."),
+    ("t3_thread_transfer", "Move context between threads. Omit `threadId` for this thread. fork: copy it from `sourcePoint` (default latest stable run) into a new thread with the same setup; no turn runs yet. merge_back: merge it from `sourcePoint` into a related `targetThreadId` in the same project. status: its context transfers."),
     ("t3_thread_configure", "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`."),
     ("t3_thread_update", "Rename a thread (`action:'rename'` with `title`) or regenerate its title. Omit `threadId` for this thread. Workspace and branch cannot change here."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
@@ -358,6 +360,16 @@ fn tool_schema(name: &str) -> Value {
             props["answers"] = json!({"type":"object"});
             required.push("action");
         }
+        "t3_thread_transfer" => {
+            props["action"] = json!({"type":"string","enum":["fork","merge_back","status"]});
+            for key in ["environmentId", "threadId", "targetThreadId", "title"] {
+                props[key] = string.clone();
+            }
+            props["sourcePoint"] = json!({"type":"object","properties":{
+                "type":{"type":"string","enum":["latest_stable","run","checkpoint"]},
+                "runId":{"type":"string"},"checkpointId":{"type":"string"}},"required":["type"]});
+            required.push("action");
+        }
         "t3_queue" => {
             props["action"] = json!({"type":"string","enum":queue::ACTIONS});
             for key in ["threadId", "queuedRunId", "targetRunId", "text"] {
@@ -514,6 +526,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_thread_configure"
                         | "t3_thread_update"
                         | "t3_pending_request"
+                        | "t3_thread_transfer"
                         | "send_to_user"
                 )
                 // A forwarded call's refusal keeps the code the linked environment gave it.
@@ -582,6 +595,10 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_pending_request" {
                     return requests::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_thread_transfer" {
+                    return transfer::call(&dir, &principal, &args)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_thread_update" {

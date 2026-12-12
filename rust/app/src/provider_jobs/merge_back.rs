@@ -13,8 +13,10 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         field("commandId")?,
     );
     if source == target
-        || input["createdBy"] != "user"
-        || !matches!(input["creationSource"].as_str(), Some("web" | "mobile"))
+        || !matches!(
+            (input["createdBy"].as_str(), input["creationSource"].as_str()),
+            (Some("user"), Some("web" | "mobile")) | (Some("agent"), Some("mcp"))
+        )
     {
         return Err("Invalid merge-back request".into());
     }
@@ -82,7 +84,7 @@ pub(super) fn dispatch(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         "id":transfer_id,"type":"merge_back","sourceThreadId":source,"targetThreadId":target,
         "sourcePoint":{"threadId":source,"runId":run},"basePoint":base["sourcePoint"],
         "sourceProviderInstanceId":provider,"targetProviderInstanceId":target_provider,
-        "targetRunId":null,"status":"pending","resolution":null,"createdBy":"user",
+        "targetRunId":null,"status":"pending","resolution":null,"createdBy":input["createdBy"],
         "error":null,"createdAt":at,"updatedAt":at,"consumedAt":null,
     });
     save(&tx, &mut transfer, &at, "context-transfer.created")?;

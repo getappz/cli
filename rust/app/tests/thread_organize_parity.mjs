@@ -1975,6 +1975,73 @@ async function firstItem({ origin, request, cookie }, tag, payload) {
   }
 }
 
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread transfer", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      seedThread(state, "origin");
+      seedRun(state, "origin", "completed");
+      seedThread(state, "other");
+      const full = await client(request, await credential(state, "full-access"));
+      const reader = await client(request, await credential(state, "read-only"));
+      const transfer = (args, caller = full) => caller.call(args, "t3_thread_transfer");
+      const run = { type: "run", runId: "origin-run" };
+      for (const [label, args, caller] of [
+        ["status of nothing", { action: "status", threadId: "origin" }],
+        ["status of unknown", { action: "status", threadId: "absent" }],
+        ["no thread", { action: "status" }],
+        ["read-only fork", { action: "fork", threadId: "origin" }, reader],
+        ["read-only status", { action: "status", threadId: "origin" }, reader],
+        ["merge without target", { action: "merge_back", threadId: "origin" }],
+        [
+          "merge of a stranger",
+          { action: "merge_back", threadId: "other", targetThreadId: "origin" },
+        ],
+      ]) {
+        seen["transfer " + label] = outcome(await transfer(args, caller));
+      }
+      const forked = await transfer({
+        action: "fork",
+        threadId: "origin",
+        sourcePoint: run,
+        title: "\n  Side road  \nsecond line",
+      });
+      NodeAssert.notEqual(forked.isError, true, JSON.stringify(forked));
+      const child = forked.structuredContent.targetThreadId;
+      const links = async (threadId) => {
+        const result = await transfer({ action: "status", threadId });
+        return result.structuredContent.transfers.map((entry) => [
+          entry.sourceThreadId === child ? "child" : entry.sourceThreadId,
+          entry.targetThreadId === child ? "child" : entry.targetThreadId,
+          entry.status,
+        ]);
+      };
+      {
+        using db = open(state);
+        const row = db
+          .prepare(
+            "SELECT title,payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?",
+          )
+          .get(child);
+        const payload = JSON.parse(row.payload_json);
+        seen["transfer forked thread"] = [
+          row.title,
+          payload.createdBy,
+          payload.creationSource,
+          payload.lineage.parentThreadId,
+          payload.lineage.relationshipToParent,
+        ];
+      }
+      seen["transfer after fork"] = await links("origin");
+    }),
+  );
+}
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");

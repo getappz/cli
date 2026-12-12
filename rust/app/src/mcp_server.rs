@@ -21,6 +21,7 @@ pub(crate) mod access;
 mod environment;
 mod links;
 mod mcp_servers;
+mod forward;
 pub(crate) mod link_origin;
 mod preview_tabs;
 mod pull_requests;
@@ -452,7 +453,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_project_delete"
                         | "t3_project_clone"
                         | "t3_thread_interrupt"
-                );
+                )
+                // A forwarded call's refusal keeps the code the linked environment gave it.
+                || args.get("environmentId").is_some_and(|v| !v.is_null());
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
                     return Err("Access denied.".into());
@@ -464,8 +467,19 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
                 // Here `environmentId` names the machine to link or forget, not where to run.
-                if !matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink") && args.get("environmentId").is_some_and(|v| !v.is_null()) {
-                    return Err("Linked environment routing is unavailable.".into());
+                let linking = matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink");
+                if !linking {
+                    if let Some(target) = forward::target(authority.dir(), &args)? {
+                        if !forward::FORWARDED.contains(&tool.as_str()) {
+                            return Err("Linked environment routing is unavailable.".into());
+                        }
+                        return forward::call(authority.dir(), &principal, &tool, &target, &args);
+                    }
+                }
+                // Naming this environment is the same as naming none.
+                let mut args = args;
+                if let Some(fields) = args.as_object_mut().filter(|_| !linking) {
+                    fields.remove("environmentId");
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
                     if !principal.scopes.iter().any(|s| s == "orchestration:operate") {

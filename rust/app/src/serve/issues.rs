@@ -5,6 +5,8 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::path::Path;
 
+pub(crate) mod rpc;
+
 pub(crate) const TRACKER: &str = "github";
 
 /// A refusal with the code Node's tool reports.
@@ -36,6 +38,25 @@ pub(crate) struct Metadata {
 
 fn operation(detail: impl Into<String>) -> Refusal {
     ("IssueOperationError", detail.into())
+}
+
+/// The scope goes into a REST path, so it is held to what GitHub can name.
+fn valid_scope(scope: &str) -> bool {
+    let word = |s: &str, extra: &[u8]| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    };
+    scope.split_once('/').is_some_and(|(owner, name)| {
+        word(owner, b"-") && word(name, b"-_.") && name != "." && name != ".."
+    })
+}
+
+fn valid_number(key: &str) -> Option<u64> {
+    key.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| key.parse().ok())?
+        .filter(|n| (1..=i32::MAX as u64).contains(n))
 }
 
 fn binding(remote: &str) -> Option<Binding> {
@@ -172,7 +193,12 @@ pub(crate) fn resolve(db: &Connection, args: &Value, project_id: &str) -> Result
 /// Reading the issue proves it exists and names it for the thread's row.
 pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Refusal> {
     let missing = || operation(format!("Issue {} was not found.", target.key));
-    let number: u64 = target.key.parse().map_err(|_| missing())?;
+    let number = valid_number(&target.key).ok_or_else(missing)?;
+    if !valid_scope(&target.scope) {
+        return Err(operation(
+            "A repository was named that GitHub cannot address.",
+        ));
+    }
     let detail = |error: Value| {
         operation(
             error["detail"]

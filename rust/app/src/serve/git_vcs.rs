@@ -766,6 +766,15 @@ fn vcs_list_refs(cwd: &Path, payload: &Value, cache: &RefCache) -> Result<Value,
     }))
 }
 
+/// Node leases the checkout's root around a branch change, so its nested folders share one lease.
+fn checkout_lease(cwd: &Path) -> crate::workspace_lease::Lease {
+    let root = git_cmd(cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .filter(|(code, ..)| *code == 0)
+        .map(|(_, stdout, _)| PathBuf::from(stdout.trim()));
+    crate::workspace_lease::acquire(root.as_deref().unwrap_or(cwd))
+}
+
 fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Result<Value, Value> {
     let ref_name = payload["refName"].as_str().unwrap_or("").trim();
     if ref_name.is_empty() {
@@ -777,6 +786,7 @@ fn vcs_create_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Re
     } else {
         vec!["branch", ref_name]
     };
+    let _lease = switch.then(|| checkout_lease(cwd));
     let (code, _, stderr) = git_cmd(cwd, &args)
         .map_err(|e| git_error("vcs.createRef", "git branch", cwd_str, &e, None))?;
     if code != 0 {
@@ -790,6 +800,7 @@ fn vcs_switch_ref(cwd: &Path, cwd_str: &str, payload: &Value) -> std::result::Re
     if ref_name.is_empty() {
         return Err(git_error("vcs.switchRef", "git checkout", cwd_str, "Missing refName", None));
     }
+    let _lease = checkout_lease(cwd);
     let (code, _, stderr) = git_cmd(cwd, &["checkout", ref_name])
         .map_err(|e| git_error("vcs.switchRef", "git checkout", cwd_str, &e, None))?;
     if code != 0 {
@@ -1133,11 +1144,13 @@ fn git_prepare_pull_request_thread(
     cwd_str: &str,
     payload: &Value,
 ) -> std::result::Result<Value, Value> {
+    let mode = payload["mode"].as_str().unwrap_or("local");
+    // Only local mode switches this checkout.
+    let _lease = (mode != "worktree").then(|| checkout_lease(cwd));
     let resolved = git_resolve_pull_request(cwd, cwd_str, payload)?;
     let pr = &resolved["pullRequest"];
     let number = pr["number"].as_u64().unwrap_or(0);
     let head_branch = pr["headBranch"].as_str().unwrap_or("").to_owned();
-    let mode = payload["mode"].as_str().unwrap_or("local");
 
     let fetch_ref = format!("pull/{number}/head:{head_branch}");
     let _ = git_cmd(cwd, &["fetch", "origin", &fetch_ref]);
@@ -1172,5 +1185,69 @@ fn git_prepare_pull_request_thread(
             "worktreePath": null,
             "isOnPullRequestHead": true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    #[test]
+    fn a_leased_checkout_holds_off_branch_changes_from_any_folder_in_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let nested = repo.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let git = |args: &[&str]| {
+            let (code, stdout, stderr) = git_cmd(&repo, args).unwrap();
+            assert_eq!(code, 0, "{stderr}");
+            stdout
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "first",
+        ]);
+        git(&["branch", "other"]);
+        // As git names it, which is how a worktree's path is stored.
+        let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"]).trim());
+        let run = |tag: &'static str, mut payload: Value| {
+            payload["cwd"] = json!(nested);
+            let (done, wait) = mpsc::channel();
+            thread::spawn(move || done.send(handle(tag, &payload, &RefCache::default())));
+            wait
+        };
+        let lease = crate::workspace_lease::acquire(&root);
+        // A ref created without switching changes no checkout.
+        run("vcs.createRef", json!({"refName":"kept"}))
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let waiting = [
+            run("vcs.switchRef", json!({"refName":"other"})),
+            run("vcs.createRef", json!({"refName":"new","switchRef":true})),
+            // Refused without reaching GitHub, once it has the lease.
+            run(
+                "git.preparePullRequestThread",
+                json!({"reference":"nonsense","mode":"local"}),
+            ),
+        ];
+        assert!(waiting[0].recv_timeout(Duration::from_secs(1)).is_err());
+        assert!(waiting.iter().all(|wait| wait.try_recv().is_err()));
+        assert_eq!(current_branch(&repo).as_deref(), Some("main"));
+        drop(lease);
+        for wait in waiting {
+            // switchRef and createRef succeed, the bad reference is refused.
+            let _ = wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        assert_ne!(current_branch(&repo).as_deref(), Some("main"));
     }
 }

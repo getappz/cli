@@ -1388,7 +1388,7 @@ async fn run(config: Config) -> Result<()> {
     };
     shared.set(ready).map_err(|_| "Server ready twice")?;
     // Clients take the runtime file as the sign that requests are served.
-    tmp.persist(&state)?;
+    crate::environment_id::replace(tmp.into_temp_path(), &state, || Ok(false))?;
     let _published = Published(state);
     if staged {
         let (accepted, wait_for_http) = tokio::sync::oneshot::channel();

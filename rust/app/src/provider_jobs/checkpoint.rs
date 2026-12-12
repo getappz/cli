@@ -401,6 +401,18 @@ pub(super) fn rollback(dir: &Path, input: &Value, authorized: impl Fn() -> bool)
         None => true,
     };
     let mut db = open(dir)?;
+    // Storage cleanup removes worktrees under the same lease. Taken before the write transaction,
+    // which its holder may need.
+    let _lease = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.worktreePath') FROM orchestration_v2_projection_threads
+             WHERE thread_id=?1",
+            [thread],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(|path| crate::workspace_lease::acquire(Path::new(&path)));
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !authorized() {
         return Err("Missing orchestration permission".into());
@@ -552,6 +564,48 @@ fn rewind_conversation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_waits_out_whatever_holds_the_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().to_owned();
+        crate::migrations::startup::standalone(&dir.join("statev2.sqlite"), |_| Ok(())).unwrap();
+        let _workers = worker::prepare(&dir, None).unwrap();
+        let tree = dir.join("tree");
+        let mut db = open(&dir).unwrap();
+        let at = now();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at,tracked_folders_json)
+            VALUES('project','Project',?1,'[]',?2,?2,'[]')", params![dir.to_str(), at]).unwrap();
+        let selection = json!({"instanceId":"codex","model":"gpt-5","options":[]});
+        projection::create_thread(
+            &tx, "thread", "project", "Thread", &selection, "codex", "full-access",
+            "default", "web", None, None, None, None, &at,
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath',?1)",
+            [tree.to_str()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let lease = crate::workspace_lease::acquire(&tree);
+        let (done, wait) = std::sync::mpsc::channel();
+        let restoring = std::thread::spawn(move || {
+            let input = json!({"threadId":"thread","scopeId":"scope","checkpointId":"checkpoint",
+                "commandId":"command"});
+            done.send(rollback(&dir, &input, || true).unwrap_err().to_string()).unwrap();
+        });
+        assert!(wait.recv_timeout(std::time::Duration::from_millis(500)).is_err());
+        drop(lease);
+        assert_eq!(
+            wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            "Checkpoint is not available for this thread"
+        );
+        restoring.join().unwrap();
+    }
 
     /// Rewind applies the managed policy as dispatch does (Node resolves the thread's runtime policy).
     #[test]

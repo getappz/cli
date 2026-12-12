@@ -392,6 +392,8 @@ pub(crate) const APP_SERVER_TIMED_OUT: &str = "Codex app-server request timed ou
 
 pub(super) struct AppServer {
     process: Tree,
+    // Dropped after the process: a pooled server is still running in its folder.
+    _live: Option<crate::workspace_lease::Live>,
     input: std::process::ChildStdin,
     receiver: mpsc::Receiver<Result<Vec<u8>, String>>,
     next_id: u64,
@@ -400,6 +402,7 @@ pub(super) struct AppServer {
 impl AppServer {
     pub(super) fn spawn(mut command: Command) -> Result<Self, String> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let live = command.get_current_dir().map(crate::workspace_lease::record);
         let mut process = Tree::new(&mut command).map_err(|error| error.to_string())?;
         let input = process.child.stdin.take().ok_or("Codex app server stdin unavailable")?;
         let output = process.child.stdout.take().ok_or("Codex app server stdout unavailable")?;
@@ -419,7 +422,7 @@ impl AppServer {
                 }
             }
         });
-        Ok(Self { process, input, receiver, next_id: 1 })
+        Ok(Self { _live: live, process, input, receiver, next_id: 1 })
     }
 
     pub(super) fn next_id(&mut self) -> u64 {

@@ -2,7 +2,7 @@
 
 use super::worktree_checks::holds_any;
 use crate::provider_jobs::settlement::script::{is_pending, saved_settings};
-use crate::serve::shell;
+use crate::serve::{shell, terminal::Manager};
 use chrono::DateTime;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,17 @@ const MAX_OVERDUE_ARM_MS: i64 = 24 * 60 * 60_000;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Why a worktree is in use. A guard that cannot run keeps the worktree.
-/// `terminals` holds each running terminal's folder and worktree.
+/// A caller about to remove it holds its workspace lease across this check and the removal.
 pub(super) fn busy_reason(
+    state: &Path,
+    worktree: &Path,
+    terminals: &Manager,
+    now_ms: i64,
+) -> Option<String> {
+    reason(state, worktree, &terminals.running(), now_ms)
+}
+
+fn reason(
     state: &Path,
     worktree: &Path,
     terminals: &[(String, Option<String>)],
@@ -101,22 +110,12 @@ fn check(
             return Ok(Some("thread deletion is still pending"));
         }
     }
-    // Sessions can outlive their run and be shared across threads.
-    let mut sessions = tx.prepare(
-        "SELECT json_extract(payload_json,'$.cwd')
-         FROM orchestration_v2_projection_provider_sessions WHERE status != 'stopped'",
-    )?;
-    let mut rows = sessions.query([])?;
-    while let Some(row) = rows.next()? {
-        if occupies(&row.get::<_, String>(0)?) {
-            return Ok(Some("provider session may still be open"));
-        }
-    }
-    // Rust has no workspace lease, and records no session or liveness for the provider
-    // processes it starts. Both must exist before any worktree can read as free.
-    Ok(Some(
-        "workspace lease and provider liveness are not available",
-    ))
+    // Sessions can outlive their run and be shared across threads. Node asks which are live;
+    // here that is a provider process of this server, so stored session rows do not count.
+    Ok(
+        crate::workspace_lease::any_live(|cwd| holds_any(worktree, &[cwd.into()]))
+            .then_some("provider session is still open"),
+    )
 }
 
 fn millis(value: &Value) -> Option<i64> {
@@ -201,7 +200,6 @@ mod tests {
     use serde_json::json;
     use std::{fs, path::PathBuf};
 
-    const NO_LEASE: &str = "workspace lease and provider liveness are not available";
     const BUSY: &str = "thread is running or has pending work";
     const BEFORE: &str = "2026-12-10T00:00:00.000Z";
 
@@ -267,7 +265,7 @@ mod tests {
         }
 
         fn reason_with(&self, terminals: &[(String, Option<String>)], now: i64) -> Option<String> {
-            busy_reason(self.temp.path(), &self.tree, terminals, now)
+            super::reason(self.temp.path(), &self.tree, terminals, now)
         }
 
         fn reason(&self) -> Option<String> {
@@ -279,10 +277,32 @@ mod tests {
         assert_eq!(reason.as_deref(), Some(expected));
     }
 
-    // The two guards Rust lacks are all that hold an idle worktree.
     #[test]
-    fn an_idle_worktree_is_held_only_by_the_missing_guards() {
-        is(State::new().reason(), NO_LEASE);
+    fn nothing_holds_an_idle_worktree() {
+        assert_eq!(State::new().reason(), None);
+    }
+
+    #[test]
+    fn a_terminal_of_the_manager_keeps_it_while_it_runs() {
+        let state = State::new();
+        let manager = Manager::new(state.temp.path());
+        let reason = || {
+            busy_reason(
+                state.temp.path(),
+                &state.tree,
+                &manager,
+                ms(BEFORE) + 120_000,
+            )
+        };
+        assert_eq!(reason(), None);
+        let input = json!({"threadId":"other", "terminalId":"term-1", "cwd": state.tree});
+        manager.rpc("terminal.open", &input).unwrap();
+        is(reason(), "open terminal");
+        manager
+            .rpc("terminal.close", &json!({"threadId":"other"}))
+            .unwrap();
+        assert_eq!(reason(), None);
+        manager.shutdown();
     }
 
     #[test]
@@ -308,9 +328,9 @@ mod tests {
         let state = State::new();
         let outside = state.temp.path().display().to_string();
         let inside = state.tree.join("nested").display().to_string();
-        is(
+        assert_eq!(
             state.reason_with(&[(outside.clone(), None)], ms(BEFORE) + 120_000),
-            NO_LEASE,
+            None,
         );
         for terminal in [(inside.clone(), None), (outside, Some(inside))] {
             is(
@@ -331,12 +351,12 @@ mod tests {
             state.reason_with(&[], ms(BEFORE) + 59_999),
             "settled moments ago",
         );
-        is(state.reason_with(&[], ms(BEFORE) + 60_000), NO_LEASE);
+        assert_eq!(state.reason_with(&[], ms(BEFORE) + 60_000), None);
         state.thread("settling", state.tree.to_str().unwrap(), json!({}));
         let script = crate::provider_jobs::settlement::script::track("settling");
         is(state.reason(), "settle script is queued");
         drop(script);
-        is(state.reason(), NO_LEASE);
+        assert_eq!(state.reason(), None);
     }
 
     #[test]
@@ -351,24 +371,30 @@ mod tests {
         ));
         is(state.reason(), "thread deletion is still pending");
         state.sql("UPDATE orchestration_v2_effect_outbox SET status='succeeded'");
-        is(state.reason(), NO_LEASE);
+        assert_eq!(state.reason(), None);
     }
 
+    // A stored session row outlives the server that ran it, so only a process counts.
     #[test]
-    fn a_session_that_is_not_stopped_keeps_it() {
+    fn only_a_live_provider_process_keeps_it() {
         let state = State::new();
-        state.session("ready", state.temp.path());
-        is(state.reason(), NO_LEASE);
-        state.session("ready", &state.tree.join("nested"));
-        is(state.reason(), "provider session may still be open");
-        state.session("stopped", &state.tree);
-        is(state.reason(), NO_LEASE);
+        state.session("ready", &state.tree);
+        assert_eq!(state.reason(), None);
+        let outside = crate::workspace_lease::record(state.temp.path());
+        assert_eq!(state.reason(), None);
+        let inside = crate::workspace_lease::record(&state.tree.join("nested"));
+        is(state.reason(), "provider session is still open");
+        drop((outside, inside));
+        assert_eq!(state.reason(), None);
+        // A provider command records its folder canonicalized.
+        let _canonical = crate::workspace_lease::record(&fs::canonicalize(&state.tree).unwrap());
+        is(state.reason(), "provider session is still open");
     }
 
     #[test]
     fn state_that_cannot_be_read_keeps_it() {
         let temp = tempfile::tempdir().unwrap();
-        let reason = busy_reason(temp.path(), temp.path(), &[], 0).unwrap();
+        let reason = super::reason(temp.path(), temp.path(), &[], 0).unwrap();
         assert!(
             reason.starts_with("worktree could not be checked"),
             "{reason}"

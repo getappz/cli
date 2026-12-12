@@ -75,7 +75,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("delete_scheduled_task", "Delete a scheduled task by scheduledTaskId."),
     ("run_scheduled_task_now", "Run a scheduled task now with full access."),
     ("list_thread_issues", "List the issues linked to a thread."),
-    ("link_issue", "Link an issue to a thread so T3 Code shows the two together. Pass the issue's url, or key with projectId."),
+    ("link_issue", "Link an issue to a thread so T3 Code shows it beside the thread. Link every issue you work on or file."),
     ("unlink_issue", "Remove an issue link from a thread. The issue itself is not changed."),
     ("t3_theme_read", "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`."),
     ("t3_environment_read", "Read this server's identity and preferences."),

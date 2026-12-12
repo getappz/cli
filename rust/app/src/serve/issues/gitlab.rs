@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -106,31 +106,30 @@ fn command(host: &str, cwd: &Path, path: &str, options: &Value, default_host: &s
     command
 }
 
-fn execute(mut command: Command, body: &Value) -> Result<String, Failure> {
-    let failed = || refused("GitLab CLI command failed.");
-    // A file, so that a large body cannot deadlock against the output pipes.
-    let input = if body.is_null() {
-        Stdio::null()
-    } else {
-        tempfile::tempfile()
+/// Runs a CLI with `input` on stdin, bounded in time and output. `Err(true)` means the program
+/// is not there to run.
+pub(super) fn spawn(
+    mut command: Command,
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<Output, bool> {
+    // A file, so that a large input cannot deadlock against the output pipes.
+    let input = match input {
+        None => Stdio::null(),
+        Some(input) => tempfile::tempfile()
             .and_then(|mut file| {
-                file.write_all(body.to_string().as_bytes())?;
+                file.write_all(input.as_bytes())?;
                 file.rewind()?;
                 Ok(file.into())
             })
-            .map_err(|_| failed())?
+            .map_err(|_| false)?,
     };
     let mut child = command
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| {
-            failure(
-                "missing-tool",
-                "GitLab CLI (`glab`) is required but not available on PATH.",
-            )
-        })?;
+        .map_err(|_| true)?;
     fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut all = Vec::new();
@@ -141,7 +140,7 @@ fn execute(mut command: Command, body: &Value) -> Result<String, Failure> {
         })
     }
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -149,16 +148,33 @@ fn execute(mut command: Command, body: &Value) -> Result<String, Failure> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(failed());
+                return Err(false);
             }
         }
     };
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
-    if !status.success() {
-        return Err(classify(&String::from_utf8_lossy(&err)));
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+fn execute(command: Command, body: &Value) -> Result<String, Failure> {
+    let body = (!body.is_null()).then(|| body.to_string());
+    let output = spawn(command, body.as_deref(), TIMEOUT).map_err(|missing| {
+        if missing {
+            failure(
+                "missing-tool",
+                "GitLab CLI (`glab`) is required but not available on PATH.",
+            )
+        } else {
+            refused("GitLab CLI command failed.")
+        }
+    })?;
+    if !output.status.success() {
+        return Err(classify(&String::from_utf8_lossy(&output.stderr)));
     }
-    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 pub(crate) fn api(
@@ -196,7 +212,7 @@ pub(crate) fn parse_url(value: &str) -> Option<(String, String, u64)> {
 }
 
 /// `encodeURIComponent`.
-fn encode(value: &str) -> String {
+pub(super) fn encode(value: &str) -> String {
     const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'_')

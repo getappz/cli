@@ -1168,6 +1168,7 @@ async fn process(
                             | "server.setAcpRegistryProvider"
                             | "server.disableAcpRegistryProvider"
                             | "server.logoutAcpRegistry"
+                            | "server.acceptAcpRegistryUrlAuth"
                     )
                 ) && input["payload"].is_object()
                 {
@@ -1207,6 +1208,9 @@ async fn process(
                                 acp_registry::configure_provider(a.dir(), &payload, true, stop_sessions, &permitted)
                             }
                             "server.logoutAcpRegistry" => acp_registry::logout(a.dir(), &payload, stop_sessions, &permitted),
+                            "server.acceptAcpRegistryUrlAuth" => {
+                                crate::provider_status::accept_url_auth(a.dir(), &payload)
+                            }
                             "server.searchAcpRegistry" => {
                                 acp_registry::search(a.dir(), &payload, &acp_registry::fetch_live, &runner)
                             }

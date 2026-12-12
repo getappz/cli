@@ -364,6 +364,30 @@ fn vite_plus_globals_install_through_vp() {
 }
 
 #[test]
+fn chocolatey_installs_advise_choco_upgrade_without_running_it() {
+    assert_eq!(chocolatey_latest("Claude-Code|2.1.5\r\n").as_deref(), Some("2.1.5"));
+    assert_eq!(chocolatey_latest("claude-code-beta|3.0.0\n"), None);
+    let choco = resolved("claudeAgent", "C:/ProgramData/chocolatey/bin/claude.exe");
+    if !cfg!(windows) {
+        assert_eq!(choco, None);
+        return;
+    }
+    let choco = choco.unwrap();
+    assert!(!choco.runs());
+    let mut advisory = version::advisory(Some("1.0.0"), Some(&version::Latest {
+        version: Some("1.1.0".into()), checked_at: "now".into(), install_path: None,
+    }), "now");
+    let manual_message = advisory["message"].clone();
+    apply_to_advisory(&mut advisory, Some(&choco));
+    assert_eq!((&advisory["canUpdate"], &advisory["canInstallVersion"]), (&json!(false), &json!(false)));
+    assert_eq!(advisory["updateCommand"], "choco upgrade claude-code");
+    assert_eq!(advisory["message"], manual_message);
+    // `ChocolateyInstall` moves the shim.
+    let moved = resolve("claudeAgent", Path::new("D:/choco/bin/claude.exe"), Path::new("D:/choco/bin/claude.exe"), &[("ChocolateyInstall".into(), "D:\\choco\\".into())]);
+    assert_eq!(moved.map(|updater| updater.lock_key), Some(MANUAL.to_owned()));
+}
+
+#[test]
 fn a_hung_probe_is_no_answer() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(probe_with(&fake_probe(dir.path(), 0), &[], &["--version"], &[0], &[], PROBE_TIMEOUT).as_deref().map(str::trim), Some("9.9.9"));

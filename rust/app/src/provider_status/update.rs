@@ -22,6 +22,9 @@ const PROGRESS_MAX_LENGTH: usize = 200;
 const PARTIAL_LINE_MAX_LENGTH: usize = 4_096;
 pub(super) const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
 const UPDATE_ACTION_MESSAGE: &str = "Install the update now or review provider settings.";
+const CHOCOLATEY_PACKAGE: &str = "claude-code";
+/// The lock key of an install only its user can update: its command is advice, not an action.
+const MANUAL: &str = "manual";
 
 /// What runs an instance's update: `ProviderMaintenanceCapabilities.update`.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +54,12 @@ impl Updater {
             .chain(self.args.iter().map(|arg| quote_word(arg)))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Whether this server runs the update (`capabilities.update !== null`); otherwise the
+    /// command is Node's `manualCommand`.
+    pub(crate) fn runs(&self) -> bool {
+        self.lock_key != MANUAL
     }
 
     /// `installationTargetKey`: two requests for one key are one update.
@@ -141,19 +150,12 @@ fn npm_prefix(resolved: &Path, real: &Path, package: &str) -> Option<String> {
 /// Installs another installer owns, which Node leaves manual-only or updates with that installer.
 fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -> bool {
     let normalized = normalize(path);
-    let value = |name: &str| super::environment_value(environment, name).filter(|value| !value.trim().is_empty());
     let mise = mise_path(&normalized, environment);
     let winget = driver == "claudeAgent"
         && regex::Regex::new(r"^[a-z]:/(?:users/[^/]+/appdata/local/microsoft|program files(?: \(x86\))?)/winget/(?:links|packages/anthropic\.claudecode_[^/]+)/claude\.exe$")
             .is_ok_and(|pattern| pattern.is_match(&normalized));
-    let chocolatey = driver == "claudeAgent"
-        && (regex::Regex::new(r"/chocolatey/(?:bin|lib/claude-code/tools)/claude\.exe$").is_ok_and(|pattern| pattern.is_match(&normalized))
-            || value("ChocolateyInstall").is_some_and(|root| {
-                let root = normalize(root.trim_end_matches(['/', '\\']));
-                normalized == format!("{root}/bin/claude.exe") || normalized == format!("{root}/lib/claude-code/tools/claude.exe")
-            }));
     mise || winget
-        || chocolatey
+        || chocolatey_path(driver, path, environment)
         || normalized.starts_with("/nix/store/")
         // MacPorts; Node asks `port provides`.
         || normalized.starts_with("/opt/local/")
@@ -161,6 +163,27 @@ fn owned_elsewhere(driver: &str, path: &str, environment: &[(String, String)]) -
         || (normalized.contains("/pnpm/") && !pnpm_global(&normalized))
         || normalized.contains("/volta/tools/")
         || normalized.contains("/.volta/")
+}
+
+/// `isChocolateyClaudeCommandPath`: Chocolatey's shim is not a symlink, so realpath cannot prove
+/// its owner.
+fn chocolatey_path(driver: &str, path: &str, environment: &[(String, String)]) -> bool {
+    let normalized = normalize(path);
+    driver == "claudeAgent"
+        && (regex::Regex::new(r"/chocolatey/(?:bin|lib/claude-code/tools)/claude\.exe$").is_ok_and(|pattern| pattern.is_match(&normalized))
+            || super::environment_value(environment, "ChocolateyInstall").filter(|root| !root.trim().is_empty()).is_some_and(|root| {
+                let root = normalize(root.trim_end_matches(['/', '\\']));
+                normalized == format!("{root}/bin/claude.exe") || normalized == format!("{root}/lib/claude-code/tools/claude.exe")
+            }))
+}
+
+/// `parseChocolateyLatestVersion`: `choco search --exact --limit-output` prints `<id>|<version>`.
+pub(super) fn chocolatey_latest(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let mut cells = line.trim().split('|');
+        let (id, version) = (cells.next().unwrap_or_default(), cells.next().unwrap_or_default());
+        id.eq_ignore_ascii_case(CHOCOLATEY_PACKAGE).then(|| version.trim().to_owned())
+    }).filter(|version| !version.is_empty())
 }
 
 /// `isMiseCommandPath`, on a normalized path: npm globals under mise's own Node belong to npm.
@@ -380,6 +403,17 @@ pub(crate) fn resolve(driver: &str, resolved: &Path, real: &Path, environment: &
     let followed = follow_vite_plus(resolved, environment);
     let (resolved, real) = followed.as_ref().map_or((resolved, real), |(resolved, real)| (resolved.as_path(), real.as_path()));
     let paths = [resolved.display().to_string(), real.display().to_string()];
+    // Chocolatey's package directory is writable only by administrators, and `claude update`
+    // through its shim installs a native copy elsewhere, so the user runs the upgrade.
+    if cfg!(windows) && paths.iter().any(|path| chocolatey_path(driver, path, environment)) {
+        return Some(Updater {
+            executable: "choco".into(),
+            args: vec!["upgrade".into(), CHOCOLATEY_PACKAGE.into()],
+            lock_key: MANUAL.into(),
+            environment: environment.to_vec(),
+            npm_prefix: None,
+        });
+    }
     if let Some(mise) = mise(driver, resolved, real, environment) {
         return mise;
     }
@@ -512,6 +546,9 @@ pub(crate) fn latest(dir: &Path, driver: &str, updater: Option<&Updater>, enviro
     // can hold them behind the registry.
     let only: Option<Box<dyn FnOnce() -> Option<String> + '_>> = match (updater.lock_key.as_str(), mise_tool(driver)) {
         ("mise", Some(tool)) => Some(Box::new(move || mise_latest(updater, tool))),
+        (MANUAL, _) if updater.executable == "choco" => Some(Box::new(move || {
+            chocolatey_latest(&probe(environment, "choco", &["search", CHOCOLATEY_PACKAGE, "--exact", "--limit-output"], &[0], &[])?)
+        })),
         // Brew's release can lag npm's.
         ("homebrew", _) => Some(Box::new(move || {
             let name = updater.args.last()?;
@@ -722,10 +759,10 @@ pub(super) fn targeted(updater: &Updater, version: &str) -> Option<Updater> {
 /// the message.
 pub(super) fn apply_to_advisory(advisory: &mut Value, updater: Option<&Updater>) {
     let Some(updater) = updater else { return };
-    advisory["canUpdate"] = true.into();
+    advisory["canUpdate"] = updater.runs().into();
     advisory["canInstallVersion"] = targeted(updater, "0.0.0").is_some().into();
     advisory["updateCommand"] = pinned(updater, advisory["latestVersion"].as_str()).command().into();
-    if advisory["status"] == "behind_latest" {
+    if advisory["status"] == "behind_latest" && updater.runs() {
         advisory["message"] = UPDATE_ACTION_MESSAGE.into();
     }
 }
@@ -1045,7 +1082,12 @@ pub(crate) fn update_provider(dir: &Path, payload: &Value) -> Result<(), Value> 
             })
             .collect::<Vec<_>>()
     };
-    let updater = instances.iter().find(|(candidate, _)| candidate.id == instance).and_then(|(_, updater)| updater.clone()).ok_or_else(unsupported)?;
+    let updater = instances
+        .iter()
+        .find(|(candidate, _)| candidate.id == instance)
+        .and_then(|(_, updater)| updater.clone())
+        .filter(Updater::runs)
+        .ok_or_else(unsupported)?;
     let target_key = updater.target_key(&driver);
     // Enabled instances on the installation show its progress; a disabled one is not probed
     // afterwards, so its state would never clear.

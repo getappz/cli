@@ -74,6 +74,7 @@ pub(crate) mod provider_configuration;
 mod provider_secret_reference;
 pub(crate) mod scheduled_tasks;
 pub(crate) mod shell;
+mod share;
 mod storage_cleanup;
 mod socket;
 mod terminal;
@@ -94,6 +95,7 @@ struct Config {
     port: Option<u16>,
     browser: bool,
     dev_url: Option<url::Url>,
+    share: bool,
 }
 
 fn config(args: &[OsString], root: bool) -> Result<Config> {
@@ -112,6 +114,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         .map(|value| boolean_literal(&value).ok_or("Invalid T3CODE_NO_BROWSER"))
         .transpose()?
         .unwrap_or_default();
+    let mut share = false;
     let mut args = args.iter().peekable();
     let mut cwd = None;
     let mut positional_only = false;
@@ -154,6 +157,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
                     _ => true,
                 };
             }
+            "--share" if inline.is_none() => share = true,
             "--mode" if value()? == "web" => {}
             _ => return Err(format!("Standalone serve does not support {raw}").into()),
         }
@@ -172,6 +176,7 @@ fn config(args: &[OsString], root: bool) -> Result<Config> {
         port,
         browser: root && !no_browser,
         dev_url,
+        share,
     })
 }
 
@@ -1284,6 +1289,10 @@ async fn run(config: Config) -> Result<()> {
     let managed_policy = crate::policy_cli::installed_policy()?;
     let local_execution = !remote;
     let local_pairing = local_execution && managed_policy.is_none();
+    // A tunnel makes the server public, so it needs the pairing that guards it.
+    if config.share && !local_pairing {
+        return Err("--share needs a loopback --host and no managed policy".into());
+    }
     if local_pairing {
         descriptor["capabilities"]["scheduledTaskThreadModes"] = true.into();
         descriptor["capabilities"]["leanCtxWorkspaces"] = true.into();
@@ -1426,6 +1435,12 @@ async fn run(config: Config) -> Result<()> {
     }
     let mut connector = None;
     let outcome = tokio::select! {
+        () = async {
+            if let Err(error) = share::run(dir.clone(), format!("http://{local_address}")).await {
+                eprintln!("Sharing stopped: {error}");
+            }
+            std::future::pending::<()>().await;
+        }, if config.share => Ok(()),
         result = server => result.map_err(|error| error.into()).and_then(|result| result.map_err(|error| error.into())),
         _ = &mut stop_requested => Ok(()),
         () = crate::project_coordination::schedule::run(&dir), if local_pairing => Ok(()),
@@ -1526,7 +1541,13 @@ pub fn start(args: &[OsString], root: bool) -> ExitCode {
     crate::provider_run::windows::keep_std_handles_private();
     let result = config(args, root).and_then(|config| {
         let runtime = tokio::runtime::Runtime::new()?;
-        let result = runtime.block_on(run_with_owner(config));
+        let shared = config.share.then(|| config.state_dir.clone());
+        let mut result = runtime.block_on(run_with_owner(config));
+        if let Some(dir) = shared
+            && result.as_ref().is_err_and(|error| error.is::<StateDirOwned>())
+        {
+            result = runtime.block_on(share::running(dir));
+        }
         // Dropping the runtime waits for every detached blocking task, such as startup provider
         // probes, which outlast the launcher's five-second stop grace. Node's exit does not wait.
         runtime.shutdown_timeout(Duration::from_secs(1));

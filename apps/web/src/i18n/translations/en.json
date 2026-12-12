@@ -7063,10 +7063,11 @@
   "6b4bbecf3df324fa": "Retry sign-in",
   "83be7aade7ff6360": "Signed in",
   "ec21b232e0eacd4a": "Sign in",
-  "665d27df5960e6b2": "Waiting for your computer…",
-  "c65de112b48a66ed": "Add pairing link",
   "bc8ab792af1d656f": "Run on your computer:",
   "55753e1f0944557b": "Then, in another terminal",
+  "665d27df5960e6b2": "Waiting for your computer…",
+  "91e2707483903138": "Open the link it prints, or paste it here.",
+  "c65de112b48a66ed": "Add pairing link",
   "ba27e7c4e7a7e907": "Unable to open keybindings file",
   "36c667ef3056f8c7": "Unknown error opening file.",
   "72a2da9567734e5e": [

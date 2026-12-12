@@ -59,7 +59,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 ];
 const ROOT_DESC: &str = "Set up T3 Connect for this machine. Same as `t3 up --connect`.";
 
-fn configured_value(name: &str, built: Option<&str>) -> Option<String> {
+pub(crate) fn configured_value(name: &str, built: Option<&str>) -> Option<String> {
     env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -285,6 +285,19 @@ struct Secrets(PathBuf);
 pub(crate) struct SetupStatus {
     pub(crate) enabled: bool,
     pub(crate) revoked: bool,
+}
+
+/// The `cloudflared` for `serve --share`, installing the pinned release when none is present.
+pub(crate) fn cloudflared(
+    state_dir: &Path,
+) -> std::result::Result<PathBuf, String> {
+    if relay_client(state_dir)["status"] != "available" {
+        println!("Downloading cloudflared {PINNED}...");
+    }
+    let client = install::acquire(state_dir, false).map_err(|error| error.to_string())?;
+    client
+        .and_then(|client| client["executablePath"].as_str().map(PathBuf::from))
+        .ok_or_else(|| "cloudflared is unavailable".into())
 }
 
 pub(crate) fn setup_status(state_dir: &Path) -> io::Result<Option<SetupStatus>> {

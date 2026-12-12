@@ -97,7 +97,16 @@ function T3ConnectSteps() {
         )}
       </SetupStep>
       <SetupStep number={2}>
-        <RunOnComputer command="appz-code connect" />
+        <p>
+          <T>Run on your computer:</T>
+        </p>
+        <div className="mt-2 space-y-2">
+          <CommandBlock command="appz-code serve" />
+          <p className="text-xs text-muted-foreground">
+            <T>Then, in another terminal</T>
+          </p>
+          <CommandBlock command="appz-code connect" />
+        </div>
         {isSignedIn ? (
           <div className="mt-4 space-y-1.5">
             <CloudEnvironmentConnectRows
@@ -132,9 +141,17 @@ function PairingSteps() {
   return (
     <>
       <SetupStep number={1}>
-        <RunOnComputer command="appz-code pair" />
+        <p>
+          <T>Run on your computer:</T>
+        </p>
+        <div className="mt-2">
+          <CommandBlock command="appz-code serve --share" />
+        </div>
       </SetupStep>
       <SetupStep number={2}>
+        <p className="mb-2">
+          <T>Open the link it prints, or paste it here.</T>
+        </p>
         <Button render={<Link to="/settings/connections" />} size="sm">
           <T>Add pairing link</T>
         </Button>
@@ -155,22 +172,5 @@ function SetupStep({
       <span className="w-2 shrink-0 pt-1 text-muted-foreground">{number}</span>
       <div className="min-w-0 flex-1">{children}</div>
     </li>
-  );
-}
-
-function RunOnComputer({ command }: { readonly command: string }) {
-  return (
-    <>
-      <p>
-        <T>Run on your computer:</T>
-      </p>
-      <div className="mt-2 space-y-2">
-        <CommandBlock command="appz-code serve" />
-        <p className="text-xs text-muted-foreground">
-          <T>Then, in another terminal</T>
-        </p>
-        <CommandBlock command={command} />
-      </div>
-    </>
   );
 }

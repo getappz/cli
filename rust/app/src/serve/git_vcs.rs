@@ -282,7 +282,7 @@ fn vcs_init(cwd: &Path, cwd_str: &str) -> std::result::Result<Value, Value> {
 
 /// Changes when the refs, `HEAD`, the shallow boundary or a worktree does, so a client can tell
 /// whether its branch list still holds. `None` when they cannot all be read.
-fn refs_digest(cwd: &Path) -> Option<String> {
+pub(super) fn refs_digest(cwd: &Path) -> Option<String> {
     let read = |args: &[&str]| git_cmd(cwd, args).ok().filter(|(code, _, _)| *code == 0);
     let (_, refs, _) = read(&["show-ref", "--head"])?;
     // Exit 1 is a detached head.

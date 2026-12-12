@@ -195,8 +195,8 @@ async function session({ origin, request, cookie }) {
 }
 
 /** Waits until `done` holds and the stream has been quiet for a moment. */
-async function settled(stream, done, label) {
-  const deadline = Date.now() + 45_000;
+async function settled(stream, done, label, timeout = 45_000) {
+  const deadline = Date.now() + timeout;
   let count = -1;
   let since = Date.now();
   for (;;) {
@@ -252,12 +252,38 @@ async function scenario(client) {
   const outside = client.stream("subscribeVcsStatus", { cwd: plain });
   const outsideBranch = client.stream("subscribeVcsBranch", { cwd: plain });
 
-  const record = async (step, done) => {
-    await settled(status, () => done() && branch.values.length > 0, step);
+  const record = async (step, done, timeout) => {
+    await settled(status, () => done() && branch.values.length > 0, step, timeout);
     answers.push({ step, status: held(status), branch: branch.values.at(-1) });
   };
 
   await record("open", () => held(status).remote !== null);
+
+  // Someone else pushes. Only the background fetch can see it, after its 30 second interval.
+  const refsRevision = () =>
+    status.values.findLast((event) => event._tag === "remoteUpdated" && event.remote)?.remote
+      .refsRevision ?? -1;
+  const revisionBefore = refsRevision();
+  // Node only keeps polling a folder a client says it is looking at.
+  const active = await client.call("server.reportClientActivity", {
+    clientId: "vcs-parity",
+    clientKind: "desktop-renderer",
+    visible: true,
+    focused: true,
+    recentlyInteracted: true,
+    scopes: [{ type: "vcs-status", cwd: project }],
+    observedAt: new Date().toISOString(),
+    ttlMs: 60_000,
+  });
+  NodeAssert.equal(active._tag, "Success", JSON.stringify(active));
+  const other = NodePath.join(workspace, "other");
+  git(workspace, "clone", "-q", "origin.git", other);
+  git(other, "commit", "-qm", "theirs", "--allow-empty");
+  git(other, "push", "-q", "origin", "main");
+  await record("background fetch", () => held(status).remote?.behindCount === 1, 90_000);
+  answers.push({ step: "refs revision", moved: refsRevision() > revisionBefore });
+  git(project, "merge", "-q", "--ff-only", "origin/main");
+  await record("caught up", () => held(status).remote?.behindCount === 0);
   await settled(outside, () => outside.values.length > 0, "outside status");
   await settled(outsideBranch, () => outsideBranch.values.length > 0, "outside branch");
   answers.push({
@@ -369,4 +395,7 @@ if (!selected) {
   });
 }
 
-NodeTest.after(() => NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 4 }));
+// A server's fetch can outlive it for a moment, and Windows keeps its folder until it ends.
+NodeTest.after(() =>
+  NodeFSP.rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }),
+);

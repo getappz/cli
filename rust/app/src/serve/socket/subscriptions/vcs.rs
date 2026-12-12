@@ -25,6 +25,7 @@ pub(crate) fn changed() {
 struct Stamp {
     changes: u64,
     settled: u64,
+    polls: u64,
     files: [Option<(SystemTime, u64)>; 4],
 }
 
@@ -34,6 +35,7 @@ impl Stamp {
         Self {
             changes: CHANGES.load(Ordering::Relaxed),
             settled: crate::provider_jobs::settled_epoch(),
+            polls: 0,
             files: ["HEAD", "index", "FETCH_HEAD", "logs/HEAD"].map(|name| {
                 let meta = std::fs::metadata(git.as_ref()?.join(name)).ok()?;
                 Some((meta.modified().ok()?, meta.len()))
@@ -56,6 +58,15 @@ fn git_dir(cwd: &Path) -> Option<PathBuf> {
         dot.parent()?
             .join(link.trim_end().strip_prefix("gitdir: ")?),
     )
+}
+
+/// Where the refs live, which linked worktrees share.
+fn common_dir(cwd: &Path) -> Option<PathBuf> {
+    let git = git_dir(cwd)?;
+    Some(match std::fs::read_to_string(git.join("commondir")) {
+        Ok(common) => git.join(common.trim()),
+        Err(_) => git,
+    })
 }
 
 fn read_branch(cwd: &Path) -> Value {
@@ -191,6 +202,13 @@ pub(super) async fn update(
     let mut frames = Vec::new();
     let mut ended = Vec::new();
     for (id, watch) in watches.iter_mut() {
+        // Like Node, only a full subscriber keeps the upstream fetched.
+        let polled = (watch.include_remote == Some(true))
+            .then(|| common_dir(&watch.cwd))
+            .flatten();
+        if let Some(common) = &polled {
+            crate::serve::git_fetch::tick(common, &watch.cwd, authority.dir());
+        }
         if watch.waiting_for_ack {
             continue;
         }
@@ -216,7 +234,10 @@ pub(super) async fn update(
                 }
             }
         } else if watch.reading.is_none() {
-            let stamp = Stamp::read(&watch.cwd);
+            let mut stamp = Stamp::read(&watch.cwd);
+            if let Some(common) = &polled {
+                stamp.polls = crate::serve::git_fetch::polls(common);
+            }
             if watch.seen.as_ref() == Some(&stamp) {
                 continue;
             }
@@ -231,7 +252,21 @@ pub(super) async fn update(
                 match include_remote {
                     None => Ok((read_branch(&cwd), Value::Null)),
                     // Like Node, only a full subscriber gets the branch's change totals.
-                    Some(full) => read_status(&cwd, full).map_err(Some),
+                    Some(full) => {
+                        let (local, mut remote) = read_status(&cwd, full).map_err(Some)?;
+                        if full
+                            && remote.is_object()
+                            && let Some(common) = common_dir(&cwd)
+                        {
+                            let (revision, moved) = crate::serve::git_fetch::revision(&common, &cwd);
+                            if moved {
+                                // A client that reloads for this must not get the older list.
+                                authority.git_refs.invalidate();
+                            }
+                            remote["refsRevision"] = revision.into();
+                        }
+                        Ok((local, remote))
+                    }
                 }
             }));
         }

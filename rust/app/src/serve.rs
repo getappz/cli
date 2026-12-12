@@ -31,6 +31,7 @@ mod activity;
 mod connect_activity;
 mod database_storage;
 mod desktop_providers;
+pub(crate) mod layout_commands;
 mod workspace_entries;
 pub(crate) mod workspace_files;
 mod workspace_search;

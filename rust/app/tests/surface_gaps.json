@@ -312,8 +312,6 @@
       "workflows.resume",
       "workflows.saveDefinition",
       "workspace.addTaskFolderRepository",
-      "workspace.approveLayoutCommands",
-      "workspace.layoutCommands",
       "worktreeSetup.cancel"
     ]
   },

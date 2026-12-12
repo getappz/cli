@@ -221,7 +221,7 @@ pub(crate) fn submit(
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = ClaimedAttachments::default();
         let mut workspace = setup_script::Launch::default();
-        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), &|| true)?;
+        let result=submit_tx(&tx,dir,tool,args,&principal.scopes,&principal.runtime_mode_ceiling,None,&mut claimed,Some(&mut workspace), Some(principal), &|| true)?;
         if tool == "t3_thread_launch"
             && let Some(thread) = result["threadId"].as_str()
             && let Some(origin) = crate::mcp_server::link_origin::caller(&tx, principal)?
@@ -557,7 +557,7 @@ pub(crate) fn project_submission(
         create_project_worktree(Path::new(&root), path, branch, base)?;
     }
     submit_tx(tx, dir, tool, args, &scopes, "auto-accept-edits", Some(&browser),
-        &mut ClaimedAttachments::default(), None, &|| true)
+        &mut ClaimedAttachments::default(), None, None, &|| true)
 }
 
 pub(crate) fn validate_project_provider(dir: &Path, instance: &str) -> Result<()> {
@@ -856,7 +856,7 @@ fn submit_browser(
     let mut workspace = setup_script::Launch::default();
     let result = submit_tx(
         &tx, dir, tool, args, &scopes, ceiling, Some(browser), &mut claimed,
-        Some(&mut workspace), &authorized,
+        Some(&mut workspace), None, &authorized,
     )?;
     tx.commit()?;
     workspace.keep(dir);
@@ -1246,7 +1246,8 @@ fn records(context: Option<&Value>) -> &[Value] {
 fn submit_tx(
     tx: &Transaction, dir: &Path, tool: &str, args: &Value, scopes: &[String], ceiling: &str,
     browser: Option<&BrowserIds>, claimed: &mut ClaimedAttachments,
-    mut workspace: Option<&mut setup_script::Launch>, authorized: &dyn Fn() -> bool,
+    mut workspace: Option<&mut setup_script::Launch>, principal: Option<&McpPrincipal>,
+    authorized: &dyn Fn() -> bool,
 ) -> Result<Value> {
     let plan = match prepare_submission(tx, dir, tool, args, scopes, ceiling, browser, false)? {
         PreparedSubmission::Replay(result) => return Ok(result),
@@ -1272,9 +1273,12 @@ fn submit_tx(
         let existing = browser.and_then(|b| b.worktree);
         if existing.is_none() && strategy["type"] == "worktree" {
             let launch = workspace.as_deref_mut().ok_or("Missing project launch worktree")?;
+            let asked = launch_worktree::asked(
+                tx, dir, principal, browser, &mode, args["interactionMode"].as_str().unwrap_or("default"),
+            )?;
             launch.checkout = Some(launch_worktree::Checkout::create(
                 tx, dir, &project, root, strategy,
-                browser.is_some_and(|b| b.scheduled.is_some()), authorized,
+                browser.is_some_and(|b| b.scheduled.is_some()), asked, authorized,
             )?);
         }
         // Node waits on the script only for a worktree its launch prepared or reused.

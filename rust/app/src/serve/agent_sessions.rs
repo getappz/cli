@@ -10,6 +10,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+mod import;
+mod transcript;
+
+pub(super) use import::import;
+
 const METADATA_READ_BYTES: u64 = 8 * 1024;
 const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 1024 * 1024;
 const MAX_CODEX_PROJECT_ROOT_ROWS: i64 = 100_000;
@@ -25,7 +30,7 @@ const GIT_FILE_READ_CONCURRENCY: usize = 16;
 const BLOCKED_GIT_FILE_RETRY: Duration = Duration::from_secs(5 * 60);
 const MAX_BLOCKED_GIT_FILE_PATHS: usize = 1024;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Source {
     Claude,
     Codex,
@@ -40,8 +45,10 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 struct Transcript {
     path: PathBuf,
+    home: PathBuf,
     mtime_ms: i64,
     size: u64,
     instance: String,
@@ -58,6 +65,8 @@ struct Budget {
 struct Raw {
     cwd: String,
     source: Source,
+    instance: String,
+    transcripts: Vec<Transcript>,
     thread_count: usize,
     last_active_ms: i64,
 }
@@ -486,9 +495,10 @@ fn mtime_ms(metadata: &fs::Metadata) -> Option<i64> {
     })
 }
 
-fn transcript(path: PathBuf, instance: &str) -> Option<Transcript> {
+fn transcript(path: PathBuf, home: &Path, instance: &str) -> Option<Transcript> {
     let metadata = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
     Some(Transcript {
+        home: home.to_path_buf(),
         mtime_ms: mtime_ms(&metadata)?,
         size: metadata.len(),
         instance: instance.to_owned(),
@@ -537,7 +547,7 @@ fn discover_claude(home: &Path, instance: &str, budget: i64) -> Discovery {
                 break 'folders;
             }
             operations.remaining -= 1;
-            transcripts.extend(transcript(directory.join(entry), instance));
+            transcripts.extend(transcript(directory.join(entry), home, instance));
         }
     }
     Discovery {
@@ -587,7 +597,7 @@ fn discover_codex(home: &Path, instance: &str, budget: i64) -> Discovery {
                         break;
                     }
                     operations.remaining -= 1;
-                    transcripts.extend(transcript(directory.join(entry), instance));
+                    transcripts.extend(transcript(directory.join(entry), home, instance));
                 }
             }
         }
@@ -604,16 +614,28 @@ fn discover_codex(home: &Path, instance: &str, budget: i64) -> Discovery {
     }
 }
 
-fn codex_thread_id(path: &Path) -> Option<String> {
+fn codex_rollout_captures(path: &Path) -> Option<(String, Option<String>)> {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
         let id = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
         regex::Regex::new(&format!(r"(?i)-({id})(?:_({id}))?\.jsonl(?:\.zst)?$")).unwrap()
     });
     let path = path.to_string_lossy();
-    pattern
-        .captures(&path)
-        .map(|captures| captures[1].to_owned())
+    pattern.captures(&path).map(|captures| {
+        (
+            captures[1].to_owned(),
+            captures.get(2).map(|rollout| rollout.as_str().to_owned()),
+        )
+    })
+}
+
+fn codex_thread_id(path: &Path) -> Option<String> {
+    codex_rollout_captures(path).map(|(thread, _)| thread)
+}
+
+/// Original rollouts end in their thread ID, rewound ones in `<thread ID>_<rollout ID>`.
+fn codex_rollout_id(path: &Path) -> Option<String> {
+    codex_rollout_captures(path).map(|(thread, rollout)| rollout.unwrap_or(thread))
 }
 
 /// Codex records a chat's project only in its state database; moving a chat leaves the rollout cwd.
@@ -662,6 +684,7 @@ fn group_by_cwd(
             Some(group) => {
                 group.last_active_ms = group.last_active_ms.max(transcript.mtime_ms);
                 group.thread_count += 1;
+                group.transcripts.push(transcript);
             }
             None => {
                 order.push(key.clone());
@@ -670,8 +693,10 @@ fn group_by_cwd(
                     Raw {
                         cwd,
                         source,
-                        thread_count: 1,
+                        instance: transcript.instance.clone(),
                         last_active_ms: transcript.mtime_ms,
+                        transcripts: vec![transcript],
+                        thread_count: 1,
                     },
                 );
             }
@@ -917,6 +942,7 @@ struct Project {
     key: String,
     path: PathBuf,
     git: Value,
+    worktree_git_dir: Option<PathBuf>,
 }
 
 /// Maps each folder to the project it counts toward: a linked worktree counts toward its checkout.
@@ -946,19 +972,22 @@ fn resolve_directory_projects(
                     key: directory_identity(&directory, Some(&metadata)),
                     path: directory.clone(),
                     git: git.clone(),
+                    worktree_git_dir: None,
                 }),
                 (Some(metadata), Some(GitIdentity::NotGit)) => Some(Project {
                     key: directory_identity(&directory, Some(&metadata)),
                     path: directory.clone(),
                     git: Value::Null,
+                    worktree_git_dir: None,
                 }),
-                (Some(_), Some(GitIdentity::Worktree { main, git })) => {
+                (Some(_), Some(GitIdentity::Worktree { main, git, git_dir })) => {
                     main.as_ref().and_then(|main| {
                         let metadata = project_directory_stats(paths, main)?;
                         Some(Project {
                             key: directory_identity(main, Some(&metadata)),
                             path: main.clone(),
                             git: git.clone(),
+                            worktree_git_dir: Some(git_dir.clone()),
                         })
                     })
                 }
@@ -981,7 +1010,11 @@ fn project_directory_stats(paths: &Paths, directory: &Path) -> Option<fs::Metada
 
 enum GitIdentity {
     Repository(Value),
-    Worktree { main: Option<PathBuf>, git: Value },
+    Worktree {
+        main: Option<PathBuf>,
+        git: Value,
+        git_dir: PathBuf,
+    },
     NotGit,
 }
 
@@ -1039,6 +1072,7 @@ fn read_git_identities(directories: &[PathBuf]) -> HashMap<PathBuf, GitIdentity>
                 GitIdentity::Worktree {
                     main: None,
                     git: Value::Null,
+                    git_dir,
                 },
             );
         } else {
@@ -1071,7 +1105,8 @@ fn read_git_identities(directories: &[PathBuf]) -> HashMap<PathBuf, GitIdentity>
                 && git_dir.file_name().is_some_and(|name| name == ".git"))
             .then(|| git_dir.parent().map(Path::to_path_buf))
             .flatten();
-            identities.insert(directory, GitIdentity::Worktree { main, git });
+            let git_dir = worktree_git_dirs.remove(&directory).unwrap_or(git_dir);
+            identities.insert(directory, GitIdentity::Worktree { main, git, git_dir });
         } else {
             identities.insert(directory, GitIdentity::Repository(git));
         }

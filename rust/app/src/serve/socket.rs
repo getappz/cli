@@ -739,7 +739,8 @@ async fn process(
                     | "server.discoverSourceControl"
                     | "server.upsertKeybinding"
                     | "server.removeKeybinding"
-                    | "agentSessions.scan"),
+                    | "agentSessions.scan"
+                    | "agentSessions.import"),
                 ) = input["tag"].as_str()
                 {
                     let scope = if matches!(
@@ -753,6 +754,8 @@ async fn process(
                         "filesystem:read"
                     } else if method.ends_with("Keybinding") {
                         "settings:write"
+                    } else if method == "agentSessions.import" {
+                        OPERATE_SCOPE
                     } else {
                         READ_SCOPE
                     };
@@ -798,6 +801,11 @@ async fn process(
                                         .collect()
                                 })
                                 .map_err(|error| error.to_string()),
+                            ),
+                            "agentSessions.import" => agent_sessions::import(
+                                a.dir(),
+                                &agent_sessions::Host::current(a.dir()),
+                                &payload,
                             ),
                             _ => Ok(a.source_control_discovery.read(a.dir())),
                         };

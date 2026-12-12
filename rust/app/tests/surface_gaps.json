@@ -235,7 +235,6 @@
     "rustDispatch": "No declaration for any of these names",
     "evidence": "Runtime presence probe at 453ae7c3df: Node answered each name and Rust replied as it does to a made-up method. Current Rust source still has no literal for them. Presence only, with no behaviour or schema comparison.",
     "relatedNames": [
-      "agentSessions.import",
       "cloud.getRelayClientStatus",
       "device.action",
       "device.close",

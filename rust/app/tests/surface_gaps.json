@@ -300,7 +300,6 @@
       "server.logoutAcpRegistry",
       "server.manageVault",
       "server.prepareAcpRegistryAgent",
-      "server.prepareTriage",
       "server.searchAcpRegistry",
       "server.setAcpRegistryProvider",
       "server.uninstallAcpRegistryManagedBinary",

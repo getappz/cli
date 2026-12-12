@@ -47,6 +47,7 @@ pub(crate) use keybindings::parse_lenient_json;
 mod models;
 mod npm_release;
 mod otlp_check;
+mod triage;
 pub(crate) mod preview;
 pub(crate) mod pull_request_ci;
 pub(crate) mod pull_request_inbox;
@@ -1272,6 +1273,7 @@ async fn run(config: Config) -> Result<()> {
         descriptor["capabilities"]["linkedProjectDispatch"] = true.into();
         descriptor["capabilities"]["threadForceStop"] = true.into();
         descriptor["capabilities"]["attachmentUploads"] = true.into();
+        descriptor["capabilities"]["triage"] = true.into();
         descriptor["capabilities"]["databaseStorage"] = true.into();
         descriptor["capabilities"]["fileAttachments"] = json!({"maxUploadBytes":attachments::MAX_FILE_BYTES});
         if crate::service_update::available() {

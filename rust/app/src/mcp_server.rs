@@ -16,6 +16,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc, time::Duration};
+mod html_render;
 pub(crate) mod access;
 pub(crate) mod link_origin;
 mod pull_requests;
@@ -37,6 +38,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_thread_send","Send a message to a thread."),
     ("t3_thread_organize", "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active."),
     ("t3_submit_output", "Submit JSON matching the output schema requested for your current run."),
+    ("html_render", "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font."),
     ("t3_attachment_prepare_upload", "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`."),
     ("t3_attachment_discard", "Discard a pending upload prepared by this caller."),
     ("t3_thread_send_attachments", "Send uploaded attachments as a new message to a thread. No retry key. Target modes cannot exceed yours. Success does not mean the provider read them or finished."),
@@ -182,6 +184,13 @@ fn tool_schema(name: &str) -> Value {
             props["action"] = json!({"type":"string","enum":["pin","unpin","snooze","unsnooze","settle","unsettle","archive","unarchive","mark_unread"]});
             required.push("action");
         }
+        "html_render" => {
+            props["path"] = json!({"type":"string","description":"Absolute .html file path."});
+            props["html"] = json!({"type":"string","minLength":1,"maxLength":512000,"description":"Inline HTML."});
+            props["title"] = json!({"type":"string","minLength":1,"maxLength":200});
+            props["height"] = json!({"type":"integer","description":"Frame height in CSS pixels, 80 to 2000."});
+            required.extend(["title", "height"]);
+        }
         "t3_thread_search" => {
             props["projectId"] = string.clone();
             props["query"] = json!({"type":"string","minLength":2,"maxLength":200});
@@ -272,7 +281,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
         "ping" => json!({}),
         "tools/list" => {
             json!({"tools":TOOLS.iter().chain(pull_requests::TOOLS).filter(|(name,_)|
-                (!matches!(*name, "t3_submit_output" | "t3_worktree_status")
+                (!matches!(*name, "t3_submit_output" | "t3_worktree_status" | "html_render")
                     || principal.thread_id.is_some())
                     && crate::environment_cli::allowed_tool(&principal,name,&json!({}))
             ).map(|(name,description)|json!({"name":name,"description":description,"inputSchema":tool_schema(name)})).collect::<Vec<_>>()})
@@ -295,8 +304,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
             let coded = plain
                 || matches!(
                     tool.as_str(),
-                    "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read" | "t3_theme_set"
-                        | "t3_thread_launch" | "t3_thread_send" | "t3_worktree_status" | "t3_worktree_list"
+                    "t3_thread_send_attachments" | "t3_thread_organize" | "t3_theme_read"
+                        | "t3_theme_set" | "t3_thread_launch" | "t3_thread_send"
+                        | "t3_worktree_status" | "t3_worktree_list" | "html_render"
                 );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -342,6 +352,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, r
                 }
                 if matches!(tool.as_str(), "t3_worktree_status" | "t3_worktree_list") {
                     return worktree::call(&authority, &principal, &tool, &args);
+                }
+                // Only a thread's agent can render, read-only runs included.
+                if tool == "html_render" {
+                    return html_render::call(&dir, &principal, &args)
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if pull_requests::serves(&tool) {
                     if tool != "list_thread_pull_requests" && !principal.scopes.iter().any(|s| s == "orchestration:operate") {

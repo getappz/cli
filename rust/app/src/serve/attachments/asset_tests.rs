@@ -156,3 +156,41 @@ fn project_favicons_use_projection_and_tool_images_follow_the_stored_block_order
     };
     assert_eq!(bytes, b"GIF");
 }
+
+#[tokio::test]
+async fn inline_html_attachments_run_only_in_a_sandbox() {
+    let state = tempfile::tempdir().unwrap();
+    crate::serve::bootstrap(state.path()).unwrap();
+    let a = Arc::new(
+        auth::Authority::new(state.path(), "c".into(), "http://localhost".into()).unwrap(),
+    );
+    let scopes = [FILE_SCOPE.to_owned(), READ_SCOPE.to_owned()];
+    let (code, _) =
+        auth::issue_code(state.path(), &scopes, "one-time-token", None, 60_000).unwrap();
+    let (_, token) = a.redeem(&code, None, None).unwrap();
+    let session = a.session(&token).unwrap();
+    let sid = session["sessionId"].as_str().unwrap();
+    let id = "thread-00000000-0000-4000-8000-000000000000-html";
+    fs::create_dir_all(state.path().join("attachments")).unwrap();
+    fs::write(state.path().join(format!("attachments/{id}.html")), "<p>hi</p>").unwrap();
+
+    for (disposition, kind, policy) in [
+        (
+            "inline",
+            "text/html; charset=utf-8",
+            "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+        ),
+        ("attachment", "application/octet-stream", "sandbox"),
+    ] {
+        let resource = json!({"attachmentId":id,"disposition":disposition});
+        let issued = crate::serve::attachments::issue_view(&a, sid, &resource).unwrap();
+        let request = Request::builder()
+            .uri(issued["relativeUrl"].as_str().unwrap())
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::serve::attachments::view(a.clone(), request).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], kind);
+        assert_eq!(response.headers()["content-security-policy"], policy);
+    }
+}

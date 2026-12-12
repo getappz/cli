@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
 /// A refusal in the `{code, message}` form these tools answer with.
-fn refusal(code: &str, message: impl std::fmt::Display) -> String {
+pub(super) fn refusal(code: &str, message: impl std::fmt::Display) -> String {
     json!({"code":code,"message":message.to_string()}).to_string()
 }
 
-fn failed(error: impl std::fmt::Display) -> String {
+pub(super) fn failed(error: impl std::fmt::Display) -> String {
     refusal("orchestration_error", error)
 }
 
@@ -33,15 +33,20 @@ fn project_root(db: &Connection, id: &str) -> Result<Option<String>, String> {
         .map_err(failed)
 }
 
+/// The settings file as saved, before any managed policy.
+pub(super) fn saved_settings(dir: &Path) -> Result<Value, String> {
+    match std::fs::read_to_string(dir.join("settings.json")) {
+        Ok(text) => crate::theme_cli::parse_settings(&text)
+            .ok_or_else(|| failed("Unable to read server settings")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(failed(error)),
+    }
+}
+
 /// Whether new worktrees start from the remote branch, for this project.
 fn start_from_origin(dir: &Path, project: &str) -> Result<bool, String> {
     const KEY: &str = "newWorktreesStartFromOrigin";
-    let saved = match std::fs::read_to_string(dir.join("settings.json")) {
-        Ok(text) => crate::theme_cli::parse_settings(&text)
-            .ok_or_else(|| failed("Unable to read server settings"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(failed(error)),
-    };
+    let saved = saved_settings(dir)?;
     let policy = crate::policy_cli::installed_policy().map_err(failed)?;
     let managed = policy
         .as_ref()

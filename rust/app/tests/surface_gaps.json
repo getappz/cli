@@ -367,11 +367,6 @@
       "set_issue_state",
       "t3_pending_request",
       "t3_preview_list",
-      "t3_project_clone",
-      "t3_project_create",
-      "t3_project_delete",
-      "t3_project_read",
-      "t3_project_update",
       "t3_thread_configure",
       "t3_thread_handoff",
       "t3_thread_import",
@@ -457,6 +452,22 @@
     "rustSource": "rust/app/src/serve/workspace_entries.rs",
     "rustDispatch": "socket.rs -> workspace_entries::handle",
     "evidence": "workspace_files_parity.mjs checks that Rust's matches are among Node's. Node's fff matcher also accepts typos and glob words and orders ties by its own rules."
+  },
+  {
+    "surface": "mcp",
+    "name": "t3_project_read",
+    "relatedNames": [
+      "t3_project_create",
+      "t3_project_update",
+      "t3_project_delete",
+      "t3_project_clone"
+    ],
+    "status": "partially-implemented",
+    "nodeSource": "apps/server/src/mcp/toolkits/project/handlers.ts",
+    "nodeDispatch": "ProjectService and SourceControlRepositoryService",
+    "rustSource": "rust/app/src/mcp_server/project.rs",
+    "rustDispatch": "project::call",
+    "evidence": "project_tools_parity.mjs pairs outside-client calls with Node, on Windows. Creating a project from only a title is refused, linked callers are still refused, and a clone stops after 60 s."
   },
   {
     "surface": "rpc",

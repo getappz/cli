@@ -26,12 +26,18 @@ mod pull_requests;
 mod queue;
 mod search;
 mod threads;
+mod project;
 mod worktree;
 
 pub(crate) use search::client as client_thread_search;
 
 const TOOLS: &[(&str, &str)] = &[
     ("t3_project_list", "List projects. Pages can shift."),
+    ("t3_project_read", "Read one project: workspace and saved scripts."),
+    ("t3_project_create", "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. Clone first with `t3_project_clone` if needed."),
+    ("t3_project_update", "Update one project's settings. Omitted fields are unchanged."),
+    ("t3_project_delete", "Delete one project. Nonempty needs `force: true`. Folder on disk stays."),
+    ("t3_project_clone", "Clone a repository (`destinationPath` new or empty). Register after with `t3_project_create`, with the same `environmentId`."),
     ("t3_thread_list", "List threads in a project."),
     ("t3_thread_read", "Read a thread and its timeline."),
     ("t3_thread_search", "Search active threads by metadata and message text."),
@@ -71,6 +77,47 @@ fn tool_schema(name: &str) -> Value {
     let mut required = vec![];
     match name {
         "t3_worktree_status" => {}
+        "t3_project_read" | "t3_project_delete" => {
+            props = json!({"environmentId":string,"projectId":string});
+            required.push("projectId");
+            if name == "t3_project_delete" {
+                props["force"] = json!({"type":"boolean"});
+            }
+        }
+        "t3_project_create" | "t3_project_update" => {
+            let model = json!({"type":["object","null"]});
+            let objects = json!({"type":"array","items":{"type":"object"}});
+            props = json!({
+                "environmentId": string,
+                "title": string,
+                "workspaceRoot": string,
+                "defaultModelSelection": model,
+                "scripts": objects,
+                "trackedFolders": objects,
+            });
+            if name == "t3_project_create" {
+                props["createWorkspaceRootIfMissing"] = json!({"type":"boolean"});
+                required.extend(["title", "workspaceRoot"]);
+            } else {
+                props["projectId"] = string.clone();
+                props["autoPull"] = json!({"type":"boolean"});
+                props["projectIcon"] = json!({"type":["object","null"]});
+                props["faviconPath"] = json!({"type":["string","null"]});
+                props["defaultThreadEnvMode"] = json!({"type":["string","null"],"enum":["local","worktree",null]});
+                props["pinned"] = json!({"type":"boolean"});
+                props["archived"] = json!({"type":"boolean","description":"Threads and files are kept."});
+                props["trackedFolders"]["description"] = "Extra folders by absolute path. Replaces the whole list.".into();
+                required.push("projectId");
+            }
+        }
+        "t3_project_clone" => {
+            for key in ["environmentId", "repository", "remoteUrl", "destinationPath"] {
+                props[key] = string.clone();
+            }
+            props["provider"] = string.clone();
+            props["protocol"] = json!({"type":"string","enum":["auto","ssh","https"]});
+            required.push("destinationPath");
+        }
         "t3_worktree_list" => {
             props = json!({
                 "threadId": string,
@@ -386,6 +433,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_thread_send"
                         | "t3_worktree_status"
                         | "t3_worktree_list"
+                        | "t3_project_read"
+                        | "t3_project_create"
+                        | "t3_project_update"
+                        | "t3_project_delete"
+                        | "t3_project_clone"
                 );
             let result = tokio::task::spawn_blocking(move || {
                 if !crate::environment_cli::allowed_tool(&principal,&tool,&args) {
@@ -429,6 +481,9 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                     let close = move |thread: &str| server.close_idle_terminals(thread);
                     return crate::provider_jobs::organize::mcp_call(&dir, &args, &principal, plan, close)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if matches!(tool.as_str(), "t3_project_read" | "t3_project_create" | "t3_project_update" | "t3_project_delete" | "t3_project_clone") {
+                    return project::call(&authority, &principal, &tool, &args);
                 }
                 if matches!(tool.as_str(), "t3_worktree_status" | "t3_worktree_list") {
                     return worktree::call(&authority, &principal, &tool, &args);
@@ -535,7 +590,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 )
                 .map_err(|e| e.to_string())?;
                 let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-                crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())
+                let mut page = crate::project_cli::list_page(&tx, cursor, limit).map_err(|e| e.to_string())?;
+                for listed in page["projects"].as_array_mut().into_iter().flatten() {
+                    *listed = project::with_saved_settings(&dir, listed.take());
+                }
+                Ok(page)
             })
             .await;
             match result {

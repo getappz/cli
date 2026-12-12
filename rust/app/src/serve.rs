@@ -62,6 +62,7 @@ mod preview_sessions;
 mod pull_requests;
 mod mcp_apps;
 mod source_control;
+pub(crate) use source_control::handle as handle_source_control;
 pub(crate) mod rpc_config;
 pub(crate) use rpc_config::{idle_compaction_mode, save_project_settings};
 pub(crate) mod provider_configuration;

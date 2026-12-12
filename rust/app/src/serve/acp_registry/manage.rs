@@ -481,6 +481,21 @@ pub(in crate::serve) fn delete_session(dir: &Path, payload: &Value, active: &imp
 /// create a thread.
 static IMPORTS: Mutex<()> = Mutex::new(());
 
+/// The instance's default model, else its first, else `default`, as Node picks an import's model.
+fn default_model(dir: &Path, instance: &str) -> String {
+    let mut providers = crate::provider_jobs::catalog(dir, "");
+    crate::provider_status::overlay(dir, &mut providers);
+    let models = providers
+        .iter()
+        .find(|provider| provider["instanceId"] == instance)
+        .and_then(|provider| provider["models"].as_array());
+    models
+        .and_then(|models| models.iter().find(|model| model["isDefault"] == true).or(models.first()))
+        .and_then(|model| model["slug"].as_str())
+        .unwrap_or("default")
+        .to_owned()
+}
+
 /// `server.importAcpRegistrySession`, as Node's `AcpRegistrySessions.importSession`.
 pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &impl Fn() -> bool) -> Reply {
     let instance = instance_id(payload).ok_or(Value::Null)?;
@@ -507,7 +522,7 @@ pub(in crate::serve) fn import_session(dir: &Path, payload: &Value, active: &imp
         }
         Some(found) => found.thread,
         None => crate::provider_jobs::create_imported_thread(
-            dir, project_id, instance, session, title, updated_at,
+            dir, project_id, instance, session, title, updated_at, &default_model(dir, instance),
         )
         .map_err(|_| {
             error(
@@ -839,7 +854,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         std::fs::write(
             state.join("settings.json"),
             json!({"providerInstances":{"fake":{"driver":"acpRegistry","config":{
-                "source":"local","commandPath":"node",
+                "source":"local","commandPath":"node","customModels":["fake-model"],
                 "commandArgs":[script.to_str().unwrap(), log.to_str().unwrap()]}}}})
             .to_string(),
         )
@@ -869,16 +884,20 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         assert_eq!(first["imported"], true);
         let thread = first["threadId"].as_str().unwrap().to_owned();
         let db = rusqlite::Connection::open(state.join("statev2.sqlite")).unwrap();
-        let (title, origin, instance): (String, String, String) = db
+        let (title, origin, instance, model): (String, String, String, String) = db
             .query_row(
                 "SELECT title,json_extract(payload_json,'$.historyOrigin'),
-                    json_extract(payload_json,'$.modelSelection.instanceId')
+                    json_extract(payload_json,'$.modelSelection.instanceId'),
+                    json_extract(payload_json,'$.modelSelection.model')
                  FROM orchestration_v2_projection_threads WHERE thread_id=?1",
                 [&thread],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!((title.as_str(), origin.as_str(), instance.as_str()), ("One", "v1_import", "fake"));
+        assert_eq!(
+            (title.as_str(), origin.as_str(), instance.as_str(), model.as_str()),
+            ("One", "v1_import", "fake", "fake-model")
+        );
         let items: Vec<(String, String)> = db
             .prepare(
                 "SELECT type,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_turn_items

@@ -3,6 +3,7 @@
 use super::azure;
 use super::details;
 use super::forgejo;
+use super::gitcafe;
 use super::gitlab;
 use super::standalone::Standalone;
 use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
@@ -56,7 +57,8 @@ pub(super) fn message(error: &Value) -> String {
     if (tracker.and_then(Standalone::of).is_some()
         || tracker == Some(gitlab::TRACKER)
         || tracker == Some(azure::TRACKER)
-        || tracker == Some(forgejo::TRACKER))
+        || tracker == Some(forgejo::TRACKER)
+        || tracker == Some(gitcafe::TRACKER))
         && let Some(detail) = error["detail"].as_str()
     {
         return detail.to_owned();
@@ -304,9 +306,14 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
         });
     }
     let project_id = payload["projectId"].as_str().unwrap_or_default();
-    let git_host = [gitlab::TRACKER, azure::TRACKER, forgejo::TRACKER]
-        .into_iter()
-        .find(|tracker| payload["tracker"] == *tracker);
+    let git_host = [
+        gitlab::TRACKER,
+        azure::TRACKER,
+        forgejo::TRACKER,
+        gitcafe::TRACKER,
+    ]
+    .into_iter()
+    .find(|tracker| payload["tracker"] == *tracker);
     if let Some(tracker) = git_host {
         let served = serve_ref(tracker, load(dir, project_id), payload)?;
         if let Some(refused) = adapter_refusal(false, name, &served, payload) {
@@ -321,6 +328,9 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
             } else if tracker == forgejo::TRACKER {
                 let api = forgejo::api(&served.host, &served.scope, &cwd);
                 forgejo::run(name, &served.scope, payload, &api)
+            } else if tracker == gitcafe::TRACKER {
+                let api = gitcafe::api(dir, &served.host);
+                gitcafe::run(name, &served.host, &served.scope, payload, &api)
             } else {
                 let api = gitlab::api(&served.host, &cwd);
                 gitlab::run(name, &served.scope, payload, &api)
@@ -331,6 +341,8 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
             // GitLab's and Forgejo's capabilities are GitHub's.
             let capabilities = if tracker == azure::TRACKER {
                 azure::capabilities()
+            } else if tracker == gitcafe::TRACKER {
+                gitcafe::capabilities()
             } else {
                 capabilities()
             };

@@ -1,4 +1,4 @@
-//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Forgejo, Linear and Jira: which repositories and
+//! Node's `issue/IssueService.ts` for GitHub, GitLab, Azure DevOps, Forgejo, GitCafe, Linear and Jira: which repositories and
 //! teams a project's issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
@@ -10,6 +10,7 @@ use std::path::Path;
 pub(crate) mod azure;
 mod details;
 pub(crate) mod forgejo;
+pub(crate) mod gitcafe;
 pub(crate) mod gitlab;
 pub(crate) mod jira;
 pub(crate) mod linear;
@@ -93,6 +94,7 @@ fn binding(remote: &str) -> Option<Binding> {
             host = parsed.change_request_host();
             (forgejo::TRACKER, parsed.path)
         }
+        Forge::GitCafe if parsed.path.contains('/') => (gitcafe::TRACKER, parsed.path),
         _ => return None,
     };
     Some(Binding {
@@ -363,6 +365,14 @@ pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Ref
         let cwd = workspace_root(dir, &target.project_id);
         let api = forgejo::api(&target.host, &target.scope, &cwd);
         Some(forgejo::detail(&api, &target.scope, &target.key))
+    } else if target.tracker == gitcafe::TRACKER {
+        let api = gitcafe::api(dir, &target.host);
+        Some(gitcafe::detail(
+            &api,
+            &target.host,
+            &target.scope,
+            &target.key,
+        ))
     } else {
         None
     };

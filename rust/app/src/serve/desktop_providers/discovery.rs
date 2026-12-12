@@ -405,6 +405,13 @@ fn feature(name: &str) -> Option<String> {
         })
         .last()
 }
+/// The saved `sourceControlHosts` settings with their secrets read back.
+pub(in crate::serve) fn host_settings(dir: &Path) -> Value {
+    let mut hosts = effective_saved_settings(dir)["sourceControlHosts"].take();
+    read_host_secrets(dir, &mut hosts);
+    hosts
+}
+
 fn read_host_secrets(dir: &Path, hosts: &mut Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as ENCODE};
     for (kind, field, domain) in [

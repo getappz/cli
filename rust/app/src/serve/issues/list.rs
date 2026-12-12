@@ -1,6 +1,7 @@
 //! `issues.list`: one search per repository or team the live projects track, merged newest first.
 use super::azure;
 use super::forgejo;
+use super::gitcafe;
 use super::gitlab;
 use super::rpc::{actor, capabilities, message, nodes, state, translate, trimmed};
 use super::standalone::{Api, Failure, Standalone};
@@ -71,13 +72,22 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
                 .map_err(|error| error.wire(kind.tracker(), "list"));
         }
         let host = &binding.host;
-        if [gitlab::TRACKER, azure::TRACKER, forgejo::TRACKER].contains(&binding.tracker) {
+        if [
+            gitlab::TRACKER,
+            azure::TRACKER,
+            forgejo::TRACKER,
+            gitcafe::TRACKER,
+        ]
+        .contains(&binding.tracker)
+        {
             let owner = projects.iter().find(|p| p.bindings.contains(binding));
             let cwd = owner.map_or(dir, |p| Path::new(&p.root));
             return if binding.tracker == azure::TRACKER {
                 azure::api(cwd)(query, variables)
             } else if binding.tracker == forgejo::TRACKER {
                 forgejo::api(host, &binding.scope, cwd)(query, variables)
+            } else if binding.tracker == gitcafe::TRACKER {
+                gitcafe::api(dir, host)(query, variables)
             } else {
                 gitlab::api(host, cwd)(query, variables)
             }
@@ -144,6 +154,9 @@ fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
     if binding.tracker == forgejo::TRACKER {
         return standalone(binding, query, forgejo::viewer);
     }
+    if binding.tracker == gitcafe::TRACKER {
+        return standalone(binding, query, gitcafe::viewer);
+    }
     let data = query(binding, VIEWER, json!({}))?;
     Ok(data["viewer"]["login"]
         .as_str()
@@ -178,6 +191,11 @@ fn page(
     if binding.tracker == forgejo::TRACKER {
         return standalone(binding, query, |api| {
             forgejo::list(api, &binding.scope, input, viewer, cursor)
+        });
+    }
+    if binding.tracker == gitcafe::TRACKER {
+        return standalone(binding, query, |api| {
+            gitcafe::list(api, &binding.host, &binding.scope, input, cursor, limit)
         });
     }
     let variables = json!({"q":search(input, &binding.scope, viewer),

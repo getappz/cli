@@ -1,4 +1,5 @@
 //! `issues.list`: one search per repository or team the live projects track, merged newest first.
+use super::gitlab;
 use super::rpc::{actor, capabilities, message, nodes, state, translate, trimmed};
 use super::standalone::{Api, Failure, Standalone};
 use super::{Binding, TRACKER, bound, project_bindings, valid_scope};
@@ -13,6 +14,7 @@ const CONCURRENCY: usize = 4;
 struct Project {
     id: String,
     title: String,
+    root: String,
     bindings: Vec<Binding>,
 }
 
@@ -48,6 +50,7 @@ fn projects(db: &rusqlite::Connection, input: &Value) -> rusqlite::Result<Vec<Pr
             bindings: project_bindings(&bound, &id, &root),
             id,
             title,
+            root,
         })
         .collect())
 }
@@ -66,6 +69,12 @@ pub(super) fn handle(dir: &Path, input: &Value) -> Result<Value, Value> {
                 .map_err(|error| error.wire(kind.tracker(), "list"));
         }
         let host = &binding.host;
+        if binding.tracker == gitlab::TRACKER {
+            let owner = projects.iter().find(|p| p.bindings.contains(binding));
+            let cwd = owner.map_or(dir, |p| Path::new(&p.root));
+            return gitlab::api(host, cwd)(query, variables)
+                .map_err(|error| error.wire(gitlab::TRACKER, "list"));
+        }
         pull_requests::github_token(dir, host)
             .and_then(|token| pull_requests::github_graphql(host, &token, query, variables))
             .map_err(|error| translate("list", &error))
@@ -92,7 +101,6 @@ fn cursor_key(binding: &Binding) -> String {
 /// Runs a standalone adapter over the injected reads, keeping the wire error a read failed
 /// with, which the adapter's own failure type cannot carry.
 fn standalone<T>(
-    kind: Standalone,
     binding: &Binding,
     query: &Query,
     run: impl FnOnce(&Api) -> Result<T, Failure>,
@@ -111,13 +119,16 @@ fn standalone<T>(
     run(&api).map_err(|error| {
         refused
             .take()
-            .unwrap_or_else(|| error.wire(kind.tracker(), "list"))
+            .unwrap_or_else(|| error.wire(binding.tracker, "list"))
     })
 }
 
 fn viewer_of(binding: &Binding, query: &Query) -> Result<String, Value> {
     if let Some(kind) = Standalone::of(binding.tracker) {
-        return standalone(kind, binding, query, |api| kind.viewer(api));
+        return standalone(binding, query, |api| kind.viewer(api));
+    }
+    if binding.tracker == gitlab::TRACKER {
+        return standalone(binding, query, gitlab::viewer);
     }
     let data = query(binding, VIEWER, json!({}))?;
     Ok(data["viewer"]["login"]
@@ -136,8 +147,13 @@ fn page(
     query: &Query,
 ) -> Result<(Vec<Value>, Value), Value> {
     if let Some(kind) = Standalone::of(binding.tracker) {
-        return standalone(kind, binding, query, |api| {
+        return standalone(binding, query, |api| {
             kind.list(api, &binding.scope, input, viewer, cursor, limit)
+        });
+    }
+    if binding.tracker == gitlab::TRACKER {
+        return standalone(binding, query, |api| {
+            gitlab::list(api, &binding.scope, input, viewer, cursor, limit)
         });
     }
     let variables = json!({"q":search(input, &binding.scope, viewer),
@@ -382,6 +398,7 @@ mod tests {
         Project {
             id: id.into(),
             title: id.into(),
+            root: String::new(),
             bindings: vec![Binding {
                 tracker: TRACKER,
                 host: "github.com".into(),
@@ -422,6 +439,29 @@ mod tests {
         assert_eq!(result["nextCursors"], json!({"github.com o/b":"next"}));
         assert_eq!(result["errors"][0]["projectId"], "broken");
         assert_eq!(result["trackers"][0]["projectCount"], 4);
+        assert_eq!(result["trackers"][0]["configured"], true);
+    }
+
+    #[test]
+    fn a_gitlab_project_is_listed_with_its_viewer() {
+        let mut project = project("lab", "g/sub/app");
+        project.bindings[0].tracker = gitlab::TRACKER;
+        project.bindings[0].host = "gitlab.com".into();
+        let input = json!({"state":"open","involvement":"authored"});
+        let result = list(&[project], &input, &|_, path, _| {
+            Ok(if path == "user" {
+                json!({"username":"me"}).to_string().into()
+            } else {
+                assert!(path.contains("author_username=me"));
+                json!([{"iid":3,"title":"t","web_url":"u","created_at":"2026-01-01T00:00:00Z",
+                    "updated_at":"2026-01-01T00:00:00Z"}])
+                .to_string()
+                .into()
+            })
+        });
+        assert_eq!(result["entries"][0]["tracker"], "gitlab");
+        assert_eq!(result["entries"][0]["displayKey"], "#3");
+        assert_eq!(result["viewers"]["gitlab.com"], "me");
         assert_eq!(result["trackers"][0]["configured"], true);
     }
 

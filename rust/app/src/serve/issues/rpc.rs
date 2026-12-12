@@ -1,5 +1,7 @@
-//! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them.
+//! The `issues.*` RPCs on GitHub, mapped as Node's `GitHubIssueTracker` maps them, and their
+//! dispatch to the other trackers' adapters.
 use super::details;
+use super::gitlab;
 use super::standalone::Standalone;
 use super::{Binding, TRACKER, bindings_of, valid_number, valid_scope};
 use crate::serve::pull_requests;
@@ -48,7 +50,8 @@ fn not_found(name: &str) -> Value {
 
 /// What a listing says about a repository or team it could not read.
 pub(super) fn message(error: &Value) -> String {
-    if error["tracker"].as_str().and_then(Standalone::of).is_some()
+    let tracker = error["tracker"].as_str();
+    if (tracker.and_then(Standalone::of).is_some() || tracker == Some(gitlab::TRACKER))
         && let Some(detail) = error["detail"].as_str()
     {
         return detail.to_owned();
@@ -95,10 +98,10 @@ pub(super) fn translate(name: &str, error: &Value) -> Value {
 }
 
 /// Node's `requireProject`: a repository outside the project is read through it, never written.
-fn serve_ref(project: Option<Project>, input: &Value) -> Result<Served, Value> {
+fn serve_ref(tracker: &str, project: Option<Project>, input: &Value) -> Result<Served, Value> {
     let unsupported = || unavailable("tracker-unsupported");
     let project = project.ok_or_else(unsupported)?;
-    if input["tracker"] != TRACKER {
+    if input["tracker"] != tracker {
         return Err(unsupported());
     }
     let host = input["host"].as_str().map(|h| h.trim().to_lowercase());
@@ -110,7 +113,7 @@ fn serve_ref(project: Option<Project>, input: &Value) -> Result<Served, Value> {
     let mut on_host = project
         .bindings
         .iter()
-        .filter(|b| b.tracker == TRACKER && host.as_ref().is_none_or(|host| *host == b.host));
+        .filter(|b| b.tracker == tracker && host.as_ref().is_none_or(|host| *host == b.host));
     let own = on_host
         .clone()
         .find(|b| b.scope.eq_ignore_ascii_case(&scope));
@@ -186,8 +189,8 @@ fn read_only(name: &str) -> Value {
 }
 
 /// The checks Node's `IssueService` makes before a write reaches any tracker.
-fn standalone_refusal(
-    kind: Standalone,
+fn adapter_refusal(
+    internal_notes: bool,
     name: &str,
     served: &Served,
     input: &Value,
@@ -201,7 +204,7 @@ fn standalone_refusal(
         .all(|key| input[*key].is_null());
     let detail = match name {
         "comment" if blank => "A comment needs some text.",
-        "comment" if input["audience"] == "internal" && kind == Standalone::Linear => {
+        "comment" if input["audience"] == "internal" && !internal_notes => {
             "This tracker does not support internal notes."
         }
         "update" if unchanged => "Nothing to change.",
@@ -279,7 +282,8 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
     if let Some(kind) = payload["tracker"].as_str().and_then(Standalone::of) {
         let project = load(dir, payload["projectId"].as_str().unwrap_or_default());
         let (served, account) = serve_standalone(kind, project, payload)?;
-        if let Some(refused) = standalone_refusal(kind, name, &served, payload) {
+        let internal_notes = kind != Standalone::Linear;
+        if let Some(refused) = adapter_refusal(internal_notes, name, &served, payload) {
             return Err(refused);
         }
         let key = detail_key(dir, kind.tracker(), account.as_deref(), &served, payload);
@@ -294,10 +298,26 @@ pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Va
             answer
         });
     }
-    let served = serve_ref(
-        load(dir, payload["projectId"].as_str().unwrap_or_default()),
-        payload,
-    )?;
+    let project_id = payload["projectId"].as_str().unwrap_or_default();
+    if payload["tracker"] == gitlab::TRACKER {
+        let served = serve_ref(gitlab::TRACKER, load(dir, project_id), payload)?;
+        if let Some(refused) = adapter_refusal(false, name, &served, payload) {
+            return Err(refused);
+        }
+        let key = detail_key(dir, gitlab::TRACKER, None, &served, payload);
+        let answer = cached(name, &key, payload, || {
+            let api = gitlab::api(&served.host, &super::workspace_root(dir, project_id));
+            gitlab::run(name, &served.scope, payload, &api)
+                .map_err(|e| e.wire(gitlab::TRACKER, name))
+        })?;
+        // GitLab's capabilities are GitHub's.
+        return Ok(if name == "detail" {
+            addressed(gitlab::TRACKER, capabilities(), answer, &served)
+        } else {
+            answer
+        });
+    }
+    let served = serve_ref(TRACKER, load(dir, project_id), payload)?;
     let key = detail_key(dir, TRACKER, None, &served, payload);
     let answer = cached(name, &key, payload, || {
         let token =
@@ -895,6 +915,7 @@ mod tests {
             }],
         };
         serve_ref(
+            TRACKER,
             Some(project),
             &json!({"projectId":"project","tracker":"github","scope":scope}),
         )

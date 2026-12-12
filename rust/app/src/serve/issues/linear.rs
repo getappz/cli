@@ -65,8 +65,13 @@ fn not_found() -> Failure {
 impl Failure {
     /// Node's `toIssueError`.
     pub(crate) fn wire(&self, tracker: &str, operation: &str) -> Value {
-        if self.reason == "unauthenticated" {
-            return json!({"_tag":"IssueUnavailableError","reason":"unauthenticated",
+        let unusable = match self.reason {
+            "unauthenticated" => Some("unauthenticated"),
+            "missing-tool" => Some("tool-missing"),
+            _ => None,
+        };
+        if let Some(reason) = unusable {
+            return json!({"_tag":"IssueUnavailableError","reason":reason,
                 "tracker":tracker,"detail":self.detail});
         }
         let mut error = json!({"_tag":"IssueOperationError","operation":operation,

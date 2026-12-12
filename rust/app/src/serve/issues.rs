@@ -1,5 +1,5 @@
-//! Node's `issue/IssueService.ts` for GitHub, Linear and Jira: which repositories and teams a project's
-//! issues come from, which project reads a given issue, and the reads on it.
+//! Node's `issue/IssueService.ts` for GitHub, GitLab, Linear and Jira: which repositories and
+//! teams a project's issues come from, which project reads a given issue, and the reads on it.
 use crate::forge_urls::{self, Forge};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 mod details;
+pub(crate) mod gitlab;
 pub(crate) mod jira;
 pub(crate) mod linear;
 mod list;
@@ -26,7 +27,7 @@ pub(crate) type Refusal = (&'static str, String);
 pub(crate) struct Binding {
     pub tracker: &'static str,
     pub host: String,
-    /// Lower case `owner/repo`, as Node's repository identity spells it, or a Linear team key.
+    /// Lower case repository path, as Node's repository identity spells it, or a Linear team key.
     pub scope: String,
     /// The standalone tracker account the scope is read with; `None` for the first.
     pub account: Option<String>,
@@ -76,14 +77,19 @@ fn valid_number(key: &str) -> Option<u64> {
 
 fn binding(remote: &str) -> Option<Binding> {
     let parsed = forge_urls::parse_remote(remote)?;
-    if parsed.forge != Some(Forge::GitHub) {
-        return None;
-    }
-    let (_, repository) = super::pull_requests::parse_github_remote(remote)?;
+    let (tracker, scope) = match parsed.forge? {
+        Forge::GitHub => {
+            let (_, repository) = super::pull_requests::parse_github_remote(remote)?;
+            (TRACKER, repository.to_lowercase())
+        }
+        // GitLab nests projects in groups, so the whole path names one.
+        Forge::GitLab if parsed.path.contains('/') => (gitlab::TRACKER, parsed.path),
+        _ => return None,
+    };
     Some(Binding {
-        tracker: TRACKER,
+        tracker,
         host: parsed.host,
-        scope: repository.to_lowercase(),
+        scope,
         account: None,
     })
 }
@@ -162,8 +168,11 @@ fn projects(db: &Connection) -> rusqlite::Result<Vec<(String, Vec<Binding>)>> {
     .collect()
 }
 
-/// `https://host/owner/repo/issues/7`, as host, scope and number.
-fn parse_issue_url(value: &str) -> Option<(String, String, u64)> {
+/// A git host's issue URL, as its tracker, host, scope and number.
+fn parse_issue_url(value: &str) -> Option<(&'static str, String, String, u64)> {
+    if let Some((host, scope, number)) = gitlab::parse_url(value) {
+        return Some((gitlab::TRACKER, host, scope, number));
+    }
     let url = url::Url::parse(value.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -173,6 +182,7 @@ fn parse_issue_url(value: &str) -> Option<(String, String, u64)> {
         return None;
     };
     Some((
+        TRACKER,
         url.host_str()?.to_ascii_lowercase(),
         format!("{owner}/{repository}"),
         number.parse().ok().filter(|n| *n > 0)?,
@@ -186,10 +196,12 @@ fn resolve_url(
     projects: &[(String, Vec<Binding>)],
     preferred: &str,
 ) -> Result<Target, Refusal> {
-    let (host, scope, number) =
+    let (tracker, host, scope, number) =
         parse_issue_url(url).ok_or_else(|| operation("This is not a recognised issue URL."))?;
     let pick = |matches: &dyn Fn(&Binding) -> bool| {
-        let found = |(_, bindings): &&(String, Vec<Binding>)| bindings.iter().any(matches);
+        let found = |(_, bindings): &&(String, Vec<Binding>)| {
+            bindings.iter().any(|b| b.tracker == tracker && matches(b))
+        };
         projects
             .iter()
             .filter(found)
@@ -209,7 +221,7 @@ fn resolve_url(
         }
     };
     Ok(Target {
-        tracker: TRACKER,
+        tracker,
         project_id: project_id.clone(),
         host,
         scope,
@@ -233,6 +245,19 @@ fn bindings_of(db: &Connection, project: &str) -> rusqlite::Result<Vec<Binding>>
         return Ok(Vec::new());
     };
     Ok(project_bindings(&bound(db)?, project, &root))
+}
+
+/// Where a project's checkout is, which `glab` runs in.
+fn workspace_root(dir: &Path, project: &str) -> std::path::PathBuf {
+    let root = crate::serve::shell::open(dir).ok().and_then(|db| {
+        db.query_row(
+            "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+            [project],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    });
+    root.map_or_else(|| dir.to_path_buf(), Into::into)
 }
 
 /// The one a key's team prefix names, else the project's default.
@@ -304,10 +329,18 @@ pub(crate) fn resolve(
 /// Reading the issue proves it exists and names it for the thread's row.
 pub(crate) fn read_metadata(dir: &Path, target: &Target) -> Result<Metadata, Refusal> {
     let missing = || operation(format!("Issue {} was not found.", target.key));
-    if let Some(kind) = Standalone::of(target.tracker) {
+    let adapter = if let Some(kind) = Standalone::of(target.tracker) {
         let api = kind.api(dir, target.account.as_deref());
-        let issue = kind.detail(&*api, &target.key).map_err(|error| {
-            if error.reason == "unauthenticated" {
+        Some(kind.detail(&*api, &target.key))
+    } else if target.tracker == gitlab::TRACKER {
+        let api = gitlab::api(&target.host, &workspace_root(dir, &target.project_id));
+        Some(gitlab::detail(&api, &target.scope, &target.key))
+    } else {
+        None
+    };
+    if let Some(read) = adapter {
+        let issue = read.map_err(|error| {
+            if matches!(error.reason, "unauthenticated" | "missing-tool") {
                 ("IssueUnavailableError", error.detail)
             } else {
                 operation(error.detail)
@@ -378,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_tracks_its_upstream_first_and_only_github_counts() {
+    fn a_fork_tracks_its_upstream_first() {
         assert_eq!(
             bindings(
                 Some("git@github.com:Org/Repo.git"),
@@ -390,7 +423,52 @@ mod tests {
             bindings(None, Some("ssh://git@github.com/me/repo.git")),
             vec![at("github.com", "me/repo")]
         );
-        assert!(bindings(None, Some("git@gitlab.com:me/repo.git")).is_empty());
+        assert!(bindings(None, Some("git@bitbucket.org:me/repo.git")).is_empty());
+        let gitlab = |scope: &str| Binding {
+            tracker: gitlab::TRACKER,
+            ..at("gitlab.example", scope)
+        };
+        assert_eq!(
+            bindings(
+                Some("git@gitlab.example:Group/Sub/App.git"),
+                Some("https://gitlab.example/me/app")
+            ),
+            vec![gitlab("group/sub/app"), gitlab("me/app")]
+        );
+    }
+
+    #[test]
+    fn a_gitlab_url_is_read_through_a_gitlab_project_on_its_host() {
+        let projects = vec![
+            ("hub".to_owned(), vec![at("gitlab.com", "g/sub/app")]),
+            (
+                "lab".to_owned(),
+                vec![Binding {
+                    tracker: gitlab::TRACKER,
+                    ..at("gitlab.com", "g/sub/app")
+                }],
+            ),
+        ];
+        let read = |url: &str| {
+            resolve_url(url, &projects, "hub").map(|t| (t.tracker, t.project_id, t.scope, t.key))
+        };
+        for url in [
+            "https://gitlab.com/G/Sub/App/-/issues/7#note_1",
+            "https://gitlab.com/g/sub/app/-/work_items/7",
+            "https://gitlab.com/g/sub/app/-/issues/incident/7",
+        ] {
+            assert_eq!(
+                read(url).unwrap(),
+                (
+                    gitlab::TRACKER,
+                    "lab".into(),
+                    "g/sub/app".into(),
+                    "7".into()
+                )
+            );
+        }
+        assert!(read("https://gitlab.com/g/sub/app/-/merge_requests/7").is_err());
+        assert!(read("https://gitlab.com/groups/g/sub/-/work_items/7").is_err());
     }
 
     #[test]

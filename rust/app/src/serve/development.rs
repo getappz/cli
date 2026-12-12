@@ -64,8 +64,10 @@ pub(super) fn waiting_for_build() -> Response {
     ).into_response()
 }
 
+/// The browser policy: any origin, without credentials. A dev server instead names its
+/// origins and allows cookies.
 pub(super) async fn cors(
-    State(dev): State<Arc<Development>>,
+    State(dev): State<Option<Arc<Development>>>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -73,7 +75,7 @@ pub(super) async fn cors(
     let origin = origins.next().cloned();
     let single_origin = origins.next().is_none();
     if request.uri().path() == "/mcp" {
-        return if origin.is_some() {
+        return if dev.is_some() && origin.is_some() {
             StatusCode::FORBIDDEN.into_response()
         } else {
             next.run(request).await
@@ -96,8 +98,10 @@ pub(super) async fn cors(
         next.run(request).await
     };
     let headers = response.headers_mut();
-    headers.append(header::VARY, HeaderValue::from_static("Origin"));
-    if let Some(origin) = origin {
+    if dev.is_some() {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    if let (Some(dev), Some(origin)) = (dev, origin) {
         if single_origin
             && origin
                 .to_str()

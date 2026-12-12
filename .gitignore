@@ -43,6 +43,7 @@ scripts/.e2e/
 native/**/target/
 node_modules/
 .alchemy/
+.wrangler/
 *.log
 .env*
 !.env.example

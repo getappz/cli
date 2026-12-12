@@ -10,10 +10,13 @@ export function CommandBlock({
   command,
   className,
   prominent = false,
+  wrap = false,
 }: {
   readonly command: string;
   readonly className?: string;
   readonly prominent?: boolean;
+  /** Show a long command in full instead of cutting it off. */
+  readonly wrap?: boolean;
 }) {
   const gt = useGT();
   const { copyToClipboard, isCopied } = useCopyToClipboard({
@@ -32,7 +35,7 @@ export function CommandBlock({
         className,
       )}
     >
-      <span className="min-w-0 truncate">
+      <span className={cn("min-w-0", wrap ? "break-words" : "truncate")}>
         <span className="mr-2 text-muted-foreground">$</span>
         {command}
       </span>

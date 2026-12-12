@@ -146,13 +146,68 @@ fn generate(
     request: Prompt,
     stop: &AtomicBool,
 ) -> Result<String> {
+    parse_title(&generate_json(
+        dir, project, cwd, request, SCHEMA, false, stop,
+    )?)
+}
+
+/// Asks the source control writer for a JSON object matching `schema`.
+pub(crate) fn write_source_control_text(
+    dir: &Path,
+    project: &str,
+    cwd: &Path,
+    prompt: &str,
+    schema: &str,
+) -> Result<Value> {
+    let request = |_: &str| Ok((prompt.to_owned(), Vec::new()));
+    let stop = AtomicBool::new(false);
+    generate_json(dir, project, cwd, &request, schema, true, &stop)
+}
+
+/// Asks the text generation model for a JSON object matching `schema`. `writer` prefers the
+/// source control writer's model, and takes only the CLIs that enforce a schema.
+fn generate_json(
+    dir: &Path,
+    project: &str,
+    cwd: &Path,
+    request: Prompt,
+    schema: &str,
+    writer: bool,
+    stop: &AtomicBool,
+) -> Result<Value> {
     if crate::policy_cli::installed_policy()?.is_some() {
         return Err("Managed title generation is unavailable".into());
     }
     let config = settings(dir)?;
     let overrides = &config["projectSettingsOverrides"][project];
     let defaults: Value = serde_json::from_str(include_str!("../policy/defaults.json"))?;
-    let (selection, driver, launch) = select_provider(dir, &config, overrides, &defaults)?;
+    let chosen = writer
+        .then(|| {
+            Some(&overrides["sourceControlWriterModelSelection"])
+                .filter(|selection| !selection.is_null())
+                .unwrap_or(&config["sourceControlWriterModelSelection"])
+        })
+        .filter(|selection| !selection.is_null());
+    // An unusable writer leaves the text generation model in charge.
+    let written = chosen.and_then(|chosen| {
+        let mut config = config.clone();
+        config["textGenerationModelSelection"] = chosen.clone();
+        let mut overrides = overrides.clone();
+        if overrides.is_object() {
+            overrides["textGenerationModelSelection"] = chosen.clone();
+        }
+        select_provider(dir, &config, &overrides, &defaults)
+            .ok()
+            .filter(|(selection, ..)| selection == chosen)
+    });
+    let (selection, driver, launch) = match written {
+        Some(written) => written,
+        None => select_provider(dir, &config, overrides, &defaults)?,
+    };
+    if writer && !matches!(driver, "codex" | "claudeAgent") {
+        return Err("This server writes commit messages with Codex or Claude only".into());
+    }
+    let limit = Duration::from_secs(if writer { 180 } else { 60 });
     let selection = &selection;
     let instance = selection["instanceId"]
         .as_str()
@@ -168,7 +223,7 @@ fn generate(
     let (prompt, images) = request(instructions)?;
     let command = || launch.command();
     if driver == "opencode" {
-        return parse_title(&provider_run::opencode_title::generate(
+        return Ok(provider_run::opencode_title::generate(
             command(),
             cwd,
             &launch.config,
@@ -179,7 +234,7 @@ fn generate(
         )?);
     }
     if driver == "muse" {
-        return parse_title(&provider_run::muse_title::generate(
+        return Ok(provider_run::muse_title::generate(
             command(),
             model,
             effort,
@@ -197,20 +252,20 @@ fn generate(
             &prompt,
             stop,
         )?;
-        return parse_title(&json);
+        return Ok(json);
     }
     if driver == "antigravity" {
         let json = provider_run::antigravity::generate_title(
             dir, instance, &launch, selection, model, &prompt, stop,
         )?;
-        return parse_title(&json);
+        return Ok(json);
     }
     let temp = tempfile::tempdir()?;
-    let schema = temp.path().join("schema.json");
+    let schema_file = temp.path().join("schema.json");
     let input = temp.path().join("prompt");
     let output = temp.path().join("title.json");
     let listed = temp.path().join("mcp.json");
-    fs::write(&schema, SCHEMA)?;
+    fs::write(&schema_file, schema)?;
     if driver == "claudeAgent" && !images.is_empty() {
         fs::write(
             &input,
@@ -233,7 +288,7 @@ fn generate(
         exec.args([
             "--print",
             "--json-schema",
-            SCHEMA,
+            schema,
             "--tools",
             "",
             "--strict-mcp-config",
@@ -265,7 +320,7 @@ fn generate(
             exec.stdin(fs::File::open(input)?)
                 .stdout(fs::File::create(&output)?),
             stop,
-            Duration::from_secs(60),
+            limit,
         )?;
         let stdout = read(&output)?;
         let envelope: Value = serde_json::from_str(
@@ -273,12 +328,12 @@ fn generate(
                 .trim()
                 .lines()
                 .last()
-                .ok_or("Claude returned no title")?,
+                .ok_or("Claude returned no text")?,
         )?;
         if envelope["is_error"] == true {
-            return Err("Claude title generation failed".into());
+            return Err("Claude text generation failed".into());
         }
-        return parse_title(&envelope["structured_output"]);
+        return Ok(envelope["structured_output"].clone());
     }
     const DISABLE_EXTENSIONS: &[&str] = &[
         "-c",
@@ -333,7 +388,7 @@ fn generate(
             &format!(r#"model_reasoning_effort="{effort}""#),
         ])
         .arg("--output-schema")
-        .arg(schema)
+        .arg(schema_file)
         .arg("--output-last-message")
         .arg(&output);
     for image in images {
@@ -342,9 +397,9 @@ fn generate(
     wait(
         exec.arg("-").stdin(fs::File::open(input)?),
         stop,
-        Duration::from_secs(60),
+        limit,
     )?;
-    parse_title(&serde_json::from_str(&read(&output)?)?)
+    Ok(serde_json::from_str(&read(&output)?)?)
 }
 
 fn select_provider(

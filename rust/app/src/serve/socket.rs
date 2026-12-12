@@ -2180,6 +2180,7 @@ async fn process(
                     matches!(
                         *t,
                         "issues.list" | "issues.detail" | "issues.comments" | "issues.candidates"
+                            | "issues.templates"
                     )
                         || super::issues::rpc::writes(t)
                 }) {
@@ -2198,6 +2199,30 @@ async fn process(
                             return scope_denied(&request_id, scope);
                         }
                         match super::issues::rpc::handle(a.dir(), &tag, &payload) {
+                            Ok(value) => exit(&request_id, Some(value)),
+                            Err(cause) => failure(&request_id, cause),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| exit(id, None))
+                } else if let Some(tag) = input["tag"].as_str().filter(|t| {
+                    *t == "issueTrackers.list" || super::issues::trackers::writes(t)
+                }) {
+                    let a = authority.clone();
+                    let session = sid.clone();
+                    let request_id = id.to_owned();
+                    let tag = tag.to_owned();
+                    let payload = input["payload"].clone();
+                    tokio::task::spawn_blocking(move || {
+                        let scope = if super::issues::trackers::writes(&tag) {
+                            "settings:write"
+                        } else {
+                            READ_SCOPE
+                        };
+                        if !a.has_scope(&session, scope) {
+                            return scope_denied(&request_id, scope);
+                        }
+                        match super::issues::trackers::handle(a.dir(), &tag, &payload) {
                             Ok(value) => exit(&request_id, Some(value)),
                             Err(cause) => failure(&request_id, cause),
                         }

@@ -60,7 +60,7 @@ pub(super) fn message(error: &Value) -> String {
 
 pub(super) fn capabilities() -> Value {
     json!({"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,
-        "reactions":true,"templates":false,"linkedPullRequests":true,"events":true,
+        "reactions":true,"templates":true,"linkedPullRequests":true,"events":true,
         "search":true})
 }
 
@@ -308,6 +308,14 @@ fn run(name: &str, served: &Served, input: &Value, send: &Call) -> Result<Value,
                 return Err(operation(name, "The GitHub issue request failed.", None));
             }
             Ok(Value::Null)
+        }
+        "templates" => {
+            let data = send(Request::Query(super::templates::QUERY, repo.clone()))?;
+            let found = &data["repository"];
+            if found.is_null() {
+                return Err(not_found(name));
+            }
+            super::templates::read(found).map_err(|detail| operation(name, detail, None))
         }
         "candidates" => {
             let data = send(Request::Query(CANDIDATES, repo.clone()))?;

@@ -350,6 +350,15 @@ pub(crate) fn shell_projects(db: &Connection) -> Result<Vec<Value>> {
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
+/// A project that has not been deleted.
+pub(crate) fn read(db: &Connection, id: &str) -> Result<Option<Value>> {
+    Ok(if exists(db, id)? {
+        Some(snapshot(db, id)?)
+    } else {
+        None
+    })
+}
+
 fn snapshot(db: &Connection, id: &str) -> Result<Value> {
     let sql = format!("{PROJECT_SNAPSHOT} WHERE project_id=?");
     Ok(serde_json::from_str(
@@ -732,7 +741,11 @@ pub(crate) fn mutate_request(dir: &Path, request: &Value) -> std::result::Result
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (project, settings) = apply(&tx, request)?;
         tx.commit()?;
-        crate::serve::save_project_settings(dir, str_field(request, "projectId")?, settings)?;
+        let id = str_field(request, "projectId")?;
+        crate::serve::save_project_settings(dir, id, settings)?;
+        if request["type"] == "project.delete" {
+            crate::serve::project_clones::discard(dir, id);
+        }
         Ok(project)
     };
     run().map_err(|e| e.to_string())

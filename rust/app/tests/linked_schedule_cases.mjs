@@ -8,6 +8,55 @@ import { nodeCall } from "./scheduled_mcp_isolation_cases.mjs";
 
 const modelSelection = { instanceId: "codex", model: "gpt-5.4" };
 
+/** A refusal as its code and message; Node's text also carries a `_tag`. */
+const refusal = (result) => {
+  NodeAssert.equal(result.isError, true, JSON.stringify(result));
+  const text = result.content?.[0]?.text ?? "";
+  try {
+    const { code, message } = JSON.parse(text);
+    return { code, message };
+  } catch {
+    return { message: text };
+  }
+};
+
+/** Thread tools that name a linked environment run there. The launch goes last: it starts work there. */
+async function linkedThreadCases({ call, data, link, projectId }) {
+  const out = {};
+  link("auto");
+  out.aboveLinkAccess = refusal(
+    await call("t3_thread_launch", {
+      projectId,
+      title: "Above the link",
+      message: "Fixture launch above the link",
+      runtimeMode: "full-access",
+    }),
+  );
+  link("full-access");
+  out.unknownEnvironment = refusal(
+    await call("t3_thread_list", { environmentId: "env-not-linked", projectId }),
+  );
+  out.list = data(await call("t3_thread_list", { projectId })).threads?.length ?? null;
+  out.readMissing = refusal(await call("t3_thread_read", { threadId: "peer-missing-thread" }));
+  out.waitMissing = refusal(
+    await call("t3_thread_wait", { threadId: "peer-missing-thread", timeoutMs: 100 }),
+  );
+  out.sendMissing = refusal(
+    await call("t3_thread_send", { threadId: "peer-missing-thread", message: "Hello" }),
+  );
+  // Each fixture call is its own MCP session, so a retry key cannot replay across calls here.
+  const launched = data(
+    await call("t3_thread_launch", {
+      projectId,
+      title: "Linked launch",
+      message: "Fixture launch over a link",
+    }),
+  );
+  const read = data(await call("t3_thread_read", { threadId: launched.threadId }));
+  out.launchedRead = read.thread?.threadId === launched.threadId;
+  return out;
+}
+
 export async function linkedScheduleCases({ base, env, native, origin, repo, start, success }) {
   const peerBase = NodePath.join(base, "peer");
   const workspace = NodePath.join(peerBase, "workspace");
@@ -224,11 +273,13 @@ export async function linkedScheduleCases({ base, env, native, origin, repo, sta
       true,
     );
     NodeAssert.deepEqual(data(await call("list_scheduled_tasks", { projectId })).tasks, []);
+    const threads = await linkedThreadCases({ call, data, link, projectId });
     return [
       "linked-schedule-read",
       "limited-link-write-denial",
       "full-link-plan-mode-ceiling",
       "full-link-update-run-lookup-delete",
+      threads,
     ];
   } finally {
     peer.socket?.close();

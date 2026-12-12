@@ -10,7 +10,8 @@ use std::{
 
 mod breakdown;
 pub(crate) mod create;
-mod stack;
+pub(crate) mod snapshots;
+pub(crate) mod stack;
 
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 const READ_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -737,7 +738,7 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
             }
             Ok(Value::Null)
         }
-        "pullRequests.reportState" => Ok(Value::Null),
+        "pullRequests.reportState" => report_state(dir, payload),
         "pullRequests.changeBreakdown" => breakdown::change_breakdown(dir, payload),
         "pullRequests.stack" => stack::stack(dir, payload),
         "pullRequests.filesViewed" => files_viewed(dir, payload),
@@ -769,6 +770,18 @@ fn dispatch(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
         "pullRequests.setLabels" => set_labels(dir, payload),
         _ => Err(operation_error(tag, "Pull request operation not supported")),
     }
+}
+
+fn report_state(dir: &Path, payload: &Value) -> Result<Value, Value> {
+    let reference = &payload["reference"];
+    let project = require_project(dir, reference)?;
+    let number = reference["number"].as_u64().unwrap_or(0);
+    crate::provider_jobs::pull_request_sync::report(
+        crate::forge_urls::normalize(&project.host, &project.repository, number, None),
+        &payload["state"],
+        &payload["isDraft"],
+    );
+    Ok(Value::Null)
 }
 
 fn detail(dir: &Path, payload: &Value) -> Result<Value, Value> {
@@ -896,6 +909,11 @@ fn detail(dir: &Path, payload: &Value) -> Result<Value, Value> {
     if !viewer.is_empty() {
         out["viewer"] = json!(viewer);
     }
+    crate::provider_jobs::pull_request_sync::observed(
+        crate::forge_urls::normalize(&project.host, &project.repository, number, None),
+        &out["state"],
+        &out["isDraft"],
+    );
     if let Ok(mut guard) = detail_cache().lock() {
         if guard.len() >= 128 {
             guard.clear();

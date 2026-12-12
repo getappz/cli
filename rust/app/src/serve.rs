@@ -500,7 +500,6 @@ async fn route(State(state): State<Shared>, request: Request) -> Response {
     let read = request.method() == Method::GET || request.method() == Method::HEAD;
     if read && path == "/.well-known/t3/environment" {
         let mut descriptor = ready.descriptor.clone();
-        descriptor["capabilities"]["htmlPreviewTheme"] = json!(true);
         descriptor["capabilities"]["agentActivityPublishing"] =
             activity_publishing(&ready.connect_dir).await.into();
         return Json(descriptor).into_response();
@@ -1037,7 +1036,6 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
     let proof = proof.to_owned();
     let outcome = tokio::task::spawn_blocking(move || {
         let require_approval = rpc_config::get_settings(&dir)["requireConnectDeviceApproval"] == true;
-        descriptor["capabilities"]["htmlPreviewTheme"] = json!(true);
         descriptor["capabilities"]["agentActivityPublishing"] =
             relay::ActivityLink::load(&dir).is_ok_and(|link| link.is_some()).into();
         relay::signed_request(&dir, &descriptor, &proof, mint, require_approval).map_err(|_| ())
@@ -1269,6 +1267,7 @@ async fn run(config: Config) -> Result<()> {
     };
     let mut descriptor = json!({"environmentId":id,"label":crate::host_label::label(&env::current_dir().unwrap_or_default()),"platform":{"os":match env::consts::OS {"macos"=>"darwin",os=>os},"arch":match env::consts::ARCH {"x86_64"=>"x64","aarch64"=>"arm64",_=>"other"}},"serverVersion":env!("CARGO_PKG_VERSION"),"orchestrationProtocolVersion":2,"databaseMigration":head,"capabilities":{"repositoryIdentity":true,"pullRequestChecks":true,"linkFence":true,"mcpModeLimitHeader":true,"projectCloneTracking":true}});
     let session = json!({"authenticated":false,"auth":{"policy":if remote {"remote-reachable"}else{"loopback-browser"},"bootstrapMethods":["one-time-token"],"sessionMethods":["browser-session-cookie","bearer-access-token","dpop-access-token"],"sessionCookieName":cookie,"serverUpdateScope":"environment:maintain"}});
+    descriptor["capabilities"]["htmlPreviewTheme"] = true.into();
     descriptor["capabilities"]["usageLimitSources"] = true.into();
     descriptor["capabilities"]["linkThreadStream"] = true.into();
     let managed_policy = crate::policy_cli::installed_policy()?;

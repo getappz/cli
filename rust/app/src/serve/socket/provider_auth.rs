@@ -172,7 +172,12 @@ fn valid_response(response: &Value) -> bool {
     let bounded = |value: &Value, max: usize| value.as_str().is_some_and(|text| text.encode_utf16().count() <= max);
     match response["type"].as_str() {
         Some("browser") => matches!(response["action"].as_str(), Some("accept" | "decline")),
-        Some("terminal") => bounded(&response["data"], 4_096),
+        Some("terminal") => {
+            let between = |value: &Value, max| value.as_u64().is_some_and(|n| (1..=max).contains(&n));
+            bounded(&response["data"], 4_096)
+                && response.get("binary").is_none_or(Value::is_boolean)
+                && response.get("size").is_none_or(|size| between(&size["cols"], 500) && between(&size["rows"], 200))
+        }
         Some("credentials") => response["values"].as_object().is_some_and(|values| {
             values.len() <= 16 && values.values().all(|value| bounded(value, 16_384))
         }),

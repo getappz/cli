@@ -23,6 +23,8 @@ pub(crate) struct Options {
     auth_method_id: Option<String>,
     /// Who answers the agent's requests to sign in at a URL.
     url_auth: Option<UrlConsent>,
+    /// Advertises `auth.terminal`, as Node's sign-in runtime does when it has a PTY.
+    terminal_auth: bool,
     args: Vec<String>,
     options: Vec<Value>,
 }
@@ -32,6 +34,7 @@ impl Options {
         Ok(Self {
             registry: None,
             url_auth: None,
+            terminal_auth: false,
             remote: super::opencode_remote::Remote::from_config(config, selection)?,
             server_password: config["serverPassword"]
                 .as_str()
@@ -78,6 +81,23 @@ impl Options {
     ) -> Self {
         self.url_auth = Some(UrlConsent { client, ask: std::sync::Arc::new(ask) });
         self
+    }
+
+    pub(crate) fn with_terminal_auth(mut self) -> Self {
+        self.terminal_auth = true;
+        self
+    }
+
+    /// The command `Agent::start` runs, without its working directory.
+    pub(crate) fn command(
+        &self,
+        executable: &Path,
+        environment: &[(String, String)],
+        active: &impl Fn() -> bool,
+    ) -> Result<Command, String> {
+        let mut command = launch(self, executable, environment, active)?;
+        super::apply_environment(&mut command, environment);
+        Ok(command)
     }
 }
 
@@ -141,11 +161,10 @@ impl Agent {
         cwd: &Path,
         active: &impl Fn() -> bool,
     ) -> Result<Self, Failure> {
-        let mut command =
-            launch(options, executable, environment, active)
-                .map_err(Failure::Stopped)?;
+        let mut command = options
+            .command(executable, environment, active)
+            .map_err(Failure::Stopped)?;
         command.current_dir(cwd);
-        super::apply_environment(&mut command, environment);
         let connection = Connection::start(&mut command)
             .map_err(|_| Failure::Stopped("Could not start local ACP command".into()))?;
         let mut agent = Self {
@@ -155,7 +174,7 @@ impl Agent {
             url_auth: options.url_auth.clone(),
         };
         let mut capabilities = json!({
-            "auth":{"terminal":false},
+            "auth":{"terminal":options.terminal_auth},
             "fs":{"readTextFile":false,"writeTextFile":false},
             "terminal":false,
         });

@@ -2,11 +2,11 @@
 //! sign-in and sign-out for ACP Registry instances. Every instance of one agent shares its
 //! credentials, so a change on one refuses while another is changing them.
 use super::{bounded_text, opaque};
-use crate::provider_run::{AcpAgent, acp::Failure};
+use crate::provider_run::{AcpAgent, LocalAcpOptions, acp::Failure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -47,6 +47,8 @@ struct Slot {
     flow: Option<Arc<Flow>>,
     /// Answers the URL sign-in the flow shows; dropping it declines.
     consent: Option<mpsc::SyncSender<bool>>,
+    /// The terminal sign-in the flow shows.
+    terminal: Option<Arc<terminal::Pty>>,
     /// The instance config the advertised methods were discovered with.
     discovered: Option<String>,
     discovering: bool,
@@ -79,6 +81,7 @@ impl Slot {
         self.operation = Operation::Idle;
         self.flow = None;
         self.consent = None;
+        self.terminal = None;
     }
 }
 
@@ -100,6 +103,7 @@ fn slot<'a>(slots: &'a mut HashMap<String, Slot>, instance: &str) -> &'a mut Slo
         operation: Operation::Idle,
         flow: None,
         consent: None,
+        terminal: None,
         discovered: None,
         discovering: false,
     })
@@ -175,7 +179,7 @@ fn failure_detail(detail: &str, failure: &Failure) -> String {
     }
 }
 
-/// The methods Node's controller offers. Terminal login needs a PTY this server does not offer yet.
+/// The methods Node's controller offers.
 fn methods(initialized: &Value) -> Vec<Value> {
     initialized["authMethods"]
         .as_array()
@@ -186,6 +190,7 @@ fn methods(initialized: &Value) -> Vec<Value> {
             let kind = match method["type"].as_str().unwrap_or("agent") {
                 "agent" => "agent",
                 "env_var" => "credentials",
+                "terminal" => "terminal",
                 _ => return None,
             };
             let name = bounded_text(&method["name"], 160);
@@ -199,6 +204,28 @@ fn methods(initialized: &Value) -> Vec<Value> {
         .collect()
 }
 
+type Prepared = (PathBuf, Vec<(String, String)>, LocalAcpOptions);
+
+/// Resolves the instance's agent; `consent` answers its requests to sign in at a URL.
+fn prepare(
+    dir: &Path,
+    instance: &str,
+    operation: &'static str,
+    consent: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
+) -> Result<Prepared, Error> {
+    let (executable, environment, options) = crate::provider_jobs::acp_launch(dir, instance)
+        .map_err(|_| {
+            (
+                operation,
+                "Could not prepare the selected ACP agent.".to_owned(),
+            )
+        })?;
+    let options = options
+        .with_url_consent("t3-code-provider-auth", consent)
+        .with_terminal_auth();
+    Ok((executable, environment, options))
+}
+
 /// Starts the instance's agent and initializes it; `operation` names failures and `consent`
 /// answers the agent's requests to sign in at a URL.
 fn launch(
@@ -208,16 +235,16 @@ fn launch(
     active: &impl Fn() -> bool,
     consent: impl Fn(&Value, &dyn Fn() -> bool) -> bool + Send + Sync + 'static,
 ) -> Result<AcpAgent, Error> {
-    let (executable, environment, options) = crate::provider_jobs::acp_launch(dir, instance)
-        .map_err(|_| {
-            (
-                operation,
-                "Could not prepare the selected ACP agent.".to_owned(),
-            )
-        })?;
-    let options = options.with_url_consent("t3-code-provider-auth", consent);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_owned());
-    AcpAgent::start(&options, &executable, &environment, &cwd, active).map_err(|failure| {
+    start_agent(&prepare(dir, instance, operation, consent)?, dir, operation, active)
+}
+
+fn start_agent(
+    (executable, environment, options): &Prepared,
+    dir: &Path,
+    operation: &'static str,
+    active: &impl Fn() -> bool,
+) -> Result<AcpAgent, Error> {
+    AcpAgent::start(options, executable, environment, &cwd(dir), active).map_err(|failure| {
         match failure {
             Failure::Stopped(_) | Failure::Closed => (
                 operation,
@@ -450,6 +477,7 @@ impl SignIn {
                 slot.operation = Operation::Idle;
                 slot.flow = None;
                 slot.consent = None;
+                slot.terminal = None;
             });
         });
         Ok(self.view(instance, owner))
@@ -474,7 +502,8 @@ impl SignIn {
                 sign_in.consent(&instance, &flow, params, active)
             }
         };
-        let mut agent = launch(dir, instance, "start", &active, consent)?;
+        let prepared = prepare(dir, instance, "start", consent)?;
+        let mut agent = start_agent(&prepared, dir, "start", &active)?;
         let advertised = methods(&agent.initialized);
         self.patch(instance, flow, json!({"methods":advertised}));
         let preferred = entry["config"]["authMethodId"]
@@ -496,6 +525,9 @@ impl SignIn {
                 "start",
                 "Enable this provider before signing in.".to_owned(),
             ));
+        }
+        if method["type"] == "terminal" {
+            return self.terminal(dir, instance, flow, &prepared, agent, &method["id"], &active);
         }
         // Credential methods use the secret-backed environment in the provider's settings, so
         // their ID is never sent to `authenticate`.
@@ -534,6 +566,63 @@ impl SignIn {
         Ok(())
     }
 
+    /// Node's terminal login: the agent's own command in a PTY, then a fresh agent, which reads
+    /// the credentials the login saved, opens a session.
+    #[allow(clippy::too_many_arguments)]
+    fn terminal(
+        &self,
+        dir: &Path,
+        instance: &str,
+        flow: &Arc<Flow>,
+        prepared: &Prepared,
+        agent: AcpAgent,
+        id: &Value,
+        active: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let method = agent.initialized["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|method| &method["id"] == id)
+            .cloned()
+            .unwrap_or_default();
+        drop(agent);
+        let command = prepared.2.command(&prepared.0, &prepared.1, active).map_err(|_| {
+            (
+                "start",
+                "Could not prepare the selected ACP agent.".to_owned(),
+            )
+        })?;
+        let result = terminal::run(&command, &method, &cwd(dir), active, |pty, output, offset| {
+            self.with_slot(instance, |slot| {
+                if !slot.current(flow) {
+                    return;
+                }
+                if pty.is_some() {
+                    slot.terminal = pty;
+                }
+                slot.update(json!({"phase":"waiting","authorizationUrl":null,
+                    "interaction":{"type":"terminal","id":"terminal","output":output,"outputOffset":offset},
+                    "message":"Complete sign-in to continue."}));
+            });
+        });
+        self.with_slot(instance, |slot| slot.terminal = None);
+        result?;
+        let failed = "The provider could not create a session after terminal sign-in.";
+        let mut agent = start_agent(prepared, dir, "verify", active)
+            .map_err(|_| ("verify", failed.to_owned()))?;
+        self.patch(
+            instance,
+            flow,
+            json!({"phase":"verifying","interaction":null,"authorizationUrl":null,
+            "message":"Checking provider sign-in."}),
+        );
+        agent
+            .call("session/new", json!({"cwd":cwd(dir),"mcpServers":[]}), active)
+            .map_err(|failure| ("verify", failure_detail(failed, &failure)))?;
+        Ok(())
+    }
+
     /// The client's active flow, as Node's `requireFlow`.
     fn require_flow(slot: &Slot, owner: &str, flow_id: &str) -> Result<(), Error> {
         let live = slot.operation == Operation::Auth
@@ -560,6 +649,7 @@ impl SignIn {
                 flow.stopped.store(true, Ordering::Release);
             }
             slot.consent = None;
+            slot.terminal = None;
             slot.operation = Operation::Idle;
             slot.update(json!({"phase":"cancelled","interaction":null,"authorizationUrl":null,"expiresAt":null,
                 "message":"Sign-in cancelled."}));
@@ -608,7 +698,7 @@ impl SignIn {
         false
     }
 
-    /// Node's `respond`: accepts or declines the URL sign-in this client's flow shows.
+    /// Node's `respond`: answers the URL sign-in or types into the terminal this client's flow shows.
     pub(crate) fn respond(
         &self,
         instance: &str,
@@ -620,13 +710,18 @@ impl SignIn {
         self.with_slot(instance, |slot| {
             Self::require_flow(slot, owner, flow_id)?;
             let shown = &slot.state["interaction"];
-            let consent = slot
-                .consent
-                .as_ref()
-                .filter(|_| shown["id"] == interaction && shown["type"] == response["type"])
-                .ok_or(("respond", UNAVAILABLE.to_owned()))?;
-            let _ = consent.try_send(response["action"] == "accept");
-            Ok::<(), Error>(())
+            let unavailable = || ("respond", UNAVAILABLE.to_owned());
+            if shown["id"] != interaction || shown["type"] != response["type"] {
+                return Err(unavailable());
+            }
+            match (&slot.consent, &slot.terminal) {
+                (Some(consent), _) if response["type"] == "browser" => {
+                    let _ = consent.try_send(response["action"] == "accept");
+                    Ok(())
+                }
+                (_, Some(pty)) if response["type"] == "terminal" => pty.respond(response),
+                _ => Err(unavailable()),
+            }
         })?;
         Ok(self.view(instance, owner))
     }
@@ -711,6 +806,9 @@ impl SignIn {
         Ok(self.view(instance, ""))
     }
 }
+
+#[path = "signin_terminal.rs"]
+mod terminal;
 
 #[cfg(test)]
 #[path = "signin_tests.rs"]

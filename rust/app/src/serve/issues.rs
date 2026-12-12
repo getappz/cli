@@ -5,6 +5,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::path::Path;
 
+mod list;
 pub(crate) mod rpc;
 
 pub(crate) const TRACKER: &str = "github";

@@ -44,8 +44,28 @@ fn not_found(name: &str) -> Value {
     )
 }
 
+/// What a listing says about a repository it could not read.
+pub(super) fn message(error: &Value) -> String {
+    match error["reason"].as_str() {
+        Some("tool-missing") if error["_tag"] == "IssueUnavailableError" => {
+            "GitHub CLI is not installed."
+        }
+        Some("unauthenticated") => "GitHub authentication is unavailable. Sign in and retry.",
+        _ => error["detail"]
+            .as_str()
+            .unwrap_or("The GitHub issue request failed."),
+    }
+    .to_owned()
+}
+
+pub(super) fn capabilities() -> Value {
+    json!({"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,
+        "reactions":false,"templates":false,"linkedPullRequests":true,"events":true,
+        "search":true})
+}
+
 /// The GitHub helpers report as pull requests do; restate that as an issue error.
-fn translate(name: &str, error: &Value) -> Value {
+pub(super) fn translate(name: &str, error: &Value) -> Value {
     let detail = error["detail"].as_str().unwrap_or_default();
     if error["_tag"] == "PullRequestUnavailableError" {
         return unavailable(if error["reason"] == "cli-missing" {
@@ -121,6 +141,9 @@ pub(crate) fn writes(tag: &str) -> bool {
 }
 
 pub(crate) fn handle(dir: &Path, tag: &str, payload: &Value) -> Result<Value, Value> {
+    if tag == "issues.list" {
+        return super::list::handle(dir, payload);
+    }
     let name = tag.strip_prefix("issues.").unwrap_or(tag);
     let served = serve_ref(
         load(dir, payload["projectId"].as_str().unwrap_or_default()),
@@ -342,11 +365,11 @@ fn update(
     Ok(Value::Null)
 }
 
-fn trimmed(value: &Value) -> Option<&str> {
+pub(super) fn trimmed(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
+pub(super) fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
     connection["nodes"]
         .as_array()
         .into_iter()
@@ -354,7 +377,7 @@ fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
         .filter(|node| !node.is_null())
 }
 
-fn actor(raw: &Value) -> Value {
+pub(super) fn actor(raw: &Value) -> Value {
     trimmed(&raw["login"]).map_or(Value::Null, |login| {
         json!({"login":login,"name":trimmed(&raw["name"]),"avatarUrl":trimmed(&raw["avatarUrl"])})
     })
@@ -369,7 +392,7 @@ fn states() -> Vec<Value> {
     ]
 }
 
-fn state(issue: &Value) -> Value {
+pub(super) fn state(issue: &Value) -> Value {
     if issue["state"] != "CLOSED" {
         return states().swap_remove(0);
     }
@@ -536,9 +559,7 @@ fn detail(served: &Served, data: &Value) -> Option<Result<Value, Value>> {
     Some(Ok(json!({
         "tracker":TRACKER,"host":served.host,"scope":served.scope,
         "projectId":served.project_id,"projectTitle":served.title,"writable":served.writable,
-        "capabilities":{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,
-            "reactions":false,"templates":false,"linkedPullRequests":true,"events":true,
-            "search":false},
+        "capabilities":capabilities(),
         "key":number.to_string(),"displayKey":format!("#{number}"),
         "title":issue["title"],"url":issue["url"],"author":actor(&issue["author"]),
         "state":state(issue),

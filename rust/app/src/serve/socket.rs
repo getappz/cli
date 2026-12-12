@@ -2177,7 +2177,10 @@ async fn process(
                     .await
                     .unwrap_or_else(|_| exit(id, None))
                 } else if let Some(tag) = input["tag"].as_str().filter(|t| {
-                    matches!(*t, "issues.detail" | "issues.comments" | "issues.candidates")
+                    matches!(
+                        *t,
+                        "issues.list" | "issues.detail" | "issues.comments" | "issues.candidates"
+                    )
                         || super::issues::rpc::writes(t)
                             && *t != "issues.react"
                 }) {

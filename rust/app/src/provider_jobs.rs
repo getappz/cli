@@ -29,6 +29,7 @@ mod edit;
 mod fork;
 mod handoff;
 mod idle_compaction;
+pub(crate) mod interrupt;
 mod lean_ctx;
 mod managed;
 mod merge_back;

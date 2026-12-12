@@ -365,7 +365,6 @@
       "t3_thread_configure",
       "t3_thread_handoff",
       "t3_thread_import",
-      "t3_thread_interrupt",
       "t3_thread_transfer",
       "t3_thread_update",
       "t3_workflow_stop",

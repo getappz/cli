@@ -1614,7 +1614,7 @@ async fn process(
                     exit(id, result)
                 } else if let Some(tag) = input["tag"]
                     .as_str()
-                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink"))
+                    .filter(|t| matches!(*t, "peerLinks.list" | "peerLinks.link" | "peerLinks.unlink" | "peerLinks.answerRequest"))
                     .filter(|_| input["payload"].is_object())
                 {
                     let a = authority.clone();
@@ -1632,6 +1632,7 @@ async fn process(
                         let reply = match tag.as_str() {
                             "peerLinks.list" => crate::environment_cli::rpc::list(a.dir()),
                             "peerLinks.link" => crate::environment_cli::rpc::link(a.dir(), &payload),
+                            "peerLinks.answerRequest" => crate::provider_jobs::link_request::answer(a.dir(), &payload),
                             _ => crate::environment_cli::rpc::unlink(a.dir(), &payload),
                         };
                         match reply {

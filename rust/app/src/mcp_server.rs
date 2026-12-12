@@ -51,6 +51,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("t3_environment_read", "Read this server's identity and preferences."),
     ("t3_environment_preferences_update", "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it."),
     ("t3_environment_links", "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`."),
+    ("t3_environment_link", "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat."),
     ("t3_environment_unlink", "Forget a linked environment. Its session on that machine ends too when the machine answers."),
     ("t3_mcp_servers_read", "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`."),
     ("t3_mcp_server_update", "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server."),
@@ -153,6 +154,14 @@ fn tool_schema(name: &str) -> Value {
         }
         "t3_theme_read" => {
             props["themeId"] = json!({"type":"string","pattern":"^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$","description":"Also return this published theme's file."});
+        }
+        "t3_environment_link" => {
+            props["environmentId"] = json!({"type":"string","description":"The machine, when known, e.g. from a mentioned machine. Otherwise the user picks it in the card."});
+            props["url"] = json!({"type":"string","description":"Only an address the user gave: https, Tailscale, LAN or loopback. Never guess one."});
+            props["hint"] = json!({"type":"string","description":"The user's words for the machine, e.g. \"vps\". Preselects it in the card."});
+            props["reason"] = json!({"type":"string","description":"One sentence for the card."});
+            props["requestedAccess"] = json!({"type":"string","enum":["read-only","approval-required","auto-accept-edits","auto","full-access"],"description":"Suggested access. The user picks; default approval-required."});
+            props["clientRequestId"] = json!({"type":"string","maxLength":256});
         }
         "t3_environment_unlink" => {
             props["environmentId"] = json!({"type":"string","description":"The linked environment to forget, from t3_environment_links."});
@@ -350,6 +359,7 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                         | "t3_environment_read"
                         | "t3_environment_preferences_update"
                         | "t3_environment_links"
+                        | "t3_environment_link"
                         | "t3_environment_unlink"
                         | "t3_mcp_servers_read"
                         | "t3_mcp_server_update"
@@ -366,8 +376,8 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 if matches!(tool.as_str(),"schedule_task"|"list_scheduled_tasks"|"delete_scheduled_task"|"run_scheduled_task_now") {
                     return crate::serve::scheduled_tasks::mcp::route(authority.dir(),&principal,&tool,&args);
                 }
-                // Here `environmentId` names the link to forget, not where to run.
-                if tool != "t3_environment_unlink" && args.get("environmentId").is_some_and(|v| !v.is_null()) {
+                // Here `environmentId` names the machine to link or forget, not where to run.
+                if !matches!(tool.as_str(), "t3_environment_link" | "t3_environment_unlink") && args.get("environmentId").is_some_and(|v| !v.is_null()) {
                     return Err("Linked environment routing is unavailable.".into());
                 }
                 if matches!(tool.as_str(), "t3_attachment_prepare_upload" | "t3_attachment_discard") {
@@ -424,6 +434,11 @@ pub(crate) async fn handle(authority: Arc<Authority>, principal: McpPrincipal, e
                 }
                 if tool == "t3_environment_links" {
                     return links::links(&dir, &principal, &environment["environmentId"])
+                        .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
+                }
+                if tool == "t3_environment_link" {
+                    let check = || access::writes_environment(&dir, &principal);
+                    return crate::provider_jobs::link_request::request(&dir, &principal.session_id, &args, check)
                         .map_err(|(code, message)| json!({"code":code,"message":message}).to_string());
                 }
                 if tool == "t3_environment_unlink" {

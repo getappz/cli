@@ -287,7 +287,6 @@
       "projects.createFromThread",
       "projects.createNew",
       "projects.ensureScratch",
-      "provider.auth.respond",
       "provider.mcpSignIn.complete",
       "provider.mcpSignIn.start",
       "provider.uploadFeedback",

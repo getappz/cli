@@ -5,12 +5,25 @@ use std::sync::atomic::AtomicUsize;
 const FAKE_AGENT: &str = r#"
 const fs = require("fs");
 const [log, mode] = process.argv.slice(2);
+let signingIn;
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result: answer } = JSON.parse(line);
   if (id === undefined) return;
+  if (method === undefined) {
+    fs.appendFileSync(log, "elicitation " + answer.action + "\n");
+    return send(answer.action === "accept"
+      ? { id: signingIn, result: {} }
+      : { id: signingIn, error: { code: -32000, message: "Declined" } });
+  }
   fs.appendFileSync(log, method + (method === "authenticate" ? " " + params.methodId : "") + "\n");
   if (method === "authenticate" && mode === "hang") return;
-  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...result }) + "\n");
+  if (method === "authenticate" && mode === "url") {
+    signingIn = id;
+    return send({ id: "ask", method: "elicitation/create", params: { mode: "url",
+      elicitationId: " el1 ", url: "https://login.test/x", message: "Sign in" } });
+  }
+  const reply = (result) => send({ id, ...result });
   if (method === "authenticate" && mode === "reject") return reply({ error: { code: -32000, message: " Token expired " } });
   const results = {
     initialize: { protocolVersion: 1,
@@ -365,4 +378,111 @@ fn agent_reasons_are_appended_like_node() {
     assert_eq!(append("Failed", "why"), "Failed. why");
     let long = append("Failed.", &"x".repeat(600));
     assert!(long.ends_with('…') && long.chars().count() == "Failed. ".len() + MAX_REASON + 1);
+}
+
+/// Starts a URL sign-in and waits until the agent's request is shown.
+fn waiting_for_consent(fixture: &Fixture) -> (Arc<SignIn>, String) {
+    let sign_in = Arc::new(SignIn::default());
+    let started = sign_in
+        .start(
+            &fixture.state,
+            "fake",
+            "client",
+            None,
+            |_: &str| true,
+            |_: &str| {},
+        )
+        .unwrap();
+    let state = settled(&sign_in, "fake", "client", &["starting"]);
+    assert_eq!(state["phase"], "waiting", "{state}");
+    assert_eq!(state["message"], "Complete sign-in to continue.");
+    assert_eq!(state["authorizationUrl"], "https://login.test/x");
+    assert_eq!(
+        state["interaction"],
+        json!({"type":"browser","id":"el1","url":"https://login.test/x","requiresConsent":true})
+    );
+    assert!(sign_in.view("fake", "other")["interaction"].is_null());
+    (sign_in, started["flowId"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn an_accepted_url_sign_in_completes() {
+    let fixture = fixture("url", json!({}));
+    let (sign_in, flow) = waiting_for_consent(&fixture);
+    let accept = json!({"type":"browser","action":"accept"});
+    assert_eq!(
+        sign_in
+            .respond("fake", "other", &flow, "el1", &accept)
+            .unwrap_err(),
+        ("respond", INACTIVE.to_owned())
+    );
+    assert_eq!(
+        sign_in
+            .respond("fake", "client", &flow, "el2", &accept)
+            .unwrap_err(),
+        ("respond", UNAVAILABLE.to_owned())
+    );
+    let terminal = json!({"type":"terminal","data":"y"});
+    assert_eq!(
+        sign_in
+            .respond("fake", "client", &flow, "el1", &terminal)
+            .unwrap_err(),
+        ("respond", UNAVAILABLE.to_owned())
+    );
+    sign_in
+        .respond("fake", "client", &flow, "el1", &accept)
+        .unwrap();
+
+    let state = settled(&sign_in, "fake", "client", &["waiting", "verifying"]);
+    assert_eq!(
+        (state["phase"].as_str(), state["interaction"].is_null()),
+        (Some("succeeded"), true)
+    );
+    assert_eq!(
+        calls(&fixture.log),
+        ["authenticate login", "elicitation accept", "session/new"]
+    );
+}
+
+#[test]
+fn a_declined_url_sign_in_fails_with_the_agent_reason() {
+    let fixture = fixture("url", json!({}));
+    let (sign_in, flow) = waiting_for_consent(&fixture);
+    let decline = json!({"type":"browser","action":"decline"});
+    sign_in
+        .respond("fake", "client", &flow, "el1", &decline)
+        .unwrap();
+
+    let state = settled(&sign_in, "fake", "client", &["waiting"]);
+    assert_eq!(
+        (state["phase"].as_str(), state["message"].as_str()),
+        (
+            Some("failed"),
+            Some("The ACP agent could not complete sign-in. Declined")
+        )
+    );
+    assert_eq!(
+        calls(&fixture.log),
+        ["authenticate login", "elicitation decline"]
+    );
+}
+
+#[test]
+fn cancelling_declines_a_waiting_url_sign_in() {
+    let fixture = fixture("url", json!({}));
+    let (sign_in, flow) = waiting_for_consent(&fixture);
+    sign_in.cancel("fake", "client", &flow).unwrap();
+    assert_eq!(
+        sign_in
+            .respond(
+                "fake",
+                "client",
+                &flow,
+                "el1",
+                &json!({"type":"browser","action":"accept"})
+            )
+            .unwrap_err(),
+        ("respond", INACTIVE.to_owned())
+    );
+    assert_eq!(sign_in.view("fake", "client")["phase"], "cancelled");
 }

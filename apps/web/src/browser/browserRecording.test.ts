@@ -142,7 +142,7 @@ describe("browser recording", () => {
 
   beforeEach(() => {
     events.length = 0;
-    previewBridge!.recording.captureFrame = undefined;
+    delete previewBridge!.recording.captureFrame;
     vi.clearAllMocks();
     FakeMediaRecorder.instances.length = 0;
     FakeMediaRecorder.supportedTypes = new Set(["video/webm;codecs=vp9"]);

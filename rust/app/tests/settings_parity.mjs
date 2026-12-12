@@ -35,6 +35,7 @@ NodeAssert.ok(
     "model-preferences",
     "text-generators",
     "offered-source-control-providers",
+    "database-storage",
     "keybindings",
   ].includes(scenario),
 );
@@ -201,11 +202,42 @@ try {
     throw new Error(`${tag} did not reply`);
   }
 
+  // The first value a stream settles on; Node emits null until its first inspection.
+  async function firstValue(tag) {
+    const id = String(++request);
+    const messages = NodeEvents.on(socket, "message", { signal: AbortSignal.timeout(15_000) });
+    socket.send(JSON.stringify({ _tag: "Request", id, tag, headers: [], payload: {} }));
+    for await (const [event] of messages) {
+      const frame = JSON.parse(event.data);
+      if (frame._tag === "Ping") socket.send(JSON.stringify({ _tag: "Pong" }));
+      if (frame.requestId !== id) continue;
+      NodeAssert.equal(frame._tag, "Chunk", event.data);
+      socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+      const value = frame.values.find((value) => value !== null);
+      if (value !== undefined) return value;
+    }
+    throw new Error(`${tag} sent no value`);
+  }
+
   const read = (keys) => rpc("server.getSettings", {}, keys);
   const update = (patch, keys = Object.keys(patch)) =>
     rpc("server.updateSettings", { patch }, keys);
   let result;
-  if (scenario === "defaults") {
+  if (scenario === "database-storage") {
+    const environment = await fetch(`${origin}/.well-known/t3/environment`);
+    NodeAssert.equal((await environment.json()).capabilities.databaseStorage, true);
+    // Sizes and the launcher differ by server, so compare their shape.
+    const status = await firstValue("server.getDatabaseStorage");
+    NodeAssert.ok(status.databaseBytes > status.reclaimableBytes, JSON.stringify(status));
+    NodeAssert.match(status.compactCommand, / doctor "?--base-dir"? /);
+    const {
+      databaseBytes: _bytes,
+      reclaimableBytes: _free,
+      compactCommand: _command,
+      ...rest
+    } = status;
+    result = { keys: Object.keys(status).sort(), ...rest };
+  } else if (scenario === "defaults") {
     result = await read();
   } else if (scenario === "config-settings") {
     const config = await rpc("server.getConfig", {}, ["settings"]);

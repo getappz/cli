@@ -429,10 +429,18 @@ pub(super) fn vcs_refresh_status(cwd: &Path, with_changes: bool) -> std::result:
         files.push(json!({ "path": path, "insertions": ins, "deletions": del }));
     }
     let has_changes = !files.is_empty();
-    let branch_changes = root
-        .as_deref()
-        .filter(|_| with_changes)
-        .and_then(|root| git_branch::changes(Path::new(root), branch.as_deref()));
+    let branch_changes = root.as_deref().filter(|_| with_changes).and_then(|root| {
+        // A moved HEAD or other untracked names are counted again despite a failure.
+        let lines = |prefix: &str| {
+            status_out
+                .lines()
+                .filter(|line| line.starts_with(prefix))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (head, untracked) = (lines("# branch.oid "), lines("? "));
+        git_branch::changes(Path::new(root), branch.as_deref(), &head, &untracked)
+    });
 
     let mut working_tree = json!({
         "files": files,

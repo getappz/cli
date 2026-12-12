@@ -10,6 +10,7 @@ mod relay;
 mod vcs;
 mod worktree_setup;
 pub(in crate::serve) use vcs::changed as repository_changed;
+pub(in crate::serve) use vcs::refresh_upstream;
 
 #[derive(Clone, Copy)]
 enum Kind {

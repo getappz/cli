@@ -96,7 +96,8 @@ function T3ConnectSteps() {
           </Button>
         )}
       </SetupStep>
-      <SetupStep number={2}>
+      <InstallStep number={2} />
+      <SetupStep number={3}>
         <p>
           <T>Run on your computer:</T>
         </p>
@@ -140,7 +141,8 @@ function T3ConnectSteps() {
 function PairingSteps() {
   return (
     <>
-      <SetupStep number={1}>
+      <InstallStep number={1} />
+      <SetupStep number={2}>
         <p>
           <T>Run on your computer:</T>
         </p>
@@ -148,7 +150,7 @@ function PairingSteps() {
           <CommandBlock command="appz-code serve --share" />
         </div>
       </SetupStep>
-      <SetupStep number={2}>
+      <SetupStep number={3}>
         <p className="mb-2">
           <T>Open the link it prints, or paste it here.</T>
         </p>
@@ -157,6 +159,26 @@ function PairingSteps() {
         </Button>
       </SetupStep>
     </>
+  );
+}
+
+// The viewer may be on a phone, so both commands show whatever this browser runs on.
+function InstallStep({ number }: { readonly number: number }) {
+  const { origin } = window.location;
+  return (
+    <SetupStep number={number}>
+      <p>
+        <T>Install on your computer, once:</T>
+      </p>
+      <div className="mt-2 space-y-2">
+        <p className="text-xs text-muted-foreground">Windows</p>
+        <CommandBlock wrap command={`irm ${origin}/install.ps1 | iex`} />
+        <p className="text-xs text-muted-foreground">
+          <T>macOS or Linux</T>
+        </p>
+        <CommandBlock wrap command={`curl -fsSL ${origin}/install.sh | sh`} />
+      </div>
+    </SetupStep>
   );
 }
 

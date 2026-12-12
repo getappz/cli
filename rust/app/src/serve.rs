@@ -1083,6 +1083,9 @@ async fn connect_request(dir: &Path, descriptor: &Value, request: Request, mint:
 
 fn assets() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
+    // macOS reports the launcher's link; the web app sits beside the real file.
+    #[cfg(unix)]
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     [
         env::var_os("T3CODE_DESKTOP_CLIENT_DIR").filter(|path| !path.is_empty()).map(PathBuf::from),
         Some(exe.parent()?.join("client")),

@@ -14,6 +14,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeTest from "node:test";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 
 const [binary, selected] = process.argv.slice(2);
 NodeAssert.ok(
@@ -207,7 +208,8 @@ async function client(request, token) {
   });
   return {
     tools: async () => (await mcp(request, token, "tools/list", {}, sessionId)).tools,
-    call: (args) => mcp(request, token, "tools/call", { name: tool, arguments: args }, sessionId),
+    call: (args, name = tool) =>
+      mcp(request, token, "tools/call", { name, arguments: args }, sessionId),
   };
 }
 
@@ -1193,12 +1195,95 @@ for (const [name, native] of [
   );
 }
 
+for (const [name, native] of [
+  ["node", null],
+  ["rust", NodePath.resolve(binary)],
+]) {
+  if (selected && name !== selected) continue;
+  NodeTest.test(name + " thread configure", () =>
+    withServer(native, async ({ state, request }) => {
+      const seen = outcomes.get(name) ?? {};
+      outcomes.set(name, seen);
+      for (const id of ["model", "other", "running"]) seedThread(state, id);
+      seedRun(state, "running", "running");
+      await seedSession(state, "running");
+      const full = await client(request, await credential(state, "full-access"));
+      const low = await client(request, await credential(state, "approval-required"));
+      const readOnly = await client(request, await credential(state, "read-only"));
+      NodeAssert.ok(
+        (await full.tools()).some((listed) => listed.name === "t3_thread_configure"),
+        "t3_thread_configure must be listed",
+      );
+      const picked = (thread) => {
+        const stored = row(state, thread);
+        return [stored.modelSelection, stored.providerInstanceId];
+      };
+      const step = async (label, args, thread = "model", who = full) => {
+        seen["configure " + label] = {
+          result: outcome(await who.call(args, "t3_thread_configure")),
+          thread: picked(thread),
+        };
+      };
+      const codex = { instanceId: "codex", model: "gpt-5.5" };
+      const claude = { instanceId: "claudeAgent", model: "claude-sonnet-5" };
+      const set = (modelSelection, threadId = "model") => ({ threadId, modelSelection });
+      await step("read without target", {});
+      await step("read unknown", { threadId: "nope" });
+      await step("read", { threadId: "model" });
+      await step("read as limited", { threadId: "model" }, "model", low);
+      await step("read only client reads", { threadId: "model" }, "model", readOnly);
+      await step("read only client sets", set(codex), "model", readOnly);
+      await step("above limit", set(codex), "model", low);
+      await step("set unknown", set(codex, "nope"));
+      await step("set model", set(codex));
+      await step("set model again", set(codex));
+      await step("switch provider", set(claude));
+      await step("read switched", { threadId: "model" });
+      await step("switch busy", set(claude, "running"), "running");
+      NodeAssert.equal(seen["configure set model"].result.ok, "sequence");
+      NodeAssert.equal(seen["configure switch busy"].result.code, "invalid_request");
+
+      if (!native) return;
+      // Node binds a thread caller through its provider registry, so only Rust is driven here.
+      const agent = await client(request, await credential(state, "full-access", "other"));
+      {
+        using db = open(state);
+        db.prepare("UPDATE native_provider_jobs SET selection=? WHERE run_id='other'").run(
+          JSON.stringify({ instanceId: "codex", model: "gpt-5.4" }),
+        );
+      }
+      const own = await agent.call({}, "t3_thread_configure");
+      NodeAssert.equal(own.structuredContent.threadId, "other", JSON.stringify(own));
+      const mode = { id: "_t3/session-mode", value: "yolo" };
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET runtime_mode='approval-required' WHERE thread_id='other'",
+        ).run();
+      }
+      const refused = await agent.call(
+        { modelSelection: { ...codex, options: [mode] } },
+        "t3_thread_configure",
+      );
+      NodeAssert.equal(outcome(refused).code, "runtime_mode_escalation_denied");
+      {
+        using db = open(state);
+        db.prepare(
+          "UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='other'",
+        ).run(seededAt);
+      }
+      const gone = await agent.call({ modelSelection: codex }, "t3_thread_configure");
+      NodeAssert.equal(outcome(gone).code, "parent_not_active");
+    }),
+  );
+}
+
 NodeTest.test("Node and Rust decided alike", { skip: selected !== undefined }, () => {
   const node = outcomes.get("node");
   const rust = outcomes.get("rust");
   NodeAssert.ok(node && rust, "both servers must have run");
   const differences = Object.keys(node)
-    .filter((label) => JSON.stringify(node[label]) !== JSON.stringify(rust[label]))
+    .filter((label) => !NodeUtil.isDeepStrictEqual(node[label], rust[label]))
     .map((label) => ({ label, node: node[label], rust: rust[label] }));
   NodeAssert.deepEqual(differences, []);
 });
